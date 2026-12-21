@@ -1,0 +1,11 @@
+[package]
+name = "ksip-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "=1.0.100"
+wasmtime = { version = "=38.0.4", default-features = false, features = ["component-model", "cranelift", "runtime", "std"] }
+
