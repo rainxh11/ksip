@@ -1,4 +1,5 @@
 //! Narrow, stateless UDP health responder. No forwarding or transaction handling.
+pub mod logging;
 use ksip_sip::{Message, ParseLimits, StartLine};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -116,19 +117,6 @@ impl Metrics {
             Outcome::Unsupported => &mut self.unsupported,
         };
         *counter = counter.saturating_add(1);
-    }
-    pub fn log(&self) {
-        eprintln!(
-            "{{\"event\":\"udp_metrics\",\"received\":{},\"reply_200\":{},\"reply_483\":{},\"reply_405\":{},\"invalid\":{},\"ack\":{},\"unsupported\":{},\"send_errors\":{}}}",
-            self.received,
-            self.reply_200,
-            self.reply_483,
-            self.reply_405,
-            self.invalid,
-            self.ack,
-            self.unsupported,
-            self.send_errors
-        );
     }
 }
 

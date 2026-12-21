@@ -1,6 +1,13 @@
-use ksip::{Metrics, process_datagram};
+use ksip::{
+    Metrics, Outcome,
+    logging::{Level, Logger, Value},
+    process_datagram,
+};
 use ksip_sip::ParseLimits;
-use std::net::{SocketAddr, UdpSocket};
+use std::{
+    net::{SocketAddr, UdpSocket},
+    time::Instant,
+};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
@@ -12,10 +19,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.next().is_some() {
         return Err("usage: ksip [--listen IP:PORT]".into());
     }
+    let logger = Logger::from_env()?;
     let socket = UdpSocket::bind(address)?;
-    eprintln!(
-        "{{\"event\":\"udp_listening\",\"address\":\"{}\"}}",
-        socket.local_addr()?
+    logger.emit(
+        Level::Info,
+        "SIP",
+        None,
+        "UDP listener started",
+        &[("port", u64::from(socket.local_addr()?.port()).into())],
     );
     let mut buffer = [0_u8; 65535];
     let mut metrics = Metrics::default();
@@ -23,6 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         match socket.recv_from(&mut buffer) {
             Ok((size, peer)) => {
+                let started = Instant::now();
                 let decision = process_datagram(&buffer[..size], &limits);
                 metrics.record(decision.outcome);
                 if let Some(response) = decision.response
@@ -31,12 +43,47 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     metrics.send_errors = metrics.send_errors.saturating_add(1);
                 }
                 if metrics.received == 1 || metrics.received % 1024 == 0 {
-                    metrics.log();
+                    let (operation, status) = match decision.outcome {
+                        Outcome::Reply200 => (Some("OPTIONS"), 200),
+                        Outcome::Reply483 => (None, 483),
+                        Outcome::Reply405 => (None, 405),
+                        _ => (None, 0),
+                    };
+                    let mut fields = vec![
+                        (
+                            "duration_us",
+                            (started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64).into(),
+                        ),
+                        ("bytes", (size as u64).into()),
+                    ];
+                    if status != 0 {
+                        fields.push(("status", status.into()));
+                    }
+                    logger.emit(Level::Info, "SIP", operation, "Datagram processed", &fields);
+                    logger.emit(
+                        Level::Info,
+                        "SIP",
+                        None,
+                        "UDP counters",
+                        &[
+                            ("received", metrics.received.into()),
+                            ("reply_200", metrics.reply_200.into()),
+                            ("reply_483", metrics.reply_483.into()),
+                            ("reply_405", metrics.reply_405.into()),
+                            ("invalid", metrics.invalid.into()),
+                            ("ack", metrics.ack.into()),
+                            ("unsupported", metrics.unsupported.into()),
+                            ("send_errors", metrics.send_errors.into()),
+                        ],
+                    );
                 }
             }
-            Err(error) => eprintln!(
-                "{{\"event\":\"udp_receive_error\",\"kind\":\"{:?}\"}}",
-                error.kind()
+            Err(error) => logger.emit(
+                Level::Error,
+                "SIP",
+                None,
+                "UDP receive failed",
+                &[("error_kind", Value::Text(format!("{:?}", error.kind())))],
             ),
         }
     }
