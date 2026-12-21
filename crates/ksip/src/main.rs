@@ -167,6 +167,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             })
         })
         .transpose()?;
+    // Start stream listeners only after all other fallible server initialization.
+    let stream_servers = config
+        .as_ref()
+        .and_then(|config| config.stream.as_ref())
+        .map(|stream| ksip::stream::StreamServers::start(stream, Arc::clone(&stopping)))
+        .transpose()?;
     let mut registrar_received = 0_u64;
     let mut registrar_send_errors = 0_u64;
     let clock_start = Instant::now();
@@ -533,6 +539,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &[("error_kind", Value::Text(format!("{:?}", error.kind())))],
             ),
         }
+    }
+    stopping.store(true, Ordering::Release);
+    if let Some(servers) = stream_servers {
+        servers.join();
     }
     if registrar.is_some() {
         logger.emit(
