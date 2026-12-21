@@ -2,7 +2,7 @@ use ksip::{
     Metrics, Outcome,
     app::{self, Ingress, WorkerPool},
     logging::{Level, Logger, Value},
-    process_datagram, process_message, proxy,
+    process_message, proxy,
 };
 use ksip_sip::ParseLimits;
 use std::{
@@ -69,8 +69,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let socket = UdpSocket::bind(address)?;
     if let Some(proxy) = config.as_ref().and_then(|c| c.proxy.as_ref()) {
         let bound = socket.local_addr()?;
-        if bound.port() == proxy.upstream.port()
-            && normalize_ip(bound.ip()) == normalize_ip(proxy.upstream.ip())
+        let conflicts = |upstream: SocketAddr| {
+            bound.port() == upstream.port()
+                && normalize_ip(bound.ip()) == normalize_ip(upstream.ip())
+        };
+        if conflicts(proxy.upstream)
+            || proxy
+                .group
+                .as_ref()
+                .is_some_and(|group| conflicts(group.alternate))
         {
             return Err("proxy upstream conflicts with listener".into());
         }
@@ -103,6 +110,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 upstream: proxy.upstream,
                 domain: config.domain.clone(),
                 target_domain: proxy.target_domain.clone(),
+                alternate: proxy.group.as_ref().map(|group| group.alternate),
                 max_transactions: 1024,
             });
             let workers = proxy::Workers::new(
@@ -113,6 +121,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     trusted: proxy.trusted_ingress,
                     domain: config.domain.clone(),
                     target_domain: proxy.target_domain.clone(),
+                    group: proxy.group.clone(),
                     workers: config.workers,
                     capacity: config.queue_capacity,
                 },
@@ -149,7 +158,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // Service queued datagrams, including CANCEL, before policy results.
             // Limit the burst so sustained ingress cannot starve completions.
             let mut peek = [0_u8; 1];
-            if proxy_input_burst >= 32 || socket.peek_from(&mut peek).is_err() {
+            let pending = workers.has_pending();
+            if !pending {
+                proxy_input_burst = 0;
+            }
+            if pending && (proxy_input_burst >= 32 || socket.peek_from(&mut peek).is_err()) {
                 proxy_input_burst = 0;
                 for _ in 0..64 {
                     let Some(result) = workers.try_recv() else {
@@ -183,11 +196,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if engine.is_some() {
                     proxy_input_burst = proxy_input_burst.saturating_add(1);
                 }
-                if let (Some(engine), Some(workers)) = (engine.as_mut(), proxy_workers.as_ref())
-                    && let Ok(message) = ksip_sip::Message::parse_datagram(&buffer[..size], &limits)
+                let parsed = ksip_sip::Message::parse_datagram(&buffer[..size], &limits);
+                if let (Some(engine), Some(workers), Ok(message)) =
+                    (engine.as_mut(), proxy_workers.as_ref(), parsed.as_ref())
                 {
                     let now = elapsed_ms(clock_start);
-                    let outcome = engine.receive(message, peer, now);
+                    let outcome = engine.receive(message.clone(), peer, now);
                     drive_actions(
                         engine,
                         workers,
@@ -200,7 +214,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         || config
                             .as_ref()
                             .and_then(|c| c.proxy.as_ref())
-                            .is_some_and(|p| peer == p.upstream)
+                            .is_some_and(|p| {
+                                peer == p.upstream
+                                    || p.group
+                                        .as_ref()
+                                        .is_some_and(|group| peer == group.alternate)
+                            })
                     {
                         continue;
                     }
@@ -208,7 +227,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let started = Instant::now();
                 let decision =
                     if let (Some(route_uri), Some(pool)) = (route_uri.as_deref(), pool.as_ref()) {
-                        match app::classify(&buffer[..size], &limits, route_uri, peer) {
+                        match parsed.map_or(Ingress::Drop, |message| {
+                            app::classify_message(message, route_uri, peer)
+                        }) {
                             Ingress::Route(job) => {
                                 pool.stats.received.fetch_add(1, Ordering::Relaxed);
                                 if config
@@ -237,7 +258,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             Ingress::Native(message) => process_message(&message),
                         }
                     } else {
-                        process_datagram(&buffer[..size], &limits)
+                        parsed.map_or(
+                            ksip::Decision {
+                                outcome: Outcome::Invalid,
+                                response: None,
+                            },
+                            |message| process_message(&message),
+                        )
                     };
                 metrics.record(decision.outcome);
                 if let Some(response) = decision.response

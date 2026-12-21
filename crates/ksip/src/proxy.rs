@@ -30,12 +30,14 @@ pub struct Stats {
     pub queue_full: AtomicU64,
     pub late: AtomicU64,
     pub lost_completions: AtomicU64,
+    pending: AtomicU64,
 }
 pub struct WorkerConfig {
     pub listener: SocketAddr,
     pub trusted: SocketAddr,
     pub domain: String,
     pub target_domain: String,
+    pub group: Option<ksip_config::Group>,
     pub workers: usize,
     pub capacity: usize,
 }
@@ -52,9 +54,17 @@ impl Workers {
             trusted,
             domain,
             target_domain,
+            group,
             workers,
             capacity,
         } = config;
+        let policy = Arc::new(Policy {
+            listener,
+            trusted,
+            domain,
+            target_domain,
+            group,
+        });
         let stats = Arc::new(Stats::default());
         let (tx, jobs) = mpsc::sync_channel::<Job>(capacity);
         let jobs = Arc::new(Mutex::new(jobs));
@@ -66,8 +76,7 @@ impl Workers {
             let init = Arc::clone(&init);
             let results = results.clone();
             let stats = Arc::clone(&stats);
-            let domain = domain.clone();
-            let target_domain = target_domain.clone();
+            let policy = Arc::clone(&policy);
             threads.push(thread::spawn(move || {
                 loop {
                     let job = match jobs.lock() {
@@ -82,15 +91,7 @@ impl Workers {
                         RouteDecision::Failed
                     } else {
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            evaluate(
-                                &runtime,
-                                &init,
-                                listener,
-                                trusted,
-                                &domain,
-                                &target_domain,
-                                &job,
-                            )
+                            evaluate(&runtime, &init, &policy, &job)
                         }))
                         .unwrap_or(RouteDecision::Failed)
                     };
@@ -101,6 +102,7 @@ impl Workers {
                         decision
                     };
                     // Never block worker or transport if completions are saturated; native timer will expire the transaction.
+                    stats.pending.fetch_add(1, Ordering::Release);
                     if results
                         .try_send(Completion {
                             id: job.id,
@@ -109,6 +111,7 @@ impl Workers {
                         })
                         .is_err()
                     {
+                        stats.pending.fetch_sub(1, Ordering::AcqRel);
                         stats.lost_completions.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -135,8 +138,13 @@ impl Workers {
             }
         }
     }
+    pub fn has_pending(&self) -> bool {
+        self.stats.pending.load(Ordering::Acquire) != 0
+    }
     pub fn try_recv(&self) -> Option<Completion> {
-        self.rx.try_recv().ok()
+        let result = self.rx.try_recv().ok()?;
+        self.stats.pending.fetch_sub(1, Ordering::AcqRel);
+        Some(result)
     }
 }
 impl Drop for Workers {
@@ -147,16 +155,22 @@ impl Drop for Workers {
         }
     }
 }
-fn evaluate(
-    runtime: &Runtime,
-    init: &Initialization,
+struct Policy {
     listener: SocketAddr,
     trusted: SocketAddr,
-    domain: &str,
-    target_domain: &str,
-    job: &Job,
-) -> RouteDecision {
-    if job.peer != trusted {
+    domain: String,
+    target_domain: String,
+    group: Option<ksip_config::Group>,
+}
+fn evaluate(runtime: &Runtime, init: &Initialization, policy: &Policy, job: &Job) -> RouteDecision {
+    let Policy {
+        listener,
+        trusted,
+        domain,
+        target_domain,
+        group,
+    } = policy;
+    if job.peer != *trusted {
         return RouteDecision::Failed;
     }
     let StartLine::Request { method, uri } = job.message.start_line() else {
@@ -188,7 +202,7 @@ fn evaluate(
     let Ok(Ok(decision)) = runtime.invoke_for_proxy(init, request) else {
         return RouteDecision::Failed;
     };
-    translate(decision, user, target_domain)
+    translate(decision, user, target_domain, group.as_ref())
 }
 fn numeric_user<'a>(uri: &'a str, domain: &str) -> Option<&'a str> {
     let user = uri
@@ -196,12 +210,34 @@ fn numeric_user<'a>(uri: &'a str, domain: &str) -> Option<&'a str> {
         .strip_suffix(&format!("@{domain}"))?;
     (!user.is_empty() && user.bytes().all(|b| b.is_ascii_digit())).then_some(user)
 }
-fn translate(decision: Decision, user: &str, target_domain: &str) -> RouteDecision {
+fn translate(
+    decision: Decision,
+    user: &str,
+    target_domain: &str,
+    group: Option<&ksip_config::Group>,
+) -> RouteDecision {
     match decision {
         Decision::Relay(target)
             if target.listener.is_none() && target.uri == format!("sip:{user}@{target_domain}") =>
         {
             RouteDecision::Relay { uri: target.uri }
+        }
+        Decision::Relay(target) if target.listener.is_none() => {
+            if let Some(group) = group {
+                let parallel = if target.uri == format!("sip:{user}@{}", group.serial_domain) {
+                    false
+                } else if target.uri == format!("sip:{user}@{}", group.parallel_domain) {
+                    true
+                } else {
+                    return RouteDecision::Failed;
+                };
+                RouteDecision::Fork {
+                    uri: format!("sip:{user}@{target_domain}"),
+                    parallel,
+                }
+            } else {
+                RouteDecision::Failed
+            }
         }
         Decision::Respond(reply)
             if matches!(reply.status, 403 | 404 | 405 | 480 | 486 | 500 | 503 | 603) =>
@@ -250,7 +286,8 @@ mod tests {
             translate(
                 relay("sip:100@asterisk-a.invalid", None),
                 "100",
-                "asterisk-a.invalid"
+                "asterisk-a.invalid",
+                None
             ),
             RouteDecision::Relay { .. }
         ));
@@ -261,7 +298,7 @@ mod tests {
             ("sip:100@asterisk-a.invalid", Some("other".into())),
         ] {
             assert!(matches!(
-                translate(relay(uri, listener), "100", "asterisk-a.invalid"),
+                translate(relay(uri, listener), "100", "asterisk-a.invalid", None),
                 RouteDecision::Failed
             ));
         }
@@ -272,7 +309,8 @@ mod tests {
                     reason: None
                 }),
                 "100",
-                "asterisk-a.invalid"
+                "asterisk-a.invalid",
+                None
             ),
             RouteDecision::Failed
         ));
@@ -283,7 +321,54 @@ mod tests {
                     reason: Some("Denied\r\nInjected".into())
                 }),
                 "100",
-                "asterisk-a.invalid"
+                "asterisk-a.invalid",
+                None
+            ),
+            RouteDecision::Failed
+        ));
+    }
+    #[test]
+    fn group_policy_is_exact_and_canonicalized() {
+        let group = ksip_config::Group {
+            alternate: "192.0.2.11:5060".parse().unwrap(),
+            serial_domain: "serial.invalid".into(),
+            parallel_domain: "parallel.invalid".into(),
+        };
+        let relay = |uri: &str, listener: Option<String>| {
+            Decision::Relay(Target {
+                uri: uri.into(),
+                listener,
+            })
+        };
+        for (uri, expected_parallel) in [
+            ("sip:100@serial.invalid", false),
+            ("sip:100@parallel.invalid", true),
+        ] {
+            match translate(relay(uri, None), "100", "primary.invalid", Some(&group)) {
+                RouteDecision::Fork { uri, parallel } => {
+                    assert_eq!(uri, "sip:100@primary.invalid");
+                    assert_eq!(parallel, expected_parallel);
+                }
+                _ => panic!("expected fork"),
+            }
+        }
+        for (uri, listener) in [
+            ("sip:101@serial.invalid", None),
+            ("sip:100@serial.invalid;transport=udp", None),
+            ("sip:100@parallel.invalid", Some("other".into())),
+            ("sip:100@other.invalid", None),
+        ] {
+            assert!(matches!(
+                translate(relay(uri, listener), "100", "primary.invalid", Some(&group)),
+                RouteDecision::Failed
+            ));
+        }
+        assert!(matches!(
+            translate(
+                relay("sip:100@serial.invalid", None),
+                "100",
+                "primary.invalid",
+                None
             ),
             RouteDecision::Failed
         ));

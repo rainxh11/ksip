@@ -33,6 +33,10 @@ pub fn classify(data: &[u8], limits: &ParseLimits, route_uri: &str, peer: Socket
     let Ok(message) = Message::parse_datagram(data, limits) else {
         return Ingress::Drop;
     };
+    classify_message(message, route_uri, peer)
+}
+/// Classify a previously parsed message without reparsing it.
+pub fn classify_message(message: Message, route_uri: &str, peer: SocketAddr) -> Ingress {
     let StartLine::Request { method, uri } = message.start_line() else {
         return Ingress::Drop;
     };
