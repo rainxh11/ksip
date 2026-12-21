@@ -1691,3 +1691,26 @@ fn operation_denies_group_registered_recovery_and_post_send() {
     );
     assert!(e.begin_operation(id, rev + 1, 1, 2, 10).is_none());
 }
+
+#[test]
+fn immutable_original_request_uri_survives_a_relay_rewrite() {
+    let mut e = engine();
+    let (id, revision) = pending_initial(&mut e);
+    assert_eq!(
+        e.transaction_request_uri(id),
+        Some("sip:100@sip.lab.invalid")
+    );
+    e.complete_route(
+        id,
+        revision,
+        RouteDecision::Relay {
+            uri: "sip:100@asterisk-a.invalid".into(),
+        },
+        1,
+    );
+    assert_eq!(
+        e.transaction_request_uri(id),
+        Some("sip:100@sip.lab.invalid")
+    );
+    assert_eq!(e.transaction_request_uri(TransactionId(u64::MAX)), None);
+}

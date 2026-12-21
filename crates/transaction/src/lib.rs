@@ -462,6 +462,19 @@ impl Engine {
             .find(|t| t.id == id)
             .map(|t| t.generation)
     }
+    /// Read the immutable original request URI for host-side capability checks.
+    pub fn transaction_request_uri(&self, id: TransactionId) -> Option<&str> {
+        match self
+            .transactions
+            .iter()
+            .find(|t| t.id == id)?
+            .original
+            .start_line()
+        {
+            StartLine::Request { uri, .. } => Some(uri),
+            StartLine::Response { .. } => None,
+        }
+    }
     /// Reserve the sole recovery dispatch after the host classifies an eligible
     /// runtime failure and confirms an equivalent security policy. This method
     /// does not itself classify guest failures or approve a fallback component.
