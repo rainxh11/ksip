@@ -7,6 +7,8 @@ use std::net::SocketAddr;
 const T1: u64 = 500;
 const T2: u64 = 4_000;
 const LIFETIME: u64 = 32_000;
+// RFC 3261 proxy Timer C must be greater than three minutes.
+const TIMER_C: u64 = 181_000;
 const DIALOG_LIFETIME: u64 = 3_600_000;
 
 #[derive(Debug, Clone)]
@@ -111,6 +113,7 @@ struct Transaction {
     server_retransmit: Option<u64>,
     server_interval: u64,
     timed_out: bool,
+    timer_c_cancelled: bool,
 }
 pub struct Engine {
     config: Config,
@@ -412,6 +415,7 @@ impl Engine {
             server_retransmit: None,
             server_interval: T1,
             timed_out: false,
+            timer_c_cancelled: false,
         };
         let actions = if is_initial {
             let mut out = Vec::new();
@@ -548,7 +552,24 @@ impl Engine {
                         .collect(),
                 );
             }
-            return handled(vec![]);
+            if tx.key.method == "INVITE"
+                && (200..300).contains(&status)
+                && message
+                    .transaction_fields()
+                    .ok()
+                    .and_then(|f| f.to_tag)
+                    .is_some()
+                && message.remove_top_via().is_ok()
+            {
+                // A late successful INVITE response is end-to-end even after a
+                // local timeout; retain it as the accepted response.
+                tx.timed_out = false;
+                tx.last_status = None;
+                tx.cached = None;
+                tx.server_retransmit = None;
+            } else {
+                return handled(vec![]);
+            }
         }
         let previous_final = tx.last_status.filter(|s| *s >= 200);
         if previous_final.is_some_and(|previous| previous != status) {
@@ -606,6 +627,7 @@ impl Engine {
         if status < 200 {
             if tx.key.method == "INVITE" {
                 tx.retransmit = None;
+                tx.deadline = now.saturating_add(TIMER_C);
             }
             if tx.cancel_pending {
                 start_cancel(tx, now, &mut actions);
@@ -662,6 +684,16 @@ impl Engine {
         self.transactions.retain_mut(|tx| {
             if now >= tx.deadline {
                 if tx.last_status.is_none_or(|s| s < 200) {
+                    if tx.key.method == "INVITE"
+                        && tx.last_status.is_some_and(|s| s > 100)
+                        && tx.forwarded.is_some()
+                        && !tx.timer_c_cancelled
+                    {
+                        start_cancel(tx, now, &mut actions);
+                        tx.timer_c_cancelled = true;
+                        tx.deadline = now.saturating_add(LIFETIME);
+                        return true;
+                    }
                     if tx.key.method == "INVITE" && tx.last_status.is_some() {
                         start_cancel(tx, now, &mut actions);
                     }

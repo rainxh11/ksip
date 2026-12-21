@@ -334,18 +334,45 @@ fn timeout_after_provisional_cancels_downstream_and_acks_late_failure() {
     let mut e = engine();
     let (_, _, fwd) = route(&mut e);
     e.receive(response(&fwd, 180, "Ringing"), addr("127.0.0.1:5070"), 20);
-    let out = e.tick(32000);
-    assert_eq!(out.len(), 2);
+    assert!(e.tick(32000).is_empty());
+    let out = e.tick(181020);
+    assert_eq!(out.len(), 1);
     assert!(out.iter().any(|a| matches!(sent(a).1.start_line(),ksip_sip::StartLine::Request{method,..} if method=="CANCEL")));
+    let timeout = e.tick(213020);
+    assert!(timeout.iter().any(|a| matches!(
+        sent(a).1.start_line(),
+        ksip_sip::StartLine::Response { status: 408, .. }
+    )));
     let out = e.receive(
         response(&fwd, 487, "Request Terminated"),
         addr("127.0.0.1:5070"),
-        32001,
+        213021,
     );
     assert_eq!(out.actions.len(), 1);
     assert!(
         matches!(sent(&out.actions[0]).1.start_line(),ksip_sip::StartLine::Request{method,..} if method=="ACK")
     );
+}
+
+#[test]
+fn provisional_resets_timer_c_and_late_2xx_is_forwarded() {
+    let mut e = engine();
+    let (_, _, fwd) = route(&mut e);
+    e.receive(response(&fwd, 180, "Ringing"), addr("127.0.0.1:5070"), 20);
+    e.receive(
+        response(&fwd, 183, "Session Progress"),
+        addr("127.0.0.1:5070"),
+        1000,
+    );
+    assert!(e.tick(181020).is_empty());
+    assert!(e.tick(182000).iter().any(|a| matches!(sent(a).1.start_line(),ksip_sip::StartLine::Request{method,..} if method=="CANCEL")));
+    e.tick(214000);
+    let result = e.receive(response(&fwd, 200, "OK"), addr("127.0.0.1:5070"), 214001);
+    assert_eq!(result.actions.len(), 1);
+    assert!(matches!(
+        sent(&result.actions[0]).1.start_line(),
+        ksip_sip::StartLine::Response { status: 200, .. }
+    ));
 }
 
 #[test]

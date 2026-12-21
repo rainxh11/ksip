@@ -21,9 +21,7 @@ revisions. Header parsing and forwarding are supplied by the SIP crate.
 
 Known limitations: one downstream branch only; no forking, branch aggregation,
 transport failover, TCP/TLS, full dialog/route-set grammar, persisted transactions,
-or arbitrary topology. The current provisional timeout is 32 seconds instead of
-RFC 3261 Timer C longer than three minutes; handling a late INVITE 2xx after a
-locally emitted timeout also needs correction. CANCEL retransmission and 408
+or arbitrary topology. After a non-100 provisional response Timer C is reset to 181 seconds; its expiry sends CANCEL and allows 32 seconds for a final response. A matched late 2xx is forwarded after a local timeout while the transaction remains retained. CANCEL retransmission and 408
 recovery are lab behavior, not full RFC state-machine coverage. Dialogs have an
 hourly bound for this lab, not a production dialog lifecycle. A fixed branch
 prefix is randomized per engine, but this is not a full operational identity or
