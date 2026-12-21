@@ -139,6 +139,7 @@ def main():
             ("stage-private", lambda: response(host, "STAGE", 202)),
             ("protected", lambda: response(host, "PROTECTED", 403)),
             ("ack-silence", lambda: silent_ack(host)),
+            ("unmatched-cancel", lambda: response(host, "CANCEL", 481)),
             ("health", lambda: response(host, "OPTIONS", 200, uri="sip:health@localhost")),
             ("final-recovery", lambda: response(host, "OPTIONS", 200)),
         ]
@@ -159,5 +160,6 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 
 
