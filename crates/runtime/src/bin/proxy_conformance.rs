@@ -48,6 +48,18 @@ fn main() -> Result<()> {
     {
         bail!("proxy did not produce expected target");
     }
+    for (source, expected) in [
+        ("sip:110@sip.lab.invalid", "sip:110@serial.invalid"),
+        ("sip:111@sip.lab.invalid", "sip:111@parallel.invalid"),
+    ] {
+        if !matches!(runtime.invoke_for_proxy(&init, request("INVITE", source))?, Ok(Decision::Relay(ref target)) if target.uri == expected && target.listener.is_none())
+        {
+            bail!("proxy did not propose expected logical target for {source}");
+        }
+        if runtime.invoke(&init, request("INVITE", source)).is_ok() {
+            bail!("default profile accepted logical relay for {source}");
+        }
+    }
     if !matches!(runtime.invoke_for_proxy(&init, request("INVITE", "sip:other@sip.lab.invalid"))?, Ok(Decision::Respond(ref reply)) if reply.status == 403)
     {
         bail!("unknown target was not denied");
@@ -65,6 +77,8 @@ fn main() -> Result<()> {
             bail!("guest failure was not a Wasmtime trap");
         }
     }
-    println!("valid relay proposal accepted; default profiles and unknown target denied");
+    println!(
+        "valid single and logical service relay proposals accepted; default profiles and unknown target denied"
+    );
     Ok(())
 }

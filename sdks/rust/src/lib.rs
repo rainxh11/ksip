@@ -57,6 +57,8 @@ pub fn route_proxy_lab(method: &str, uri: &str) -> LabDecision {
             "sip:100@sip.lab.invalid" => Some("sip:100@asterisk-a.invalid"),
             "sip:101@sip.lab.invalid" => Some("sip:101@asterisk-a.invalid"),
             "sip:102@sip.lab.invalid" => Some("sip:102@asterisk-a.invalid"),
+            "sip:110@sip.lab.invalid" => Some("sip:110@serial.invalid"),
+            "sip:111@sip.lab.invalid" => Some("sip:111@parallel.invalid"),
             _ => None,
         };
         if let Some(target) = target {
@@ -291,12 +293,17 @@ mod tests {
             ("sip:100@sip.lab.invalid", "sip:100@asterisk-a.invalid"),
             ("sip:101@sip.lab.invalid", "sip:101@asterisk-a.invalid"),
             ("sip:102@sip.lab.invalid", "sip:102@asterisk-a.invalid"),
+            ("sip:110@sip.lab.invalid", "sip:110@serial.invalid"),
+            ("sip:111@sip.lab.invalid", "sip:111@parallel.invalid"),
         ] {
             assert_eq!(route_proxy_lab("INVITE", uri), LabDecision::Relay(target));
         }
         for (method, uri) in [
             ("INVITE", "sip:100@other.invalid"),
             ("INVITE", "sip:103@sip.lab.invalid"),
+            ("INVITE", "sip:110@other.invalid"),
+            ("INVITE", "sip:111@sip.lab.invalid;transport=udp"),
+            ("BYE", "sip:110@sip.lab.invalid"),
             ("BYE", "sip:100@sip.lab.invalid"),
             ("invite", "sip:100@sip.lab.invalid"),
             ("INVITE", "sip:100@sip.lab.invalid;transport=udp"),
