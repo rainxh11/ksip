@@ -6,7 +6,11 @@ use ksip::{
 use ksip_sip::ParseLimits;
 use std::{
     net::{SocketAddr, UdpSocket},
-    time::Instant,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -20,7 +24,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("usage: ksip [--listen IP:PORT]".into());
     }
     let logger = Logger::from_env()?;
+    let stopping = Arc::new(AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stopping))?;
+    signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stopping))?;
     let socket = UdpSocket::bind(address)?;
+    socket.set_read_timeout(Some(Duration::from_millis(250)))?;
     logger.emit(
         Level::Info,
         "SIP",
@@ -31,7 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut buffer = [0_u8; 65535];
     let mut metrics = Metrics::default();
     let limits = ParseLimits::default();
-    loop {
+    while !stopping.load(Ordering::Relaxed) {
         match socket.recv_from(&mut buffer) {
             Ok((size, peer)) => {
                 let started = Instant::now();
@@ -78,6 +86,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                 }
             }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) => {}
             Err(error) => logger.emit(
                 Level::Error,
                 "SIP",
@@ -87,4 +102,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ),
         }
     }
+    logger.emit(
+        Level::Info,
+        "SIP",
+        None,
+        "UDP listener stopped",
+        &[
+            ("received", metrics.received.into()),
+            ("reply_200", metrics.reply_200.into()),
+            ("reply_483", metrics.reply_483.into()),
+            ("reply_405", metrics.reply_405.into()),
+            ("invalid", metrics.invalid.into()),
+            ("ack", metrics.ack.into()),
+            ("unsupported", metrics.unsupported.into()),
+            ("send_errors", metrics.send_errors.into()),
+        ],
+    );
+    Ok(())
 }

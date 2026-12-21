@@ -7,3 +7,5 @@ Responses use a deterministic To tag when none was supplied; this stateless resp
 
 
 Console logs default to color even when stderr is not a terminal. Set KSIP_LOG_COLOR to always, auto, or never; nonempty NO_COLOR overrides color. CONSOLE_LOG_SHOW_EXTRA_FIELDS accepts true or false and defaults to false. Sampled events and counters contain no raw SIP data.
+
+SIGTERM and SIGINT request shutdown; a 250 ms receive timeout lets the loop observe the request and emit final counters. This only drains the current stateless packet, not transactions or dialogs.
