@@ -1,0 +1,16 @@
+[workspace]
+members = ["crates/*"]
+exclude = ["sdks/rust"]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.99"
+version = "0.1.0"
+publish = false
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "symbols"
