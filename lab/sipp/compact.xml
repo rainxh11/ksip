@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<scenario name="KSIP compact headers">
+  <send retrans="500"><![CDATA[
+OPTIONS sip:health@localhost SIP/2.0
+v: SIP/2.0/UDP [local_ip]:[local_port];branch=[branch]
+f: <sip:alice@localhost>;tag=[call_number]
+t: <sip:health@localhost>
+i: [call_id]
+CSeq: 1 OPTIONS
+Max-Forwards: 70
+l: 0
+
+]]></send>
+  <recv response="200" />
+</scenario>

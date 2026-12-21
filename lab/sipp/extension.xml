@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<scenario name="KSIP extension method unsupported">
+  <send retrans="500"><![CDATA[
+X-ROUTE sip:health@localhost SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=[branch]
+From: <sip:alice@localhost>;tag=[call_number]
+To: <sip:health@localhost>
+Call-ID: [call_id]
+CSeq: 1 X-ROUTE
+Max-Forwards: 70
+Content-Length: 0
+
+]]></send>
+  <recv response="405" />
+</scenario>

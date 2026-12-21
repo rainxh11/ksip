@@ -9,7 +9,10 @@ services:
       context: ../..
       dockerfile: lab/sipp/Dockerfile
     depends_on: [ksip]
+    volumes:
+      - ../../artifacts/sipp:/artifacts
     networks: [lab]
 networks:
   lab:
     internal: true
+
