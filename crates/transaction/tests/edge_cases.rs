@@ -16,6 +16,7 @@ fn engine() -> Engine {
         advertised: addr("127.0.0.1:5060"),
         trusted_ingress: ingress(),
         upstream: upstream(),
+        alternate: None,
         domain: "sip.lab.invalid".into(),
         target_domain: "asterisk-a.invalid".into(),
         max_transactions: 8,
