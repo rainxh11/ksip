@@ -20,10 +20,12 @@ func (c context) Method() (string, error) {
 	if e := r.Err(); e != nil {
 		return "", hostError{*e}
 	}
-	method := r.OK().Method
-	triggerTestTrap(method)
-	return method, nil
+	return r.OK().Method, nil
 }
+
+type methodContext string
+
+func (m methodContext) Method() (string, error) { return string(m), nil }
 
 func init() {
 	router.Exports.Initialize = func(config router.Initialization) (r cm.Result[router.HostError, struct{}, router.HostError]) {
@@ -36,7 +38,16 @@ func init() {
 	}
 	router.Exports.OnRequest = func(ctx cm.Rep) (r cm.Result[router.DecisionShape, router.Decision, router.HostError]) {
 		defer host.Context(ctx).ResourceDrop()
-		reply, err := sip.Route(context{host.Context(ctx)})
+		c := context{host.Context(ctx)}
+		method, err := c.Method()
+		if err != nil {
+			r.SetErr(err.(hostError).value)
+			return
+		}
+		reply, handled, err := fixtureRoute(c, method)
+		if !handled && err == nil {
+			reply, err = sip.Route(methodContext(method))
+		}
 		if err != nil {
 			r.SetErr(err.(hostError).value)
 			return

@@ -2,4 +2,8 @@
 
 package main
 
-func triggerTestTrap(string) {}
+import "ksip.dev/router-go/sip"
+
+func fixtureRoute(_ context, _ string) (sip.Reply, bool, error) {
+	return sip.Reply{}, false, nil
+}

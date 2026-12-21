@@ -8,9 +8,15 @@ docker run --rm -v "$PWD:/work" ksip-go-sdk:0.1
 ```
 
 This generates bindings from the repository WIT, runs native policy tests,
-builds `artifacts/go.wasm`, validates it and prints its component interface.
-The build selects the `ksip_test` tag so method `TRAP` deliberately traps for
-host conformance; without that tag, this method receives the normal 405 reply.
+builds `artifacts/go.wasm` and `artifacts/go-production.wasm`, validates both
+and prints their component interfaces. The first selects the `ksip_test` tag
+and exposes synthetic `TRAP`, `LOOP`, `INVALID`, `INJECT`, `DENY`, `ECHO`,
+`STAGE` and `PROTECTED` methods for host conformance. The production build
+excludes the fixture code; those methods receive the normal 405 reply.
+`ECHO` accepts an exact `yes` header value, and `STAGE` writes and reads
+`X-Ksip-Stage: yes` in the invocation's private staged view. `PROTECTED`
+expects the host to reject changes to Via. These fixtures do not prove that a
+host enforces quotas or protects headers; the actual host tests must do so.
 This is an isolated feasibility fixture, not a supported production SDK.
 
 The compiler uses `wasm-unknown` with no WASI; the guest allocator forwards
