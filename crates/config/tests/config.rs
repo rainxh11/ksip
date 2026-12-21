@@ -40,6 +40,7 @@ fn loads_guest_snapshot_and_defaults() {
         "ea7fa6c24c09e2d67c379202d1dd8a0f9b74c75a2b11a20b64c64060e26fbf16"
     );
     assert!(!config.allow_edits);
+    assert!(!config.csharp_clock);
     assert!(config.proxy.is_none());
     let enabled = Lab::new()
         .load(&VALID.replace(
@@ -177,5 +178,35 @@ fn rejects_invalid_proxy_and_loop() {
             lab.load(&format!("{VALID}{bad}")).is_err(),
             "accepted {bad}"
         );
+    }
+}
+
+#[test]
+fn csharp_clock_profile_is_explicit_and_restricted() {
+    let lab = Lab::new();
+    let profile = VALID.replace(
+        "component = 'router.wasm'",
+        "component = 'router.wasm'\nprofile = 'csharp-clock'",
+    );
+    let base = lab.load(VALID).unwrap();
+    let config = lab.load(&profile).unwrap();
+    assert!(config.csharp_clock);
+    assert_eq!(config.config_json, base.config_json);
+    assert_eq!(config.config_digest, base.config_digest);
+    let strict = VALID.replace(
+        "component = 'router.wasm'",
+        "component = 'router.wasm'\nprofile = 'strict'",
+    );
+    assert!(!lab.load(&strict).unwrap().csharp_clock);
+    for bad in [
+        profile.replace("csharp-clock", "other"),
+        profile.replace("workers = 2", "workers = 3"),
+        profile.replace(
+            "profile = 'csharp-clock'",
+            "profile = 'csharp-clock'\nallow_edits = true",
+        ),
+        format!("{profile}{PROXY}"),
+    ] {
+        assert!(lab.load(&bad).is_err(), "accepted {bad}");
     }
 }

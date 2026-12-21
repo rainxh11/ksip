@@ -22,6 +22,8 @@ pub struct Config {
     pub config_json: Vec<u8>,
     pub config_digest: String,
     pub allow_edits: bool,
+    /// Enables the explicitly restricted C# clock feasibility profile.
+    pub csharp_clock: bool,
     /// Trusted, explicitly configured forwarding fixture; absent means no proxy.
     pub proxy: Option<Proxy>,
 }
@@ -74,6 +76,15 @@ struct Routing {
     component: String,
     #[serde(default)]
     allow_edits: bool,
+    #[serde(default)]
+    profile: Profile,
+}
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Profile {
+    #[default]
+    Strict,
+    CsharpClock,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -206,6 +217,12 @@ impl Config {
         if !valid_domain(&raw.application.domain) {
             return Err(ConfigError("invalid application domain"));
         }
+        let csharp_clock = matches!(raw.routing.profile, Profile::CsharpClock);
+        if csharp_clock
+            && (raw.server.workers > 2 || raw.routing.allow_edits || raw.proxy.is_some())
+        {
+            return Err(ConfigError("incompatible C# clock profile configuration"));
+        }
         let proxy = raw
             .proxy
             .map(|proxy| validate_proxy(proxy, raw.server.listen))
@@ -260,6 +277,7 @@ impl Config {
                 config_json,
                 config_digest,
                 allow_edits: raw.routing.allow_edits,
+                csharp_clock,
                 proxy,
             })
         }
