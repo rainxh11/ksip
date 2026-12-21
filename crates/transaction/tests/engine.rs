@@ -708,3 +708,194 @@ fn aggregate_response_does_not_corrupt_branch_ack_or_retransmission() {
         ksip_sip::StartLine::Response { status: 404, .. }
     )));
 }
+
+fn registered_invite() -> Message {
+    msg(
+        "INVITE sip:bob@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-reg\r\nFrom: <sip:alice@sip.lab.invalid>;tag=alice-tag\r\nTo: <sip:bob@sip.lab.invalid>\r\nCall-ID: registered-1\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:alice@127.0.0.1:5061>\r\nContent-Length: 0\r\n\r\n",
+    )
+}
+fn registered_admission() -> ksip_transaction::RegisteredAdmission {
+    ksip_transaction::RegisteredAdmission {
+        source_aor: "sip:alice@sip.lab.invalid".into(),
+        source_contact: "sip:alice@127.0.0.1:5061".into(),
+        recipient_aor: "sip:bob@sip.lab.invalid".into(),
+    }
+}
+fn start_registered(e: &mut Engine) -> (TransactionId, u64) {
+    let result = e.receive_registered(
+        registered_invite(),
+        addr("127.0.0.1:5061"),
+        registered_admission(),
+        0,
+    );
+    result
+        .actions
+        .into_iter()
+        .find_map(|a| {
+            if let Action::Route {
+                id,
+                revision,
+                admission,
+                ..
+            } = a
+            {
+                assert_eq!(admission, Some(registered_admission()));
+                Some((id, revision))
+            } else {
+                None
+            }
+        })
+        .unwrap()
+}
+#[test]
+fn registered_admission_pins_caller_and_completion_pins_recipient() {
+    let mut e = Engine::new_registered(addr("127.0.0.1:5060"), "sip.lab.invalid".into(), 8);
+    let (id, revision) = start_registered(&mut e);
+    let out = e.complete_registered(
+        id,
+        revision,
+        "sip:bob@location.invalid",
+        &registered_admission(),
+        "sip:bob@127.0.0.1:5062",
+        addr("127.0.0.1:5062"),
+        10,
+    );
+    assert_eq!(out.len(), 1);
+    let (peer, fwd) = sent(&out[0]);
+    assert_eq!(peer, addr("127.0.0.1:5062"));
+    assert!(
+        matches!(fwd.start_line(),ksip_sip::StartLine::Request {uri,..} if uri=="sip:bob@127.0.0.1:5062")
+    );
+    assert_eq!(
+        e.receive(registered_invite(), addr("127.0.0.1:5061"), 11)
+            .actions
+            .len(),
+        1
+    );
+    assert!(
+        !e.receive(response(&fwd, 180, "Ringing"), addr("127.0.0.1:5077"), 12)
+            .handled
+    );
+    assert_eq!(
+        e.receive(response(&fwd, 180, "Ringing"), addr("127.0.0.1:5062"), 13)
+            .actions
+            .len(),
+        1
+    );
+}
+#[test]
+fn registered_commit_rejects_unapproved_target_stale_work_and_changed_binding() {
+    for guest in ["sip:alice@location.invalid", "sip:bob@evil.invalid"] {
+        let mut e = Engine::new_registered(addr("127.0.0.1:5060"), "sip.lab.invalid".into(), 8);
+        let (id, rev) = start_registered(&mut e);
+        let out = e.complete_registered(
+            id,
+            rev,
+            guest,
+            &registered_admission(),
+            "sip:bob@127.0.0.1:5062",
+            addr("127.0.0.1:5062"),
+            1,
+        );
+        assert!(matches!(
+            sent(&out[0]).1.start_line(),
+            ksip_sip::StartLine::Response { status: 403, .. }
+        ));
+    }
+    let mut e = Engine::new_registered(addr("127.0.0.1:5060"), "sip.lab.invalid".into(), 8);
+    let (id, rev) = start_registered(&mut e);
+    let mut changed = registered_admission();
+    changed.source_contact = "sip:alice@127.0.0.1:5999".into();
+    assert!(
+        e.complete_registered(
+            id,
+            rev,
+            "sip:bob@location.invalid",
+            &changed,
+            "sip:bob@127.0.0.1:5062",
+            addr("127.0.0.1:5062"),
+            1
+        )
+        .is_empty()
+    );
+    assert!(e.tick(32000).is_empty());
+    let mut e = Engine::new_registered(addr("127.0.0.1:5060"), "sip.lab.invalid".into(), 8);
+    let (id, rev) = start_registered(&mut e);
+    e.abandon_pending(id, rev);
+    assert!(
+        e.complete_registered(
+            id,
+            rev,
+            "sip:bob@location.invalid",
+            &registered_admission(),
+            "sip:bob@127.0.0.1:5062",
+            addr("127.0.0.1:5062"),
+            1
+        )
+        .is_empty()
+    );
+}
+#[test]
+fn registered_source_and_contact_mismatch_cannot_dispatch() {
+    let mut e = Engine::new_registered(addr("127.0.0.1:5060"), "sip.lab.invalid".into(), 8);
+    assert!(
+        e.receive_registered(
+            registered_invite(),
+            addr("127.0.0.1:5999"),
+            registered_admission(),
+            0
+        )
+        .actions
+        .is_empty()
+    );
+    let mut fake = registered_admission();
+    fake.source_aor = "sip:mallory@sip.lab.invalid".into();
+    assert!(
+        e.receive_registered(registered_invite(), addr("127.0.0.1:5061"), fake, 0)
+            .actions
+            .is_empty()
+    );
+    let (id, rev) = start_registered(&mut e);
+    let out = e.complete_registered(
+        id,
+        rev,
+        "sip:bob@location.invalid",
+        &registered_admission(),
+        "sip:bob@127.0.0.1:5999",
+        addr("127.0.0.1:5062"),
+        1,
+    );
+    assert!(matches!(
+        sent(&out[0]).1.start_line(),
+        ksip_sip::StartLine::Response { status: 403, .. }
+    ));
+}
+
+#[test]
+fn committed_registered_dialog_stays_pinned_after_original_binding_lifetime() {
+    let mut e = Engine::new_registered(addr("127.0.0.1:5060"), "sip.lab.invalid".into(), 8);
+    let (id, rev) = start_registered(&mut e);
+    let sent_invite = e.complete_registered(
+        id,
+        rev,
+        "sip:bob@location.invalid",
+        &registered_admission(),
+        "sip:bob@127.0.0.1:5062",
+        addr("127.0.0.1:5062"),
+        10,
+    );
+    let forwarded = sent(&sent_invite[0]).1;
+    let ok_bytes = forwarded.local_response(200, "OK").unwrap();
+    let ok = msg(&String::from_utf8(ok_bytes).unwrap().replace(
+        "Content-Length:",
+        "Contact: <sip:bob@127.0.0.1:5062>\r\nContent-Length:",
+    ));
+    let tag = ok.transaction_fields().unwrap().to_tag.unwrap().to_owned();
+    assert_eq!(e.receive(ok, addr("127.0.0.1:5062"), 20).actions.len(), 1);
+    let bye = msg(&format!(
+        "BYE sip:bob@127.0.0.1:5062 SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-bye-reg\r\nFrom: <sip:alice@sip.lab.invalid>;tag=alice-tag\r\nTo: <sip:bob@sip.lab.invalid>;tag={tag}\r\nCall-ID: registered-1\r\nCSeq: 2 BYE\r\nRoute: <sip:127.0.0.1:5060;lr>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+    ));
+    let out = e.receive(bye, addr("127.0.0.1:5061"), 120000);
+    assert_eq!(out.actions.len(), 1);
+    assert_eq!(sent(&out.actions[0]).0, addr("127.0.0.1:5062"));
+}

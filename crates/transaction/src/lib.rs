@@ -23,6 +23,21 @@ pub struct Config {
     pub target_domain: String,
     pub max_transactions: usize,
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredAdmission {
+    pub source_aor: String,
+    pub source_contact: String,
+    pub recipient_aor: String,
+}
+struct EngineConfig {
+    advertised: SocketAddr,
+    trusted_ingress: Option<SocketAddr>,
+    upstream: Option<SocketAddr>,
+    alternate: Option<SocketAddr>,
+    domain: String,
+    target_domain: Option<String>,
+    max_transactions: usize,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TransactionId(pub u64);
 impl std::fmt::Display for TransactionId {
@@ -41,6 +56,7 @@ pub enum Action {
         revision: u64,
         message: Message,
         peer: SocketAddr,
+        admission: Option<RegisteredAdmission>,
     },
 }
 #[derive(Debug, Clone)]
@@ -96,6 +112,7 @@ struct Dialog {
     caller_target: String,
     callee_target: String,
     peer: SocketAddr,
+    caller: SocketAddr,
     expires: u64,
 }
 struct Transaction {
@@ -104,7 +121,8 @@ struct Transaction {
     key: Key,
     original: Message,
     source: SocketAddr,
-    destination: SocketAddr,
+    destination: Option<SocketAddr>,
+    admission: Option<RegisteredAdmission>,
     branch: String,
     forwarded: Option<Message>,
     cached: Option<Vec<u8>>,
@@ -124,7 +142,7 @@ struct Transaction {
     reserved: bool,
 }
 pub struct Engine {
-    config: Config,
+    config: EngineConfig,
     transactions: Vec<Transaction>,
     dialogs: Vec<Dialog>,
     next_id: u64,
@@ -184,7 +202,10 @@ fn start_cancel(tx: &mut Transaction, now: u64, actions: &mut Vec<Action>) {
         return;
     }
     if let Some(cancel) = tx.forwarded.as_ref().and_then(|m| m.derive_cancel().ok()) {
-        actions.push(send(tx.destination, &cancel));
+        let Some(destination) = tx.destination else {
+            return;
+        };
+        actions.push(send(destination, &cancel));
         tx.cancel_message = Some(cancel);
         tx.cancel_sent = true;
         tx.cancel_retransmit = Some(now.saturating_add(T1));
@@ -202,6 +223,28 @@ fn unhandled() -> Outcome {
 
 impl Engine {
     pub fn new(config: Config) -> Self {
+        Self::from_config(EngineConfig {
+            advertised: config.advertised,
+            trusted_ingress: Some(config.trusted_ingress),
+            upstream: Some(config.upstream),
+            alternate: config.alternate,
+            domain: config.domain,
+            target_domain: Some(config.target_domain),
+            max_transactions: config.max_transactions,
+        })
+    }
+    pub fn new_registered(advertised: SocketAddr, domain: String, max_transactions: usize) -> Self {
+        Self::from_config(EngineConfig {
+            advertised,
+            trusted_ingress: None,
+            upstream: None,
+            alternate: None,
+            domain,
+            target_domain: None,
+            max_transactions,
+        })
+    }
+    fn from_config(config: EngineConfig) -> Self {
         let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
         hasher.write_u64(std::process::id().into());
         Self {
@@ -219,6 +262,124 @@ impl Engine {
     fn proxy_uri(&self) -> String {
         format!("sip:{};lr", self.config.advertised)
     }
+    /// Admit one initial INVITE only after the host verifies its current source binding.
+    pub fn receive_registered(
+        &mut self,
+        message: Message,
+        peer: SocketAddr,
+        admission: RegisteredAdmission,
+        now: u64,
+    ) -> Outcome {
+        let valid = message
+            .location_invite(&self.config.domain, peer)
+            .ok()
+            .is_some_and(|fields| {
+                fields.source_aor == admission.source_aor
+                    && fields.caller_contact_uri == admission.source_contact
+                    && fields.recipient_aor == admission.recipient_aor
+            });
+        if !valid || peer.port() == 0 || peer == self.config.advertised {
+            return handled(vec![]);
+        }
+        let Some(key) = Key::from(&message) else {
+            return handled(vec![]);
+        };
+        let uri = match message.start_line() {
+            StartLine::Request { uri, .. } => uri.clone(),
+            _ => return handled(vec![]),
+        };
+        self.request(message, key, peer, now, "INVITE", &uri, Some(admission))
+    }
+    /// Abandon pending guest work silently when a previously verified binding is no longer valid.
+    pub fn abandon_pending(&mut self, id: TransactionId, revision: u64) {
+        if let Some(index) = self.transactions.iter().position(|t| {
+            t.id == id
+                && t.revision == revision
+                && t.admission.is_some()
+                && t.forwarded.is_none()
+                && t.last_status.is_none()
+        }) {
+            self.transactions.remove(index);
+        }
+    }
+    /// Commit a freshly resolved contact after host-side binding revalidation.
+    #[allow(clippy::too_many_arguments)] // Explicitly separates guest intent, fresh admission, and native resolution.
+    pub fn complete_registered(
+        &mut self,
+        id: TransactionId,
+        revision: u64,
+        guest_uri: &str,
+        current_admission: &RegisteredAdmission,
+        destination_uri: &str,
+        destination_peer: SocketAddr,
+        now: u64,
+    ) -> Vec<Action> {
+        let Some(index) = self.transactions.iter().position(|t| {
+            t.id == id
+                && t.revision == revision
+                && t.admission.is_some()
+                && t.forwarded.is_none()
+                && t.last_status.is_none()
+        }) else {
+            return vec![];
+        };
+        if self.transactions[index].admission.as_ref() != Some(current_admission) {
+            self.transactions.remove(index);
+            return vec![];
+        }
+        if now >= self.transactions[index].deadline {
+            return self.complete_route(id, revision, RouteDecision::Failed, now);
+        }
+        let valid = self.transactions[index]
+            .original
+            .location_invite(&self.config.domain, self.transactions[index].source)
+            .ok()
+            .is_some_and(|fields| {
+                if !ksip_sip::valid_location_target(guest_uri, fields.recipient_user) {
+                    return false;
+                }
+                let Some(rest) = destination_uri.strip_prefix("sip:") else {
+                    return false;
+                };
+                let (authority, transport) = rest
+                    .split_once(';')
+                    .map_or((rest, None), |(a, p)| (a, Some(p)));
+                if transport.is_some_and(|p| !p.eq_ignore_ascii_case("transport=udp")) {
+                    return false;
+                }
+                let Some((user, host)) = authority.split_once('@') else {
+                    return false;
+                };
+                user == fields.recipient_user
+                    && host.parse::<SocketAddr>().ok() == Some(destination_peer)
+            });
+        if !valid || destination_peer.port() == 0 || destination_peer == self.config.advertised {
+            return self.complete_route(
+                id,
+                revision,
+                RouteDecision::Reply {
+                    status: 403,
+                    reason: "Forbidden".into(),
+                },
+                now,
+            );
+        }
+        let route = self.proxy_uri();
+        let tx = &mut self.transactions[index];
+        let Ok(forwarded) = tx.original.forward_request(
+            &self.config.advertised.to_string(),
+            &tx.branch,
+            Some(destination_uri),
+            Some(&route),
+        ) else {
+            return self.complete_route(id, revision, RouteDecision::Failed, now);
+        };
+        tx.destination = Some(destination_peer);
+        tx.forwarded = Some(forwarded.clone());
+        tx.revision = tx.revision.saturating_add(1);
+        tx.retransmit = Some(now.saturating_add(T1));
+        vec![send(destination_peer, &forwarded)]
+    }
     fn dialog_destination(
         &self,
         key: &Key,
@@ -230,7 +391,7 @@ impl Engine {
             if d.call_id != key.call_id {
                 return None;
             }
-            if source == self.config.trusted_ingress
+            if source == d.caller
                 && key.from_tag.as_deref() == Some(&d.caller_tag)
                 && to_tag == Some(&d.callee_tag)
                 && uri == d.callee_target
@@ -241,7 +402,7 @@ impl Engine {
                 && to_tag == Some(&d.caller_tag)
                 && uri == d.caller_target
             {
-                Some(self.config.trusted_ingress)
+                Some(d.caller)
             } else {
                 None
             }
@@ -250,9 +411,17 @@ impl Engine {
     /// Accept a parsed datagram at a monotonic time in milliseconds.
     pub fn receive(&mut self, message: Message, peer: SocketAddr, now: u64) -> Outcome {
         self.dialogs.retain(|d| now < d.expires);
-        if peer != self.config.trusted_ingress
-            && peer != self.config.upstream
+        if Some(peer) != self.config.trusted_ingress
+            && Some(peer) != self.config.upstream
             && Some(peer) != self.config.alternate
+            && !self
+                .transactions
+                .iter()
+                .any(|t| t.source == peer || t.destination == Some(peer))
+            && !self
+                .dialogs
+                .iter()
+                .any(|d| d.caller == peer || d.peer == peer)
         {
             return unhandled();
         }
@@ -266,7 +435,7 @@ impl Engine {
                     .transactions
                     .iter()
                     .find(|t| {
-                        t.destination == peer
+                        t.destination == Some(peer)
                             && t.branch == key.branch
                             && t.key.call_id == key.call_id
                             && t.key.cseq == key.cseq
@@ -298,7 +467,7 @@ impl Engine {
                 } else {
                     None
                 };
-                let mut outcome = self.request(message, key, peer, now, &method, &uri);
+                let mut outcome = self.request(message, key, peer, now, &method, &uri, None);
                 if let Some(id) = fork_id {
                     self.fork_cancel(id, now, &mut outcome.actions);
                 }
@@ -306,6 +475,7 @@ impl Engine {
             }
         }
     }
+    #[allow(clippy::too_many_arguments)] // Explicit routing inputs keep admission separate from parsed wire data.
     fn request(
         &mut self,
         message: Message,
@@ -314,6 +484,7 @@ impl Engine {
         now: u64,
         method: &str,
         uri: &str,
+        admission: Option<RegisteredAdmission>,
     ) -> Outcome {
         // Duplicate server transaction: replay only the most recent cached response.
         if let Some(tx) = self
@@ -350,7 +521,7 @@ impl Engine {
                     .collect(),
             );
         }
-        if method == "CANCEL" && peer == self.config.trusted_ingress {
+        if method == "CANCEL" {
             if let Some(tx) = self.transactions.iter_mut().find(|t| {
                 t.source == peer && t.key.method == "INVITE" && key.matches_invite(&t.key)
             }) {
@@ -456,9 +627,9 @@ impl Engine {
             }
             return handled(vec![]);
         }
-        let is_initial = peer == self.config.trusted_ingress
+        let is_initial = (Some(peer) == self.config.trusted_ingress || admission.is_some())
             && method == "INVITE"
-            && user_for(uri, &self.config.domain).is_some();
+            && (admission.is_some() || user_for(uri, &self.config.domain).is_some());
         let tag = message.transaction_fields().ok().and_then(|f| f.to_tag);
         let dialog_destination = self.dialog_destination(&key, tag, peer, uri);
         let in_dialog = method == "BYE" && dialog_destination.is_some();
@@ -540,7 +711,13 @@ impl Engine {
         let id = TransactionId(self.next_id);
         self.next_id += 1;
         let branch = self.branch(id);
-        let destination = dialog_destination.unwrap_or(self.config.upstream);
+        let destination = dialog_destination.or_else(|| {
+            if admission.is_none() {
+                self.config.upstream
+            } else {
+                None
+            }
+        });
         let mut tx = Transaction {
             id,
             revision: 1,
@@ -548,6 +725,7 @@ impl Engine {
             original: message.clone(),
             source: peer,
             destination,
+            admission: admission.clone(),
             branch,
             forwarded: None,
             cached: None,
@@ -577,6 +755,7 @@ impl Engine {
                 revision: tx.revision,
                 message,
                 peer,
+                admission,
             });
             out
         } else {
@@ -599,7 +778,9 @@ impl Engine {
             if let Some(request) = request {
                 tx.forwarded = Some(request.clone());
                 tx.retransmit = Some(now.saturating_add(T1));
-                vec![send(destination, &request)]
+                destination
+                    .map(|p| vec![send(p, &request)])
+                    .unwrap_or_default()
             } else {
                 return handled(vec![]);
             }
@@ -658,8 +839,14 @@ impl Engine {
                     StartLine::Request { uri, .. } => user_for(uri, &self.config.domain),
                     _ => None,
                 };
-                if initial_user.is_none()
-                    || user_for(&uri, &self.config.target_domain) != initial_user
+                if tx.admission.is_some()
+                    || initial_user.is_none()
+                    || self
+                        .config
+                        .target_domain
+                        .as_ref()
+                        .and_then(|domain| user_for(&uri, domain))
+                        != initial_user
                 {
                     return reply(tx, 403, "Forbidden");
                 }
@@ -674,7 +861,9 @@ impl Engine {
                         tx.revision = tx.revision.saturating_add(1);
                         tx.forwarded = Some(message.clone());
                         tx.retransmit = Some(now.saturating_add(T1));
-                        vec![send(tx.destination, &message)]
+                        tx.destination
+                            .map(|p| vec![send(p, &message)])
+                            .unwrap_or_default()
                     }
                     Err(_) => reply(tx, 500, "Server Internal Error"),
                 }
@@ -688,7 +877,7 @@ impl Engine {
             _ => return unhandled(),
         };
         let Some(tx) = self.transactions.iter_mut().find(|t| {
-            t.destination == peer
+            t.destination == Some(peer)
                 && t.branch == key.branch
                 && key.sent_by == self.config.advertised.to_string().to_ascii_lowercase()
                 && t.key.call_id == key.call_id
@@ -734,7 +923,7 @@ impl Engine {
                     tx.forwarded
                         .as_ref()
                         .and_then(|m| m.derive_non2xx_ack(&message).ok())
-                        .map(|m| send(tx.destination, &m))
+                        .and_then(|m| tx.destination.map(|p| send(p, &m)))
                         .into_iter()
                         .collect(),
                 );
@@ -811,7 +1000,11 @@ impl Engine {
             return handled(vec![]);
         }
         if previous_final.is_some() && status >= 300 {
-            return handled(ack.map(|m| send(tx.destination, &m)).into_iter().collect());
+            return handled(
+                ack.and_then(|m| tx.destination.map(|p| send(p, &m)))
+                    .into_iter()
+                    .collect(),
+            );
         }
         let mut actions = vec![Action::Send {
             peer: tx.source,
@@ -835,8 +1028,10 @@ impl Engine {
                     tx.server_retransmit = Some(now.saturating_add(T1));
                 }
             }
-            if let Some(ack) = ack {
-                actions.push(send(tx.destination, &ack));
+            if let Some(ack) = ack
+                && let Some(destination) = tx.destination
+            {
+                actions.push(send(destination, &ack));
             }
             if tx.key.method == "INVITE"
                 && (200..300).contains(&status)
@@ -856,6 +1051,7 @@ impl Engine {
                     caller_target,
                     callee_target,
                     peer,
+                    caller: tx.source,
                     expires: now.saturating_add(DIALOG_LIFETIME),
                 });
             }
@@ -945,8 +1141,10 @@ impl Engine {
                 return false;
             }
             if tx.retransmit.is_some_and(|at| now >= at) {
-                if let Some(message) = &tx.forwarded {
-                    actions.push(send(tx.destination, message));
+                if let Some(message) = &tx.forwarded
+                    && let Some(destination) = tx.destination
+                {
+                    actions.push(send(destination, message));
                 }
                 tx.interval = tx.interval.saturating_mul(2);
                 if tx.key.method != "INVITE" {
@@ -955,8 +1153,10 @@ impl Engine {
                 tx.retransmit = Some(now.saturating_add(tx.interval));
             }
             if tx.cancel_retransmit.is_some_and(|at| now >= at) {
-                if let Some(message) = &tx.cancel_message {
-                    actions.push(send(tx.destination, message));
+                if let Some(message) = &tx.cancel_message
+                    && let Some(destination) = tx.destination
+                {
+                    actions.push(send(destination, message));
                 }
                 tx.cancel_interval = tx.cancel_interval.saturating_mul(2).min(T2);
                 tx.cancel_retransmit = Some(now.saturating_add(tx.cancel_interval));

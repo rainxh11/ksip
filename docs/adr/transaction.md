@@ -29,3 +29,12 @@ and is 181 seconds; its expiry sends CANCEL and allows a final-response grace
 period. Matched late 2xx is forwarded while the transaction remains retained.
 Dialogs expire after an hour in this lab. CANCEL recovery and exhaustive RFC
 6026 accepted-state behavior still require independent interoperability evidence.
+
+Registered endpoint routing uses the same engine through explicit host admission.
+The host verifies the source binding and identity before dispatch and resolves
+and revalidates both bindings immediately before committing a guest-approved
+logical location target. The engine rechecks admission, revision, logical target,
+contact URI and exact destination tuple, then pins that tuple and the dialog
+contacts for the existing transaction lifetime. A stale source can be abandoned
+without a reply. There is no guest-selected socket or per-pair engine. Host-side
+registration policy and actual call interoperability require separate evidence.

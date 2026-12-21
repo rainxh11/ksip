@@ -41,8 +41,8 @@ impl Engine {
         now: u64,
     ) -> Vec<Action> {
         let Some(alternate) = self.config.alternate.filter(|p| {
-            *p != self.config.upstream
-                && *p != self.config.trusted_ingress
+            Some(*p) != self.config.upstream
+                && Some(*p) != self.config.trusted_ingress
                 && *p != self.config.advertised
                 && p.port() != 0
         }) else {
@@ -80,7 +80,15 @@ impl Engine {
             StartLine::Request { uri, .. } => user_for(uri, &self.config.domain),
             _ => None,
         };
-        if initial_user.is_none() || user_for(&uri, &self.config.target_domain) != initial_user {
+        if primary.admission.is_some()
+            || initial_user.is_none()
+            || self
+                .config
+                .target_domain
+                .as_ref()
+                .and_then(|domain| user_for(&uri, domain))
+                != initial_user
+        {
             return self.complete_route(
                 id,
                 revision,
@@ -110,7 +118,7 @@ impl Engine {
             self.complete_route(id, revision, RouteDecision::Relay { uri: uri.clone() }, now);
         if actions
             .iter()
-            .all(|a| !matches!(a, Action::Send { peer, .. } if *peer == self.config.upstream))
+            .all(|a| !matches!(a, Action::Send { peer, .. } if Some(*peer) == self.config.upstream))
         {
             return actions;
         }
@@ -121,7 +129,8 @@ impl Engine {
             key,
             original,
             source,
-            destination: alternate,
+            destination: Some(alternate),
+            admission: None,
             branch,
             forwarded: parallel.then_some(alternate_message.clone()),
             cached: None,
@@ -175,7 +184,9 @@ impl Engine {
             tx.deadline = now.saturating_add(LIFETIME);
             tx.retransmit = Some(now.saturating_add(T1));
             self.forks[index].alternate_started = true;
-            actions.push(send(tx.destination, &message));
+            if let Some(destination) = tx.destination {
+                actions.push(send(destination, &message));
+            }
         }
     }
     pub(super) fn fork_cancel(&mut self, id: TransactionId, now: u64, actions: &mut Vec<Action>) {
