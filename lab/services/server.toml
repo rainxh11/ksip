@@ -1,0 +1,17 @@
+[server]
+listen = "0.0.0.0:5060"
+workers = 2
+queue_capacity = 16
+[routing]
+component = "router.wasm"
+[application]
+domain = "sip.lab.invalid"
+[proxy]
+advertised = "172.29.89.10:5060"
+trusted_ingress = "172.29.89.20:5061"
+upstream = "172.29.89.11:5060"
+target_domain = "asterisk-a.invalid"
+[services]
+rest = "172.29.89.30:8080"
+postgres = "172.29.89.31:8080"
+mariadb = "172.29.89.32:8080"

@@ -1,0 +1,122 @@
+services:
+  secrets:
+    image: alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        umask 077
+        for dir in /pg-admin /pg-app /maria-admin /maria-app; do
+          if [ ! -s "$$dir/secret" ]; then od -An -N24 -tx1 /dev/urandom | tr -d ' \n' > "$$dir/secret"; fi
+          chmod 644 "$$dir/secret"
+        done
+    network_mode: none
+    volumes:
+      - pg-admin:/pg-admin
+      - pg-app:/pg-app
+      - maria-admin:/maria-admin
+      - maria-app:/maria-app
+  postgres:
+    image: postgres:17.7-bookworm@sha256:86e0b703649d7a792bd9243ee28afc9d8f7c6b2b5638077c9d6882d4d472bbfd
+    environment:
+      POSTGRES_DB: ksip
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD_FILE: /run/pg-admin/secret
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - pg-admin:/run/pg-admin:ro
+      - pg-app:/run/pg-app:ro
+      - ./fixtures/postgres-init.sh:/docker-entrypoint-initdb.d/10-init.sh:ro
+    depends_on:
+      secrets: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d ksip"]
+      interval: 2s
+      timeout: 2s
+      retries: 40
+    networks:
+      lab: {ipv4_address: 172.29.89.41}
+  mariadb:
+    image: mariadb:11.8.5@sha256:345fa26d595e8c7fe298e0c4098ed400356f502458769c8902229b3437d6da2b
+    environment:
+      MARIADB_DATABASE: ksip
+      MARIADB_ROOT_PASSWORD_FILE: /run/maria-admin/secret
+    volumes:
+      - maria-data:/var/lib/mysql
+      - maria-admin:/run/maria-admin:ro
+      - maria-app:/run/maria-app:ro
+      - ./fixtures/mariadb-init.sh:/docker-entrypoint-initdb.d/10-init.sh:ro
+    depends_on:
+      secrets: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$(cat /run/maria-admin/secret) mariadb-admin ping -h 127.0.0.1 -uroot --silent"]
+      interval: 2s
+      timeout: 2s
+      retries: 40
+    networks:
+      lab: {ipv4_address: 172.29.89.42}
+  rest: &adapter
+    build: {context: ../.., dockerfile: lab/services/Dockerfile}
+    command: ["python3", "/lab/adapter/service.py"]
+    environment: {ADAPTER_KIND: rest}
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=1).read()"]
+      interval: 2s
+      timeout: 2s
+      retries: 40
+    networks:
+      lab: {ipv4_address: 172.29.89.30}
+  postgres-adapter:
+    <<: *adapter
+    environment: {ADAPTER_KIND: postgres}
+    volumes: ["pg-app:/run/lab-secret:ro"]
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks:
+      lab: {ipv4_address: 172.29.89.31}
+  mariadb-adapter:
+    <<: *adapter
+    environment: {ADAPTER_KIND: mariadb}
+    volumes: ["maria-app:/run/lab-secret:ro"]
+    depends_on:
+      mariadb: {condition: service_healthy}
+    networks:
+      lab: {ipv4_address: 172.29.89.32}
+  ksip:
+    image: ${KSIP_SERVICES_IMAGE:-ksip:lab}
+    command: ["--config", "/lab/server.toml"]
+    volumes:
+      - ./server.toml:/lab/server.toml:ro
+      - ../../artifacts/services.wasm:/lab/router.wasm:ro
+    networks:
+      lab: {ipv4_address: 172.29.89.10}
+  upstream:
+    build: {context: ../.., dockerfile: lab/services/Dockerfile}
+    entrypoint: ["sipp"]
+    command: ["-sf", "/lab/uas.xml", "-i", "172.29.89.11", "-p", "5060", "-m", "3", "-nostdin"]
+    networks:
+      lab: {ipv4_address: 172.29.89.11}
+  capture:
+    build: {context: ../.., dockerfile: lab/services/Dockerfile}
+    entrypoint: ["tcpdump", "--immediate-mode", "-i", "any", "-U", "-s", "0", "-w", "/artifacts/upstream.pcap", "udp port 5060"]
+    cap_add: [NET_RAW]
+    network_mode: service:upstream
+    volumes: ["../../artifacts/services:/artifacts"]
+    depends_on: [upstream]
+  probe:
+    build: {context: ../.., dockerfile: lab/services/Dockerfile}
+    command: ["python3", "/lab/probe.py"]
+    volumes: ["../../artifacts/services:/artifacts"]
+    networks:
+      lab: {ipv4_address: 172.29.89.20}
+networks:
+  lab:
+    internal: true
+    ipam:
+      config: [{subnet: 172.29.89.0/24}]
+volumes:
+  pg-admin: {}
+  pg-app: {}
+  maria-admin: {}
+  maria-app: {}
+  pg-data: {}
+  maria-data: {}
