@@ -165,7 +165,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         prepared.as_ref(),
         generations.as_ref(),
     ) {
-        (Some(reload), Some((_, initialization)), Some(_)) => {
+        (Some(reload), Some((_, initialization)), Some(generations)) => {
             let signal = Arc::new(AtomicBool::new(false));
             signal_hook::flag::register(signal_hook::consts::SIGHUP, Arc::clone(&signal))?;
             logger.emit(
@@ -186,6 +186,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 reload.clone(),
                 Arc::clone(initialization),
                 signal,
+                generations.active(),
             ))
         }
         (Some(_), _, _) => return Err("reload requires a configured proxy".into()),
@@ -288,10 +289,14 @@ fn service_timers(state: &mut LoopState) {
     ) {
         let now = elapsed_ms(state.clock_start);
         let actions = engine.tick(now);
-        drive_actions(
-            engine,
+        let dispatch = Dispatch {
             workers,
             generations,
+            reload: state.reload.as_ref(),
+        };
+        drive_actions(
+            engine,
+            dispatch,
             &state.socket,
             actions,
             now,
@@ -304,6 +309,8 @@ fn service_worker_completions(state: &mut LoopState) {
         engine,
         proxy_workers,
         generations,
+        reload,
+        logger,
         socket,
         registrar,
         clock_start,
@@ -316,6 +323,11 @@ fn service_worker_completions(state: &mut LoopState) {
         proxy_workers.as_ref(),
         generations.as_ref(),
     ) {
+        let dispatch = Dispatch {
+            workers,
+            generations,
+            reload: reload.as_ref(),
+        };
         // Service queued datagrams, including CANCEL, before policy results.
 
         // Limit the burst so sustained ingress cannot starve completions.
@@ -332,16 +344,13 @@ fn service_worker_completions(state: &mut LoopState) {
                 };
                 let now = elapsed_ms(*clock_start);
                 let actions = engine.tick(now);
-                drive_actions(
-                    engine,
-                    workers,
-                    generations,
-                    socket,
-                    actions,
-                    now,
-                    proxy_send_errors,
-                );
+                drive_actions(engine, dispatch, socket, actions, now, proxy_send_errors);
                 if engine.transaction_generation(result.id) != Some(result.generation.id) {
+                    continue;
+                }
+                if matches!(&result.decision, proxy::WorkDecision::GuestTrap) {
+                    let actions = recover_or_fail(engine, dispatch, result, now, logger);
+                    drive_actions(engine, dispatch, socket, actions, now, proxy_send_errors);
                     continue;
                 }
                 let actions = if let Some(admission) = result.admission.as_ref() {
@@ -368,6 +377,12 @@ fn service_worker_completions(state: &mut LoopState) {
                         (Some(_), proxy::WorkDecision::Native(decision)) => {
                             engine.complete_route(result.id, result.revision, decision, now)
                         }
+                        (Some(_), proxy::WorkDecision::GuestTrap) => engine.complete_route(
+                            result.id,
+                            result.revision,
+                            ksip_transaction::RouteDecision::Failed,
+                            now,
+                        ),
                         (None, _) => {
                             engine.abandon_pending(result.id, result.revision);
                             Vec::new()
@@ -378,23 +393,16 @@ fn service_worker_completions(state: &mut LoopState) {
                         proxy::WorkDecision::Native(decision) => {
                             engine.complete_route(result.id, result.revision, decision, now)
                         }
-                        proxy::WorkDecision::Location(_) => engine.complete_route(
-                            result.id,
-                            result.revision,
-                            ksip_transaction::RouteDecision::Failed,
-                            now,
-                        ),
+                        proxy::WorkDecision::GuestTrap | proxy::WorkDecision::Location(_) => engine
+                            .complete_route(
+                                result.id,
+                                result.revision,
+                                ksip_transaction::RouteDecision::Failed,
+                                now,
+                            ),
                     }
                 };
-                drive_actions(
-                    engine,
-                    workers,
-                    generations,
-                    socket,
-                    actions,
-                    now,
-                    proxy_send_errors,
-                );
+                drive_actions(engine, dispatch, socket, actions, now, proxy_send_errors);
             }
         }
     }
@@ -416,6 +424,7 @@ fn ingress_loop(state: &mut LoopState) {
             engine,
             proxy_workers,
             generations,
+            reload,
             registrar,
             logger,
             clock_start,
@@ -455,12 +464,16 @@ fn ingress_loop(state: &mut LoopState) {
                     generations.as_ref(),
                     parsed.as_ref(),
                 ) {
+                    let dispatch = Dispatch {
+                        workers,
+                        generations,
+                        reload: reload.as_ref(),
+                    };
                     let now = elapsed_ms(*clock_start);
                     let outcome = engine.receive(message.clone(), peer, now);
                     drive_actions(
                         engine,
-                        workers,
-                        generations,
+                        dispatch,
                         socket,
                         outcome.actions,
                         now,
@@ -584,8 +597,7 @@ fn ingress_loop(state: &mut LoopState) {
                         }
                         drive_actions(
                             engine,
-                            workers,
-                            generations,
+                            dispatch,
                             socket,
                             outcome.actions,
                             now,
@@ -808,10 +820,72 @@ fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
 fn elapsed_ms(start: Instant) -> u64 {
     start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
+fn recover_or_fail(
+    engine: &mut ksip_transaction::Engine,
+    dispatch: Dispatch<'_>,
+    result: proxy::Completion,
+    now: u64,
+    logger: &Logger,
+) -> Vec<ksip_transaction::Action> {
+    let failure = |engine: &mut ksip_transaction::Engine| {
+        engine.complete_route(
+            result.id,
+            result.revision,
+            ksip_transaction::RouteDecision::Failed,
+            now,
+        )
+    };
+    if result.started_at.elapsed() >= Duration::from_millis(500) || result.admission.is_some() {
+        return failure(engine);
+    }
+    let Some(fallback) = result.fallback else {
+        return failure(engine);
+    };
+    let Some(ksip_transaction::Action::Route {
+        id,
+        revision,
+        message,
+        peer,
+        admission: None,
+    }) = engine.begin_recovery(result.id, result.revision, result.generation.id, now)
+    else {
+        return failure(engine);
+    };
+    let generation_id = result.generation.id;
+    let queued_at = Instant::now();
+    let job = proxy::Job {
+        id,
+        revision,
+        message,
+        peer,
+        admission: None,
+        queued_at,
+        started_at: result.started_at,
+        generation: result.generation,
+        executor: fallback,
+        fallback: None,
+    };
+    if let Err((id, revision)) = dispatch.workers.submit(job) {
+        return engine.complete_route(id, revision, ksip_transaction::RouteDecision::Failed, now);
+    }
+    logger.emit(
+        Level::Info,
+        "SIP",
+        None,
+        "Routing fallback started",
+        &[("generation", generation_id.into())],
+    );
+    Vec::new()
+}
+#[derive(Clone, Copy)]
+struct Dispatch<'a> {
+    workers: &'a proxy::Workers,
+    generations: &'a Manager,
+    reload: Option<&'a crate::reload::Controller>,
+}
 fn drive_actions(
     engine: &mut ksip_transaction::Engine,
-    workers: &proxy::Workers,
-    generations: &Manager,
+    dispatch: Dispatch<'_>,
     socket: &UdpSocket,
     actions: Vec<ksip_transaction::Action>,
     now: u64,
@@ -834,7 +908,7 @@ fn drive_actions(
             } => {
                 let Some(generation) = engine
                     .transaction_generation(id)
-                    .and_then(|id| generations.get(id))
+                    .and_then(|id| dispatch.generations.get(id))
                 else {
                     actions.extend(engine.complete_route(
                         id,
@@ -844,16 +918,27 @@ fn drive_actions(
                     ));
                     continue;
                 };
+                let fallback = if admission.is_none() {
+                    dispatch
+                        .reload
+                        .and_then(|reload| reload.fallback_for(generation.id))
+                } else {
+                    None
+                };
+                let submitted_at = Instant::now();
                 let job = proxy::Job {
                     id,
                     revision,
                     message,
                     peer,
-                    queued_at: Instant::now(),
+                    queued_at: submitted_at,
+                    started_at: submitted_at,
                     admission,
+                    executor: Arc::clone(&generation),
                     generation,
+                    fallback,
                 };
-                if let Err((id, revision)) = workers.submit(job) {
+                if let Err((id, revision)) = dispatch.workers.submit(job) {
                     actions.extend(engine.complete_route(
                         id,
                         revision,

@@ -20,8 +20,11 @@ pub struct Job {
     pub message: Message,
     pub peer: SocketAddr,
     pub queued_at: Instant,
+    pub started_at: Instant,
     pub admission: Option<RegisteredAdmission>,
     pub generation: Arc<Generation>,
+    pub executor: Arc<Generation>,
+    pub fallback: Option<Arc<Generation>>,
 }
 pub struct Completion {
     pub id: TransactionId,
@@ -30,10 +33,13 @@ pub struct Completion {
     pub peer: SocketAddr,
     pub admission: Option<RegisteredAdmission>,
     pub generation: Arc<Generation>,
+    pub fallback: Option<Arc<Generation>>,
+    pub started_at: Instant,
 }
 pub enum WorkDecision {
     Native(RouteDecision),
     Location(String),
+    GuestTrap,
 }
 #[derive(Default)]
 pub struct Stats {
@@ -103,7 +109,7 @@ impl Workers {
                         }))
                         .unwrap_or(WorkDecision::Native(RouteDecision::Failed))
                     };
-                    let decision = if job.queued_at.elapsed() > Duration::from_millis(500) {
+                    let decision = if job.started_at.elapsed() > Duration::from_millis(500) {
                         stats.late.fetch_add(1, Ordering::Relaxed);
                         WorkDecision::Native(RouteDecision::Failed)
                     } else {
@@ -119,6 +125,8 @@ impl Workers {
                             peer: job.peer,
                             admission: job.admission,
                             generation: job.generation,
+                            fallback: job.fallback,
+                            started_at: job.started_at,
                         })
                         .is_err()
                     {
@@ -219,12 +227,25 @@ fn evaluate(policy: &Policy, job: &Job) -> WorkDecision {
             .collect(),
         body: job.message.body().to_vec(),
     };
-    let Ok(Ok(decision)) = job
-        .generation
-        .runtime
-        .invoke_for_proxy(&job.generation.init, request)
-    else {
-        return failed();
+    let decision = if job.fallback.is_some() {
+        match job
+            .executor
+            .runtime
+            .invoke_for_recovery_check(&job.executor.init, request)
+        {
+            Ok(Ok(decision)) => decision,
+            Err(ksip_runtime::ProxyFailure::GuestTrap) => return WorkDecision::GuestTrap,
+            _ => return failed(),
+        }
+    } else {
+        match job
+            .executor
+            .runtime
+            .invoke_for_proxy(&job.executor.init, request)
+        {
+            Ok(Ok(decision)) => decision,
+            _ => return failed(),
+        }
     };
     if job.admission.is_some() {
         registered_decision(decision, &user)

@@ -4,6 +4,7 @@ use ksip::logging::{Level, Logger};
 use ksip_config::ReloadConfig;
 use ksip_runtime::Initialization;
 use std::{
+    collections::BTreeSet,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -16,6 +17,7 @@ use std::{
 struct Candidate {
     expected: u64,
     generation: Arc<Generation>,
+    allow_fallback: bool,
 }
 struct Pending {
     result: Receiver<Option<Candidate>>,
@@ -29,13 +31,17 @@ pub struct Controller {
     pending: Option<Pending>,
     draining: Vec<u64>,
     next_collect: Instant,
+    fallback: Option<Arc<Generation>>,
+    approved: BTreeSet<u64>,
 }
 impl Controller {
     pub fn new(
         config: ReloadConfig,
         initialization: Arc<Initialization>,
         signal: Arc<AtomicBool>,
+        initial: Arc<Generation>,
     ) -> Self {
+        let fallback = config.fallback_on_trap.then_some(initial);
         Self {
             config,
             initialization,
@@ -43,7 +49,16 @@ impl Controller {
             pending: None,
             draining: Vec::new(),
             next_collect: Instant::now(),
+            fallback,
+            approved: BTreeSet::new(),
         }
+    }
+    /// Return the explicitly approved bootstrap lease for this pinned generation.
+    pub fn fallback_for(&self, generation: u64) -> Option<Arc<Generation>> {
+        self.approved
+            .contains(&generation)
+            .then(|| self.fallback.as_ref().cloned())
+            .flatten()
     }
     /// Called only by the ingress owner, before receiving the next datagram.
     pub fn poll(
@@ -69,6 +84,9 @@ impl Controller {
                         .is_ok()
                     {
                         engine.set_active_generation(id);
+                        if candidate.allow_fallback {
+                            self.approved.insert(id);
+                        }
                         self.draining.push(old);
                         self.next_collect = Instant::now();
                         event(logger, "Routing generation activated", Some(id));
@@ -111,6 +129,7 @@ impl Controller {
                                 .map(|generation| Candidate {
                                     expected: candidate.expected,
                                     generation,
+                                    allow_fallback: candidate.allow_fallback,
                                 })
                             });
                         let _ = sender.try_send(candidate);
@@ -126,6 +145,9 @@ impl Controller {
                 event(logger, "Routing generation retired", Some(*id));
             }
             self.draining.retain(|id| !retired.contains(id));
+            for id in retired {
+                self.approved.remove(&id);
+            }
             self.next_collect = Instant::now() + Duration::from_secs(1);
         }
     }
