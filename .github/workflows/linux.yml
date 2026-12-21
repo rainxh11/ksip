@@ -28,7 +28,9 @@ jobs:
           docker build -f sdks/go/Dockerfile -t ksip-go-sdk:0.1 .
           docker run --rm -v "$PWD:/work" ksip-go-sdk:0.1
       - name: Cross-language component conformance
-        run: docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin conformance -- artifacts/rust.wasm artifacts/go.wasm
+        run: |
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin conformance -- --phase2 artifacts/rust.wasm artifacts/go.wasm
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin production_conformance -- artifacts/rust-production.wasm artifacts/go-production.wasm
       - name: Build runtime image
         run: docker build -t ksip:lab .
       - name: SIPp integration
@@ -53,3 +55,4 @@ jobs:
             artifacts/sipp/
             artifacts/routing/
           if-no-files-found: warn
+
