@@ -349,6 +349,14 @@ fn request_size(request: &Request) -> usize {
     )
     .fold(0usize, usize::saturating_add)
 }
+fn valid_relay(target: &Target) -> bool {
+    let uri = &target.uri;
+    target.listener.is_none()
+        && uri.len() <= 2048
+        && (uri.starts_with("sip:") || uri.starts_with("sips:"))
+        && uri.bytes().all(|b| b > 32 && b < 127)
+        && ksip_sip::valid_uri(uri, "OPTIONS")
+}
 fn init_size(init: &Initialization) -> usize {
     init.config_json
         .len()
@@ -444,7 +452,7 @@ impl Runtime {
         initialization: &Initialization,
         request: Request,
     ) -> Result<Result<Decision, types::HostError>> {
-        self.invoke_inner(initialization, request, false)
+        self.invoke_inner(initialization, request, false, false)
     }
 
     /// Permit safe invocation-private edits; edits are discarded when this call ends.
@@ -453,7 +461,17 @@ impl Runtime {
         initialization: &Initialization,
         request: Request,
     ) -> Result<Result<Decision, types::HostError>> {
-        self.invoke_inner(initialization, request, true)
+        self.invoke_inner(initialization, request, true, false)
+    }
+
+    /// Permit a structurally valid SIP relay proposal for native authorization.
+    /// This grants no I/O or authority to send, and does not permit edits.
+    pub fn invoke_for_proxy(
+        &self,
+        initialization: &Initialization,
+        request: Request,
+    ) -> Result<Result<Decision, types::HostError>> {
+        self.invoke_inner(initialization, request, false, true)
     }
 
     fn invoke_inner(
@@ -461,6 +479,7 @@ impl Runtime {
         initialization: &Initialization,
         request: Request,
         edits: bool,
+        allow_relay: bool,
     ) -> Result<Result<Decision, types::HostError>> {
         if request.headers.len() > 256
             || request_size(&request).saturating_add(init_size(initialization)) > MAX_INPUT
@@ -487,6 +506,7 @@ impl Runtime {
                     bail!("invalid guest reply");
                 }
             }
+            Ok(Decision::Relay(target)) if allow_relay && valid_relay(target) => {}
             Ok(Decision::Relay(_) | Decision::Suspend(_) | Decision::ContinueNative) => {
                 bail!("unsupported guest decision")
             }
@@ -661,6 +681,27 @@ mod tests {
             Some(wasmtime::Trap::Interrupt)
         ));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn relay_requires_supported_uri_and_no_listener() {
+        let target = |uri: &str, listener: Option<&str>| Target {
+            uri: uri.into(),
+            listener: listener.map(str::to_owned),
+        };
+        assert!(valid_relay(&target("sip:alice@example.invalid:5060", None)));
+        assert!(valid_relay(&target("sips:[::1]", None)));
+        for uri in [
+            "sip:",
+            "sip:host:bad",
+            "sip:@host",
+            "sip:host\r\nInjected: yes",
+            "http://host",
+            "*",
+        ] {
+            assert!(!valid_relay(&target(uri, None)));
+        }
+        assert!(!valid_relay(&target("sip:example.invalid", Some("udp"))));
     }
 
     #[test]
