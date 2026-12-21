@@ -91,6 +91,13 @@ fn accept_loop(listener: Listener, tls: Option<VerifiedServerConfig>, stopping: 
                 i += 1;
             }
         }
+        // A permit can be released just before its thread is observable as
+        // finished. Bound retained join handles independently of permits so
+        // rapid connection churn cannot accumulate worker handles.
+        if workers.len() >= MAX_CONNECTIONS_PER_LISTENER {
+            thread::sleep(Duration::from_millis(10));
+            continue;
+        }
         match listener.accept() {
             Ok(Some(connection)) => {
                 let tls = tls.clone();

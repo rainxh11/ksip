@@ -366,3 +366,71 @@ fn tls_partial_frame_timeout_closes_connection() {
     thread::sleep(Duration::from_millis(300));
     server.join().unwrap();
 }
+
+#[test]
+fn concurrent_admission_and_peer_churn_release_all_permits() {
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let limits = Limits {
+        max_connections: 2,
+        ..Limits::default()
+    };
+    let listener = Listener::bind(addr(), limits).unwrap();
+    let admission = Arc::new(Admission::new(2).unwrap());
+    let barrier = Arc::new(Barrier::new(17));
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let endpoint = listener.local_addr().unwrap();
+    let mut threads = Vec::new();
+    for _ in 0..16 {
+        let admission = Arc::clone(&admission);
+        let barrier = Arc::clone(&barrier);
+        let accepted = Arc::clone(&accepted);
+        threads.push(thread::spawn(move || {
+            let conn = Connection::connect(endpoint, &admission, limits);
+            if conn.is_ok() {
+                accepted.fetch_add(1, Ordering::Relaxed);
+            }
+            barrier.wait();
+            drop(conn);
+        }));
+    }
+    barrier.wait();
+    assert_eq!(accepted.load(Ordering::Relaxed), 2);
+    for worker in threads {
+        worker.join().unwrap();
+    }
+    assert_eq!(admission.active(), 0);
+    // Drain the two accepted peers before repeatedly opening new connections.
+    for _ in 0..2 {
+        drop(accept(&listener).unwrap());
+    }
+    for _ in 0..128 {
+        let peer = TcpStream::connect(endpoint).unwrap();
+        let connection = accept(&listener).unwrap();
+        assert_eq!(listener.active(), 1);
+        drop(connection);
+        drop(peer);
+        assert_eq!(listener.active(), 0);
+    }
+}
+
+#[test]
+fn idle_peer_times_out_and_connection_cannot_be_reused() {
+    let limits = Limits {
+        read_timeout: Duration::from_millis(120),
+        ..Limits::default()
+    };
+    let listener = Listener::bind(addr(), limits).unwrap();
+    let _idle = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut connection = accept(&listener).unwrap();
+    let start = Instant::now();
+    assert!(connection.read_event().is_err());
+    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(
+        matches!(connection.write_frame(REQUEST), Err(ref e) if e.kind() == io::ErrorKind::BrokenPipe)
+    );
+    drop(connection);
+    assert_eq!(listener.active(), 0);
+}
