@@ -128,6 +128,18 @@ INVITE. The test keeps a dialog open past the caller's registration expiry,
 then checks BYE and rejects a new call. This lab relies on the registered
 UDP endpoint on an isolated network. It does not challenge each INVITE.
 
+Use `sh lab/registrar/call-failure-run.sh` to exercise a trapping guest.
+An authenticated caller receives 100 then 500. A spoofed caller receives
+403 before routing starts. The destination must see no INVITE in either case.
+
+## Check TCP and mutual TLS
+
+Run `sh lab/stream/run.sh` with the same server image and Rust guest build.
+The [stream lab](lab/stream/README.md) creates short-lived certificates in
+disposable volumes. It checks SIPp OPTIONS, fragmented and coalesced messages,
+invalid lengths, idle deadlines, certificate validation and UDP recovery.
+These listeners handle local health requests only. Calls still use UDP.
+
 ## Test the experimental C# guest
 
 Follow the [C# build instructions](sdks/csharp/README.md) to produce

@@ -38,6 +38,7 @@ jobs:
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin production_conformance -- artifacts/rust-production.wasm artifacts/go-production.wasm
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin proxy_conformance -- artifacts/proxy.wasm artifacts/rust.wasm
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin location_conformance -- artifacts/location.wasm artifacts/rust.wasm
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin failure_conformance -- artifacts/failure.wasm
       - name: Build runtime image
         run: docker build -t ksip:lab .
       - name: SIPp integration
@@ -68,6 +69,10 @@ jobs:
         run: |
           sh lab/registrar/run.sh
           sh lab/registrar/call-run.sh
+          sh lab/registrar/call-failure-run.sh
+      - name: Check TCP and mutual TLS framing and recovery
+        timeout-minutes: 6
+        run: sh lab/stream/run.sh
       - name: Check the experimental C# clock profile
         timeout-minutes: 35
         run: |
@@ -90,5 +95,7 @@ jobs:
             artifacts/faults/
             artifacts/faults-fork/
             artifacts/registrar/
+            artifacts/registered-call/
+            artifacts/stream/
             artifacts/csharp-lab/
           if-no-files-found: warn
