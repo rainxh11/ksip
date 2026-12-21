@@ -1714,3 +1714,18 @@ fn immutable_original_request_uri_survives_a_relay_rewrite() {
     );
     assert_eq!(e.transaction_request_uri(TransactionId(u64::MAX)), None);
 }
+
+#[test]
+fn operation_deadline_never_exceeds_transaction_deadline() {
+    let mut e = engine();
+    let (id, rev) = pending_initial(&mut e);
+    let op = e.begin_operation(id, rev, 1, 31999, 2000).unwrap();
+    assert_eq!(e.next_deadline(), Some(32000));
+    let out = e.tick(32000);
+    assert_eq!(out.len(), 1);
+    assert!(matches!(
+        sent(&out[0]).1.start_line(),
+        ksip_sip::StartLine::Response { status: 504, .. }
+    ));
+    assert!(e.finish_operation(id, op, 1, 32000).is_none());
+}
