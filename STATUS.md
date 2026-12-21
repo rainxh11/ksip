@@ -20,13 +20,13 @@ its full roadmap gate regardless of the percentage.
 | Rust SDK | 100% | 100% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
 | Go SDK | 100% | 100% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
 | C# SDK | 100% | 100% | Mockable request API, component build without ambient I/O, opt-in clock host conformance, routed SIPp scenarios |
-| Transactions and Asterisk | 50% | 50% | INVITE and non-INVITE timers, ACK and CANCEL races, forks and aggregation, two-PBX calls and failover |
-| Registration and transport | 25% | 0% | Digest and relay authorization, contacts and expiry, dialog route sets, TCP TLS and DNS |
+| Transactions and Asterisk | 100% | 100% | INVITE and non-INVITE timers, ACK and CANCEL races, forks and aggregation, two-PBX calls and failover |
+| Registration and transport | 25% | 25% | Digest and relay authorization, contacts and expiry, dialog route sets, TCP TLS and DNS |
 | Configuration and lifecycle | 25% | 25% | TOML and schema, generation pinning and live swaps, safe fallback and recovery, rollback and revocation |
 | Named services | 0% | 0% | PostgreSQL, MariaDB, REST, bounded continuations and cancellation |
 | Browser and media | 0% | 0% | SIP.js React over WS/WSS, browser calls, RTPengine offer/answer/delete and mute, second leg after Asterisk answer |
 | Call features | 0% | 0% | Forwarding, do not disturb, attended transfer, unattended transfer |
-| **Total** | **56.3%** | **54.2%** | **27 source and 26 acceptance checkpoints** |
+| **Total** | **60.4%** | **60.4%** | **29 source and 29 acceptance checkpoints** |
 
 ## Evidence log
 
@@ -78,12 +78,22 @@ review fixes. The laboratory uses static peers on an internal network.
 | Orchestrator | Clean archive of 3cc9374, Docker build and Compose labs with existing proxy guest | Image c9d4bdb93972, 31,175,766 bytes. Asterisk A and B each reported 7/7, and the fault suite reported 5/5 with pinned dialog targets. A and faults exited 0. B reported zero failures in saved JSON and logs. The session was interrupted before its exit code was collected. |
 | Registrar | 8b5b691, Forge test and strict Clippy for ksip-registrar | Exit 0. Seven tests passed for atomic updates, ordering, expiry, bounded sequence history, wildcard removal, limits and malformed requests. Only repository source credited pending live registration. |
 
+### Two-target routing and authenticated registration
+
+| Owner | Check | Result |
+|---|---|---|
+| Transactions | Forge test and Clippy, b0aaa16 and b7c2899 | Exit 0, 19 engine, 13 edge and 11 fork tests. Verified delayed global rejection, alternative success, sibling cancellation, timeout aggregation, and no late negative after an accepted branch. The two-target limit and supported selection rules are documented in [the decision record](docs/adr/proxy-groups.md). |
+| Build and orchestrator | Asterisk group Compose test, images 16584a77089c and efc9cfe880c5 | Exit 0, 4/4 each. Captures verify A returned 503 before the INVITE to B. One distinct INVITE branch at each PBX, ACK to both and BYE to B. |
+| Fault lab and orchestrator | Fork Compose test, same images | Exit 0, 6/6 each with controlled UDP peers. Denial without retry, explicit 503 retry, sibling cancellation, two answers with separate ACK/BYE exchanges, and combined negative response. |
+| Registrar and orchestrator | Registrar lab with efc9cfe880c5, 31,456,239 bytes | The read-only volume initially prevented the guest mount. After preparing its mount point, both clients exited 0, 11/11 each. Verified 401 challenge, SHA-256 authorization, cached retransmission, queries, replay rejection, wrong credential, identity and Contact mismatch, stale sequence, expiry of contact and nonce, and wildcard removal. Volume and network removed. |
+| Orchestrator | Source archive of 25d4538 and existing location and trap fixtures in Linux Docker | Format check found one SIP import ordering issue and a trailing blank line. After Forge formatting that package, workspace format, strict Clippy, 116 tests, location conformance and audit exited 0. Audit found no warnings or vulnerabilities in 164 packages. Five framing tests included. |
+
 ## Open gates
 
-Next verify serial failover, parallel aggregation and
-crossed answers, then repeat single-target calls. Direct RTP echo does not
+Next verify registered calls and denial, dialog routing, TCP/TLS and DNS.
+Registration success alone does not authorize relay. Direct RTP echo does not
 exercise RTPengine or browser media. The local routing lab exercises
 overlapping requests but offers no guarantee that they executed concurrently.
-Registration, live call features, media, browsers, data services and later
+Live call features, media, browsers, data services and later
 migration and hardening gates remain outstanding. The percentages cover the
 listed checkpoints only. They do not express readiness for production.
