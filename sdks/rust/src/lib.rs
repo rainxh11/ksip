@@ -37,11 +37,88 @@ pub fn route_request<R: Request>(request: &R) -> Result<Reply, R::Error> {
 
 /// Narrow policy for the isolated proxy lab. The host must separately authorize
 /// and resolve every proposed target.
-#[cfg(any(feature = "proxy-lab", feature = "location-lab"))]
+#[cfg(any(
+    feature = "proxy-lab",
+    feature = "location-lab",
+    feature = "services-lab"
+))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum LabDecision {
     Reply(Reply),
     Relay(&'static str),
+}
+
+/// Synthetic service selection; it contains no network capability itself.
+#[cfg(feature = "services-lab")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServicePlan {
+    pub user: &'static str,
+    pub service: &'static str,
+    pub target: &'static str,
+}
+
+/// Strictly map test INVITEs to named host services; user 109 is an intentional
+/// malformed-proposal test that must be rejected by host capability validation;
+/// user 110 is reserved for a deliberately invalid chained-suspend test.
+#[cfg(feature = "services-lab")]
+pub fn service_plan(method: &str, uri: &str) -> Option<ServicePlan> {
+    if method != "INVITE" {
+        return None;
+    }
+    let (user, service, target) = match uri {
+        "sip:100@sip.lab.invalid" => ("100", "route-rest", "sip:100@asterisk-a.invalid"),
+        "sip:101@sip.lab.invalid" => ("101", "route-postgres", "sip:101@asterisk-a.invalid"),
+        "sip:102@sip.lab.invalid" => ("102", "route-mariadb", "sip:102@asterisk-a.invalid"),
+        "sip:103@sip.lab.invalid" => ("103", "route-rest", "sip:103@asterisk-a.invalid"),
+        "sip:104@sip.lab.invalid" => ("104", "route-postgres", "sip:104@asterisk-a.invalid"),
+        "sip:105@sip.lab.invalid" => ("105", "route-mariadb", "sip:105@asterisk-a.invalid"),
+        "sip:106@sip.lab.invalid" => ("106", "route-rest", "sip:106@asterisk-a.invalid"),
+        "sip:107@sip.lab.invalid" => ("107", "route-rest", "sip:107@asterisk-a.invalid"),
+        "sip:108@sip.lab.invalid" => ("108", "route-rest", "sip:108@asterisk-a.invalid"),
+        "sip:109@sip.lab.invalid" => ("109", "route-unknown", "sip:109@asterisk-a.invalid"),
+        "sip:110@sip.lab.invalid" => ("110", "route-rest", "sip:110@asterisk-a.invalid"),
+        _ => return None,
+    };
+    Some(ServicePlan {
+        user,
+        service,
+        target,
+    })
+}
+
+/// Resume against the original request snapshot; a changed or malformed
+/// continuation, failed operation, or unexpected result never proposes relay.
+#[cfg(feature = "services-lab")]
+pub fn service_completion(
+    method: &str,
+    uri: &str,
+    continuation: &[u8],
+    result: Option<(u16, &[u8])>,
+) -> LabDecision {
+    let Some(plan) = service_plan(method, uri) else {
+        return LabDecision::Reply(Reply {
+            status: 503,
+            reason: "Service Unavailable",
+        });
+    };
+    if plan.service == "route-unknown" || plan.user == "110" || continuation != plan.user.as_bytes()
+    {
+        return LabDecision::Reply(Reply {
+            status: 503,
+            reason: "Service Unavailable",
+        });
+    }
+    match result {
+        Some((200, b"allow")) => LabDecision::Relay(plan.target),
+        Some((200, b"deny")) => LabDecision::Reply(Reply {
+            status: 403,
+            reason: "Forbidden",
+        }),
+        _ => LabDecision::Reply(Reply {
+            status: 503,
+            reason: "Service Unavailable",
+        }),
+    }
 }
 
 /// A synthetic location-routing policy; the native host must authenticate the
@@ -172,12 +249,36 @@ mod component {
     use ksip::routing::types::Header;
     use ksip::routing::types::{ErrorCode, Reply};
 
+    #[cfg(all(
+        feature = "services-lab",
+        not(any(
+            feature = "test-trap",
+            feature = "proxy-lab",
+            feature = "location-lab",
+            feature = "failure-lab"
+        ))
+    ))]
+    fn service_suspend(plan: super::ServicePlan) -> Decision {
+        Decision::Suspend(ksip::routing::types::Suspension {
+            operation: ksip::routing::types::HttpOperation {
+                service: plan.service.into(),
+                method: "GET".into(),
+                path: format!("/route/{}", plan.user),
+                headers: vec![],
+                body: vec![],
+                timeout_ms: 1700,
+            },
+            continuation: plan.user.as_bytes().to_vec(),
+        })
+    }
+
     #[cfg(any(
         feature = "test-trap",
         not(any(
             feature = "proxy-lab",
             feature = "location-lab",
-            feature = "failure-lab"
+            feature = "failure-lab",
+            feature = "services-lab"
         ))
     ))]
     struct HostRequest<'a>(&'a Context);
@@ -186,7 +287,8 @@ mod component {
         not(any(
             feature = "proxy-lab",
             feature = "location-lab",
-            feature = "failure-lab"
+            feature = "failure-lab",
+            feature = "services-lab"
         ))
     ))]
     impl super::Request for HostRequest<'_> {
@@ -300,11 +402,33 @@ mod component {
                     reason: Some("Method Not Allowed".into()),
                 }))
             }
+            #[cfg(all(
+                feature = "services-lab",
+                not(any(
+                    feature = "test-trap",
+                    feature = "proxy-lab",
+                    feature = "location-lab",
+                    feature = "failure-lab"
+                ))
+            ))]
+            {
+                let metadata = ctx.request_metadata()?;
+                Ok(
+                    match super::service_plan(&metadata.method, &metadata.request_uri) {
+                        Some(plan) => service_suspend(plan),
+                        None => Decision::Respond(Reply {
+                            status: 403,
+                            reason: Some("Forbidden".into()),
+                        }),
+                    },
+                )
+            }
             #[cfg(not(any(
                 feature = "test-trap",
                 feature = "proxy-lab",
                 feature = "location-lab",
-                feature = "failure-lab"
+                feature = "failure-lab",
+                feature = "services-lab"
             )))]
             let reply = super::route_request(&HostRequest(ctx))?;
             #[cfg(any(
@@ -312,7 +436,8 @@ mod component {
                 not(any(
                     feature = "proxy-lab",
                     feature = "location-lab",
-                    feature = "failure-lab"
+                    feature = "failure-lab",
+                    feature = "services-lab"
                 ))
             ))]
             Ok(Decision::Respond(Reply {
@@ -322,6 +447,71 @@ mod component {
         }
 
         fn on_event(_ctx: &Context, _event: Event) -> Result<Decision, HostError> {
+            #[cfg(all(
+                feature = "services-lab",
+                not(any(
+                    feature = "test-trap",
+                    feature = "proxy-lab",
+                    feature = "location-lab",
+                    feature = "failure-lab"
+                ))
+            ))]
+            {
+                let metadata = _ctx.request_metadata()?;
+                let result = match &_event {
+                    Event::IoComplete(completion) => {
+                        if metadata.method == "INVITE"
+                            && metadata.request_uri == "sip:110@sip.lab.invalid"
+                            && completion.continuation == b"110"
+                            && matches!(&completion.outcome,
+                                ksip::routing::types::HttpOutcome::Success(response) if response.status == 200 && response.body == b"allow")
+                        {
+                            // Deliberately invalid fixture: the host must reject a second suspension.
+                            return Ok(service_suspend(
+                                super::service_plan(&metadata.method, &metadata.request_uri)
+                                    .expect("static test route"),
+                            ));
+                        }
+                        let outcome = match &completion.outcome {
+                            ksip::routing::types::HttpOutcome::Success(response) => {
+                                Some((response.status, response.body.as_slice()))
+                            }
+                            ksip::routing::types::HttpOutcome::Failure(_) => None,
+                        };
+                        super::service_completion(
+                            &metadata.method,
+                            &metadata.request_uri,
+                            &completion.continuation,
+                            outcome,
+                        )
+                    }
+                    _ => super::LabDecision::Reply(super::Reply {
+                        status: 503,
+                        reason: "Service Unavailable",
+                    }),
+                };
+                Ok(match result {
+                    super::LabDecision::Reply(reply) => Decision::Respond(Reply {
+                        status: reply.status,
+                        reason: Some(reply.reason.into()),
+                    }),
+                    super::LabDecision::Relay(uri) => {
+                        Decision::Relay(ksip::routing::types::Target {
+                            uri: uri.into(),
+                            listener: None,
+                        })
+                    }
+                })
+            }
+            #[cfg(not(all(
+                feature = "services-lab",
+                not(any(
+                    feature = "test-trap",
+                    feature = "proxy-lab",
+                    feature = "location-lab",
+                    feature = "failure-lab"
+                ))
+            )))]
             Ok(Decision::ContinueNative)
         }
     }
@@ -379,6 +569,93 @@ mod tests {
             route_request(&MockRequest(Err("unavailable"))),
             Err("unavailable")
         );
+    }
+
+    #[cfg(feature = "services-lab")]
+    #[test]
+    fn service_plans_are_named_bounded_and_exact() {
+        for (user, service) in [
+            ("100", "route-rest"),
+            ("101", "route-postgres"),
+            ("102", "route-mariadb"),
+            ("103", "route-rest"),
+            ("104", "route-postgres"),
+            ("105", "route-mariadb"),
+            ("106", "route-rest"),
+            ("107", "route-rest"),
+            ("108", "route-rest"),
+            ("109", "route-unknown"),
+            ("110", "route-rest"),
+        ] {
+            let uri = format!("sip:{user}@sip.lab.invalid");
+            let plan = service_plan("INVITE", &uri).unwrap();
+            assert_eq!((plan.user, plan.service), (user, service));
+            assert_eq!(plan.target, format!("sip:{user}@asterisk-a.invalid"));
+        }
+        for (method, uri) in [
+            ("BYE", "sip:100@sip.lab.invalid"),
+            ("INVITE", "sip:100@evil.invalid"),
+            ("INVITE", "sip:100@sip.lab.invalid;transport=udp"),
+            ("INVITE", "sip:100@sip.lab.invalid\r\nX: bad"),
+            ("INVITE", "sip:999@sip.lab.invalid"),
+        ] {
+            assert!(service_plan(method, uri).is_none());
+        }
+    }
+
+    #[cfg(feature = "services-lab")]
+    #[test]
+    fn service_resumption_binds_request_and_fails_closed() {
+        let uri = "sip:100@sip.lab.invalid";
+        assert_eq!(
+            service_completion("INVITE", uri, b"100", Some((200, b"allow"))),
+            LabDecision::Relay("sip:100@asterisk-a.invalid")
+        );
+        assert_eq!(
+            service_completion("INVITE", uri, b"100", Some((200, b"deny"))),
+            LabDecision::Reply(Reply {
+                status: 403,
+                reason: "Forbidden"
+            })
+        );
+        for (method, request_uri, continuation, result) in [
+            (
+                "INVITE",
+                uri,
+                b"101".as_slice(),
+                Some((200, b"allow".as_slice())),
+            ),
+            ("BYE", uri, b"100", Some((200, b"allow"))),
+            (
+                "INVITE",
+                "sip:100@evil.invalid",
+                b"100",
+                Some((200, b"allow")),
+            ),
+            ("INVITE", uri, b"100", Some((503, b"allow"))),
+            ("INVITE", uri, b"100", Some((200, b"allow\n"))),
+            ("INVITE", uri, b"100", None),
+            (
+                "INVITE",
+                "sip:109@sip.lab.invalid",
+                b"109",
+                Some((200, b"allow")),
+            ),
+            (
+                "INVITE",
+                "sip:110@sip.lab.invalid",
+                b"110",
+                Some((200, b"allow")),
+            ),
+        ] {
+            assert_eq!(
+                service_completion(method, request_uri, continuation, result),
+                LabDecision::Reply(Reply {
+                    status: 503,
+                    reason: "Service Unavailable"
+                })
+            );
+        }
     }
 
     #[cfg(feature = "location-lab")]

@@ -67,3 +67,13 @@ routes remain unchanged. This denial is an application decision and must never
 trigger runtime-failure fallback. The separate `failure.wasm` traps on INVITE
 and is suitable for authorized failure-policy tests only. Neither lifecycle
 fixture is enabled in the production artifact. Do not combine lab features.
+The separate `artifacts/services.wasm` (`services-lab`) is a synthetic
+continuation fixture. Exact INVITEs for 100–108 select `route-rest`,
+`route-postgres`, or `route-mariadb`, respectively, using an empty GET to
+`/route/<user>` with a 1700 ms timeout. User 109 deliberately requests an
+unknown capability to test host rejection. User 110 deliberately attempts a
+second suspension after an allowed completion, to test host rejection. On
+completion, the guest checks the
+continuation against the original request and accepts only a 200 with exact
+`allow` or `deny` bytes. The host owns authorization, deadlines, cancellation,
+service I/O, generation pinning, and the final relay decision.
