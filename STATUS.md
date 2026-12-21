@@ -15,18 +15,18 @@ its full roadmap gate regardless of the percentage.
 | Area | Source code | Acceptance | Checkpoints |
 |---|---:|---:|---|
 | Build and operations | 100% | 100% | Locked Forge workspace, non-root Alpine image, CI checks, colored console logs |
-| SIP and UDP | 75% | 75% | Bounded codec, negative corpus and fuzz smoke, SIPp health lab, structured address and framing coverage |
+| SIP and UDP | 100% | 100% | Bounded codec, negative corpus and fuzz smoke, SIPp health lab, structured address and framing coverage |
 | Component host | 100% | 100% | Typed scoped context, isolated instance and budgets, cross-language conformance, live routing and interruption |
 | Rust SDK | 100% | 100% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
 | Go SDK | 100% | 100% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
 | C# SDK | 100% | 100% | Mockable request API, component build without ambient I/O, opt-in clock host conformance, routed SIPp scenarios |
 | Transactions and Asterisk | 100% | 100% | INVITE and non-INVITE timers, ACK and CANCEL races, forks and aggregation, two-PBX calls and failover |
-| Registration and transport | 25% | 25% | Digest and relay authorization, contacts and expiry, dialog route sets, TCP TLS and DNS |
+| Registration and transport | 50% | 50% | Digest and relay authorization, contacts and expiry, dialog route sets, TCP TLS and DNS |
 | Configuration and lifecycle | 25% | 25% | TOML and schema, generation pinning and live swaps, safe fallback and recovery, rollback and revocation |
 | Named services | 0% | 0% | PostgreSQL, MariaDB, REST, bounded continuations and cancellation |
 | Browser and media | 0% | 0% | SIP.js React over WS/WSS, browser calls, RTPengine offer/answer/delete and mute, second leg after Asterisk answer |
 | Call features | 0% | 0% | Forwarding, do not disturb, attended transfer, unattended transfer |
-| **Total** | **60.4%** | **60.4%** | **29 source and 29 acceptance checkpoints** |
+| **Total** | **64.6%** | **64.6%** | **31 source and 31 acceptance checkpoints** |
 
 ## Evidence log
 
@@ -88,9 +88,23 @@ review fixes. The laboratory uses static peers on an internal network.
 | Registrar and orchestrator | Registrar lab with efc9cfe880c5, 31,456,239 bytes | The read-only volume initially prevented the guest mount. After preparing its mount point, both clients exited 0, 11/11 each. Verified 401 challenge, SHA-256 authorization, cached retransmission, queries, replay rejection, wrong credential, identity and Contact mismatch, stale sequence, expiry of contact and nonce, and wildcard removal. Volume and network removed. |
 | Orchestrator | Source archive of 25d4538 and existing location and trap fixtures in Linux Docker | Format check found one SIP import ordering issue and a trailing blank line. After Forge formatting that package, workspace format, strict Clippy, 116 tests, location conformance and audit exited 0. Audit found no warnings or vulnerabilities in 164 packages. Five framing tests included. |
 
+### Registered calls and transport review
+
+| Owner | Check | Result |
+|---|---|---|
+| Orchestrator | Clean source archive of e02135f, Linux Docker Forge workspace checks | Exit 0. Formatting, strict Clippy, 118 tests, real proxy and C# guest conformance, audit of 164 packages passed. |
+| Orchestrator | Packaged console review of dd07f10, Asterisk group suite | Exit 0, 4/4. Raw server output included UTC microseconds, green INFO, cyan SIP, blue INVITE, sizes and durations. No SIP URI or authentication data in the sampled records. |
+| Runtime | 5d8595f guest header protection | Ten host tests passed. Authentication and challenge headers are blocked to guest reads and edits. |
+| Transactions and SIP | 693b9f1, f4a7214 and 1f4cdbb | 49 transaction and 22 SIP tests passed. The URI parser checks ports, IPv6, escape sequences and bounded parameters. The timer benchmark in the transaction ADR measures an idle synthetic workload only. |
+| Orchestrator | Clean source archive of 2bed4f5, `forge fmt --all -- --check`, strict workspace Clippy and `forge test --workspace --locked` | Exit 0, 145 tests. Optional `ksip-transport --features dns-hickory` passed 17 tests including seven DNS cases, with strict Clippy. The location guest passed four separate SDK tests. Proxy and C# component conformance passed with prebuilt guest artifacts. `forge audit` checked 211 packages, zero warnings or vulnerabilities in the bundled database. |
+| Orchestrator | Docker image bf4301cb7f9a, 33,668,888 bytes, packaged with Forge v0.2.2 and Alpine | Exit 0. Asterisk A and B 7/7 each, group 4/4, fault injection 5/5, forks 6/6, Rust and Go routing 42/42, C# 7/7. Two-client registration 22/22. |
+| Runtime and UDP | Registered call lab, same image, 166bbce | Exit 0. Two authenticated bindings, 100 then 180 then 200, proxy Record-Route, ACK and BYE/200 after the caller binding expired. Unregistered, foreign, spoofed and expired calls denied. Bob observed zero further INVITEs. Authorization relies on a matching registered UDP endpoint in an isolated network. No INVITE challenge or media check. |
+
 ## Open gates
 
-Next verify registered calls and denial, dialog routing, TCP/TLS and DNS.
+Next verify execution failure during registered calling, dialog target refresh
+and the full TCP/TLS lab. DNS selection has synthetic coverage only. Fixed
+upstreams still use the explicit addresses in the lab configuration.
 Registration success alone does not authorize relay. Direct RTP echo does not
 exercise RTPengine or browser media. The local routing lab exercises
 overlapping requests but offers no guarantee that they executed concurrently.
