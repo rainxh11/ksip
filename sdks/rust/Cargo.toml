@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 test-trap = []
 proxy-lab = []
 location-lab = []
+failure-lab = []
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wit-bindgen = "=0.49.0"

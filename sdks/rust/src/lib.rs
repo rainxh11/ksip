@@ -167,12 +167,20 @@ mod component {
 
     #[cfg(any(
         feature = "test-trap",
-        not(any(feature = "proxy-lab", feature = "location-lab"))
+        not(any(
+            feature = "proxy-lab",
+            feature = "location-lab",
+            feature = "failure-lab"
+        ))
     ))]
     struct HostRequest<'a>(&'a Context);
     #[cfg(any(
         feature = "test-trap",
-        not(any(feature = "proxy-lab", feature = "location-lab"))
+        not(any(
+            feature = "proxy-lab",
+            feature = "location-lab",
+            feature = "failure-lab"
+        ))
     ))]
     impl super::Request for HostRequest<'_> {
         type Error = HostError;
@@ -264,15 +272,34 @@ mod component {
                     },
                 )
             }
+            #[cfg(all(
+                feature = "failure-lab",
+                not(any(feature = "test-trap", feature = "proxy-lab", feature = "location-lab"))
+            ))]
+            {
+                let metadata = ctx.request_metadata()?;
+                if metadata.method == "INVITE" {
+                    core::arch::wasm32::unreachable();
+                }
+                Ok(Decision::Respond(Reply {
+                    status: 405,
+                    reason: Some("Method Not Allowed".into()),
+                }))
+            }
             #[cfg(not(any(
                 feature = "test-trap",
                 feature = "proxy-lab",
-                feature = "location-lab"
+                feature = "location-lab",
+                feature = "failure-lab"
             )))]
             let reply = super::route_request(&HostRequest(ctx))?;
             #[cfg(any(
                 feature = "test-trap",
-                not(any(feature = "proxy-lab", feature = "location-lab"))
+                not(any(
+                    feature = "proxy-lab",
+                    feature = "location-lab",
+                    feature = "failure-lab"
+                ))
             ))]
             Ok(Decision::Respond(Reply {
                 status: reply.status,
