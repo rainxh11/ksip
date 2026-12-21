@@ -21,12 +21,12 @@ its full roadmap gate regardless of the percentage.
 | Go SDK | 100% | 100% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
 | C# SDK | 100% | 100% | Mockable request API, component build without ambient I/O, opt-in clock host conformance, routed SIPp scenarios |
 | Transactions and Asterisk | 50% | 50% | INVITE and non-INVITE timers, ACK and CANCEL races, forks and aggregation, two-PBX calls and failover |
-| Registration and transport | 0% | 0% | Digest and relay authorization, contacts and expiry, dialog route sets, TCP TLS and DNS |
+| Registration and transport | 25% | 0% | Digest and relay authorization, contacts and expiry, dialog route sets, TCP TLS and DNS |
 | Configuration and lifecycle | 25% | 25% | TOML and schema, generation pinning and live swaps, safe fallback and recovery, rollback and revocation |
 | Named services | 0% | 0% | PostgreSQL, MariaDB, REST, bounded continuations and cancellation |
 | Browser and media | 0% | 0% | SIP.js React over WS/WSS, browser calls, RTPengine offer/answer/delete and mute, second leg after Asterisk answer |
 | Call features | 0% | 0% | Forwarding, do not disturb, attended transfer, unattended transfer |
-| **Total** | **54.2%** | **54.2%** | **26 source and 26 acceptance checkpoints** |
+| **Total** | **56.3%** | **54.2%** | **27 source and 26 acceptance checkpoints** |
 
 ## Evidence log
 
@@ -74,11 +74,13 @@ review fixes. The laboratory uses static peers on an internal network.
 | Transaction review | 22b2667 with independent tests at 009d41d | 13 engine and nine independent regression cases passed. Reordered Via parameters retain hop identity. Altered Via chains, merged requests, and wrong-tag failure ACKs no longer affect the matching transaction. |
 | Build and orchestrator | Image built from a clean archive of 2ca96d4, ID prefix `2873702a13b3`, 31,169,242 bytes | A and B again passed 7/7 each. C# passed 7/7. The stricter Via check exposed a broken fault fixture that copied CANCEL headers into an INVITE 487. |
 | Fault lab | Corrected SIPp UAS at 6949da3 on `2873702a13b3` | All 5 checks passed after restoring the caller Via in 487 and waiting for capture visibility. Observed 3, 2, 2 and 7 upstream INVITEs in retransmit, cancellation, crossed 200 and timeout respectively. Each had one logical branch. |
-| Transaction review | 00421e1 and 82a7535 | 13 engine tests and 13 independent edge tests passed. Added in-dialog Contact target and extra Route checks for both ACK and BYE. Pending packaged regression. |
+| Transaction review | 00421e1 and 82a7535 | 13 engine tests and 13 independent edge tests passed. Added in-dialog Contact target and extra Route checks for both ACK and BYE. |
+| Orchestrator | Clean archive of 3cc9374, Docker build and Compose labs with existing proxy guest | Image c9d4bdb93972, 31,175,766 bytes. Asterisk A and B each reported 7/7, and the fault suite reported 5/5 with pinned dialog targets. A and faults exited 0. B reported zero failures in saved JSON and logs. The session was interrupted before its exit code was collected. |
+| Registrar | 8b5b691, Forge test and strict Clippy for ksip-registrar | Exit 0. Seven tests passed for atomic updates, ordering, expiry, bounded sequence history, wildcard removal, limits and malformed requests. Only repository source credited pending live registration. |
 
 ## Open gates
 
-Next verify dialog target pinning, serial failover, parallel aggregation and
+Next verify serial failover, parallel aggregation and
 crossed answers, then repeat single-target calls. Direct RTP echo does not
 exercise RTPengine or browser media. The local routing lab exercises
 overlapping requests but offers no guarantee that they executed concurrently.
