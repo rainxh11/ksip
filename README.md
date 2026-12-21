@@ -95,7 +95,9 @@ repository root on a Linux Docker host.
 
 ```sh
 sh lab/asterisk/run.sh
+sh lab/asterisk/run-group.sh
 sh lab/faults/run.sh
+sh lab/faults/fork-run.sh
 ```
 
 The [Asterisk lab](lab/asterisk/README.md) directs SIPp to each PBX in
@@ -104,6 +106,20 @@ travels between the simulated endpoint and Asterisk. The
 [fault lab](lab/faults/README.md) uses a controlled SIPp responder to check
 retransmissions, cancellation ordering and a silent upstream. The two labs
 reserve private subnets `172.29.83.0/24` and `172.29.84.0/24` respectively.
+
+The group run uses both PBXs for a single call. Asterisk A returns 503
+before KSIP tries B. The fork suite uses controlled UDP peers to produce
+simultaneous answers, failed branches and cancellation races. See the
+[two-target decision](docs/adr/proxy-groups.md) for the exact retry rules.
+
+## Register two synthetic users
+
+Run `sh lab/registrar/run.sh` after the image and Rust guest builds. The
+[registrar lab](lab/registrar/README.md) creates short-lived test credentials
+in a Docker volume and checks SHA-256 Digest authentication, contact lookup,
+expiry and removal for Alice and Bob. It also checks that replayed nonces,
+incorrect credentials and mismatched contacts fail. Each contact must match
+its UDP source. The in-memory registrar loses its bindings on restart.
 
 ## Test the experimental C# guest
 

@@ -33,6 +33,7 @@ jobs:
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin conformance -- --phase2 artifacts/rust.wasm artifacts/go.wasm
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin production_conformance -- artifacts/rust-production.wasm artifacts/go-production.wasm
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin proxy_conformance -- artifacts/proxy.wasm artifacts/rust.wasm
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin location_conformance -- artifacts/location.wasm artifacts/rust.wasm
       - name: Build runtime image
         run: docker build -t ksip:lab .
       - name: SIPp integration
@@ -50,10 +51,17 @@ jobs:
           docker compose -f lab/routing/compose.yml up --build --abort-on-container-exit --exit-code-from probe
       - name: Verify SIP signaling and direct RTP with both Asterisk servers
         timeout-minutes: 10
-        run: sh lab/asterisk/run.sh
+        run: |
+          sh lab/asterisk/run.sh
+          sh lab/asterisk/run-group.sh
       - name: Verify retransmissions and cancellation races with SIPp
         timeout-minutes: 6
-        run: sh lab/faults/run.sh
+        run: |
+          sh lab/faults/run.sh
+          sh lab/faults/fork-run.sh
+      - name: Check authenticated registration and expiry with two clients
+        timeout-minutes: 6
+        run: sh lab/registrar/run.sh
       - name: Check the experimental C# clock profile
         timeout-minutes: 35
         run: |
@@ -74,5 +82,7 @@ jobs:
             artifacts/routing/
             artifacts/asterisk/
             artifacts/faults/
+            artifacts/faults-fork/
+            artifacts/registrar/
             artifacts/csharp-lab/
           if-no-files-found: warn
