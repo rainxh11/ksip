@@ -459,10 +459,6 @@ impl Config {
         {
             return Err(ConfigError("incompatible reload configuration"));
         }
-        let reload = raw
-            .reload
-            .map(|setting| reload::load(path, setting))
-            .transpose()?;
         let registrar = raw
             .registrar
             .map(|setting| load_registrar(path, setting, &raw.application.domain))
@@ -513,6 +509,10 @@ impl Config {
                 COMPONENT_LIMIT,
                 "cannot read component or size limit exceeded",
             )?;
+            let reload = raw
+                .reload
+                .map(|setting| reload::load(path, setting, &component))
+                .transpose()?;
             let config_json = serde_json::to_vec(&raw.application)
                 .map_err(|_| ConfigError("cannot serialize application"))?;
             let config_digest = format!("{:x}", Sha256::digest(&config_json));

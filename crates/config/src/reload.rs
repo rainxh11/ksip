@@ -19,6 +19,7 @@ pub struct ReloadConfig {
     directory: PathBuf,
     public_key: [u8; 32],
     manifest: String,
+    bootstrap_sha256: String,
     pub fallback_on_trap: bool,
 }
 impl fmt::Debug for ReloadConfig {
@@ -31,6 +32,8 @@ pub struct Candidate {
     pub expected: u64,
     pub generation: u64,
     pub component: Vec<u8>,
+    /// True only when this signed candidate explicitly authorizes the pinned bootstrap.
+    pub allow_fallback: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +53,7 @@ struct Manifest {
     config_digest: String,
     state_schema: u64,
     world: String,
+    fallback_sha256: Option<String>,
 }
 fn valid_name(name: &str, suffix: &str, max: usize) -> bool {
     let mut parts = Path::new(name).components();
@@ -100,10 +104,11 @@ fn read_sibling(directory: &Path, name: &str, limit: u64) -> Result<Vec<u8>, Con
     }
 }
 
-pub(crate) fn load(path: &Path, raw: RawReload) -> Result<ReloadConfig, ConfigError> {
-    if raw.fallback_on_trap {
-        return Err(ConfigError("reload fallback is not yet supported"));
-    }
+pub(crate) fn load(
+    path: &Path,
+    raw: RawReload,
+    bootstrap: &[u8],
+) -> Result<ReloadConfig, ConfigError> {
     if !valid_name(&raw.public_key, ".pub", 255) || !valid_name(&raw.manifest, ".toml", 251) {
         return Err(ConfigError("reload requires sibling filenames"));
     }
@@ -120,6 +125,7 @@ pub(crate) fn load(path: &Path, raw: RawReload) -> Result<ReloadConfig, ConfigEr
         directory,
         public_key: key,
         manifest: raw.manifest,
+        bootstrap_sha256: format!("{:x}", Sha256::digest(bootstrap)),
         fallback_on_trap: raw.fallback_on_trap,
     })
 }
@@ -157,6 +163,18 @@ impl ReloadConfig {
         if !valid_name(&manifest.component, ".wasm", 255) || !valid_digest(&manifest.sha256) {
             return Err(ConfigError("invalid reload component metadata"));
         }
+        let allow_fallback = match &manifest.fallback_sha256 {
+            None => false,
+            Some(digest)
+                if self.fallback_on_trap
+                    && valid_digest(digest)
+                    && digest == &self.bootstrap_sha256
+                    && digest != &manifest.sha256 =>
+            {
+                true
+            }
+            Some(_) => return Err(ConfigError("invalid reload fallback authorization")),
+        };
         let component = read_sibling(&self.directory, &manifest.component, COMPONENT_LIMIT)?;
         if component.is_empty() || format!("{:x}", Sha256::digest(&component)) != manifest.sha256 {
             return Err(ConfigError("reload component digest mismatch"));
@@ -165,6 +183,7 @@ impl ReloadConfig {
             expected: manifest.expected,
             generation: manifest.generation,
             component,
+            allow_fallback,
         })
     }
 }

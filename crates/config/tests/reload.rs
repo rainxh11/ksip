@@ -74,6 +74,7 @@ fn valid_signature_returns_exact_bytes_and_pinned_sequence() {
     let candidate = reload.clone().candidate(&config.config_digest, 1).unwrap();
     assert_eq!((candidate.expected, candidate.generation), (1, 2));
     assert_eq!(candidate.component, b"candidate component");
+    assert!(!candidate.allow_fallback);
     assert!(reload.candidate(&config.config_digest, 2).is_err());
     assert!(reload.candidate(&config.config_digest, u64::MAX).is_err());
 }
@@ -129,10 +130,6 @@ fn rejects_profiles_paths_and_fallback_before_activation() {
             BASE.split("[proxy]").next().unwrap()
         ))
         .is_err()
-    );
-    assert!(
-        lab.config(&format!("{BASE}{RELOAD}fallback_on_trap=true\n"))
-            .is_err()
     );
     assert!(lab.config(&format!("{BASE}[registrar]\ncredentials='users.ha1'\nnonce_ttl_seconds=30\nadvertised='172.29.83.10:5060'\n{RELOAD}")).is_err());
     assert!(
@@ -204,5 +201,56 @@ fn rejects_symlinks_fifo_and_oversized_files() {
     fs::write(lab.dir.join("candidate.wasm"), vec![0; 8 * 1024 * 1024 + 1]).unwrap();
     assert!(reload.candidate(&config.config_digest, 1).is_err());
     fs::write(lab.dir.join("candidate.toml"), vec![b'x'; 16 * 1024 + 1]).unwrap();
+    assert!(reload.candidate(&config.config_digest, 1).is_err());
+}
+
+#[test]
+fn fallback_requires_opt_in_signed_exact_bootstrap_and_distinct_primary() {
+    let lab = Lab::new();
+    let off = lab.load();
+    let opted_out = off.reload.unwrap();
+    let config = lab
+        .config(&format!("{BASE}{RELOAD}fallback_on_trap=true\n"))
+        .unwrap();
+    let reload = config.reload.unwrap();
+    assert!(reload.fallback_on_trap);
+    let valid = lab.manifest(&config.config_digest);
+    lab.sign(&valid);
+    assert!(
+        !reload
+            .candidate(&config.config_digest, 1)
+            .unwrap()
+            .allow_fallback
+    );
+    let bootstrap = format!("{:x}", Sha256::digest(b"initial component"));
+    let authorized = format!("{valid}fallback_sha256='{bootstrap}'\n");
+    lab.sign(&authorized);
+    assert!(
+        reload
+            .candidate(&config.config_digest, 1)
+            .unwrap()
+            .allow_fallback
+    );
+    assert!(opted_out.candidate(&config.config_digest, 1).is_err());
+    // The initial hash is derived from the bytes already loaded, not a later read.
+    fs::write(lab.dir.join("router.wasm"), b"changed later").unwrap();
+    assert!(
+        reload
+            .candidate(&config.config_digest, 1)
+            .unwrap()
+            .allow_fallback
+    );
+    let wrong = format!("{valid}fallback_sha256='{}'\n", "0".repeat(64));
+    lab.sign(&wrong);
+    assert!(reload.candidate(&config.config_digest, 1).is_err());
+    let candidate_hash = format!("{:x}", Sha256::digest(b"candidate component"));
+    let same = format!(
+        "{}fallback_sha256='{bootstrap}'\n",
+        valid.replace(&candidate_hash, &bootstrap)
+    );
+    lab.sign(&same);
+    assert!(reload.candidate(&config.config_digest, 1).is_err());
+    lab.sign(&valid);
+    fs::write(lab.dir.join("candidate.toml"), &authorized).unwrap();
     assert!(reload.candidate(&config.config_digest, 1).is_err());
 }
