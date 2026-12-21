@@ -3,7 +3,7 @@
 Status: accepted for the phase-zero spike, not a production routing API.
 
 The Rust sample uses pinned `wit-bindgen` 0.49.0 and the repository's WIT world,
-compiled with Rust 1.99.1 and Forge 0.2.2 to `wasm32-wasip2`. A minimal
+compiled with Rust 1.99.1 and Forge 0.2.2 to `wasm32-unknown-unknown`, then componentized with wasm-tools 1.240.0. The inspected component imports only the two KSIP interfaces and no WASI interfaces. A minimal
 `Request` trait separates ordinary Rust routing from the generated host binding;
 native mocks test policy and error propagation. The host must validate every
 returned decision and enforce the full capability and execution boundary.
