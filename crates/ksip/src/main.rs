@@ -43,8 +43,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|| config.as_ref().map(|c| c.listen))
         .unwrap_or("0.0.0.0:5060".parse()?);
     let prepared = if let Some(config) = config.as_ref() {
-        let runtime = ksip_runtime::Runtime::compile(&config.component)
-            .map_err(|_| "component compilation failed")?;
+        let runtime = if config.csharp_clock {
+            ksip_runtime::Runtime::compile_csharp_diagnostic(&config.component)
+        } else {
+            ksip_runtime::Runtime::compile(&config.component)
+        }
+        .map_err(|_| "component compilation failed")?;
         let initialization = ksip_runtime::Initialization {
             generation: 1,
             config_json: config.config_json.clone(),
