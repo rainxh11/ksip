@@ -1,0 +1,25 @@
+# Isolated Asterisk transaction lab
+
+The lab uses a pinned Asterisk 20.22.0 image and one packaged KSIP image. It
+exposes no host ports; the internal network uses `172.29.83.0/24`, KSIP is
+`.10:5060`, the two Asterisk servers are `.11:5060` and `.12:5060`, and SIPp
+is `.20:5061`. Synthetic dialplan extension 100 answers and echoes PCMU,
+101 returns busy, and 102 rings until cancelled.
+
+From the repository root on a Linux Docker host, build the real proxy guest with
+`sdks/rust/build.sh` in the documented SDK image, then run:
+
+```sh
+docker build -t ksip:lab .
+sh lab/asterisk/run.sh
+```
+
+Each run starts both PBXs but selects only one as the configured upstream.
+SIPp sends all initial requests to KSIP, and tests assert signaling through
+KSIP for the answer/ACK/BYE, busy/ACK and CANCEL flows. A separate synthetic
+RTP exchange checks PCMU echo to the selected PBX. Packet captures at both
+Asterisk namespaces and call IDs from SIPp traces verify the selected target,
+one sent to the other PBX, and one logical downstream INVITE branch per call.
+Logs, JUnit, JSON and captures are under `artifacts/asterisk/a/` and `/b/`.
+The fixed network is internal and test-only. Separate A/B runs show routing to
+both configured targets; they do not demonstrate dispatcher policy or failover.

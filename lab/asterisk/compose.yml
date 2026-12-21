@@ -1,0 +1,81 @@
+services:
+  asterisk-a: &asterisk
+    image: andrius/asterisk:20.22.0_debian-trixie-amd64@sha256:f7a56d5fb95f5b3438654e538c975eac4228a58c95bc5195eda0970b01e2106d
+    environment:
+      ASTERISK_TERMINAL_OPTS: "-n"
+    volumes:
+      - ./pjsip.conf:/etc/asterisk/pjsip.conf:ro
+      - ./extensions.conf:/etc/asterisk/extensions.conf:ro
+      - ./rtp.conf:/etc/asterisk/rtp.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'core show uptime' | grep -q 'System uptime'"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks:
+      lab:
+        ipv4_address: 172.29.83.11
+  asterisk-b:
+    <<: *asterisk
+    networks:
+      lab:
+        ipv4_address: 172.29.83.12
+  ksip:
+    image: ksip:lab
+    command: ["--config", "/lab/server.toml"]
+    volumes:
+      - type: bind
+        source: ../../config/${PROXY_CONFIG:-proxy.toml}
+        target: /lab/server.toml
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ../../artifacts/proxy.wasm
+        target: /lab/router.wasm
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      lab:
+        ipv4_address: 172.29.83.10
+  capture-a:
+    build:
+      context: ../..
+      dockerfile: lab/asterisk/Dockerfile
+    entrypoint: ["tcpdump", "-i", "any", "-U", "-s", "0", "-w", "/artifacts/a.pcap", "udp port 5060"]
+    cap_add: [NET_RAW]
+    network_mode: service:asterisk-a
+    volumes: ["../../artifacts/asterisk/${LAB_TARGET:-a}:/artifacts"]
+    depends_on:
+      asterisk-a:
+        condition: service_healthy
+  capture-b:
+    build:
+      context: ../..
+      dockerfile: lab/asterisk/Dockerfile
+    entrypoint: ["tcpdump", "-i", "any", "-U", "-s", "0", "-w", "/artifacts/b.pcap", "udp port 5060"]
+    cap_add: [NET_RAW]
+    network_mode: service:asterisk-b
+    volumes: ["../../artifacts/asterisk/${LAB_TARGET:-a}:/artifacts"]
+    depends_on:
+      asterisk-b:
+        condition: service_healthy
+  probe:
+    build:
+      context: ../..
+      dockerfile: lab/asterisk/Dockerfile
+    environment:
+      LAB_TARGET: ${LAB_TARGET:-a}
+    volumes: ["../../artifacts/asterisk/${LAB_TARGET:-a}:/artifacts"]
+    depends_on: [ksip, capture-a, capture-b]
+    networks:
+      lab:
+        ipv4_address: 172.29.83.20
+networks:
+  lab:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.83.0/24
+
