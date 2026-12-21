@@ -128,6 +128,11 @@ checks active and disables the stateless application route in that profile.
 Activation state is in memory. Restarting loads the operator's bootstrap
 component. See [deployment limits and trust policy](docs/adr/signed-reload.md).
 
+Run `sh lab/recovery/run.sh` to check [precommit recovery](lab/recovery/README.md).
+The operator must opt in and the signed candidate must approve the exact
+bootstrap digest. An eligible handler trap can start one recovery attempt.
+Policy denials, timeouts and failures after an upstream send cannot.
+
 ## Register two synthetic users
 
 Run `sh lab/registrar/run.sh` after the image and Rust guest builds. The

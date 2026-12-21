@@ -22,11 +22,11 @@ its full roadmap gate regardless of the percentage.
 | C# SDK | 100% | 100% | Mockable request API, component build without ambient I/O, opt-in clock host conformance, routed SIPp scenarios |
 | Transactions and Asterisk | 100% | 100% | INVITE and non-INVITE timers, ACK and CANCEL races, forks and aggregation, two-PBX calls and failover |
 | Registration and transport | 75% | 75% | Digest and relay authorization, contacts and expiry, dialog route sets, TCP TLS and DNS |
-| Configuration and lifecycle | 50% | 50% | TOML and schema, generation pinning and live swaps, safe fallback and recovery, rollback and revocation |
+| Configuration and lifecycle | 75% | 75% | TOML and schema, generation pinning and live swaps, safe fallback and recovery, rollback and revocation |
 | Named services | 0% | 0% | PostgreSQL, MariaDB, REST, bounded continuations and cancellation |
 | Browser and media | 0% | 0% | SIP.js React over WS/WSS, browser calls, RTPengine offer/answer/delete and mute, second leg after Asterisk answer |
 | Call features | 0% | 0% | Forwarding, do not disturb, attended transfer, unattended transfer |
-| **Total** | **68.8%** | **68.8%** | **33 source and 33 acceptance checkpoints** |
+| **Total** | **70.8%** | **70.8%** | **34 source and 34 acceptance checkpoints** |
 
 ## Evidence log
 
@@ -129,10 +129,16 @@ The phase 5 swap gate passed for the fixed upstream profile. The [policy](docs/a
 documents trust and recovery constraints. Generation state is process-local.
 The rollback check alone does not satisfy the combined revocation checkpoint.
 
+### Precommit recovery
+
+| Owner | Check | Result |
+|---|---|---|
+| Orchestrator | Clean 81acc1b source archive, Docker Forge locked workspace checks | Exit 0. Formatting, strict Clippy, 171 workspace tests, 20 optional transport checks, real guest generation test, failure classification, proxy and C# conformance and audit of 211 packages passed. The guest inputs were prebuilt. |
+| Build and UDP | `sh lab/recovery/run.sh` scenarios at 0607248 with image 10080e6c135f, 33,823,981 bytes | First signer setup failed on a CRLF script. The LF rerun passed. No consent returned 500 on a trap, untrusted ingress was denied and a signed explicit refusal remained 403. A signed approved trap started one fallback. A subsequent swap preserved the transaction, ACK and BYE. The capture had one upstream INVITE packet and one branch, with no denied call delivered. No process restart. |
+
 ## Open gates
 
-Next verify the restricted fallback path with a real trap before an upstream
-send. Test asynchronous named services with PostgreSQL and MariaDB adapters,
+Next test asynchronous named services with PostgreSQL and MariaDB adapters,
 REST, cancellation, deadline expiry and isolation.
 Registration success alone does not authorize relay. Direct RTP echo does not
 exercise RTPengine or browser media. The local routing lab exercises

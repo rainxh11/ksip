@@ -69,4 +69,3 @@ networks:
     ipam:
       config:
         - subnet: 172.29.88.0/24
-

@@ -16,4 +16,3 @@ target_domain = "asterisk-a.invalid"
 public_key = "signing.pub"
 manifest = "candidate.toml"
 fallback_on_trap = true
-

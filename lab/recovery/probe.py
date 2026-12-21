@@ -226,5 +226,3 @@ elif action == 'capture':
     capture_assertions()
 else:
     raise SystemExit('unknown probe action')
-
-

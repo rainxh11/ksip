@@ -79,6 +79,9 @@ jobs:
       - name: Swap routing during a call and verify rollback and retirement
         timeout-minutes: 6
         run: sh lab/lifecycle/run.sh
+      - name: Verify precommit failure recovery and denial isolation
+        timeout-minutes: 6
+        run: sh lab/recovery/run.sh
       - name: Check the experimental C# clock profile
         timeout-minutes: 35
         run: |
@@ -100,6 +103,7 @@ jobs:
             artifacts/asterisk/
             artifacts/refresh/
             artifacts/lifecycle/
+            artifacts/recovery/
             artifacts/faults/
             artifacts/faults-fork/
             artifacts/registrar/
