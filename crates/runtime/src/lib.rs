@@ -16,7 +16,8 @@ mod bindings {
 }
 use bindings::Router;
 pub use bindings::ksip::routing::types::{
-    Decision, ErrorCode, Header, Initialization, Metadata, Reply, Target, Transport,
+    Completion, Decision, ErrorCode, Event, Header, HostError, HttpOperation, HttpOutcome,
+    HttpResponse, Initialization, Metadata, Reply, Suspension, Target, Transport,
 };
 use bindings::ksip::routing::{host, types};
 
@@ -378,6 +379,56 @@ fn valid_relay(target: &Target) -> bool {
         && uri.bytes().all(|b| b > 32 && b < 127)
         && ksip_sip::valid_uri(uri, "OPTIONS")
 }
+fn valid_suspension(suspension: &Suspension) -> bool {
+    let op = &suspension.operation;
+    let Some(user) = op.path.strip_prefix("/route/") else {
+        return false;
+    };
+    matches!(
+        op.service.as_str(),
+        "route-rest" | "route-postgres" | "route-mariadb"
+    ) && op.method == "GET"
+        && !user.is_empty()
+        && user.len() <= 16
+        && user.bytes().all(|b| b.is_ascii_digit())
+        && op.headers.is_empty()
+        && op.body.is_empty()
+        && (1..=2000).contains(&op.timeout_ms)
+        && suspension.continuation.len() <= 256
+}
+fn validate_completion(completion: &mut Completion) -> Result<usize> {
+    if completion.operation_id.is_empty()
+        || completion.operation_id.len() > 64
+        || !completion
+            .operation_id
+            .bytes()
+            .all(|b| (33..=126).contains(&b))
+        || completion.continuation.len() > 256
+    {
+        bail!("invalid completion");
+    }
+    let size = match &mut completion.outcome {
+        HttpOutcome::Success(response) => {
+            if !(100..=599).contains(&response.status) || response.body.len() > 1024 {
+                bail!("invalid completion result");
+            }
+            response.body.len()
+        }
+        HttpOutcome::Failure(error) => {
+            if error.detail.len() > 1024 {
+                bail!("invalid completion result");
+            }
+            let size = error.detail.len().max("service operation failed".len());
+            error.detail = "service operation failed".into();
+            size
+        }
+    };
+    Ok(completion
+        .operation_id
+        .len()
+        .saturating_add(completion.continuation.len())
+        .saturating_add(size))
+}
 fn init_size(init: &Initialization) -> usize {
     init.config_json
         .len()
@@ -598,6 +649,31 @@ impl Runtime {
             })
     }
 
+    /// Dispatch an initial event or a bounded completion in a fresh isolated store.
+    /// This API grants no service I/O: the native host must validate, authorize,
+    /// journal and dispatch the returned operation, and pin generation/revision.
+    pub fn invoke_for_services(
+        &self,
+        initialization: &Initialization,
+        request: Request,
+        mut completion: Option<Completion>,
+    ) -> Result<Result<Decision, HostError>> {
+        let completion_size = match completion.as_mut() {
+            Some(value) => validate_completion(value)?,
+            None => 0,
+        };
+        self.invoke_dispatch(
+            initialization,
+            request,
+            false,
+            true,
+            true,
+            completion,
+            completion_size,
+        )
+        .map_err(|failure| failure.error)
+    }
+
     fn invoke_inner(
         &self,
         initialization: &Initialization,
@@ -615,8 +691,24 @@ impl Runtime {
         edits: bool,
         allow_relay: bool,
     ) -> std::result::Result<Result<Decision, types::HostError>, InvocationFailure> {
+        self.invoke_dispatch(initialization, request, edits, allow_relay, false, None, 0)
+    }
+    #[allow(clippy::too_many_arguments)] // Explicitly separate capability, event and bounded input size.
+    fn invoke_dispatch(
+        &self,
+        initialization: &Initialization,
+        request: Request,
+        edits: bool,
+        allow_relay: bool,
+        services: bool,
+        completion: Option<Completion>,
+        completion_size: usize,
+    ) -> std::result::Result<Result<Decision, types::HostError>, InvocationFailure> {
         if request.headers.len() > 256
-            || request_size(&request).saturating_add(init_size(initialization)) > MAX_INPUT
+            || request_size(&request)
+                .saturating_add(init_size(initialization))
+                .saturating_add(completion_size)
+                > MAX_INPUT
         {
             return Err(wasmtime::format_err!("invocation input too large").into());
         }
@@ -629,15 +721,22 @@ impl Runtime {
             return Ok(Err(sanitize_error(error)));
         }
         store.data_mut().active = true;
-        let decision = router
-            .call_on_request(&mut store, Resource::new_borrow(0))
-            .map_err(|error| {
-                let request_trap = is_guest_unreachable(&error);
-                InvocationFailure {
-                    error,
-                    request_trap,
-                }
-            })?;
+        let initial = completion.is_none();
+        let decision = match completion {
+            Some(value) => router.call_on_event(
+                &mut store,
+                Resource::new_borrow(0),
+                &Event::IoComplete(value),
+            ),
+            None => router.call_on_request(&mut store, Resource::new_borrow(0)),
+        }
+        .map_err(|error| {
+            let request_trap = is_guest_unreachable(&error);
+            InvocationFailure {
+                error,
+                request_trap,
+            }
+        })?;
         match &decision {
             Ok(Decision::Respond(reply)) => {
                 if !(200..=699).contains(&reply.status)
@@ -649,6 +748,7 @@ impl Runtime {
                 }
             }
             Ok(Decision::Relay(target)) if allow_relay && valid_relay(target) => {}
+            Ok(Decision::Suspend(value)) if services && initial && valid_suspension(value) => {}
             Ok(Decision::Relay(_) | Decision::Suspend(_) | Decision::ContinueNative) => {
                 return Err(wasmtime::format_err!("unsupported guest decision").into());
             }
@@ -1008,6 +1108,110 @@ mod tests {
                 .unwrap()[0]
                 .value,
             b"ok"
+        );
+    }
+
+    fn service_fixture() -> Suspension {
+        Suspension {
+            operation: HttpOperation {
+                service: "route-rest".into(),
+                method: "GET".into(),
+                path: "/route/123".into(),
+                headers: vec![],
+                body: vec![],
+                timeout_ms: 2000,
+            },
+            continuation: vec![1; 256],
+        }
+    }
+
+    #[test]
+    fn service_suspend_policy_is_narrow_and_bounded() {
+        let fixture = service_fixture();
+        let _copy = fixture.clone();
+        assert!(valid_suspension(&fixture));
+        for service in ["route-rest", "route-postgres", "route-mariadb"] {
+            let mut item = service_fixture();
+            item.operation.service = service.into();
+            assert!(valid_suspension(&item));
+        }
+        let mut item = service_fixture();
+        item.operation.service = "arbitrary".into();
+        assert!(!valid_suspension(&item));
+        let mut item = service_fixture();
+        item.operation.method = "POST".into();
+        assert!(!valid_suspension(&item));
+        for path in [
+            "/route/",
+            "/route/1/2",
+            "/route/../1",
+            "/route/123?x=1",
+            "/route/12345678901234567",
+            "/route/١",
+        ] {
+            let mut item = service_fixture();
+            item.operation.path = path.into();
+            assert!(!valid_suspension(&item));
+        }
+        let mut item = service_fixture();
+        item.operation.headers.push(Header {
+            name: "X-Test".into(),
+            value: vec![],
+        });
+        assert!(!valid_suspension(&item));
+        let mut item = service_fixture();
+        item.operation.body.push(1);
+        assert!(!valid_suspension(&item));
+        for timeout in [0, 2001] {
+            let mut item = service_fixture();
+            item.operation.timeout_ms = timeout;
+            assert!(!valid_suspension(&item));
+        }
+        let mut item = service_fixture();
+        item.continuation.push(1);
+        assert!(!valid_suspension(&item));
+    }
+
+    #[test]
+    fn completion_limits_and_error_redaction() {
+        let completion = || Completion {
+            operation_id: "operation-1".into(),
+            continuation: vec![1; 256],
+            outcome: HttpOutcome::Success(HttpResponse {
+                status: 200,
+                body: vec![1; 1024],
+            }),
+        };
+        let _copy = completion().clone();
+        assert!(validate_completion(&mut completion()).is_ok());
+        for id in ["", &"x".repeat(65), "bad id", "bad\n"] {
+            let mut item = completion();
+            item.operation_id = id.into();
+            assert!(validate_completion(&mut item).is_err());
+        }
+        let mut item = completion();
+        item.continuation.push(1);
+        assert!(validate_completion(&mut item).is_err());
+        let mut item = completion();
+        item.outcome = HttpOutcome::Success(HttpResponse {
+            status: 200,
+            body: vec![0; 1025],
+        });
+        assert!(validate_completion(&mut item).is_err());
+        let mut item = completion();
+        item.outcome = HttpOutcome::Success(HttpResponse {
+            status: 99,
+            body: vec![],
+        });
+        assert!(validate_completion(&mut item).is_err());
+        let mut item = completion();
+        item.outcome = HttpOutcome::Failure(HostError {
+            code: ErrorCode::Unavailable,
+            detail: "synthetic secret".into(),
+        });
+        assert!(validate_completion(&mut item).is_ok());
+        assert!(
+            matches!(item.outcome, HttpOutcome::Failure(ref e) if e.detail == "service operation failed")
         );
     }
 
