@@ -1,0 +1,208 @@
+use ksip_config::Config;
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+const BASE: &str = "[server]\nlisten='0.0.0.0:5060'\nworkers=2\nqueue_capacity=16\n[routing]\ncomponent='router.wasm'\n[application]\ndomain='sip.lab.invalid'\n[proxy]\nadvertised='172.29.83.10:5060'\ntrusted_ingress='172.29.83.20:5061'\nupstream='172.29.83.11:5060'\ntarget_domain='asterisk-a.invalid'\n";
+const RELOAD: &str = "[reload]\npublic_key='signing.pub'\nmanifest='candidate.toml'\n";
+
+struct Lab {
+    dir: PathBuf,
+    key: Ed25519KeyPair,
+}
+impl Lab {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "ksip-reload-test-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).unwrap();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let key = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        fs::write(dir.join("signing.pub"), key.public_key().as_ref()).unwrap();
+        fs::write(dir.join("router.wasm"), b"initial component").unwrap();
+        fs::write(dir.join("candidate.wasm"), b"candidate component").unwrap();
+        Self { dir, key }
+    }
+    fn config(&self, text: &str) -> Result<Config, ksip_config::ConfigError> {
+        fs::write(self.dir.join("server.toml"), text).unwrap();
+        Config::load(&self.dir.join("server.toml"))
+    }
+    fn load(&self) -> Config {
+        self.config(&format!("{BASE}{RELOAD}")).unwrap()
+    }
+    fn manifest(&self, digest: &str) -> String {
+        let sha = format!("{:x}", Sha256::digest(b"candidate component"));
+        format!(
+            "expected=1\ngeneration=2\ncomponent='candidate.wasm'\nsha256='{sha}'\nconfig_digest='{digest}'\nstate_schema=1\nworld='ksip:routing/router@0.1.0'\n"
+        )
+    }
+    fn sign(&self, text: &str) {
+        fs::write(self.dir.join("candidate.toml"), text).unwrap();
+        fs::write(
+            self.dir.join("candidate.toml.sig"),
+            self.key.sign(text.as_bytes()).as_ref(),
+        )
+        .unwrap();
+    }
+}
+impl Drop for Lab {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.dir).unwrap();
+    }
+}
+
+#[test]
+fn valid_signature_returns_exact_bytes_and_pinned_sequence() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ksip_config::ReloadConfig>();
+    let lab = Lab::new();
+    let config = lab.load();
+    let reload = config.reload.unwrap();
+    assert!(!reload.fallback_on_trap);
+    assert!(!format!("{reload:?}").contains("signing.pub"));
+    // Once loaded, the trust anchor cannot be swapped by replacing the file.
+    fs::write(lab.dir.join("signing.pub"), [0_u8; 32]).unwrap();
+    lab.sign(&lab.manifest(&config.config_digest));
+    let candidate = reload.clone().candidate(&config.config_digest, 1).unwrap();
+    assert_eq!((candidate.expected, candidate.generation), (1, 2));
+    assert_eq!(candidate.component, b"candidate component");
+    assert!(reload.candidate(&config.config_digest, 2).is_err());
+    assert!(reload.candidate(&config.config_digest, u64::MAX).is_err());
+}
+
+#[test]
+fn rejects_tampering_stale_schema_and_unknown_fields() {
+    let lab = Lab::new();
+    let config = lab.load();
+    let reload = config.reload.unwrap();
+    let valid = lab.manifest(&config.config_digest);
+    for text in [
+        valid.replace("generation=2", "generation=3"),
+        valid.replace("expected=1", "expected=0"),
+        valid.replace("state_schema=1", "state_schema=2"),
+        valid.replace("ksip:routing/router@0.1.0", "ksip:routing/router@0.2.0"),
+        valid.replace(&config.config_digest, &"0".repeat(64)),
+        valid.replace("candidate.wasm", "../outside.wasm"),
+        format!("{valid}unexpected=true\n"),
+    ] {
+        lab.sign(&text);
+        assert!(reload.candidate(&config.config_digest, 1).is_err());
+    }
+    lab.sign(&valid);
+    fs::write(
+        lab.dir.join("candidate.toml"),
+        format!("{valid}# modified\n"),
+    )
+    .unwrap();
+    assert!(reload.candidate(&config.config_digest, 1).is_err());
+    lab.sign(&valid);
+    fs::write(lab.dir.join("candidate.wasm"), b"tampered").unwrap();
+    assert!(reload.candidate(&config.config_digest, 1).is_err());
+    lab.sign(&valid);
+    fs::write(lab.dir.join("candidate.toml.sig"), [0_u8; 63]).unwrap();
+    assert!(reload.candidate(&config.config_digest, 1).is_err());
+    lab.sign(&valid);
+    let other_key = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let other_key = Ed25519KeyPair::from_pkcs8(other_key.as_ref()).unwrap();
+    fs::write(
+        lab.dir.join("candidate.toml.sig"),
+        other_key.sign(valid.as_bytes()).as_ref(),
+    )
+    .unwrap();
+    assert!(reload.candidate(&config.config_digest, 1).is_err());
+}
+
+#[test]
+fn rejects_profiles_paths_and_fallback_before_activation() {
+    let lab = Lab::new();
+    assert!(
+        lab.config(&format!(
+            "{}{RELOAD}",
+            BASE.split("[proxy]").next().unwrap()
+        ))
+        .is_err()
+    );
+    assert!(
+        lab.config(&format!("{BASE}{RELOAD}fallback_on_trap=true\n"))
+            .is_err()
+    );
+    assert!(lab.config(&format!("{BASE}[registrar]\ncredentials='users.ha1'\nnonce_ttl_seconds=30\nadvertised='172.29.83.10:5060'\n{RELOAD}")).is_err());
+    assert!(
+        lab.config(&format!(
+            "{}{RELOAD}",
+            BASE.replace(
+                "component='router.wasm'",
+                "component='router.wasm'\nallow_edits=true"
+            )
+        ))
+        .is_err()
+    );
+    assert!(lab.config(&format!("{BASE}[proxy.group]\nalternate='172.29.83.12:5060'\nserial_domain='serial.invalid'\nparallel_domain='parallel.invalid'\n{RELOAD}")).is_err());
+    assert!(
+        lab.config(&format!(
+            "{BASE}{}",
+            RELOAD.replace("signing.pub", "../signing.pub")
+        ))
+        .is_err()
+    );
+    assert!(
+        lab.config(&format!(
+            "{BASE}{}",
+            RELOAD.replace("candidate.toml", "../candidate.toml")
+        ))
+        .is_err()
+    );
+    fs::write(lab.dir.join("signing.pub"), [0_u8; 31]).unwrap();
+    assert!(lab.config(&format!("{BASE}{RELOAD}")).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn rejects_symlinks_fifo_and_oversized_files() {
+    use std::os::unix::fs::symlink;
+    let lab = Lab::new();
+    let public_key = fs::read(lab.dir.join("signing.pub")).unwrap();
+    fs::write(lab.dir.join("other.pub"), &public_key).unwrap();
+    fs::remove_file(lab.dir.join("signing.pub")).unwrap();
+    symlink(lab.dir.join("other.pub"), lab.dir.join("signing.pub")).unwrap();
+    assert!(lab.config(&format!("{BASE}{RELOAD}")).is_err());
+    fs::remove_file(lab.dir.join("signing.pub")).unwrap();
+    fs::write(lab.dir.join("signing.pub"), public_key).unwrap();
+    let config = lab.load();
+    let reload = config.reload.unwrap();
+    let valid = lab.manifest(&config.config_digest);
+    lab.sign(&valid);
+    fs::remove_file(lab.dir.join("candidate.toml")).unwrap();
+    fs::write(lab.dir.join("other.toml"), &valid).unwrap();
+    symlink(lab.dir.join("other.toml"), lab.dir.join("candidate.toml")).unwrap();
+    assert!(reload.candidate(&config.config_digest, 1).is_err());
+    fs::remove_file(lab.dir.join("candidate.toml")).unwrap();
+    lab.sign(&valid);
+    fs::remove_file(lab.dir.join("candidate.toml.sig")).unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(lab.dir.join("candidate.toml.sig"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(reload.candidate(&config.config_digest, 1).is_err());
+    fs::remove_file(lab.dir.join("candidate.toml.sig")).unwrap();
+    lab.sign(&valid);
+    fs::remove_file(lab.dir.join("candidate.wasm")).unwrap();
+    symlink(lab.dir.join("router.wasm"), lab.dir.join("candidate.wasm")).unwrap();
+    assert!(reload.candidate(&config.config_digest, 1).is_err());
+    fs::remove_file(lab.dir.join("candidate.wasm")).unwrap();
+    fs::write(lab.dir.join("candidate.wasm"), vec![0; 8 * 1024 * 1024 + 1]).unwrap();
+    assert!(reload.candidate(&config.config_digest, 1).is_err());
+    fs::write(lab.dir.join("candidate.toml"), vec![b'x'; 16 * 1024 + 1]).unwrap();
+    assert!(reload.candidate(&config.config_digest, 1).is_err());
+}

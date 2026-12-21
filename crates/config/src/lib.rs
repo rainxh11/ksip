@@ -1,4 +1,6 @@
 //! Strict, bounded configuration for the local routing fixture.
+mod reload;
+pub use reload::{Candidate, ReloadConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -31,6 +33,8 @@ pub struct Config {
     pub registrar: Option<RegistrarConfig>,
     /// Optional stream listeners; TLS identity remains host-only.
     pub stream: Option<StreamConfig>,
+    /// Pinned local signed reload policy, limited to the single-proxy profile.
+    pub reload: Option<ReloadConfig>,
 }
 
 /// Bounded native TCP/TLS listener settings.
@@ -100,6 +104,7 @@ struct RawConfig {
     proxy: Option<Proxy>,
     registrar: Option<RawRegistrar>,
     stream: Option<RawStream>,
+    reload: Option<reload::RawReload>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -446,6 +451,18 @@ impl Config {
         if raw.registrar.is_some() && (raw.proxy.is_some() || csharp_clock) {
             return Err(ConfigError("incompatible registrar configuration"));
         }
+        if raw.reload.is_some()
+            && (raw.registrar.is_some()
+                || csharp_clock
+                || raw.routing.allow_edits
+                || raw.proxy.as_ref().is_none_or(|proxy| proxy.group.is_some()))
+        {
+            return Err(ConfigError("incompatible reload configuration"));
+        }
+        let reload = raw
+            .reload
+            .map(|setting| reload::load(path, setting))
+            .transpose()?;
         let registrar = raw
             .registrar
             .map(|setting| load_registrar(path, setting, &raw.application.domain))
@@ -512,6 +529,7 @@ impl Config {
                 proxy,
                 registrar,
                 stream,
+                reload,
             })
         }
     }

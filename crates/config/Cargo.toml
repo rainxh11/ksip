@@ -13,3 +13,4 @@ sha2 = "=0.10.9"
 toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
 libc = "=0.2.192"
 zeroize = "=1.9.2"
+ring = "=0.17.14"
