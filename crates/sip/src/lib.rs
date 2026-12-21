@@ -1,6 +1,9 @@
 //! Bounded, datagram-oriented SIP message parsing for the initial KSIP slice.
 //! This is not a complete RFC 3261 grammar or transaction implementation.
 
+mod proxy;
+pub use proxy::{TransactionFields, Via};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
     LimitExceeded,
@@ -9,6 +12,8 @@ pub enum ParseError {
     InvalidLength,
     InvalidMaxForwards,
     InvalidResponse,
+    InvalidTransaction,
+    InvalidRoute,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -362,9 +367,24 @@ impl Message {
         code: u16,
         reason: &str,
     ) -> Result<Vec<u8>, ParseError> {
+        self.local_response_with_methods(code, reason, &["OPTIONS"])
+    }
+    /// Builds a local response advertising a bounded list of SIP methods.
+    pub fn local_response_with_methods(
+        &self,
+        code: u16,
+        reason: &str,
+        methods: &[&str],
+    ) -> Result<Vec<u8>, ParseError> {
+        if methods.is_empty()
+            || methods.len() > 32
+            || methods.iter().any(|m| m.len() > 64 || !token(m))
+        {
+            return Err(ParseError::InvalidResponse);
+        }
         let mut response = self.local_response(code, reason)?;
         response.truncate(response.len() - 2);
-        response.extend_from_slice(b"Allow: OPTIONS\r\n\r\n");
+        response.extend_from_slice(format!("Allow: {}\r\n\r\n", methods.join(", ")).as_bytes());
         Ok(response)
     }
     /// Builds a header-only local response. This does not implement transactions.
