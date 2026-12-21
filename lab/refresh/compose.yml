@@ -1,0 +1,43 @@
+services:
+  asterisk:
+    image: andrius/asterisk:20.22.0_debian-trixie-amd64@sha256:f7a56d5fb95f5b3438654e538c975eac4228a58c95bc5195eda0970b01e2106d
+    environment: {ASTERISK_TERMINAL_OPTS: "-n"}
+    volumes:
+      - ../asterisk/pjsip.conf:/etc/asterisk/pjsip.conf:ro
+      - ../asterisk/extensions.conf:/etc/asterisk/extensions-common.conf:ro
+      - ../asterisk/extensions-a.conf:/etc/asterisk/extensions.conf:ro
+      - ../asterisk/rtp.conf:/etc/asterisk/rtp.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'core show uptime' | grep -q 'System uptime'"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks:
+      lab: {ipv4_address: 172.29.83.11}
+  ksip:
+    image: ${KSIP_REFRESH_IMAGE:-ksip:lab}
+    command: ["--config", "/lab/server.toml"]
+    volumes:
+      - ../../config/proxy.toml:/lab/server.toml:ro
+      - ../../artifacts/proxy.wasm:/lab/router.wasm:ro
+    networks:
+      lab: {ipv4_address: 172.29.83.10}
+  capture:
+    build: {context: ../.., dockerfile: lab/refresh/Dockerfile}
+    entrypoint: ["tcpdump", "--immediate-mode", "-i", "any", "-U", "-s", "0", "-w", "/artifacts/refresh.pcap", "udp port 5060"]
+    cap_add: [NET_RAW]
+    network_mode: service:asterisk
+    volumes: ["../../artifacts/refresh:/artifacts"]
+    depends_on:
+      asterisk: {condition: service_healthy}
+  probe:
+    build: {context: ../.., dockerfile: lab/refresh/Dockerfile}
+    volumes: ["../../artifacts/refresh:/artifacts"]
+    depends_on: [ksip, capture]
+    networks:
+      lab: {ipv4_address: 172.29.83.20}
+networks:
+  lab:
+    internal: true
+    ipam:
+      config: [{subnet: 172.29.83.0/24}]
