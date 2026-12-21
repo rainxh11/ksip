@@ -9,4 +9,5 @@ cleanup() {
 trap cleanup EXIT INT TERM
 $compose up -d --build ksip
 $compose build probe
-$compose run --rm probe
+# Starting dependencies again can rotate the CA after KSIP has loaded it.
+$compose run --rm --no-deps probe
