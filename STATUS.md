@@ -22,11 +22,11 @@ its full roadmap gate regardless of the percentage.
 | C# SDK | 100% | 100% | Mockable request API, component build without ambient I/O, opt-in clock host conformance, routed SIPp scenarios |
 | Transactions and Asterisk | 100% | 100% | INVITE and non-INVITE timers, ACK and CANCEL races, forks and aggregation, two-PBX calls and failover |
 | Registration and transport | 75% | 75% | Digest and relay authorization, contacts and expiry, dialog route sets, TCP TLS and DNS |
-| Configuration and lifecycle | 25% | 25% | TOML and schema, generation pinning and live swaps, safe fallback and recovery, rollback and revocation |
+| Configuration and lifecycle | 50% | 50% | TOML and schema, generation pinning and live swaps, safe fallback and recovery, rollback and revocation |
 | Named services | 0% | 0% | PostgreSQL, MariaDB, REST, bounded continuations and cancellation |
 | Browser and media | 0% | 0% | SIP.js React over WS/WSS, browser calls, RTPengine offer/answer/delete and mute, second leg after Asterisk answer |
 | Call features | 0% | 0% | Forwarding, do not disturb, attended transfer, unattended transfer |
-| **Total** | **66.7%** | **66.7%** | **32 source and 32 acceptance checkpoints** |
+| **Total** | **68.8%** | **68.8%** | **33 source and 33 acceptance checkpoints** |
 
 ## Evidence log
 
@@ -115,11 +115,25 @@ single pinned Record-Route, plus local TCP and mutual TLS framing. DNS is a
 standalone selector. The live proxy still uses explicit upstream addresses.
 The combined transport checkpoint remains open pending integrated selection.
 
+### Dialog refresh and routing lifecycle
+
+| Owner | Check | Result |
+|---|---|---|
+| Transactions and SIP | Asterisk re-INVITE lab, 62cc6f5 then 3b4a8b4 | Initial SIPp exit 255. Asterisk answered but KSIP dropped its host-only Contact. The regression failed before the fix. After the fix, image 238563f800b0 completed one real call, zero failures. Capture checks passed for both INVITEs, both ACKs and BYE on the same target, distinct branches and SDP. The probe also needed a fix to parse SIPp timestamps. See [limits](docs/adr/dialog-refresh.md). |
+| Orchestrator | Clean 25f8ba1 archive using Docker Forge v0.2.2 | Exit 0. Formatting, workspace strict Clippy, 169 tests, 20 optional-feature transport tests, strict transport Clippy, real guest generation integration 1/1, proxy and C# conformance, and audit of 211 packages passed. Prebuilt guest components used. |
+| Runtime and configuration | 03c09e0, 037109f and 077266d | Generation tests check invalid initialization, stale activation, incompatible state and lease retention up to four generations. Config 18/18 including signature, digest, world, schema and fallback grant checks. |
+| Lifecycle lab | 037b1b9, `sh lab/lifecycle/run.sh` scenarios on b1bbfe7a085a | First manual run exceeded the SIPp fixture watchdog. Automated fresh-volume run exited 0. Gen 2 activated during an answered call. Fresh INVITE received 403, original retransmit retained 200, ACK/BYE succeeded. Unsigned and stale candidates were rejected. Signed gen 3 rollback restored routing. Two upstream call IDs with one branch each. Gen 1 retired after retention, same server process. The same image passed the fork 6/6, routing 42/42 and C# 7/7 regressions. |
+| Transactions and runtime | 21706ca and 453bec3 | 62 transaction tests after the Contact correction, 11 runtime tests, strict Clippy and compiled trap classification passed. Recovery eligibility requires an on-request unreachable trap. Explicit refusal, fuel, epoch, initialization trap and invalid outputs are ineligible. |
+
+The phase 5 swap gate passed for the fixed upstream profile. The [policy](docs/adr/signed-reload.md)
+documents trust and recovery constraints. Generation state is process-local.
+The rollback check alone does not satisfy the combined revocation checkpoint.
+
 ## Open gates
 
-Next verify signed routing-only swaps, call affinity and generation draining,
-then restricted fallback before any upstream send. Retest in-dialog target
-refresh independently of initial dialog establishment.
+Next verify the restricted fallback path with a real trap before an upstream
+send. Test asynchronous named services with PostgreSQL and MariaDB adapters,
+REST, cancellation, deadline expiry and isolation.
 Registration success alone does not authorize relay. Direct RTP echo does not
 exercise RTPengine or browser media. The local routing lab exercises
 overlapping requests but offers no guarantee that they executed concurrently.
