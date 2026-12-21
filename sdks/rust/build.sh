@@ -1,7 +1,10 @@
 #!/bin/sh
 set -eu
-# Run in the pinned Rust component tool image from the repository root.
-CARGO_TARGET_DIR=sdks/rust/target forge build --manifest-path sdks/rust/Cargo.toml --locked --release --target wasm32-unknown-unknown --features test-trap
+# Both builds use separate target directories so feature variants cannot overwrite each other.
 mkdir -p artifacts
-wasm-tools component new sdks/rust/target/wasm32-unknown-unknown/release/ksip_rust_router.wasm -o artifacts/rust.wasm
+CARGO_TARGET_DIR=sdks/rust/target/production forge build --manifest-path sdks/rust/Cargo.toml --locked --release --target wasm32-unknown-unknown
+wasm-tools component new sdks/rust/target/production/wasm32-unknown-unknown/release/ksip_rust_router.wasm -o artifacts/rust-production.wasm
+wasm-tools validate --features component-model artifacts/rust-production.wasm
+CARGO_TARGET_DIR=sdks/rust/target/fixture forge build --manifest-path sdks/rust/Cargo.toml --locked --release --target wasm32-unknown-unknown --features test-trap
+wasm-tools component new sdks/rust/target/fixture/wasm32-unknown-unknown/release/ksip_rust_router.wasm -o artifacts/rust.wasm
 wasm-tools validate --features component-model artifacts/rust.wasm

@@ -1,4 +1,4 @@
-//! Thin phase-zero routing SDK and a small, native-testable sample policy.
+//! Thin routing SDK and native-testable sample policy.
 
 /// Minimal request access. Implementations may retrieve data from a host or a mock.
 pub trait Request {
@@ -35,30 +35,104 @@ pub fn route_request<R: Request>(request: &R) -> Result<Reply, R::Error> {
     Ok(route(&request.method()?))
 }
 
+/// Test fixture operations; edits remain staged and under host control.
+#[cfg(feature = "test-trap")]
+pub trait FixtureRequest: Request {
+    fn headers(&self, name: &str) -> Result<Vec<Vec<u8>>, Self::Error>;
+    fn append_header(&self, name: &str, value: &[u8]) -> Result<(), Self::Error>;
+    fn is_unauthorized(error: &Self::Error) -> bool;
+}
+
+/// Phase-two fixture policies. Host errors remain distinct from SIP decisions.
+#[cfg(feature = "test-trap")]
+pub fn route_fixture<R: FixtureRequest>(request: &R, method: &str) -> Result<Reply, R::Error> {
+    let accepted = || Reply {
+        status: 202,
+        reason: "Accepted",
+    };
+    let forbidden = || Reply {
+        status: 403,
+        reason: "Forbidden",
+    };
+    match method {
+        "INVALID" => Ok(Reply {
+            status: 700,
+            reason: "Invalid",
+        }),
+        "INJECT" => Ok(Reply {
+            status: 400,
+            reason: "Bad\r\nInjected: yes",
+        }),
+        "DENY" => Ok(forbidden()),
+        "ECHO" => Ok(
+            if request
+                .headers("X-Ksip-Test")?
+                .iter()
+                .any(|value| value == b"yes")
+            {
+                accepted()
+            } else {
+                forbidden()
+            },
+        ),
+        "STAGE" => {
+            request.append_header("X-Ksip-Stage", b"yes")?;
+            Ok(
+                if request
+                    .headers("X-Ksip-Stage")?
+                    .iter()
+                    .any(|value| value == b"yes")
+                {
+                    accepted()
+                } else {
+                    forbidden()
+                },
+            )
+        }
+        "PROTECTED" => match request.append_header("Via", b"test") {
+            Err(error) if R::is_unauthorized(&error) => Ok(forbidden()),
+            Err(error) => Err(error),
+            Ok(()) => Ok(Reply {
+                status: 500,
+                reason: "Protection Failed",
+            }),
+        },
+        _ => Ok(route(method)),
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod component {
-    wit_bindgen::generate!({
-        path: "../../wit",
-        world: "router",
-    });
-
+    wit_bindgen::generate!({ path: "../../wit", world: "router" });
+    #[cfg(feature = "test-trap")]
+    use ksip::routing::types::Header;
     use ksip::routing::types::{ErrorCode, Reply};
 
     struct HostRequest<'a>(&'a Context);
     impl super::Request for HostRequest<'_> {
         type Error = HostError;
         fn method(&self) -> Result<String, Self::Error> {
-            let method = self.0.request_metadata()?.method;
-            #[cfg(feature = "test-trap")]
-            if method == "TRAP" {
-                core::arch::wasm32::unreachable();
-            }
-            Ok(method)
+            Ok(self.0.request_metadata()?.method)
+        }
+    }
+
+    #[cfg(feature = "test-trap")]
+    impl super::FixtureRequest for HostRequest<'_> {
+        fn headers(&self, name: &str) -> Result<Vec<Vec<u8>>, Self::Error> {
+            Ok(self.0.headers(name)?.into_iter().map(|h| h.value).collect())
+        }
+        fn append_header(&self, name: &str, value: &[u8]) -> Result<(), Self::Error> {
+            self.0.append_header(&Header {
+                name: name.into(),
+                value: value.into(),
+            })
+        }
+        fn is_unauthorized(error: &Self::Error) -> bool {
+            matches!(error.code, ErrorCode::Unauthorized)
         }
     }
 
     struct Router;
-
     impl Guest for Router {
         fn initialize(config: Initialization) -> Result<(), HostError> {
             if config.state_schema == 0 {
@@ -71,6 +145,22 @@ mod component {
         }
 
         fn on_request(ctx: &Context) -> Result<Decision, HostError> {
+            #[cfg(feature = "test-trap")]
+            let reply = {
+                use super::Request;
+                let request = HostRequest(ctx);
+                let method = request.method()?;
+                if method == "TRAP" {
+                    core::arch::wasm32::unreachable();
+                }
+                if method == "LOOP" {
+                    loop {
+                        core::hint::spin_loop();
+                    }
+                }
+                super::route_fixture(&request, &method)?
+            };
+            #[cfg(not(feature = "test-trap"))]
             let reply = super::route_request(&HostRequest(ctx))?;
             Ok(Decision::Respond(Reply {
                 status: reply.status,
@@ -82,14 +172,12 @@ mod component {
             Ok(Decision::ContinueNative)
         }
     }
-
     export!(Router);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
     struct MockRequest(Result<&'static str, &'static str>);
     impl Request for MockRequest {
         type Error = &'static str;
@@ -97,7 +185,6 @@ mod tests {
             self.0.map(str::to_owned)
         }
     }
-
     #[test]
     fn options_is_ok() {
         assert_eq!(
@@ -108,10 +195,22 @@ mod tests {
             })
         );
     }
-
     #[test]
     fn unsupported_methods_are_rejected() {
-        for method in ["INVITE", "", "options", "X-UNKNOWN"] {
+        for method in [
+            "INVITE",
+            "",
+            "options",
+            "X-UNKNOWN",
+            "TRAP",
+            "LOOP",
+            "INVALID",
+            "INJECT",
+            "DENY",
+            "ECHO",
+            "STAGE",
+            "PROTECTED",
+        ] {
             assert_eq!(
                 route_request(&MockRequest(Ok(method))),
                 Ok(Reply {
@@ -121,12 +220,107 @@ mod tests {
             );
         }
     }
-
     #[test]
     fn host_error_is_not_converted_to_a_decision() {
         assert_eq!(
             route_request(&MockRequest(Err("unavailable"))),
             Err("unavailable")
         );
+    }
+
+    #[cfg(feature = "test-trap")]
+    mod fixture {
+        use super::*;
+        use std::cell::RefCell;
+        struct Mock {
+            headers: RefCell<Vec<(String, Vec<u8>)>>,
+            append_error: Option<&'static str>,
+        }
+        impl Request for Mock {
+            type Error = &'static str;
+            fn method(&self) -> Result<String, Self::Error> {
+                Ok("OPTIONS".into())
+            }
+        }
+        impl FixtureRequest for Mock {
+            fn headers(&self, name: &str) -> Result<Vec<Vec<u8>>, Self::Error> {
+                Ok(self
+                    .headers
+                    .borrow()
+                    .iter()
+                    .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.clone())
+                    .collect())
+            }
+            fn append_header(&self, name: &str, value: &[u8]) -> Result<(), Self::Error> {
+                if let Some(error) = self.append_error {
+                    return Err(error);
+                }
+                self.headers.borrow_mut().push((name.into(), value.into()));
+                Ok(())
+            }
+            fn is_unauthorized(error: &Self::Error) -> bool {
+                *error == "unauthorized"
+            }
+        }
+        fn mock() -> Mock {
+            Mock {
+                headers: RefCell::new(vec![]),
+                append_error: None,
+            }
+        }
+        #[test]
+        fn echo_requires_exact_value() {
+            let req = mock();
+            assert_eq!(route_fixture(&req, "ECHO").unwrap().status, 403);
+            req.headers
+                .borrow_mut()
+                .push(("x-ksip-test".into(), b"yes ".to_vec()));
+            assert_eq!(route_fixture(&req, "ECHO").unwrap().status, 403);
+            req.headers
+                .borrow_mut()
+                .push(("X-Ksip-Test".into(), b"yes".to_vec()));
+            assert_eq!(route_fixture(&req, "ECHO").unwrap().status, 202);
+        }
+        #[test]
+        fn stage_is_visible_and_errors_propagate() {
+            let req = mock();
+            assert_eq!(route_fixture(&req, "STAGE").unwrap().status, 202);
+            assert_eq!(
+                req.headers.borrow().as_slice(),
+                &[("X-Ksip-Stage".into(), b"yes".to_vec())]
+            );
+            let failed = Mock {
+                append_error: Some("unavailable"),
+                ..mock()
+            };
+            assert_eq!(route_fixture(&failed, "STAGE"), Err("unavailable"));
+        }
+        #[test]
+        fn protected_only_converts_authorization_denial() {
+            let denied = Mock {
+                append_error: Some("unauthorized"),
+                ..mock()
+            };
+            assert_eq!(route_fixture(&denied, "PROTECTED").unwrap().status, 403);
+            let failed = Mock {
+                append_error: Some("unavailable"),
+                ..mock()
+            };
+            assert_eq!(route_fixture(&failed, "PROTECTED"), Err("unavailable"));
+            assert_eq!(route_fixture(&mock(), "PROTECTED").unwrap().status, 500);
+        }
+        #[test]
+        fn malformed_and_denial_fixtures_are_distinct() {
+            let req = mock();
+            assert_eq!(route_fixture(&req, "INVALID").unwrap().status, 700);
+            assert!(
+                route_fixture(&req, "INJECT")
+                    .unwrap()
+                    .reason
+                    .contains("\r\n")
+            );
+            assert_eq!(route_fixture(&req, "DENY").unwrap().status, 403);
+        }
     }
 }

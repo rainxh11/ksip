@@ -18,7 +18,12 @@ whose binary archive is SHA-256 pinned in the SDK image. Inspection with
 `wasm-tools component wit artifacts/rust.wasm` shows only `ksip:routing/types`
 and `ksip:routing/host` imports, with no WASI interfaces.
 
-The build script enables the test-only `test-trap` feature for the phase-zero
-fixture: `TRAP` executes an unreachable instruction. Build without that feature
-for a component without this deliberate trap. This sample is not a general SIP
-routing SDK or a production policy.
+The build script creates `artifacts/rust-production.wasm` without fixture methods
+and `artifacts/rust.wasm` with the test-only `test-trap` feature. In the test
+fixture, TRAP traps and LOOP spins until interrupted; INVALID and INJECT return
+invalid responses for host validation; DENY returns 403. ECHO checks for an
+X-Ksip-Test value exactly `yes`. STAGE appends X-Ksip-Stage: yes and verifies
+it is visible in the invocation overlay. PROTECTED attempts a Via edit and
+returns 403 on authorization denial. These methods are absent from the
+production component and unknown methods there return 405. Staged edits are
+host-controlled and the tests do not establish SIP transaction correctness.
