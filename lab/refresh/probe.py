@@ -111,12 +111,13 @@ def main():
     for event in (events[1], events[4]):
         assert header(event[0][1], 'Contact'), 'missing Asterisk Contact'
     branches = []
-    for event in (events[0], events[3]):
+    for event in (events[0], events[2], events[3], events[5], events[6]):
         values = {re.search(r'(?i);branch=([^;\s\r\n]+)', header(packet, 'Via')).group(1) for _, packet in event}
         assert len(values) == 1, f'expected exactly one downstream branch: {values}'
         branches.append(next(iter(values)))
-    assert branches[0] != branches[1], 'initial and refresh shared a transaction branch'
-    summary = {'call_id': callid, 'target': PBX, 'initial_branch': branches[0], 'refresh_branch': branches[1],
+    assert branches[0] != branches[2], 'initial and refresh shared a transaction branch'
+    summary = {'call_id': callid, 'target': PBX, 'initial_branch': branches[0], 'refresh_branch': branches[2],
+               'request_branches': dict(zip(['INVITE 1', 'ACK 1', 'INVITE 2', 'ACK 2', 'BYE 3'], branches)),
                'events': ['INVITE 1', '200 INVITE 1', 'ACK 1', 'INVITE 2', '200 INVITE 2', 'ACK 2', 'BYE 3', '200 BYE 3']}
     (OUT / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n', encoding='utf-8')
     print('PASS real Asterisk re-INVITE, response/ACK, BYE and distinct one-branch capture', flush=True)
