@@ -1530,3 +1530,60 @@ fn recovery_never_applies_to_group_or_registered_flow() {
     let (id, revision) = start_registered(&mut e);
     assert!(e.begin_recovery(id, revision, 1, 1).is_none());
 }
+
+#[test]
+fn reinvite_accepts_asterisk_host_only_contact_on_same_pinned_authority() {
+    let mut e = engine();
+    let (_, _, initial) = route(&mut e);
+    let initial_ok = response(&initial, 200, "OK");
+    let wire = String::from_utf8(initial_ok.serialize()).unwrap().replace(
+        "Contact: <sip:100@asterisk-a.invalid>",
+        "Contact: <sip:127.0.0.1:5070>",
+    );
+    let initial_ok = msg(&wire);
+    let tag = initial_ok
+        .transaction_fields()
+        .unwrap()
+        .to_tag
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        e.receive(initial_ok, addr("127.0.0.1:5070"), 20)
+            .actions
+            .len(),
+        1
+    );
+    let reinvite = in_dialog(
+        "INVITE",
+        "sip:127.0.0.1:5070",
+        &tag,
+        2,
+        "z9hG4bK-asterisk-refresh",
+        Some("sip:a@client.invalid"),
+    );
+    let sent_refresh = e.receive(reinvite, addr("127.0.0.1:5061"), 21);
+    assert_eq!(sent_refresh.actions.len(), 2);
+    let forwarded = sent(&sent_refresh.actions[1]).1;
+    let wrong = refresh_response(&forwarded, 200, Some("sip:127.0.0.1:5099"));
+    assert!(
+        e.receive(wrong, addr("127.0.0.1:5070"), 22)
+            .actions
+            .is_empty()
+    );
+    let ok = refresh_response(&forwarded, 200, Some("sip:127.0.0.1:5070"));
+    let forwarded_ok = e.receive(ok, addr("127.0.0.1:5070"), 23);
+    assert_eq!(forwarded_ok.actions.len(), 1);
+    assert_eq!(sent(&forwarded_ok.actions[0]).0, addr("127.0.0.1:5061"));
+    let ack = in_dialog(
+        "ACK",
+        "sip:127.0.0.1:5070",
+        &tag,
+        2,
+        "z9hG4bK-asterisk-refresh-ack",
+        None,
+    );
+    assert_eq!(
+        sent(&e.receive(ack, addr("127.0.0.1:5061"), 24).actions[0]).0,
+        addr("127.0.0.1:5070")
+    );
+}

@@ -210,8 +210,12 @@ fn refresh_authority(uri: &str) -> Option<&str> {
     if params.is_some_and(|p| !p.eq_ignore_ascii_case("transport=udp")) {
         return None;
     }
-    let (user, hostport) = authority.rsplit_once('@')?;
-    if user.is_empty() || hostport.is_empty() || !ksip_sip::valid_uri(uri, "INVITE") {
+    let hostport = match authority.rsplit_once('@') {
+        Some((user, hostport)) if !user.is_empty() => hostport,
+        Some(_) => return None,
+        None => authority,
+    };
+    if hostport.is_empty() || !ksip_sip::valid_uri(uri, "INVITE") {
         return None;
     }
     Some(hostport)
