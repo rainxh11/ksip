@@ -1,0 +1,10 @@
+target/
+artifacts/
+.cache/
+*.pcap
+*.pcapng
+*.env
+node_modules/
+**/obj/
+**/bin/Debug/
+**/bin/Release/
