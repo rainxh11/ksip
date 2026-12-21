@@ -19,14 +19,14 @@ its full roadmap gate regardless of the percentage.
 | Component host | 100% | 100% | Typed scoped context, isolated instance and budgets, cross-language conformance, live routing and interruption |
 | Rust SDK | 100% | 100% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
 | Go SDK | 100% | 100% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
-| C# SDK | 75% | 75% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
-| Transactions and Asterisk | 0% | 0% | INVITE and non-INVITE timers, ACK and CANCEL races, forks and aggregation, two-PBX calls and failover |
+| C# SDK | 100% | 100% | Mockable request API, component build without ambient I/O, opt-in clock host conformance, routed SIPp scenarios |
+| Transactions and Asterisk | 50% | 50% | INVITE and non-INVITE timers, ACK and CANCEL races, forks and aggregation, two-PBX calls and failover |
 | Registration and transport | 0% | 0% | Digest and relay authorization, contacts and expiry, dialog route sets, TCP TLS and DNS |
 | Configuration and lifecycle | 25% | 25% | TOML and schema, generation pinning and live swaps, safe fallback and recovery, rollback and revocation |
 | Named services | 0% | 0% | PostgreSQL, MariaDB, REST, bounded continuations and cancellation |
 | Browser and media | 0% | 0% | SIP.js React over WS/WSS, browser calls, RTPengine offer/answer/delete and mute, second leg after Asterisk answer |
 | Call features | 0% | 0% | Forwarding, do not disturb, attended transfer, unattended transfer |
-| **Total** | **47.9%** | **47.9%** | **23 source and 23 acceptance checkpoints** |
+| **Total** | **54.2%** | **54.2%** | **26 source and 26 acceptance checkpoints** |
 
 ## Evidence log
 
@@ -55,10 +55,30 @@ existing development image and were repeated in KSIP containers.
 | Runtime | `conformance --csharp artifacts/csharp-clock.wasm`, b42859a | Exit 0 in a non-root, network-disabled Alpine container with 512 MiB and two CPUs. Default rejection and five opt-in checks passed, including trap recovery and invalid initialization. Nine runtime tests passed. Only monotonic time and resolution are enabled. The separate limits of 128 MiB, 100M fuel and 500 ms are experimental. |
 | Config and SIP | Forge package tests and strict Clippy, 96de131 and 394b21a | Exit 0. Eight configuration tests, eleven SIP tests. Covers restricted profiles, host-only proxy settings, Via processing, Max-Forwards and branch-specific ACK/CANCEL generation. |
 
+### Single-upstream milestone
+
+The following network results apply to the first integrated Alpine image,
+`ksip:lab` ID prefix `4f9b981bcc5a` (31,161,885 bytes). The image was built
+from the development tree. Recheck the committed tree after transaction
+review fixes. The laboratory uses static peers on an internal network.
+
+| Owner | Check | Result |
+|---|---|---|
+| Orchestrator | Clean source archive of 8c1c8d4, existing SDK artifacts, Linux Docker | Exit 0. Forge format, strict Clippy, 55 workspace tests, proxy and C# conformance. Audit reported zero findings for 143 packages. |
+| SDK | Rust proxy guest b7a0c14 | Four native SDK tests passed. Validated Wasm. Real Wasmtime checks accepted the exact primary and group URIs, rejected relay outside proxy mode, denied an unknown user and detected a guest trap. |
+| Orchestrator | Routing Compose regression on the stateful image | 42/42 passed, Rust and Go. Both listeners stopped cleanly. |
+| C# | Fresh .NET build, pinned WASI SDK and wasi-virt, packaged SIPp lab | Strict startup exited 1 with the expected linker denial. Clock profile exited 0, 7/7 checks including SIPp OPTIONS, UNKNOWN, trap and recovery. This profile cannot relay or apply edits. |
+| Transactions | `forge test --locked -p ksip-transaction` | Initial 11 deterministic tests passed. Timer C and late-success follow-up at 8c1c8d4 passed 12. Review identified further Via, merged request and ACK matching cases. |
+| Build | Asterisk lab, separate runs to A and B | First packet capture read lagged the last two calls. With immediate capture, 7/7 passed for A and 7/7 for B. Each run covered answer/ACK/BYE, busy/ACK, cancellation, direct PCMU echo and one captured downstream INVITE branch per call. No INVITE to the unselected PBX. |
+| Fault lab | SIPp UAS and synthetic client | Exit 0, 5/5 checks including readiness, retransmission, early cancellation, crossed CANCEL and 200, and a silent upstream timing out after 32 seconds. |
+| Transaction review | 22b2667 with independent tests at 009d41d | 13 engine and nine independent regression cases passed. Reordered Via parameters retain hop identity. Altered Via chains, merged requests, and wrong-tag failure ACKs no longer affect the matching transaction. |
+| Build and orchestrator | Image built from a clean archive of 2ca96d4, ID prefix `2873702a13b3`, 31,169,242 bytes | A and B again passed 7/7 each. C# passed 7/7. The stricter Via check exposed a broken fault fixture that copied CANCEL headers into an INVITE 487. Correction and rerun required. |
+
 ## Open gates
 
-The next gate is stateful SIPp-to-Asterisk signaling with transaction matching,
-timers, ACK and cancellation behavior. The local routing lab exercises
+Next verify dialog target pinning, serial failover, parallel aggregation and
+crossed answers, then repeat single-target calls. Direct RTP echo does not
+exercise RTPengine or browser media. The local routing lab exercises
 overlapping requests but offers no guarantee that they executed concurrently.
 Registration, live call features, media, browsers, data services and later
 migration and hardening gates remain outstanding. The percentages cover the
