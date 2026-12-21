@@ -333,3 +333,43 @@ fn registrar_config_rejects_unsafe_files_and_invalid_fields() {
     std::fs::write(lab.0.join("users.ha1"), vec![b'x'; 16385]).unwrap();
     assert!(lab.load(&format!("{VALID}{REGISTRAR}")).is_err());
 }
+
+#[test]
+fn stream_settings_require_bounded_local_material_and_distinct_listeners() {
+    let lab = Lab::new();
+    fs::write(lab.0.join("server.pem"), b"certificate").unwrap();
+    fs::write(lab.0.join("server.key"), b"private-key-fixture").unwrap();
+    fs::write(lab.0.join("ca.pem"), b"client-ca").unwrap();
+    let section = "\n[stream]\ntcp_listen = '127.0.0.1:5060'\ntls_listen = '127.0.0.1:5061'\ncertificate = 'server.pem'\nprivate_key = 'server.key'\nclient_ca = 'ca.pem'\n";
+    let config = lab.load(&(VALID.to_owned() + section)).unwrap();
+    let stream = config.stream.unwrap();
+    assert_eq!(stream.tcp_listen.unwrap().port(), 5060);
+    let tls = stream.tls.unwrap();
+    assert_eq!(tls.listen.port(), 5061);
+    assert_eq!(&tls.private_key[..], b"private-key-fixture");
+    assert!(
+        !String::from_utf8(config.config_json)
+            .unwrap()
+            .contains("private-key-fixture")
+    );
+    for invalid in [
+        "\n[stream]\n",
+        "\n[stream]\ntcp_listen = '127.0.0.1:0'\n",
+        "\n[stream]\ntls_listen = '127.0.0.1:5061'\n",
+        "\n[stream]\ntcp_listen = '127.0.0.1:5060'\ntls_listen = '127.0.0.1:5060'\ncertificate='server.pem'\nprivate_key='server.key'\nclient_ca='ca.pem'\n",
+        "\n[stream]\ntls_listen='127.0.0.1:5061'\ncertificate='../server.pem'\nprivate_key='server.key'\nclient_ca='ca.pem'\n",
+        "\n[stream]\ntls_listen='127.0.0.1:5061'\ncertificate='server.pem'\nprivate_key='server.key'\nclient_ca='ca.pem'\nunknown=true\n",
+    ] {
+        assert!(lab.load(&(VALID.to_owned() + invalid)).is_err());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::os::unix::fs::symlink(lab.0.join("server.key"), lab.0.join("link.key")).unwrap();
+        assert!(
+            lab.load(&(VALID.to_owned() + &section.replace("server.key", "link.key")))
+                .is_err()
+        );
+    }
+    fs::write(lab.0.join("server.key"), vec![b'x'; 65_537]).unwrap();
+    assert!(lab.load(&(VALID.to_owned() + section)).is_err());
+}

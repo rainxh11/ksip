@@ -8,6 +8,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Component, Path},
 };
+use zeroize::Zeroizing;
 
 const CONFIG_LIMIT: u64 = 64 * 1024;
 const COMPONENT_LIMIT: u64 = 8 * 1024 * 1024;
@@ -28,6 +29,22 @@ pub struct Config {
     pub proxy: Option<Proxy>,
     /// Host-only registrar configuration and precomputed credentials.
     pub registrar: Option<RegistrarConfig>,
+    /// Optional stream listeners; TLS identity remains host-only.
+    pub stream: Option<StreamConfig>,
+}
+
+/// Bounded native TCP/TLS listener settings.
+pub struct StreamConfig {
+    pub tcp_listen: Option<SocketAddr>,
+    pub tls: Option<StreamTls>,
+}
+
+/// Test-profile mutual TLS identity and client trust material.
+pub struct StreamTls {
+    pub listen: SocketAddr,
+    pub certificate: Vec<u8>,
+    pub private_key: Zeroizing<Vec<u8>>,
+    pub client_ca: Vec<u8>,
 }
 
 /// Host-only registrar settings; deliberately has no Debug implementation.
@@ -82,6 +99,16 @@ struct RawConfig {
     application: Application,
     proxy: Option<Proxy>,
     registrar: Option<RawRegistrar>,
+    stream: Option<RawStream>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStream {
+    tcp_listen: Option<SocketAddr>,
+    tls_listen: Option<SocketAddr>,
+    certificate: Option<String>,
+    private_key: Option<String>,
+    client_ca: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -262,6 +289,89 @@ fn read_bounded(file: File, limit: u64, error: &'static str) -> Result<Vec<u8>, 
     Ok(bytes)
 }
 
+fn stream_file(path: &Path, name: &str, extension: &str) -> Result<Vec<u8>, ConfigError> {
+    let mut parts = Path::new(name).components();
+    if !matches!(parts.next(), Some(Component::Normal(_)))
+        || parts.next().is_some()
+        || name.contains('\\')
+        || !name.ends_with(extension)
+        || name.len() > 255
+    {
+        return Err(ConfigError("stream material must be a sibling filename"));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(target_os = "linux"))]
+    return Err(ConfigError("stream material loading requires Linux"));
+    #[cfg(target_os = "linux")]
+    {
+        let file = options
+            .open(path.parent().unwrap_or_else(|| Path::new(".")).join(name))
+            .map_err(|_| ConfigError("cannot open stream material"))?;
+        if !file
+            .metadata()
+            .map_err(|_| ConfigError("cannot inspect stream material"))?
+            .is_file()
+        {
+            return Err(ConfigError("stream material must be a regular file"));
+        }
+        let bytes = read_bounded(
+            file,
+            64 * 1024,
+            "cannot read stream material or size limit exceeded",
+        )?;
+        if bytes.is_empty() {
+            return Err(ConfigError("empty stream material"));
+        }
+        Ok(bytes)
+    }
+}
+
+fn load_stream(path: &Path, raw: RawStream) -> Result<StreamConfig, ConfigError> {
+    if raw.tcp_listen.is_none() && raw.tls_listen.is_none() {
+        return Err(ConfigError("stream requires a listener"));
+    }
+    if raw.tcp_listen.is_some_and(|a| a.port() == 0)
+        || raw.tls_listen.is_some_and(|a| a.port() == 0)
+    {
+        return Err(ConfigError("stream listener port must be nonzero"));
+    }
+    if let (Some(tcp), Some(tls)) = (raw.tcp_listen, raw.tls_listen)
+        && tcp.port() == tls.port()
+        && (tcp.ip() == tls.ip() || tcp.ip().is_unspecified() || tls.ip().is_unspecified())
+    {
+        return Err(ConfigError("stream listeners overlap"));
+    }
+    let tls = match (
+        raw.tls_listen,
+        raw.certificate,
+        raw.private_key,
+        raw.client_ca,
+    ) {
+        (None, None, None, None) => None,
+        (Some(listen), Some(certificate), Some(private_key), Some(client_ca)) => Some(StreamTls {
+            listen,
+            certificate: stream_file(path, &certificate, ".pem")?,
+            private_key: Zeroizing::new(stream_file(path, &private_key, ".key")?),
+            client_ca: stream_file(path, &client_ca, ".pem")?,
+        }),
+        _ => {
+            return Err(ConfigError(
+                "TLS requires listener, certificate, key and client CA",
+            ));
+        }
+    };
+    Ok(StreamConfig {
+        tcp_listen: raw.tcp_listen,
+        tls,
+    })
+}
+
 fn valid_domain(domain: &str) -> bool {
     !domain.is_empty()
         && domain.len() <= 253
@@ -344,6 +454,10 @@ impl Config {
             .proxy
             .map(|proxy| validate_proxy(proxy, raw.server.listen, &raw.application.domain))
             .transpose()?;
+        let stream = raw
+            .stream
+            .map(|setting| load_stream(path, setting))
+            .transpose()?;
         let name = &raw.routing.component;
         let mut parts = Path::new(name).components();
         if !matches!(parts.next(), Some(Component::Normal(_)))
@@ -397,6 +511,7 @@ impl Config {
                 csharp_clock,
                 proxy,
                 registrar,
+                stream,
             })
         }
     }
