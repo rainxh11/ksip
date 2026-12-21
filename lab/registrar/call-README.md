@@ -29,3 +29,11 @@ The current live fixture has no controlled pause between guest dispatch and
 commit; binding expiry or unregister during that interval requires deterministic
 host tests or a future barrier-enabled guest. The post-commit expiry scenario
 does not establish the pending-invocation race.
+
+For the separate fail-closed guest-trap check, build `artifacts/failure.wasm`
+with `sdks/rust/build.sh`, then run `sh lab/registrar/call-failure-run.sh`.
+The actual INVITE guest trap is independently verified by
+`forge run --locked -p ksip-runtime --bin failure_conformance -- artifacts/failure.wasm`.
+This test checks native health before and after, distinguishes an admitted
+request (100 then 500) from a spoofed source rejected before dispatch (403),
+and observes zero downstream INVITEs. It does not exercise fallback or replay.

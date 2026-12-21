@@ -40,7 +40,7 @@ def make_request(method, uri, *, identity='alice', seq=1, tag=None, peer_port=50
     return packet, call_id
 
 
-def final_response(sock, call_id, method, timeout=3, seq=1, require_progress=False):
+def final_response(sock, call_id, method, timeout=3, seq=1, require_progress=False, require_trying=False, forbid_trying=False):
     deadline = time.monotonic() + timeout
     provisional = []
     while time.monotonic() < deadline:
@@ -66,11 +66,15 @@ def final_response(sock, call_id, method, timeout=3, seq=1, require_progress=Fal
             continue
         if require_progress and (100 not in provisional or 180 not in provisional or provisional.index(100) > provisional.index(180)):
             raise AssertionError('missing or out-of-order provisional responses')
+        if require_trying and 100 not in provisional:
+            raise AssertionError('admitted request had no 100 Trying')
+        if forbid_trying and 100 in provisional:
+            raise AssertionError('denied source reached transaction dispatch')
         return status, packet
     return None
 
 
-def denied(uri=BOB, *, identity='alice', port=5061):
+def denied(uri=BOB, *, identity='alice', port=5061, expected=None, require_trying=False, forbid_trying=False):
     sock = r.SOCK
     if port != 5061:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -78,9 +82,11 @@ def denied(uri=BOB, *, identity='alice', port=5061):
     try:
         packet, call_id = make_request('INVITE', uri, identity=identity, peer_port=port)
         sock.sendto(packet, SERVER)
-        result = final_response(sock, call_id, 'INVITE', timeout=1.5)
+        result = final_response(sock, call_id, 'INVITE', timeout=2, require_trying=require_trying, forbid_trying=forbid_trying)
+        if expected is not None and (result is None or result[0] != expected):
+            raise AssertionError('unexpected failure status')
         if result is not None:
-            if result[0] not in (403, 404, 480, 481):
+            if expected is None and result[0] not in (403, 404, 480, 481):
                 raise AssertionError('denied request produced unexpected status')
             original = packet.decode('ascii')
             via = r.field(original, 'Via')

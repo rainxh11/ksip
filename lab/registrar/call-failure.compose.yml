@@ -1,0 +1,13 @@
+services:
+  ksip:
+    volumes:
+      - type: bind
+        source: ../../artifacts/failure.wasm
+        target: /lab/router.wasm
+        read_only: true
+        bind:
+          create_host_path: false
+  bob:
+    entrypoint: ["python3", "/suite/call-failure-bob.py"]
+  alice:
+    entrypoint: ["python3", "/suite/call-failure-alice.py"]
