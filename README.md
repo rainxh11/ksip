@@ -121,6 +121,13 @@ expiry and removal for Alice and Bob. It also checks that replayed nonces,
 incorrect credentials and mismatched contacts fail. Each contact must match
 its UDP source. The in-memory registrar loses its bindings on restart.
 
+Run `sh lab/registrar/call-run.sh` next. The [registered call test](lab/registrar/call-README.md)
+uses `artifacts/location.wasm` to request a logical destination. KSIP checks
+the caller's current binding and looks up the recipient before sending an
+INVITE. The test keeps a dialog open past the caller's registration expiry,
+then checks BYE and rejects a new call. This lab relies on the registered
+UDP endpoint on an isolated network. It does not challenge each INVITE.
+
 ## Test the experimental C# guest
 
 Follow the [C# build instructions](sdks/csharp/README.md) to produce

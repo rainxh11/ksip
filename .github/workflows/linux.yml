@@ -16,12 +16,16 @@ jobs:
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge fmt --all -- --check
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge clippy --locked --workspace --all-targets -- -D warnings
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge test --locked --workspace
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge clippy --locked -p ksip-transport --features dns-hickory --all-targets -- -D warnings
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge test --locked -p ksip-transport --features dns-hickory
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge audit
       - name: Rust SDK checks and component
         run: |
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge fmt --manifest-path sdks/rust/Cargo.toml -- --check
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge clippy --manifest-path sdks/rust/Cargo.toml --locked --all-targets -- -D warnings
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge test --manifest-path sdks/rust/Cargo.toml --locked
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge test --manifest-path sdks/rust/Cargo.toml --locked --features proxy-lab
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge test --manifest-path sdks/rust/Cargo.toml --locked --features location-lab
           docker build -f sdks/rust/Dockerfile -t ksip-rust-sdk:0.1.0 .
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache -w /workspace ksip-rust-sdk:0.1.0 sh sdks/rust/build.sh
       - name: TinyGo SDK and component
@@ -61,7 +65,9 @@ jobs:
           sh lab/faults/fork-run.sh
       - name: Check authenticated registration and expiry with two clients
         timeout-minutes: 6
-        run: sh lab/registrar/run.sh
+        run: |
+          sh lab/registrar/run.sh
+          sh lab/registrar/call-run.sh
       - name: Check the experimental C# clock profile
         timeout-minutes: 35
         run: |

@@ -8,4 +8,5 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 $compose up -d --build ksip peer-a peer-b
+$compose build probe
 $compose run --rm probe

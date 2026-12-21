@@ -52,4 +52,3 @@ Content-Length: 0
 ]]></send>
   <recv response="200" />
 </scenario>
-

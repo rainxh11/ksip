@@ -8,4 +8,5 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 $compose up -d --build ksip upstream alternate capture
+$compose build probe
 $compose run --rm probe

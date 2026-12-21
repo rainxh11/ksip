@@ -55,4 +55,3 @@ docker run --rm -v "$PWD:/workspace" -w /workspace ksip-dev:0.2.2 forge run --lo
 The latter checks exact same-user proposals, denial under the default runtime
 profile, invalid requests, and a Wasmtime trap from the separate fixture. It
 does not test server-side authentication, contact lookup or live SIP traffic.
-
