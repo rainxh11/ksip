@@ -215,6 +215,13 @@ mod component {
     struct Router;
     impl Guest for Router {
         fn initialize(config: Initialization) -> Result<(), HostError> {
+            #[cfg(all(
+                feature = "failure-lab",
+                not(any(feature = "test-trap", feature = "proxy-lab", feature = "location-lab"))
+            ))]
+            if config.state_schema == 99 {
+                core::arch::wasm32::unreachable();
+            }
             if config.state_schema == 0 {
                 return Err(HostError {
                     code: ErrorCode::InvalidInput,

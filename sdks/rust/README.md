@@ -57,7 +57,7 @@ profile, invalid requests, and a Wasmtime trap from the separate fixture. It
 does not test server-side authentication, contact lookup or live SIP traffic.
 
 The test-only `failure-lab` feature builds `artifacts/failure.wasm`; it traps on
-INVITE and must only be used in isolated failure tests. It is not enabled in the
+INVITE and during initialization only when test schema is 99; it must only be used in isolated failure tests. It is not enabled in the
 production, proxy-lab or location-lab artifacts.
 
 The isolated lifecycle V2 fixture `artifacts/phase5-deny.wasm` uses only the
