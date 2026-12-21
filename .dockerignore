@@ -16,3 +16,6 @@ target
 *.pcapng
 hypothetical-examples
 ksip-plan
+artifacts
+**/artifacts
+sdks/*/gen

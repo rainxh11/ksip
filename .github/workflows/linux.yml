@@ -18,3 +18,7 @@ jobs:
           docker run --rm -v "$PWD:/workspace" ksip-dev:0.2.2 forge test --locked --workspace
       - name: Build runtime image
         run: docker build -t ksip:ci .
+      - name: SIPp integration
+        run: |
+          trap 'docker compose -f lab/sipp/compose.yml down --volumes' EXIT
+          docker compose -f lab/sipp/compose.yml up --build --abort-on-container-exit --exit-code-from sipp
