@@ -9,6 +9,7 @@ fn engine() -> Engine {
         advertised: addr("127.0.0.1:5060"),
         trusted_ingress: addr("127.0.0.1:5061"),
         upstream: addr("127.0.0.1:5070"),
+        alternate: None,
         domain: "sip.lab.invalid".into(),
         target_domain: "asterisk-a.invalid".into(),
         max_transactions: 8,
@@ -443,4 +444,267 @@ fn timer_c_starts_on_first_100_and_does_not_reset_on_repeats() {
     );
     assert!(e.tick(181099).is_empty());
     assert!(e.tick(181100).iter().any(|a| matches!(sent(a).1.start_line(),ksip_sip::StartLine::Request{method,..} if method=="CANCEL")));
+}
+
+fn fork_engine(cap: usize) -> Engine {
+    Engine::new(Config {
+        advertised: addr("127.0.0.1:5060"),
+        trusted_ingress: addr("127.0.0.1:5061"),
+        upstream: addr("127.0.0.1:5070"),
+        alternate: Some(addr("127.0.0.1:5080")),
+        domain: "sip.lab.invalid".into(),
+        target_domain: "asterisk-a.invalid".into(),
+        max_transactions: cap,
+    })
+}
+fn begin_fork(e: &mut Engine, parallel: bool) -> (TransactionId, Message, Option<Message>) {
+    let out = e.receive(invite(), addr("127.0.0.1:5061"), 0);
+    let (id, rev) = out
+        .actions
+        .iter()
+        .find_map(|a| {
+            if let Action::Route { id, revision, .. } = a {
+                Some((*id, *revision))
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let out = e.complete_route(
+        id,
+        rev,
+        RouteDecision::Fork {
+            uri: "sip:100@asterisk-a.invalid".into(),
+            parallel,
+        },
+        10,
+    );
+    let a = out
+        .iter()
+        .filter_map(|v| {
+            if let Action::Send { peer, .. } = v {
+                if *peer == addr("127.0.0.1:5070") {
+                    Some(sent(v).1)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .next()
+        .unwrap();
+    let b = out
+        .iter()
+        .filter_map(|v| {
+            if let Action::Send { peer, .. } = v {
+                if *peer == addr("127.0.0.1:5080") {
+                    Some(sent(v).1)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .next();
+    (id, a, b)
+}
+#[test]
+fn serial_advances_only_on_explicit_503() {
+    let mut e = fork_engine(8);
+    let (_, a, b) = begin_fork(&mut e, false);
+    assert!(b.is_none());
+    let out = e.receive(
+        response(&a, 503, "Service Unavailable"),
+        addr("127.0.0.1:5070"),
+        20,
+    );
+    assert!(
+        out.actions
+            .iter()
+            .all(|x| !matches!(x,Action::Send{peer,..} if *peer==addr("127.0.0.1:5061")))
+    );
+    let b = out
+        .actions
+        .iter()
+        .find(|x| matches!(x,Action::Send{peer,..} if *peer==addr("127.0.0.1:5080")))
+        .map(|x| sent(x).1)
+        .unwrap();
+    assert_ne!(
+        a.transaction_fields().unwrap().via.branch,
+        b.transaction_fields().unwrap().via.branch
+    );
+    assert_eq!(
+        e.receive(response(&b, 486, "Busy Here"), addr("127.0.0.1:5080"), 30)
+            .actions
+            .iter()
+            .filter(|x| matches!(x,Action::Send{peer,..} if *peer==addr("127.0.0.1:5061")))
+            .count(),
+        1
+    );
+    let mut e = fork_engine(8);
+    let (_, _, _) = begin_fork(&mut e, false);
+    assert!(
+        e.tick(32010)
+            .iter()
+            .all(|a| !matches!(a,Action::Send{peer,..} if *peer==addr("127.0.0.1:5080")))
+    );
+}
+#[test]
+fn parallel_aggregates_negatives_and_stops_late_provisional_after_success() {
+    let mut e = fork_engine(8);
+    let (_, a, b) = begin_fork(&mut e, true);
+    let b = b.unwrap();
+    let first = e.receive(response(&a, 486, "Busy Here"), addr("127.0.0.1:5070"), 20);
+    assert!(
+        first
+            .actions
+            .iter()
+            .all(|x| !matches!(x,Action::Send{peer,..} if *peer==addr("127.0.0.1:5061")))
+    );
+    let second = e.receive(response(&b, 404, "Not Found"), addr("127.0.0.1:5080"), 30);
+    let final_response = second
+        .actions
+        .iter()
+        .find(|x| matches!(x,Action::Send{peer,..} if *peer==addr("127.0.0.1:5061")))
+        .unwrap();
+    assert!(matches!(
+        sent(final_response).1.start_line(),
+        ksip_sip::StartLine::Response { status: 404, .. }
+    ));
+    let mut e = fork_engine(8);
+    let (_, a, b) = begin_fork(&mut e, true);
+    let b = b.unwrap();
+    assert_eq!(
+        e.receive(response(&a, 200, "OK"), addr("127.0.0.1:5070"), 20)
+            .actions
+            .iter()
+            .filter(|x| matches!(x,Action::Send{peer,..} if *peer==addr("127.0.0.1:5061")))
+            .count(),
+        1
+    );
+    assert!(
+        e.receive(response(&b, 180, "Ringing"), addr("127.0.0.1:5080"), 30)
+            .actions
+            .iter()
+            .all(|x| !matches!(x,Action::Send{peer,..} if *peer==addr("127.0.0.1:5061")))
+    );
+}
+#[test]
+fn dormant_branch_cannot_complete_guest_and_capacity_is_reclaimed() {
+    let mut e = fork_engine(2);
+    let (id, a, _) = begin_fork(&mut e, false);
+    assert!(
+        e.complete_route(
+            TransactionId(id.0 + 1),
+            1,
+            RouteDecision::Relay {
+                uri: "sip:100@asterisk-a.invalid".into()
+            },
+            11
+        )
+        .is_empty()
+    );
+    e.receive(response(&a, 200, "OK"), addr("127.0.0.1:5070"), 20);
+    e.tick(32020);
+    let other = msg(&String::from_utf8(invite().serialize())
+        .unwrap()
+        .replace("Call-ID: c1", "Call-ID: c2")
+        .replace("z9hG4bK-client", "z9hG4bK-new"));
+    assert!(
+        e.receive(other, addr("127.0.0.1:5061"), 32021)
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Route { .. }))
+    );
+}
+#[test]
+fn cancel_after_serial_503_targets_live_alternate() {
+    let mut e = fork_engine(8);
+    let (_, a, _) = begin_fork(&mut e, false);
+    let out = e.receive(
+        response(&a, 503, "Service Unavailable"),
+        addr("127.0.0.1:5070"),
+        20,
+    );
+    let b = out
+        .actions
+        .iter()
+        .find(|x| matches!(x,Action::Send{peer,..} if *peer==addr("127.0.0.1:5080")))
+        .map(|x| sent(x).1)
+        .unwrap();
+    e.receive(response(&b, 180, "Ringing"), addr("127.0.0.1:5080"), 30);
+    let out = e.receive(
+        invite().derive_cancel().unwrap(),
+        addr("127.0.0.1:5061"),
+        40,
+    );
+    assert!(
+        out.actions
+            .iter()
+            .any(|a| matches!(a,Action::Send{peer,..} if *peer==addr("127.0.0.1:5080")))
+    );
+}
+
+#[test]
+fn accepted_branch_keeps_group_until_stuck_sibling_finishes() {
+    let mut e = fork_engine(8);
+    let (_, a, b) = begin_fork(&mut e, true);
+    let b = b.unwrap();
+    e.receive(response(&b, 180, "Ringing"), addr("127.0.0.1:5080"), 15);
+    assert!(
+        e.receive(response(&a, 200, "OK"), addr("127.0.0.1:5070"), 20)
+            .actions
+            .iter()
+            .any(|a| matches!(a,Action::Send{peer,..} if *peer==addr("127.0.0.1:5061")))
+    );
+    for now in [33000, 250000, 282000] {
+        assert!(
+            e.tick(now)
+                .iter()
+                .all(|a| !matches!(a,Action::Send{peer,..} if *peer==addr("127.0.0.1:5061")))
+        );
+    }
+    let dup = e.receive(invite(), addr("127.0.0.1:5061"), 282001);
+    assert!(matches!(
+        sent(&dup.actions[0]).1.start_line(),
+        ksip_sip::StartLine::Response { status: 200, .. }
+    ));
+}
+
+#[test]
+fn aggregate_response_does_not_corrupt_branch_ack_or_retransmission() {
+    let mut e = fork_engine(8);
+    let (_, a, b) = begin_fork(&mut e, true);
+    let b = b.unwrap();
+    let busy = response(&a, 486, "Busy Here");
+    e.receive(busy.clone(), addr("127.0.0.1:5070"), 20);
+    let not_found = response(&b, 404, "Not Found");
+    let tag = not_found
+        .transaction_fields()
+        .unwrap()
+        .to_tag
+        .unwrap()
+        .to_owned();
+    e.receive(not_found, addr("127.0.0.1:5080"), 30);
+    let repeat = e.receive(busy, addr("127.0.0.1:5070"), 31);
+    assert!(repeat.actions.iter().any(|a| matches!(sent(a).1.start_line(), ksip_sip::StartLine::Request{method,..} if method=="ACK")));
+    assert!(e.tick(530).iter().any(|a| matches!(
+        sent(a).1.start_line(),
+        ksip_sip::StartLine::Response { status: 404, .. }
+    )));
+    let ack = msg(&String::from_utf8(invite().serialize())
+        .unwrap()
+        .replace("INVITE sip:", "ACK sip:")
+        .replace("CSeq: 1 INVITE", "CSeq: 1 ACK")
+        .replace(
+            "To: <sip:100@sip.lab.invalid>",
+            &format!("To: <sip:100@sip.lab.invalid>;tag={tag}"),
+        ));
+    e.receive(ack, addr("127.0.0.1:5061"), 531);
+    assert!(e.tick(1530).iter().all(|a| !matches!(
+        sent(a).1.start_line(),
+        ksip_sip::StartLine::Response { status: 404, .. }
+    )));
 }

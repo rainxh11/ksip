@@ -3,6 +3,8 @@
 use ksip_sip::{Message, ParseLimits, StartLine};
 use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
+mod fork;
+use fork::ForkGroup;
 
 const T1: u64 = 500;
 const T2: u64 = 4_000;
@@ -16,6 +18,7 @@ pub struct Config {
     pub advertised: SocketAddr,
     pub trusted_ingress: SocketAddr,
     pub upstream: SocketAddr,
+    pub alternate: Option<SocketAddr>,
     pub domain: String,
     pub target_domain: String,
     pub max_transactions: usize,
@@ -43,6 +46,7 @@ pub enum Action {
 #[derive(Debug, Clone)]
 pub enum RouteDecision {
     Relay { uri: String },
+    Fork { uri: String, parallel: bool },
     Reply { status: u16, reason: String },
     Failed,
 }
@@ -91,6 +95,7 @@ struct Dialog {
     callee_tag: String,
     caller_target: String,
     callee_target: String,
+    peer: SocketAddr,
     expires: u64,
 }
 struct Transaction {
@@ -116,6 +121,7 @@ struct Transaction {
     server_interval: u64,
     timed_out: bool,
     timer_c_cancelled: bool,
+    reserved: bool,
 }
 pub struct Engine {
     config: Config,
@@ -123,6 +129,7 @@ pub struct Engine {
     dialogs: Vec<Dialog>,
     next_id: u64,
     branch_prefix: u64,
+    forks: Vec<ForkGroup>,
 }
 
 fn user_for<'a>(uri: &'a str, domain: &str) -> Option<&'a str> {
@@ -203,6 +210,7 @@ impl Engine {
             dialogs: Vec::new(),
             next_id: 1,
             branch_prefix: hasher.finish(),
+            forks: Vec::new(),
         }
     }
     fn branch(&self, id: TransactionId) -> String {
@@ -211,45 +219,90 @@ impl Engine {
     fn proxy_uri(&self) -> String {
         format!("sip:{};lr", self.config.advertised)
     }
-    fn dialog_matches(
+    fn dialog_destination(
         &self,
         key: &Key,
         to_tag: Option<&str>,
         source: SocketAddr,
         uri: &str,
-    ) -> bool {
-        self.dialogs.iter().any(|d| {
-            d.call_id == key.call_id
-                && match source {
-                    p if p == self.config.trusted_ingress => {
-                        key.from_tag.as_deref() == Some(&d.caller_tag)
-                            && to_tag == Some(&d.callee_tag)
-                            && uri == d.callee_target
-                    }
-                    p if p == self.config.upstream => {
-                        key.from_tag.as_deref() == Some(&d.callee_tag)
-                            && to_tag == Some(&d.caller_tag)
-                            && uri == d.caller_target
-                    }
-                    _ => false,
-                }
+    ) -> Option<SocketAddr> {
+        self.dialogs.iter().find_map(|d| {
+            if d.call_id != key.call_id {
+                return None;
+            }
+            if source == self.config.trusted_ingress
+                && key.from_tag.as_deref() == Some(&d.caller_tag)
+                && to_tag == Some(&d.callee_tag)
+                && uri == d.callee_target
+            {
+                Some(d.peer)
+            } else if source == d.peer
+                && key.from_tag.as_deref() == Some(&d.callee_tag)
+                && to_tag == Some(&d.caller_tag)
+                && uri == d.caller_target
+            {
+                Some(self.config.trusted_ingress)
+            } else {
+                None
+            }
         })
     }
     /// Accept a parsed datagram at a monotonic time in milliseconds.
     pub fn receive(&mut self, message: Message, peer: SocketAddr, now: u64) -> Outcome {
         self.dialogs.retain(|d| now < d.expires);
-        if peer != self.config.trusted_ingress && peer != self.config.upstream {
+        if peer != self.config.trusted_ingress
+            && peer != self.config.upstream
+            && Some(peer) != self.config.alternate
+        {
             return unhandled();
         }
         let Some(key) = Key::from(&message) else {
             return unhandled();
         };
         match message.start_line() {
-            StartLine::Response { .. } => self.response(message, key, peer, now),
+            StartLine::Response { status, .. } => {
+                let status = *status;
+                let branch_id = self
+                    .transactions
+                    .iter()
+                    .find(|t| {
+                        t.destination == peer
+                            && t.branch == key.branch
+                            && t.key.call_id == key.call_id
+                            && t.key.cseq == key.cseq
+                            && t.key.from_tag == key.from_tag
+                    })
+                    .map(|t| t.id);
+                let is_cancel = key.method == "CANCEL";
+                let outcome = self.response(message, key, peer, now);
+                if is_cancel {
+                    outcome
+                } else if let Some(id) = branch_id {
+                    self.fork_response(id, status, outcome, now)
+                } else {
+                    outcome
+                }
+            }
             StartLine::Request { method, uri } => {
                 let method = method.clone();
                 let uri = uri.clone();
-                self.request(message, key, peer, now, &method, &uri)
+                let fork_id = if method == "CANCEL" {
+                    self.transactions
+                        .iter()
+                        .find(|t| {
+                            t.source == peer
+                                && t.key.method == "INVITE"
+                                && key.matches_invite(&t.key)
+                        })
+                        .map(|t| t.id)
+                } else {
+                    None
+                };
+                let mut outcome = self.request(message, key, peer, now, &method, &uri);
+                if let Some(id) = fork_id {
+                    self.fork_cancel(id, now, &mut outcome.actions);
+                }
+                outcome
             }
         }
     }
@@ -263,6 +316,24 @@ impl Engine {
         uri: &str,
     ) -> Outcome {
         // Duplicate server transaction: replay only the most recent cached response.
+        if let Some(tx) = self
+            .transactions
+            .iter()
+            .find(|t| t.source == peer && t.key == key)
+            && let Some(group) = self.forks.iter().find(|g| g.primary == tx.id)
+        {
+            return handled(
+                group
+                    .cached
+                    .as_ref()
+                    .map(|b| Action::Send {
+                        peer,
+                        bytes: b.clone(),
+                    })
+                    .into_iter()
+                    .collect(),
+            );
+        }
         if let Some(tx) = self
             .transactions
             .iter()
@@ -316,6 +387,30 @@ impl Engine {
         }
         if method == "ACK" {
             let incoming_tag = message.transaction_fields().ok().and_then(|f| f.to_tag);
+            if let Some(group) = self.forks.iter().find(|g| {
+                g.complete
+                    && !g.accepted
+                    && self.transactions.iter().any(|t| {
+                        t.id == g.primary && t.source == peer && key.matches_invite(&t.key)
+                    })
+            }) {
+                let cached_tag = group
+                    .cached
+                    .as_ref()
+                    .and_then(|bytes| Message::parse_datagram(bytes, &ParseLimits::default()).ok())
+                    .and_then(|m| {
+                        m.transaction_fields()
+                            .ok()
+                            .and_then(|f| f.to_tag.map(str::to_owned))
+                    });
+                if incoming_tag.is_some()
+                    && cached_tag.as_deref() == incoming_tag
+                    && let Some(tx) = self.transactions.iter_mut().find(|t| t.id == group.primary)
+                {
+                    tx.server_retransmit = None;
+                }
+                return handled(vec![]);
+            }
             if let Some(tx) = self.transactions.iter_mut().find(|tx| {
                 tx.source == peer
                     && tx.key.method == "INVITE"
@@ -340,12 +435,7 @@ impl Engine {
                 return handled(vec![]);
             }
             let tag = message.transaction_fields().ok().and_then(|f| f.to_tag);
-            if self.dialog_matches(&key, tag, peer, uri) {
-                let destination = if peer == self.config.trusted_ingress {
-                    self.config.upstream
-                } else {
-                    self.config.trusted_ingress
-                };
+            if let Some(destination) = self.dialog_destination(&key, tag, peer, uri) {
                 let route = message.consume_loose_route(&self.proxy_uri()).ok();
                 let Some(route) = route else {
                     return handled(vec![]);
@@ -370,7 +460,8 @@ impl Engine {
             && method == "INVITE"
             && user_for(uri, &self.config.domain).is_some();
         let tag = message.transaction_fields().ok().and_then(|f| f.to_tag);
-        let in_dialog = method == "BYE" && self.dialog_matches(&key, tag, peer, uri);
+        let dialog_destination = self.dialog_destination(&key, tag, peer, uri);
+        let in_dialog = method == "BYE" && dialog_destination.is_some();
         if !is_initial && !in_dialog {
             return unhandled();
         }
@@ -449,11 +540,7 @@ impl Engine {
         let id = TransactionId(self.next_id);
         self.next_id += 1;
         let branch = self.branch(id);
-        let destination = if peer == self.config.trusted_ingress {
-            self.config.upstream
-        } else {
-            self.config.trusted_ingress
-        };
+        let destination = dialog_destination.unwrap_or(self.config.upstream);
         let mut tx = Transaction {
             id,
             revision: 1,
@@ -477,6 +564,7 @@ impl Engine {
             server_interval: T1,
             timed_out: false,
             timer_c_cancelled: false,
+            reserved: false,
         };
         let actions = if is_initial {
             let mut out = Vec::new();
@@ -527,6 +615,15 @@ impl Engine {
         decision: RouteDecision,
         now: u64,
     ) -> Vec<Action> {
+        if self.transactions.iter().any(|t| t.id == id && t.reserved) {
+            return vec![];
+        }
+        let decision = match decision {
+            RouteDecision::Fork { uri, parallel } => {
+                return self.fork_start(id, revision, uri, parallel, now);
+            }
+            other => other,
+        };
         let Some(tx) = self.transactions.iter_mut().find(|t| {
             t.id == id && t.revision == revision && t.forwarded.is_none() && t.last_status.is_none()
         }) else {
@@ -663,7 +760,7 @@ impl Engine {
         }
         let previous_final = tx.last_status.filter(|s| *s >= 200);
         if previous_final.is_some_and(|previous| {
-            previous != status && !((200..300).contains(&previous) && (200..300).contains(&status))
+            previous != status && !(tx.key.method == "INVITE" && (200..300).contains(&status))
         }) {
             return handled(vec![]);
         }
@@ -758,6 +855,7 @@ impl Engine {
                     callee_tag: to.into(),
                     caller_target,
                     callee_target,
+                    peer,
                     expires: now.saturating_add(DIALOG_LIFETIME),
                 });
             }
@@ -782,7 +880,37 @@ impl Engine {
     pub fn tick(&mut self, now: u64) -> Vec<Action> {
         let mut actions = Vec::new();
         self.dialogs.retain(|d| now < d.expires);
+        let fork_replies: Vec<_> = self
+            .forks
+            .iter()
+            .filter(|g| g.complete && !g.accepted)
+            .filter_map(|g| Some((g.primary, g.cached.clone()?)))
+            .collect();
+        let held: Vec<_> = self
+            .forks
+            .iter()
+            .filter(|g| !g.complete)
+            .flat_map(|g| g.candidates.iter().map(|(id, _, _)| *id))
+            .collect();
+        for group in self
+            .forks
+            .iter()
+            .filter(|g| !g.complete && now >= g.expires)
+        {
+            for tx in self.transactions.iter_mut().filter(|t| {
+                group.contains(t.id) && !t.reserved && t.last_status.is_none_or(|s| s < 200)
+            }) {
+                tx.deadline = now;
+                tx.timer_c_cancelled = true;
+            }
+        }
         self.transactions.retain_mut(|tx| {
+            if tx.reserved {
+                return true;
+            }
+            if held.contains(&tx.id) {
+                return true;
+            }
             if now >= tx.deadline {
                 if tx.last_status.is_none_or(|s| s < 200) {
                     if tx.key.method == "INVITE"
@@ -834,7 +962,12 @@ impl Engine {
                 tx.cancel_retransmit = Some(now.saturating_add(tx.cancel_interval));
             }
             if tx.server_retransmit.is_some_and(|at| now >= at) {
-                if let Some(bytes) = &tx.cached {
+                if let Some(bytes) = fork_replies
+                    .iter()
+                    .find(|(id, _)| *id == tx.id)
+                    .map(|(_, bytes)| bytes)
+                    .or(tx.cached.as_ref())
+                {
                     actions.push(Action::Send {
                         peer: tx.source,
                         bytes: bytes.clone(),
@@ -845,11 +978,43 @@ impl Engine {
             }
             true
         });
+        let timeouts: Vec<_> = self
+            .transactions
+            .iter()
+            .filter_map(|tx| {
+                self.forks
+                    .iter()
+                    .find(|g| !g.complete && g.contains(tx.id) && !g.terminal(tx.id))?;
+                if tx.timed_out && tx.last_status == Some(408) {
+                    Some((tx.id, tx.source, tx.cached.clone()?))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (id, source, bytes) in timeouts {
+            actions.retain(|a| !matches!(a, Action::Send { peer, bytes: sent } if *peer == source && *sent == bytes));
+            actions.extend(
+                self.fork_response(
+                    id,
+                    408,
+                    handled(vec![Action::Send {
+                        peer: source,
+                        bytes,
+                    }]),
+                    now,
+                )
+                .actions,
+            );
+        }
+        self.forks
+            .retain(|g| self.transactions.iter().any(|t| t.id == g.primary));
         actions
     }
     pub fn next_deadline(&self) -> Option<u64> {
         self.transactions
             .iter()
+            .filter(|t| !t.reserved)
             .flat_map(|t| {
                 [
                     Some(t.deadline),
@@ -859,6 +1024,7 @@ impl Engine {
                 ]
             })
             .flatten()
+            .chain(self.forks.iter().filter(|g| !g.complete).map(|g| g.expires))
             .min()
     }
 }

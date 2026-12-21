@@ -1,30 +1,31 @@
-# Single-upstream UDP transaction spike
+# UDP transaction and two-branch lab routing
 
-Status: initial phase-three lab slice. Not a complete RFC 3261/6026 proxy.
+Status: phase-three lab slice, not a complete RFC 3261/6026 proxy.
 
-The native engine is a bounded, synchronous state machine. It takes parsed
-messages, exact trusted ingress and upstream socket addresses, monotonic
-milliseconds and revision-checked guest decisions; it returns sends and route
-work without holding a lock across the guest. Only an initial numeric user at
-the configured local domain can be routed, and a relay is accepted only for
-the same user at the configured target domain and fixed upstream socket.
+The bounded native engine takes parsed messages, configured peer socket
+addresses, monotonic milliseconds and revision-checked guest decisions; it
+returns sends and route work without holding a lock across the guest. An
+initial numeric user at the configured local domain can be relayed only for the
+same user at the approved target domain and configured upstream sockets.
 Transactions match magic-cookie branch, sent-by, method, CSeq, Call-ID and
-From tag. Unmatched responses do not cause sends. The lab makes no claim of
-public-Internet security or production readiness.
+From tag; every response also verifies its ordered Via identities. Dialogs pin
+Contact targets and peer addresses and reject extra routes. This lab does not
+claim public-Internet security or production readiness.
 
-The slice caches server replies, suppresses duplicate logical dispatches,
-retransmits UDP requests, defers downstream CANCEL until a provisional response,
-returns local CANCEL responses, generates non-2xx downstream ACKs, and handles
-the configured single dialog path including 2xx ACK and BYE. Native local 100
-is not replaced by downstream 100. Guest completions have bounded deadlines and
-revisions. Header parsing and forwarding are supplied by the SIP crate.
+Single-branch behavior includes cached responses, retransmission suppression,
+CANCEL, native non-2xx ACK and the configured 2xx ACK/BYE path. In the two-branch
+mode each branch has its own Via, peer and transaction. Serial mode advances
+only on an explicit 503, never on timeout. Parallel mode aggregates negative
+finals after branches finish, prefers a 6xx, forwards 2xx responses and cancels
+pending siblings. It preserves each accepted dialog's peer and Contact. Dormant
+and completed branches are bounded; groups expire if their peers never finish.
 
-Known limitations: one downstream branch only; no forking, branch aggregation,
-transport failover, TCP/TLS, full dialog/route-set grammar, persisted transactions,
-or arbitrary topology. After a non-100 provisional response Timer C is reset to 181 seconds; its expiry sends CANCEL and allows 32 seconds for a final response. A matched late 2xx is forwarded after a local timeout while the transaction remains retained. CANCEL retransmission and 408
-recovery are lab behavior, not full RFC state-machine coverage. Dialogs have an
-hourly bound for this lab, not a production dialog lifecycle. A fixed branch
-prefix is randomized per engine, but this is not a full operational identity or
-security design. The accepted state uses a 32-second retention bound; exhaustive
-RFC 6026 behavior remains unverified. These are follow-up work, not accepted
-phase-three interoperability evidence.
+The aggregation selection is a limited lab policy, not a complete implementation
+of all RFC response selection and header-merging rules. Forks have at most two
+configured peers; no dynamic discovery or alternate after ambiguous delivery.
+TCP/TLS, general route-set grammar, durable transactions and arbitrary topology
+remain out of scope. Timer C starts on the first provisional, resets on 101–199,
+and is 181 seconds; its expiry sends CANCEL and allows a final-response grace
+period. Matched late 2xx is forwarded while the transaction remains retained.
+Dialogs expire after an hour in this lab. CANCEL recovery and exhaustive RFC
+6026 accepted-state behavior still require independent interoperability evidence.
