@@ -1,4 +1,4 @@
-// Proposed v0.1 vertical-slice contract; validate with pinned toolchain.
+// KSIP routing feasibility contract. See docs/adr/component-abi.md.
 package ksip:routing@0.1.0;
 
 interface types {
@@ -40,10 +40,11 @@ interface types {
         respond(reply), relay(target), drop, continue-native, suspend(suspension),
     }
     record http-response { status: u16, body: list<u8> }
+    variant http-outcome { success(http-response), failure(host-error) }
     record completion {
         operation-id: string,
         continuation: list<u8>,
-        outcome: result<http-response, host-error>,
+        outcome: http-outcome,
     }
     variant event { io-complete(completion), cancelled, timer(string) }
 }
