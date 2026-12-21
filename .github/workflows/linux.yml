@@ -30,8 +30,26 @@ jobs:
       - name: Cross-language component conformance
         run: docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin conformance -- artifacts/rust.wasm artifacts/go.wasm
       - name: Build runtime image
-        run: docker build -t ksip:ci .
+        run: docker build -t ksip:lab .
       - name: SIPp integration
         run: |
           trap 'docker compose -f lab/sipp/compose.yml down --volumes' EXIT
           docker compose -f lab/sipp/compose.yml up --build --abort-on-container-exit --exit-code-from sipp
+      - name: Component routing integration
+        run: |
+          mkdir -p artifacts/routing
+          cleanup() {
+            docker compose -f lab/routing/compose.yml logs --no-color > artifacts/routing/containers.log || true
+            docker compose -f lab/routing/compose.yml down --volumes
+          }
+          trap cleanup EXIT
+          docker compose -f lab/routing/compose.yml up --build --abort-on-container-exit --exit-code-from probe
+      - name: Save integration evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: integration-evidence
+          path: |
+            artifacts/sipp/
+            artifacts/routing/
+          if-no-files-found: warn

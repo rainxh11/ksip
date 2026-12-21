@@ -13,6 +13,7 @@ FROM dev AS build
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 COPY wit ./wit
+COPY config ./config
 RUN --mount=type=cache,target=/cache/cargo,sharing=locked \
     --mount=type=cache,target=/cache/forge-target,sharing=locked \
     --mount=type=cache,target=/cache/forge-store,sharing=locked \
@@ -24,3 +25,4 @@ RUN addgroup -S -g 10001 ksip && adduser -S -D -H -u 10001 -G ksip ksip
 COPY --from=build /build/ksip /usr/local/bin/ksip
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/ksip"]
+
