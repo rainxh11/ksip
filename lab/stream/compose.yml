@@ -1,0 +1,40 @@
+services:
+  certificates:
+    build: {context: ../.., dockerfile: lab/stream/Dockerfile}
+    command: ["sh", "/fixtures/certgen.sh"]
+    network_mode: none
+    volumes: ["server-certs:/server", "client-certs:/client"]
+  ksip:
+    image: ksip:lab
+    command: ["--config", "/lab/server.toml"]
+    volumes:
+      - server-certs:/lab:ro
+      - type: bind
+        source: ../../artifacts/rust-production.wasm
+        target: /lab/router.wasm
+        read_only: true
+        bind: {create_host_path: false}
+    depends_on:
+      certificates: {condition: service_completed_successfully}
+    networks:
+      lab:
+        ipv4_address: 172.29.86.10
+        aliases: [ksip.lab.invalid]
+  probe:
+    build: {context: ../.., dockerfile: lab/stream/Dockerfile}
+    command: ["python3", "/fixtures/probe.py"]
+    volumes: ["client-certs:/certs:ro", "../../artifacts/stream:/artifacts"]
+    depends_on:
+      certificates: {condition: service_completed_successfully}
+      ksip: {condition: service_started}
+    networks:
+      lab: {ipv4_address: 172.29.86.20}
+volumes:
+  server-certs:
+  client-certs:
+networks:
+  lab:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.86.0/24
