@@ -146,6 +146,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut registrar_send_errors = 0_u64;
     let clock_start = Instant::now();
     let mut proxy_send_errors = 0_u64;
+    let mut proxy_received = 0_u64;
     let mut proxy_input_burst = 0_usize;
     logger.emit(
         Level::Info,
@@ -210,6 +211,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if engine.is_some() {
                     proxy_input_burst = proxy_input_burst.saturating_add(1);
                 }
+                let received_at = Instant::now();
                 let parsed = ksip_sip::Message::parse_datagram(&buffer[..size], &limits);
                 if let (Some(registrar), Ok(message)) = (registrar.as_mut(), parsed.as_ref())
                     && matches!(message.start_line(), ksip_sip::StartLine::Request { method, .. } if method == "REGISTER")
@@ -239,6 +241,46 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         now,
                         &mut proxy_send_errors,
                     );
+                    if outcome.handled {
+                        proxy_received = proxy_received.saturating_add(1);
+                        if proxy_received == 1 || proxy_received.is_multiple_of(1024) {
+                            let (operation, status) = match message.start_line() {
+                                ksip_sip::StartLine::Request { method, .. } => (
+                                    match method.as_str() {
+                                        "INVITE" => Some("INVITE"),
+                                        "ACK" => Some("ACK"),
+                                        "CANCEL" => Some("CANCEL"),
+                                        "BYE" => Some("BYE"),
+                                        _ => Some("OTHER"),
+                                    },
+                                    None,
+                                ),
+                                ksip_sip::StartLine::Response { status, .. } => {
+                                    (None, Some(u64::from(*status)))
+                                }
+                            };
+                            let mut fields = vec![
+                                ("bytes", (size as u64).into()),
+                                (
+                                    "duration_us",
+                                    (received_at.elapsed().as_micros().min(u128::from(u64::MAX))
+                                        as u64)
+                                        .into(),
+                                ),
+                                ("received", proxy_received.into()),
+                            ];
+                            if let Some(status) = status {
+                                fields.push(("status", status.into()));
+                            }
+                            logger.emit(
+                                Level::Info,
+                                "SIP",
+                                operation,
+                                "Proxy datagram processed",
+                                &fields,
+                            );
+                        }
+                    }
                     if outcome.handled
                         || config
                             .as_ref()
@@ -377,6 +419,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None,
             "Proxy counters",
             &[
+                ("received", proxy_received.into()),
                 (
                     "queue_full",
                     stats.queue_full.load(Ordering::Relaxed).into(),
@@ -467,6 +510,7 @@ fn drive_actions(
                 revision,
                 message,
                 peer,
+                ..
             } => {
                 let job = proxy::Job {
                     id,
