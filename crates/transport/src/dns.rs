@@ -1,11 +1,15 @@
 //! Bounded, policy-gated SIP next-hop selection. No network resolver is supplied.
 //! DNS results remain untrusted; this module does not perform network sends or retries.
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::{Duration, Instant},
+};
 
 const MAX_RECORDS: usize = 64;
 const MAX_QUERIES: usize = 64;
 const MAX_ENDPOINTS: usize = 128;
 const MAX_TTL: u32 = 3600;
+const MAX_RESOLUTION: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scheme {
@@ -59,14 +63,16 @@ pub enum Error {
     Expired,
     InvalidRandom,
     TimeOverflow,
+    DeadlineExceeded,
 }
 
 /// Backend returns an empty vector for a confirmed no-data response; failures are errors.
-/// Implementations must independently bound wire packets, memory, retries and timeouts.
+/// Implementations must honor the supplied aggregate deadline and independently bound wire packets,
+/// memory, retries and timeouts. A blocking backend that ignores it cannot be preempted here.
 pub trait Backend {
-    fn naptr(&mut self, name: &str) -> Result<Vec<Naptr>, Error>;
-    fn srv(&mut self, name: &str) -> Result<Vec<Srv>, Error>;
-    fn addresses(&mut self, name: &str) -> Result<Vec<Address>, Error>;
+    fn naptr(&mut self, name: &str, deadline: Instant) -> Result<Vec<Naptr>, Error>;
+    fn srv(&mut self, name: &str, deadline: Instant) -> Result<Vec<Srv>, Error>;
+    fn addresses(&mut self, name: &str, deadline: Instant) -> Result<Vec<Address>, Error>;
 }
 /// Called before every DNS query and before each IP can become a next hop.
 pub trait Authorization {
@@ -163,14 +169,21 @@ fn query<T>(
     counter: &mut usize,
     name: &str,
     policy: &impl Authorization,
-    f: impl FnOnce(&str) -> Result<Vec<T>, Error>,
+    deadline: Instant,
+    f: impl FnOnce(&str, Instant) -> Result<Vec<T>, Error>,
 ) -> Result<Vec<T>, Error> {
     authorized(policy, name)?;
+    if Instant::now() >= deadline {
+        return Err(Error::DeadlineExceeded);
+    }
     *counter += 1;
     if *counter > MAX_QUERIES {
         return Err(Error::LimitExceeded);
     }
-    let result = f(name)?;
+    let result = f(name, deadline)?;
+    if Instant::now() >= deadline {
+        return Err(Error::DeadlineExceeded);
+    }
     if result.len() > MAX_RECORDS {
         return Err(Error::LimitExceeded);
     }
@@ -216,9 +229,12 @@ fn append_addresses<B: Backend>(
     count: &mut usize,
     target: AddressTarget<'_>,
     now: u64,
+    deadline: Instant,
     out: &mut Vec<NextHop>,
 ) -> Result<(), Error> {
-    let records = query(count, target.host, policy, |name| backend.addresses(name))?;
+    let records = query(count, target.host, policy, deadline, |name, deadline| {
+        backend.addresses(name, deadline)
+    })?;
     for record in records {
         if record.ip.is_unspecified()
             || record.ip.is_multicast()
@@ -280,8 +296,33 @@ pub fn resolve<B: Backend>(
     request: &Request,
     allowed: &[Transport],
     now: u64,
+    pick: impl FnMut(u32) -> u32,
+) -> Result<Plan, Error> {
+    resolve_with_deadline(
+        backend,
+        policy,
+        request,
+        allowed,
+        now,
+        Instant::now() + MAX_RESOLUTION,
+        pick,
+    )
+}
+/// Resolve with a single monotonic deadline across the complete DNS selection.
+pub fn resolve_with_deadline<B: Backend>(
+    backend: &mut B,
+    policy: &impl Authorization,
+    request: &Request,
+    allowed: &[Transport],
+    now: u64,
+    deadline: Instant,
     mut pick: impl FnMut(u32) -> u32,
 ) -> Result<Plan, Error> {
+    let started = Instant::now();
+    if started >= deadline {
+        return Err(Error::DeadlineExceeded);
+    }
+    let deadline = deadline.min(started + MAX_RESOLUTION);
     if request.host.parse::<IpAddr>().is_ok() {
         return Err(Error::InvalidInput);
     }
@@ -328,18 +369,23 @@ pub fn resolve<B: Backend>(
                 deadline: u64::MAX,
             },
             now,
+            deadline,
             &mut out,
         )?;
     } else {
         let mut selection: Option<(String, Transport, u64, Vec<Srv>)> = None;
         if let Some(transport) = request.transport {
             let name = service_name(&host, transport);
-            let records = query(&mut counter, &name, policy, |name| backend.srv(name))?;
+            let records = query(&mut counter, &name, policy, deadline, |name, deadline| {
+                backend.srv(name, deadline)
+            })?;
             if !records.is_empty() {
                 selection = Some((name, transport, u64::MAX, records));
             }
         } else {
-            let mut records = query(&mut counter, &host, policy, |name| backend.naptr(name))?;
+            let mut records = query(&mut counter, &host, policy, deadline, |name, deadline| {
+                backend.naptr(name, deadline)
+            })?;
             if !records.is_empty() {
                 records.sort_by_key(|r| (r.order, r.preference));
                 let selected = records
@@ -357,12 +403,14 @@ pub fn resolve<B: Backend>(
                     })
                     .ok_or(Error::UnsupportedTransport)?;
                 let name = canonical(&selected.0.replacement, true)?;
-                let deadline = lifetime(now, selected.0.ttl_seconds)?;
-                let srv = query(&mut counter, &name, policy, |name| backend.srv(name))?;
+                let naptr_expiry = lifetime(now, selected.0.ttl_seconds)?;
+                let srv = query(&mut counter, &name, policy, deadline, |name, deadline| {
+                    backend.srv(name, deadline)
+                })?;
                 if srv.is_empty() {
                     return Err(Error::Unavailable);
                 }
-                selection = Some((name, selected.1, deadline, srv));
+                selection = Some((name, selected.1, naptr_expiry, srv));
             } else {
                 for transport in [Transport::Udp, Transport::Tcp, Transport::Tls] {
                     if !allowed.contains(&transport)
@@ -371,7 +419,9 @@ pub fn resolve<B: Backend>(
                         continue;
                     }
                     let name = service_name(&host, transport);
-                    let srv = query(&mut counter, &name, policy, |name| backend.srv(name))?;
+                    let srv = query(&mut counter, &name, policy, deadline, |name, deadline| {
+                        backend.srv(name, deadline)
+                    })?;
                     if !srv.is_empty() {
                         selection = Some((name, transport, u64::MAX, srv));
                         break;
@@ -379,7 +429,7 @@ pub fn resolve<B: Backend>(
                 }
             }
         }
-        if let Some((service, transport, deadline, srv)) = selection {
+        if let Some((service, transport, selection_expiry, srv)) = selection {
             if srv.iter().any(|r| r.target == ".") {
                 return Err(Error::Unavailable);
             }
@@ -388,7 +438,7 @@ pub fn resolve<B: Backend>(
                     return Err(Error::InvalidInput);
                 }
                 let target = canonical(&record.target, false)?;
-                let expires_at = deadline.min(lifetime(now, record.ttl_seconds)?);
+                let expires_at = selection_expiry.min(lifetime(now, record.ttl_seconds)?);
                 append_addresses(
                     backend,
                     policy,
@@ -402,6 +452,7 @@ pub fn resolve<B: Backend>(
                         deadline: expires_at,
                     },
                     now,
+                    deadline,
                     &mut out,
                 )?;
             }
@@ -420,9 +471,13 @@ pub fn resolve<B: Backend>(
                     deadline: u64::MAX,
                 },
                 now,
+                deadline,
                 &mut out,
             )?;
         }
+    }
+    if Instant::now() >= deadline {
+        return Err(Error::DeadlineExceeded);
     }
     if out.is_empty() {
         return Err(Error::Unavailable);
@@ -446,7 +501,7 @@ pub mod wire {
         fs::File,
         io::Read,
         net::{IpAddr, SocketAddr, UdpSocket},
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     const MAX_PACKET: usize = 4096;
@@ -454,6 +509,7 @@ pub mod wire {
     pub struct UdpResolver {
         socket: UdpSocket,
         allowed_names: BTreeSet<String>,
+        per_query_timeout: Duration,
     }
     impl UdpResolver {
         pub fn new(
@@ -495,9 +551,18 @@ pub mod wire {
             Ok(Self {
                 socket,
                 allowed_names: names,
+                per_query_timeout: timeout,
             })
         }
-        fn query(&mut self, host: &str, record_type: RecordType) -> Result<Vec<Record>, Error> {
+        fn query(
+            &mut self,
+            host: &str,
+            record_type: RecordType,
+            deadline: Instant,
+        ) -> Result<Vec<Record>, Error> {
+            if Instant::now() >= deadline {
+                return Err(Error::DeadlineExceeded);
+            }
             let host = canonical(host, host.starts_with('_'))?;
             if !self.allowed_names.contains(&host) {
                 return Err(Error::Unauthorized);
@@ -516,12 +581,38 @@ pub mod wire {
             request.metadata.recursion_desired = false;
             request.add_query(question.clone());
             let packet = request.to_vec().map_err(|_| Error::DnsFailure)?;
-            self.socket.send(&packet).map_err(|_| Error::DnsFailure)?;
-            let mut buffer = [0u8; MAX_PACKET + 1];
-            let count = self
-                .socket
-                .recv(&mut buffer)
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or(Error::DeadlineExceeded)?;
+            self.socket
+                .set_write_timeout(Some(remaining.min(self.per_query_timeout)))
                 .map_err(|_| Error::DnsFailure)?;
+            self.socket.send(&packet).map_err(|_| {
+                if Instant::now() >= deadline {
+                    Error::DeadlineExceeded
+                } else {
+                    Error::DnsFailure
+                }
+            })?;
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or(Error::DeadlineExceeded)?;
+            self.socket
+                .set_read_timeout(Some(remaining.min(self.per_query_timeout)))
+                .map_err(|_| Error::DnsFailure)?;
+            let mut buffer = [0u8; MAX_PACKET + 1];
+            let count = self.socket.recv(&mut buffer).map_err(|_| {
+                if Instant::now() >= deadline {
+                    Error::DeadlineExceeded
+                } else {
+                    Error::DnsFailure
+                }
+            })?;
+            if Instant::now() >= deadline {
+                return Err(Error::DeadlineExceeded);
+            }
             if count > MAX_PACKET {
                 return Err(Error::LimitExceeded);
             }
@@ -560,8 +651,8 @@ pub mod wire {
         }
     }
     impl Backend for UdpResolver {
-        fn naptr(&mut self, name: &str) -> Result<Vec<Naptr>, Error> {
-            self.query(name, RecordType::NAPTR)?
+        fn naptr(&mut self, name: &str, deadline: Instant) -> Result<Vec<Naptr>, Error> {
+            self.query(name, RecordType::NAPTR, deadline)?
                 .into_iter()
                 .map(|r| {
                     let RData::NAPTR(v) = r.data else {
@@ -581,8 +672,8 @@ pub mod wire {
                 })
                 .collect()
         }
-        fn srv(&mut self, name: &str) -> Result<Vec<Srv>, Error> {
-            self.query(name, RecordType::SRV)?
+        fn srv(&mut self, name: &str, deadline: Instant) -> Result<Vec<Srv>, Error> {
+            self.query(name, RecordType::SRV, deadline)?
                 .into_iter()
                 .map(|r| {
                     let RData::SRV(v) = r.data else {
@@ -598,10 +689,10 @@ pub mod wire {
                 })
                 .collect()
         }
-        fn addresses(&mut self, name: &str) -> Result<Vec<Address>, Error> {
+        fn addresses(&mut self, name: &str, deadline: Instant) -> Result<Vec<Address>, Error> {
             let mut result = Vec::new();
             for ty in [RecordType::A, RecordType::AAAA] {
-                for r in self.query(name, ty)? {
+                for r in self.query(name, ty, deadline)? {
                     let ip = match r.data {
                         RData::A(v) => IpAddr::V4(v.0),
                         RData::AAAA(v) => IpAddr::V6(v.0),

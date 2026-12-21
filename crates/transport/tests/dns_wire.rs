@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 struct Policy;
@@ -58,6 +58,9 @@ fn isolated_dns_refresh_negative_ttl_and_exact_grants() {
             let mut response = Message::response(q.metadata.id, OpCode::Query);
             response.add_query(question.clone());
             let flag = observed.load(Ordering::Relaxed);
+            if flag == 5 {
+                thread::sleep(Duration::from_millis(40));
+            }
             if flag == 1 {
                 response.metadata.response_code = ResponseCode::NXDomain;
             } else if flag == 2 {
@@ -116,34 +119,62 @@ fn isolated_dns_refresh_negative_ttl_and_exact_grants() {
         "192.0.2.7:5060"
     );
     assert_eq!(first.current(105), Err(Error::Expired));
+    if let Some(sample) = std::env::var_os("KSIP_DNS_SAMPLE") {
+        let output = std::process::Command::new(sample)
+            .arg(addr.to_string())
+            .output()
+            .expect("run sample");
+        assert!(
+            output.status.success(),
+            "sample failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("192.0.2.7:5060 over Udp"));
+    }
     mode.store(4, Ordering::Relaxed);
     let refreshed =
         dns::resolve(&mut client, &Policy, &req, &[Transport::Udp], 105, |_| 0).unwrap();
     assert_eq!(refreshed.current(105).unwrap().expires_at, 106);
     mode.store(1, Ordering::Relaxed);
     assert!(matches!(
-        client.naptr("sip.lab.invalid"),
+        client.naptr("sip.lab.invalid", Instant::now() + Duration::from_secs(1)),
         Err(Error::Unavailable)
     ));
     mode.store(2, Ordering::Relaxed);
     assert!(matches!(
-        client.naptr("sip.lab.invalid"),
+        client.naptr("sip.lab.invalid", Instant::now() + Duration::from_secs(1)),
         Err(Error::DnsFailure)
     ));
     mode.store(3, Ordering::Relaxed);
     assert!(matches!(
-        client.naptr("sip.lab.invalid"),
+        client.naptr("sip.lab.invalid", Instant::now() + Duration::from_secs(1)),
         Err(Error::DnsFailure)
     ));
     let before = queries.load(Ordering::Relaxed);
     assert!(matches!(
-        client.addresses("other.lab.invalid"),
+        client.addresses("other.lab.invalid", Instant::now() + Duration::from_secs(1)),
         Err(Error::Unauthorized)
     ));
     assert_eq!(
         queries.load(Ordering::Relaxed),
         before,
         "denied name sent a DNS query"
+    );
+    mode.store(5, Ordering::Relaxed);
+    let start = Instant::now();
+    let result = dns::resolve_with_deadline(
+        &mut client,
+        &Policy,
+        &req,
+        &[Transport::Udp],
+        106,
+        start + Duration::from_millis(100),
+        |_| 0,
+    );
+    assert!(matches!(result, Err(Error::DeadlineExceeded)));
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "resolution exceeded aggregate bound"
     );
     stop.store(true, Ordering::Relaxed);
     thread.join().unwrap();

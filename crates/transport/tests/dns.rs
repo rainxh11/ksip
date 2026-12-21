@@ -9,21 +9,21 @@ struct Fake {
     fail: bool,
 }
 impl Backend for Fake {
-    fn naptr(&mut self, n: &str) -> Result<Vec<Naptr>, Error> {
+    fn naptr(&mut self, n: &str, _deadline: std::time::Instant) -> Result<Vec<Naptr>, Error> {
         self.calls.push(format!("N:{n}"));
         if self.fail {
             return Err(Error::DnsFailure);
         }
         Ok(self.naptr.get(n).cloned().unwrap_or_default())
     }
-    fn srv(&mut self, n: &str) -> Result<Vec<Srv>, Error> {
+    fn srv(&mut self, n: &str, _deadline: std::time::Instant) -> Result<Vec<Srv>, Error> {
         self.calls.push(format!("S:{n}"));
         if self.fail {
             return Err(Error::DnsFailure);
         }
         Ok(self.srv.get(n).cloned().unwrap_or_default())
     }
-    fn addresses(&mut self, n: &str) -> Result<Vec<Address>, Error> {
+    fn addresses(&mut self, n: &str, _deadline: std::time::Instant) -> Result<Vec<Address>, Error> {
         self.calls.push(format!("A:{n}"));
         if self.fail {
             return Err(Error::DnsFailure);
@@ -295,4 +295,23 @@ fn invalid_rng_and_denied_srv_target() {
         resolve(&mut b, &p, &req, &[Transport::Udp], 0, |_| 1),
         Err(Error::Unauthorized)
     ));
+}
+
+#[test]
+fn expired_deadline_prevents_any_query() {
+    let mut backend = Fake::default();
+    let expired = std::time::Instant::now();
+    assert!(matches!(
+        resolve_with_deadline(
+            &mut backend,
+            &policy(),
+            &request(),
+            &[Transport::Udp],
+            0,
+            expired,
+            |_| 0
+        ),
+        Err(Error::DeadlineExceeded)
+    ));
+    assert!(backend.calls.is_empty());
 }
