@@ -438,6 +438,31 @@ fn add_diagnostic_clocks(linker: &mut Linker<State>) -> Result<()> {
     Ok(())
 }
 
+/// Failures eligible for consideration by the native recovery policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyFailure {
+    GuestTrap,
+    Other,
+}
+fn is_guest_unreachable(error: &wasmtime::Error) -> bool {
+    matches!(
+        error.downcast_ref::<wasmtime::Trap>(),
+        Some(wasmtime::Trap::UnreachableCodeReached)
+    )
+}
+struct InvocationFailure {
+    error: wasmtime::Error,
+    request_trap: bool,
+}
+impl From<wasmtime::Error> for InvocationFailure {
+    fn from(error: wasmtime::Error) -> Self {
+        Self {
+            error,
+            request_trap: false,
+        }
+    }
+}
+
 /// A compiled but unprivileged router component.
 pub struct Runtime {
     engine: Engine,
@@ -557,6 +582,22 @@ impl Runtime {
         self.invoke_inner(initialization, request, false, true)
     }
 
+    /// Classify only a guest unreachable during request dispatch as potentially recoverable.
+    pub fn invoke_for_recovery_check(
+        &self,
+        initialization: &Initialization,
+        request: Request,
+    ) -> std::result::Result<Result<Decision, types::HostError>, ProxyFailure> {
+        self.invoke_inner_detailed(initialization, request, false, true)
+            .map_err(|failure| {
+                if failure.request_trap {
+                    ProxyFailure::GuestTrap
+                } else {
+                    ProxyFailure::Other
+                }
+            })
+    }
+
     fn invoke_inner(
         &self,
         initialization: &Initialization,
@@ -564,21 +605,39 @@ impl Runtime {
         edits: bool,
         allow_relay: bool,
     ) -> Result<Result<Decision, types::HostError>> {
+        self.invoke_inner_detailed(initialization, request, edits, allow_relay)
+            .map_err(|failure| failure.error)
+    }
+    fn invoke_inner_detailed(
+        &self,
+        initialization: &Initialization,
+        request: Request,
+        edits: bool,
+        allow_relay: bool,
+    ) -> std::result::Result<Result<Decision, types::HostError>, InvocationFailure> {
         if request.headers.len() > 256
             || request_size(&request).saturating_add(init_size(initialization)) > MAX_INPUT
         {
-            bail!("invocation input too large");
+            return Err(wasmtime::format_err!("invocation input too large").into());
         }
         let mut store = self.store(request, edits)?;
         let router = self.pre.instantiate(&mut store)?;
         if let Err(error) = router.call_initialize(&mut store, initialization)? {
             if error.detail.len() > 1024 {
-                bail!("guest error detail too large");
+                return Err(wasmtime::format_err!("guest error detail too large").into());
             }
             return Ok(Err(sanitize_error(error)));
         }
         store.data_mut().active = true;
-        let decision = router.call_on_request(&mut store, Resource::new_borrow(0))?;
+        let decision = router
+            .call_on_request(&mut store, Resource::new_borrow(0))
+            .map_err(|error| {
+                let request_trap = is_guest_unreachable(&error);
+                InvocationFailure {
+                    error,
+                    request_trap,
+                }
+            })?;
         match &decision {
             Ok(Decision::Respond(reply)) => {
                 if !(200..=699).contains(&reply.status)
@@ -586,14 +645,16 @@ impl Runtime {
                         r.len() > 256 || r.bytes().any(|b| (b < 32 && b != b'\t') || b == 127)
                     })
                 {
-                    bail!("invalid guest reply");
+                    return Err(wasmtime::format_err!("invalid guest reply").into());
                 }
             }
             Ok(Decision::Relay(target)) if allow_relay && valid_relay(target) => {}
             Ok(Decision::Relay(_) | Decision::Suspend(_) | Decision::ContinueNative) => {
-                bail!("unsupported guest decision")
+                return Err(wasmtime::format_err!("unsupported guest decision").into());
             }
-            Err(e) if e.detail.len() > 1024 => bail!("guest error detail too large"),
+            Err(e) if e.detail.len() > 1024 => {
+                return Err(wasmtime::format_err!("guest error detail too large").into());
+            }
             _ => {}
         }
         Ok(decision.map_err(sanitize_error))
@@ -770,7 +831,29 @@ mod tests {
             error.downcast_ref::<wasmtime::Trap>(),
             Some(wasmtime::Trap::Interrupt)
         ));
+        assert!(!is_guest_unreachable(&error));
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn fuel_exhaustion_is_not_guest_unreachable() {
+        let mut config = Config::new();
+        config.consume_fuel(true);
+        let engine = Engine::new(&config).unwrap();
+        let binary = wat::parse_str("(module (func (export \"spin\") (loop br 0)))").unwrap();
+        let module = wasmtime::Module::new(&engine, binary).unwrap();
+        let mut store = Store::new(&engine, ());
+        store.set_fuel(100).unwrap();
+        let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+        let spin = instance
+            .get_typed_func::<(), ()>(&mut store, "spin")
+            .unwrap();
+        let error = spin.call(&mut store, ()).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<wasmtime::Trap>(),
+            Some(wasmtime::Trap::OutOfFuel)
+        ));
+        assert!(!is_guest_unreachable(&error));
     }
 
     #[test]

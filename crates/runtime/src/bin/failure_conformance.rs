@@ -1,25 +1,28 @@
-//! Verify the deliberately trapping INVITE fixture before using it in the lab.
+//! Exercise conservative recovery classification against real guest components.
 use anyhow::{Result, bail};
-use ksip_runtime::{Initialization, Metadata, Request, Runtime, Transport};
+use ksip_runtime::{
+    Decision, ErrorCode, Initialization, Metadata, ProxyFailure, Request, Runtime, Transport,
+};
 use std::io::Read;
-fn main() -> Result<()> {
-    let path = std::env::args_os()
-        .nth(1)
-        .ok_or_else(|| anyhow::anyhow!("missing component"))?;
+fn load(path: &std::ffi::OsStr) -> Result<Runtime> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(8 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)?;
-    let runtime = Runtime::compile(&bytes)?;
-    let init = Initialization {
+    Ok(Runtime::compile(&bytes)?)
+}
+fn init(schema: u32) -> Initialization {
+    Initialization {
         generation: 1,
         config_json: b"{}".to_vec(),
         config_digest: "test".into(),
-        state_schema: 1,
-    };
-    let request = Request {
+        state_schema: schema,
+    }
+}
+fn request(method: &str) -> Request {
+    Request {
         metadata: Metadata {
-            method: "INVITE".into(),
+            method: method.into(),
             request_uri: "sip:bob@sip.lab.invalid".into(),
             source_address: "127.0.0.1:5061".into(),
             listener: "test".into(),
@@ -29,13 +32,57 @@ fn main() -> Result<()> {
         },
         headers: vec![],
         body: vec![],
-    };
-    let error = runtime
-        .invoke_for_proxy(&init, request)
-        .expect_err("INVITE fixture must trap");
-    if error.downcast_ref::<wasmtime::Trap>().is_none() {
-        bail!("fixture did not produce a Wasmtime trap");
     }
-    println!("INVITE produced Wasmtime trap");
+}
+fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() != 2 {
+        bail!("usage: failure_conformance FAILURE_COMPONENT TEST_COMPONENT");
+    }
+    let failure = load(&args[0])?;
+    let fixture = load(&args[1])?;
+    if !matches!(
+        failure.invoke_for_recovery_check(&init(1), request("INVITE")),
+        Err(ProxyFailure::GuestTrap)
+    ) {
+        bail!("request trap was not eligible");
+    }
+    if !matches!(
+        failure.invoke_for_recovery_check(&init(99), request("INVITE")),
+        Err(ProxyFailure::Other)
+    ) {
+        bail!("initialization trap was eligible");
+    }
+    if !matches!(failure.invoke_for_recovery_check(&init(0), request("INVITE")), Ok(Err(ref error)) if matches!(error.code, ErrorCode::InvalidInput))
+    {
+        bail!("guest initialization error was not preserved");
+    }
+    if !matches!(fixture.invoke_for_recovery_check(&init(1), request("DENY")), Ok(Ok(Decision::Respond(ref reply))) if reply.status == 403)
+    {
+        bail!("normal denial was not preserved");
+    }
+    if !matches!(fixture.invoke_for_recovery_check(&init(1), request("STAGE")), Ok(Err(ref error)) if matches!(error.code, ErrorCode::Unauthorized))
+    {
+        bail!("guest host error was not preserved");
+    }
+    for method in ["LOOP", "INVALID", "INJECT"] {
+        if !matches!(
+            fixture.invoke_for_recovery_check(&init(1), request(method)),
+            Err(ProxyFailure::Other)
+        ) {
+            bail!("{method} was not ineligible");
+        }
+    }
+    let mut oversized = request("INVITE");
+    oversized.body = vec![0; 65_537];
+    if !matches!(
+        failure.invoke_for_recovery_check(&init(1), oversized),
+        Err(ProxyFailure::Other)
+    ) {
+        bail!("invalid input was eligible");
+    }
+    println!(
+        "request trap eligible; init trap, exhaustion, invalid input/result ineligible; denials preserved"
+    );
     Ok(())
 }
