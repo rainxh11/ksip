@@ -1433,3 +1433,100 @@ fn dialog_refresh_and_bye_keep_generation_until_drain() {
     e.tick(64025);
     assert!(e.live_generations().is_empty());
 }
+
+fn pending_initial(e: &mut Engine) -> (TransactionId, u64) {
+    e.receive(invite(), addr("127.0.0.1:5061"), 0)
+        .actions
+        .into_iter()
+        .find_map(|a| {
+            if let Action::Route { id, revision, .. } = a {
+                Some((id, revision))
+            } else {
+                None
+            }
+        })
+        .unwrap()
+}
+#[test]
+fn recovery_is_one_shot_and_invalidates_the_original_revision() {
+    let mut e = engine();
+    let (id, revision) = pending_initial(&mut e);
+    e.set_active_generation(2);
+    assert!(e.begin_recovery(id, revision, 2, 1).is_none());
+    let action = e.begin_recovery(id, revision, 1, 2).unwrap();
+    let new_revision = match action {
+        Action::Route {
+            id: actual,
+            revision,
+            admission,
+            ..
+        } => {
+            assert_eq!(actual, id);
+            assert!(admission.is_none());
+            revision
+        }
+        _ => panic!("expected route"),
+    };
+    assert!(new_revision > revision);
+    assert_eq!(e.transaction_generation(id), Some(1));
+    assert!(
+        e.complete_route(
+            id,
+            revision,
+            RouteDecision::Relay {
+                uri: "sip:100@asterisk-a.invalid".into()
+            },
+            3
+        )
+        .is_empty()
+    );
+    assert!(e.begin_recovery(id, new_revision, 1, 3).is_none());
+    let failed = e.complete_route(id, new_revision, RouteDecision::Failed, 4);
+    assert!(matches!(
+        sent(&failed[0]).1.start_line(),
+        ksip_sip::StartLine::Response { status: 500, .. }
+    ));
+    assert!(e.begin_recovery(id, new_revision, 1, 5).is_none());
+}
+#[test]
+fn recovery_rejects_timeout_cancel_denial_and_committed_relay() {
+    let mut e = engine();
+    let (id, revision) = pending_initial(&mut e);
+    assert!(e.begin_recovery(id, revision + 1, 1, 1).is_none());
+    assert!(e.begin_recovery(id, revision, 1, 32000).is_none());
+    e.receive(invite().derive_cancel().unwrap(), addr("127.0.0.1:5061"), 2);
+    assert!(e.begin_recovery(id, revision, 1, 3).is_none());
+    let mut e = engine();
+    let (id, revision) = pending_initial(&mut e);
+    e.complete_route(
+        id,
+        revision,
+        RouteDecision::Reply {
+            status: 403,
+            reason: "Forbidden".into(),
+        },
+        1,
+    );
+    assert!(e.begin_recovery(id, revision, 1, 2).is_none());
+    let mut e = engine();
+    let (id, revision) = pending_initial(&mut e);
+    let sends = e.complete_route(
+        id,
+        revision,
+        RouteDecision::Relay {
+            uri: "sip:100@asterisk-a.invalid".into(),
+        },
+        1,
+    );
+    assert_eq!(sends.len(), 1); // Transport outcome may be unknown after this action.
+    assert!(e.begin_recovery(id, revision + 1, 1, 2).is_none());
+}
+#[test]
+fn recovery_never_applies_to_group_or_registered_flow() {
+    let mut e = fork_engine(8);
+    let (id, revision) = pending_initial(&mut e);
+    assert!(e.begin_recovery(id, revision, 1, 1).is_none());
+    let mut e = Engine::new_registered(addr("127.0.0.1:5060"), "sip.lab.invalid".into(), 8);
+    let (id, revision) = start_registered(&mut e);
+    assert!(e.begin_recovery(id, revision, 1, 1).is_none());
+}

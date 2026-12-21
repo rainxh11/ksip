@@ -157,6 +157,8 @@ struct Transaction {
     timer_c_cancelled: bool,
     reserved: bool,
     refresh: Option<Refresh>,
+    recovery_attempted: bool,
+    relay_attempted: bool,
 }
 pub struct Engine {
     config: EngineConfig,
@@ -453,6 +455,47 @@ impl Engine {
             .iter()
             .find(|t| t.id == id)
             .map(|t| t.generation)
+    }
+    /// Reserve the sole recovery dispatch after the host classifies an eligible
+    /// runtime failure and confirms an equivalent security policy. This method
+    /// does not itself classify guest failures or approve a fallback component.
+    pub fn begin_recovery(
+        &mut self,
+        id: TransactionId,
+        revision: u64,
+        generation: u64,
+        now: u64,
+    ) -> Option<Action> {
+        if self.config.alternate.is_some() || self.forks.iter().any(|g| g.contains(id)) {
+            return None;
+        }
+        let tx = self.transactions.iter_mut().find(|t| t.id == id)?;
+        if tx.revision != revision
+            || tx.generation != generation
+            || now >= tx.deadline
+            || Some(tx.source) != self.config.trusted_ingress
+            || tx.key.method != "INVITE"
+            || tx.admission.is_some()
+            || tx.refresh.is_some()
+            || tx.reserved
+            || tx.forwarded.is_some()
+            || tx.last_status.is_some()
+            || tx.cancel_pending
+            || tx.recovery_attempted
+            || tx.relay_attempted
+        {
+            return None;
+        }
+        let next_revision = tx.revision.checked_add(1)?;
+        tx.recovery_attempted = true;
+        tx.revision = next_revision;
+        Some(Action::Route {
+            id,
+            revision: next_revision,
+            message: tx.original.clone(),
+            peer: tx.source,
+            admission: None,
+        })
     }
     fn dialog_destination(
         &self,
@@ -961,6 +1004,8 @@ impl Engine {
             timer_c_cancelled: false,
             reserved: false,
             refresh,
+            recovery_attempted: false,
+            relay_attempted: false,
         };
         let actions = if is_initial {
             let mut out = Vec::new();
@@ -1085,6 +1130,7 @@ impl Engine {
                 reply(tx, status, &reason)
             }
             RouteDecision::Relay { uri } => {
+                tx.relay_attempted = true;
                 let initial_user = match tx.original.start_line() {
                     StartLine::Request { uri, .. } => user_for(uri, &self.config.domain),
                     _ => None,
