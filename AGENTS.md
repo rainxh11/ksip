@@ -35,8 +35,10 @@ described by the plan. Never count scaffolding as an accepted feature.
 ## Builds and evidence
 
 - Build, format, lint, generate bindings and run tests only in Linux Docker.
-  Use 0xtlt Forge v0.2.2 for Rust builds and tests in place of direct Cargo
-  commands. Pin compilers, dependency locks and component tools. Use multistage
+  Use [0xtlt Forge](https://github.com/0xtlt/forge) v0.2.2 for Rust builds
+  and tests in place of direct Cargo commands. Use the KSIP Dockerfiles and
+  KSIP image names. Keep other projects' development images out of this
+  workflow. Pin compilers, dependency locks and component tools. Use multistage
   Docker builds and a small non-root Alpine runtime. No Windows build path.
 - Run the plan's quality gates through Forge and the relevant SDK tools.
   Validate real components in Wasmtime. Exercise negative cases, quotas,
@@ -47,3 +49,7 @@ described by the plan. Never count scaffolding as an accepted feature.
   mute, second leg after Asterisk responds, forwarding, do not disturb,
   attended and unattended transfer. Assert signaling order, media and teardown
   as applicable. Separate mocks, live interop and production readiness.
+- Match the 50lab-pacs backend console layout and color palette, adapted to
+  SIP operations. Keep UTC microseconds, severity and service columns, bounded
+  fields, sensitive-data redaction, NO_COLOR and plain-text output support.
+  Test console behavior from the real server process.
