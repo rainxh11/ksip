@@ -1,6 +1,6 @@
 //! Bounded asynchronous policy evaluation for native proxy transactions.
 use crate::generation::Generation;
-use ksip_runtime::{Decision, Header, Metadata, Request, Transport};
+use ksip_runtime::{Decision, Header, Metadata, Request, Suspension, Transport};
 use ksip_sip::{Message, StartLine};
 use ksip_transaction::{RegisteredAdmission, RouteDecision, TransactionId};
 use std::{
@@ -25,6 +25,7 @@ pub struct Job {
     pub generation: Arc<Generation>,
     pub executor: Arc<Generation>,
     pub fallback: Option<Arc<Generation>>,
+    pub resume: Option<ServiceResume>,
 }
 pub struct Completion {
     pub id: TransactionId,
@@ -34,12 +35,21 @@ pub struct Completion {
     pub admission: Option<RegisteredAdmission>,
     pub generation: Arc<Generation>,
     pub fallback: Option<Arc<Generation>>,
+    pub resumed_user: Option<String>,
     pub started_at: Instant,
+}
+pub struct ServiceResume {
+    pub user: String,
+    pub completion: ksip_runtime::Completion,
 }
 pub enum WorkDecision {
     Native(RouteDecision),
     Location(String),
     GuestTrap,
+    Suspend {
+        user: String,
+        suspension: Suspension,
+    },
 }
 #[derive(Default)]
 pub struct Stats {
@@ -54,6 +64,7 @@ pub struct WorkerConfig {
     pub domain: String,
     pub target_domain: String,
     pub group: Option<ksip_config::Group>,
+    pub services: bool,
     pub workers: usize,
     pub capacity: usize,
 }
@@ -71,6 +82,7 @@ impl Workers {
             domain,
             target_domain,
             group,
+            services,
             workers,
             capacity,
         } = config;
@@ -80,6 +92,7 @@ impl Workers {
             domain,
             target_domain,
             group,
+            services,
         });
         let stats = Arc::new(Stats::default());
         let (tx, jobs) = mpsc::sync_channel::<Job>(capacity);
@@ -126,6 +139,7 @@ impl Workers {
                             admission: job.admission,
                             generation: job.generation,
                             fallback: job.fallback,
+                            resumed_user: job.resume.map(|resume| resume.user),
                             started_at: job.started_at,
                         })
                         .is_err()
@@ -180,6 +194,7 @@ struct Policy {
     domain: String,
     target_domain: String,
     group: Option<ksip_config::Group>,
+    services: bool,
 }
 fn evaluate(policy: &Policy, job: &Job) -> WorkDecision {
     let failed = || WorkDecision::Native(RouteDecision::Failed);
@@ -227,7 +242,34 @@ fn evaluate(policy: &Policy, job: &Job) -> WorkDecision {
             .collect(),
         body: job.message.body().to_vec(),
     };
-    let decision = if job.fallback.is_some() {
+    let decision = if policy.services {
+        if job.admission.is_some()
+            || job.fallback.is_some()
+            || !Arc::ptr_eq(&job.executor, &job.generation)
+        {
+            return failed();
+        }
+        if job
+            .resume
+            .as_ref()
+            .is_some_and(|resume| resume.user != user)
+        {
+            return failed();
+        }
+        match job.executor.runtime.invoke_for_services(
+            &job.executor.init,
+            request,
+            job.resume.as_ref().map(|resume| resume.completion.clone()),
+        ) {
+            Ok(Ok(Decision::Suspend(suspension))) if job.resume.is_none() => {
+                return WorkDecision::Suspend { user, suspension };
+            }
+            Ok(Ok(decision)) => decision,
+            _ => return failed(),
+        }
+    } else if job.resume.is_some() {
+        return failed();
+    } else if job.fallback.is_some() {
         match job
             .executor
             .runtime
@@ -486,6 +528,56 @@ mod tests {
                 "bob"
             ),
             WorkDecision::Native(RouteDecision::Reply { status: 403, .. })
+        ));
+    }
+    #[test]
+    #[ignore = "requires built services guest artifact"]
+    fn service_executor_must_be_the_same_generation_lease() {
+        use ksip_runtime::{Initialization, Runtime};
+        use ksip_sip::ParseLimits;
+        let root = std::env::var_os("KSIP_ARTIFACTS").expect("KSIP_ARTIFACTS required");
+        let bytes = std::fs::read(std::path::PathBuf::from(root).join("services.wasm")).unwrap();
+        let runtime = Arc::new(Runtime::compile(&bytes).unwrap());
+        let init = Arc::new(Initialization {
+            generation: 1,
+            config_json: b"{}".to_vec(),
+            config_digest: "fixture".into(),
+            state_schema: 1,
+        });
+        let original = Generation::new(Arc::clone(&runtime), Arc::clone(&init));
+        let impostor = Generation::new(runtime, init);
+        let peer: SocketAddr = "127.0.0.1:5061".parse().unwrap();
+        let message = Message::parse_datagram(b"INVITE sip:100@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-test\r\nFrom: <sip:a@localhost>;tag=caller\r\nTo: <sip:100@sip.lab.invalid>\r\nCall-ID: fixture\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:a@127.0.0.1:5061>\r\nContent-Length: 0\r\n\r\n", &ParseLimits::default()).unwrap();
+        let policy = Policy {
+            listener: "127.0.0.1:5060".parse().unwrap(),
+            trusted: Some(peer),
+            domain: "sip.lab.invalid".into(),
+            target_domain: "asterisk-a.invalid".into(),
+            group: None,
+            services: true,
+        };
+        let now = Instant::now();
+        let mut job = Job {
+            id: TransactionId(1),
+            revision: 1,
+            message,
+            peer,
+            queued_at: now,
+            started_at: now,
+            admission: None,
+            generation: Arc::clone(&original),
+            executor: impostor,
+            fallback: None,
+            resume: None,
+        };
+        assert!(matches!(
+            evaluate(&policy, &job),
+            WorkDecision::Native(RouteDecision::Failed)
+        ));
+        job.executor = original;
+        assert!(matches!(
+            evaluate(&policy, &job),
+            WorkDecision::Suspend { .. }
         ));
     }
 }

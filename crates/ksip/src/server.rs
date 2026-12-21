@@ -125,6 +125,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 domain: config.domain.clone(),
                 target_domain: proxy.target_domain.clone(),
                 group: proxy.group.clone(),
+                services: config.services.is_some(),
                 workers: config.workers,
                 capacity: config.queue_capacity,
             });
@@ -143,6 +144,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 domain: config.domain.clone(),
                 target_domain: String::new(),
                 group: None,
+                services: false,
                 workers: config.workers,
                 capacity: config.queue_capacity,
             });
@@ -206,6 +208,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             })
         })
         .transpose()?;
+    let services = match config.as_ref().and_then(|config| config.services) {
+        Some(services) => Some(crate::continuations::Coordinator::new(
+            services,
+            config
+                .as_ref()
+                .expect("services configuration")
+                .domain
+                .clone(),
+        )?),
+        None => None,
+    };
     // Start stream listeners only after all other fallible server initialization.
     let stream_servers = config
         .as_ref()
@@ -236,6 +249,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         proxy_workers,
         generations,
         reload,
+        services,
         registrar,
         stream_servers,
         logger,
@@ -261,6 +275,7 @@ struct LoopState {
     proxy_workers: Option<proxy::Workers>,
     generations: Option<Manager>,
     reload: Option<crate::reload::Controller>,
+    services: Option<crate::continuations::Coordinator>,
     registrar: Option<registration::Server>,
     stream_servers: Option<ksip::stream::StreamServers>,
     logger: Logger,
@@ -304,6 +319,101 @@ fn service_timers(state: &mut LoopState) {
         );
     }
 }
+fn service_broker(state: &mut LoopState) {
+    let LoopState {
+        engine,
+        proxy_workers,
+        generations,
+        reload,
+        services,
+        socket,
+        clock_start,
+        proxy_send_errors,
+        ..
+    } = state;
+    let (Some(engine), Some(workers), Some(generations), Some(services)) = (
+        engine.as_mut(),
+        proxy_workers.as_ref(),
+        generations.as_ref(),
+        services.as_mut(),
+    ) else {
+        return;
+    };
+    let dispatch = Dispatch {
+        workers,
+        generations,
+        reload: reload.as_ref(),
+    };
+    let now = elapsed_ms(*clock_start);
+    let actions = engine.tick(now);
+    drive_actions(engine, dispatch, socket, actions, now, proxy_send_errors);
+    services.cancel_stale(engine);
+    for event in services.poll(engine, now) {
+        match event {
+            crate::continuations::Event::Native(actions) => {
+                drive_actions(engine, dispatch, socket, actions, now, proxy_send_errors)
+            }
+            crate::continuations::Event::Resume(resume) => {
+                let crate::continuations::Resume {
+                    action,
+                    completion,
+                    user,
+                    generation,
+                } = *resume;
+                let ksip_transaction::Action::Route {
+                    id,
+                    revision,
+                    message,
+                    peer,
+                    admission,
+                } = action
+                else {
+                    continue;
+                };
+                let current = generations.get(generation.id);
+                if admission.is_some()
+                    || !services.matches_user(engine, id, &user)
+                    || engine.transaction_generation(id) != Some(generation.id)
+                    || current
+                        .as_ref()
+                        .is_none_or(|active| !Arc::ptr_eq(active, &generation))
+                {
+                    let actions = engine.complete_route(
+                        id,
+                        revision,
+                        ksip_transaction::RouteDecision::Failed,
+                        now,
+                    );
+                    drive_actions(engine, dispatch, socket, actions, now, proxy_send_errors);
+                    continue;
+                }
+                let queued_at = Instant::now();
+                let job = proxy::Job {
+                    id,
+                    revision,
+                    message,
+                    peer,
+                    admission: None,
+                    queued_at,
+                    started_at: queued_at,
+                    executor: Arc::clone(&generation),
+                    generation,
+                    fallback: None,
+                    resume: Some(proxy::ServiceResume { user, completion }),
+                };
+                if let Err((id, revision)) = workers.submit(job) {
+                    let actions = engine.complete_route(
+                        id,
+                        revision,
+                        ksip_transaction::RouteDecision::Failed,
+                        now,
+                    );
+                    drive_actions(engine, dispatch, socket, actions, now, proxy_send_errors);
+                }
+            }
+        }
+    }
+}
 fn service_worker_completions(state: &mut LoopState) {
     let LoopState {
         engine,
@@ -311,6 +421,7 @@ fn service_worker_completions(state: &mut LoopState) {
         generations,
         reload,
         logger,
+        services,
         socket,
         registrar,
         clock_start,
@@ -345,7 +456,60 @@ fn service_worker_completions(state: &mut LoopState) {
                 let now = elapsed_ms(*clock_start);
                 let actions = engine.tick(now);
                 drive_actions(engine, dispatch, socket, actions, now, proxy_send_errors);
+                if let Some(services) = services.as_mut() {
+                    services.cancel_stale(engine);
+                }
                 if engine.transaction_generation(result.id) != Some(result.generation.id) {
+                    continue;
+                }
+                if let Some(user) = result.resumed_user.as_deref()
+                    && services
+                        .as_ref()
+                        .is_none_or(|services| !services.matches_user(engine, result.id, user))
+                {
+                    let actions = engine.complete_route(
+                        result.id,
+                        result.revision,
+                        ksip_transaction::RouteDecision::Failed,
+                        now,
+                    );
+                    drive_actions(engine, dispatch, socket, actions, now, proxy_send_errors);
+                    continue;
+                }
+                if matches!(&result.decision, proxy::WorkDecision::Suspend { .. }) {
+                    let proxy::WorkDecision::Suspend { user, suspension } = result.decision else {
+                        unreachable!()
+                    };
+                    let actions = if result.admission.is_none() && result.resumed_user.is_none() {
+                        if let Some(services) = services.as_mut() {
+                            services.begin(
+                                engine,
+                                crate::continuations::Submission {
+                                    id: result.id,
+                                    revision: result.revision,
+                                    generation: result.generation,
+                                    user,
+                                    suspension,
+                                },
+                                now,
+                            )
+                        } else {
+                            engine.complete_route(
+                                result.id,
+                                result.revision,
+                                ksip_transaction::RouteDecision::Failed,
+                                now,
+                            )
+                        }
+                    } else {
+                        engine.complete_route(
+                            result.id,
+                            result.revision,
+                            ksip_transaction::RouteDecision::Failed,
+                            now,
+                        )
+                    };
+                    drive_actions(engine, dispatch, socket, actions, now, proxy_send_errors);
                     continue;
                 }
                 if matches!(&result.decision, proxy::WorkDecision::GuestTrap) {
@@ -377,7 +541,10 @@ fn service_worker_completions(state: &mut LoopState) {
                         (Some(_), proxy::WorkDecision::Native(decision)) => {
                             engine.complete_route(result.id, result.revision, decision, now)
                         }
-                        (Some(_), proxy::WorkDecision::GuestTrap) => engine.complete_route(
+                        (
+                            Some(_),
+                            proxy::WorkDecision::GuestTrap | proxy::WorkDecision::Suspend { .. },
+                        ) => engine.complete_route(
                             result.id,
                             result.revision,
                             ksip_transaction::RouteDecision::Failed,
@@ -393,13 +560,14 @@ fn service_worker_completions(state: &mut LoopState) {
                         proxy::WorkDecision::Native(decision) => {
                             engine.complete_route(result.id, result.revision, decision, now)
                         }
-                        proxy::WorkDecision::GuestTrap | proxy::WorkDecision::Location(_) => engine
-                            .complete_route(
-                                result.id,
-                                result.revision,
-                                ksip_transaction::RouteDecision::Failed,
-                                now,
-                            ),
+                        proxy::WorkDecision::GuestTrap
+                        | proxy::WorkDecision::Suspend { .. }
+                        | proxy::WorkDecision::Location(_) => engine.complete_route(
+                            result.id,
+                            result.revision,
+                            ksip_transaction::RouteDecision::Failed,
+                            now,
+                        ),
                     }
                 };
                 drive_actions(engine, dispatch, socket, actions, now, proxy_send_errors);
@@ -413,6 +581,7 @@ fn ingress_loop(state: &mut LoopState) {
     let limits = ParseLimits::default();
     while !state.stopping.load(Ordering::Relaxed) {
         service_timers(state);
+        service_broker(state);
         service_worker_completions(state);
         let received = state.socket.recv_from(&mut buffer);
         service_reload(state);
@@ -425,6 +594,7 @@ fn ingress_loop(state: &mut LoopState) {
             proxy_workers,
             generations,
             reload,
+            services,
             registrar,
             logger,
             clock_start,
@@ -471,6 +641,11 @@ fn ingress_loop(state: &mut LoopState) {
                     };
                     let now = elapsed_ms(*clock_start);
                     let outcome = engine.receive(message.clone(), peer, now);
+                    if matches!(message.start_line(), ksip_sip::StartLine::Request { method, .. } if method == "CANCEL")
+                        && let Some(services) = services.as_mut()
+                    {
+                        services.cancel_stale(engine);
+                    }
                     drive_actions(
                         engine,
                         dispatch,
@@ -717,6 +892,7 @@ fn shutdown(state: LoopState) {
         registrar_received,
         registrar_send_errors,
         proxy_workers,
+        services,
         proxy_received,
         proxy_send_errors,
         pool,
@@ -725,6 +901,7 @@ fn shutdown(state: LoopState) {
         ..
     } = state;
     stopping.store(true, Ordering::Release);
+    drop(services);
     if let Some(servers) = stream_servers {
         servers.join();
     }
@@ -864,6 +1041,7 @@ fn recover_or_fail(
         generation: result.generation,
         executor: fallback,
         fallback: None,
+        resume: None,
     };
     if let Err((id, revision)) = dispatch.workers.submit(job) {
         return engine.complete_route(id, revision, ksip_transaction::RouteDecision::Failed, now);
@@ -937,6 +1115,7 @@ fn drive_actions(
                     executor: Arc::clone(&generation),
                     generation,
                     fallback,
+                    resume: None,
                 };
                 if let Err((id, revision)) = dispatch.workers.submit(job) {
                     actions.extend(engine.complete_route(
