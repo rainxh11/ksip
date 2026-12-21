@@ -132,3 +132,57 @@ fn wildcard_host_compact_lengths_and_response_tags() {
     );
     assert_eq!(m.headers().next().unwrap().0, "v");
 }
+
+#[test]
+fn local_response_rejects_invalid_via_and_addresses() {
+    let original = String::from_utf8(OPTIONS.to_vec()).unwrap();
+    let via = "SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-1";
+    for bad in [
+        "SIP/2.0/",
+        "SIP/2.0/UDP",
+        "SIP/2.0/UDP :5060",
+        "SIP/2.0/UDP host:bad",
+        "SIP/2.0/UDP host:65536",
+        "SIP/2.0/UDP host, SIP/2.0/",
+    ] {
+        let data = original.replace(via, bad);
+        assert!(
+            parse(data.as_bytes())
+                .unwrap()
+                .local_response(200, "OK")
+                .is_err(),
+            "accepted Via {bad}"
+        );
+    }
+    for bad in [
+        "",
+        "nonsense",
+        "<sip:>",
+        "<sip:@host>",
+        "<sip:a@host",
+        "<sip:a@host>;tag",
+        "<sip:a@host>;tag=",
+        "<sip:a@host>;tag=a;TAG=b",
+    ] {
+        for original_value in ["<sip:a@example.test>;tag=a", "<sip:b@example.test>"] {
+            let data = original.replace(original_value, bad);
+            assert!(
+                parse(data.as_bytes())
+                    .unwrap()
+                    .local_response(200, "OK")
+                    .is_err(),
+                "accepted address {bad}"
+            );
+        }
+    }
+    let good = original.replace(
+        via,
+        "SIP/2.0/UDP [::1]:5060;branch=z9hG4bK-1, SIP/2.0/TCP example.test:5070",
+    );
+    assert!(
+        parse(good.as_bytes())
+            .unwrap()
+            .local_response(200, "OK")
+            .is_ok()
+    );
+}

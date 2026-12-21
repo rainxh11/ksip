@@ -16,4 +16,6 @@ Sources: https://docs.rs/rsip/0.4.0/rsip/ ; https://crates.io/crates/rsip ; http
 
 Benchmark: `forge run --release -p ksip-sip --example parse_bench` inside the pinned Linux Docker build image. This prints elapsed wall time for 100,000 parses of one synthetic message; warmup, repetitions, hardware, allocations and tail latency are not measured, so the result is only a local baseline.
 
-Local final responses add a deterministic FNV-derived To tag when absent, based on request header text. This provisional tag does not implement transaction state, secret-based unpredictability or complete name-address parsing and is restricted to the health slice.
+Local final responses preserve an existing To tag or derive a per-process keyed tag from request fields using `RandomState` initialized once. This gives repeatable responses within one process; the standard library does not promise a cryptographic MAC, cross-restart stability, or transaction state. Local responses reject invalid Via sent-by and ports and malformed or duplicate address tags, using a deliberately conservative address subset; full grammar remains unimplemented.
+
+A bounded standalone arbitrary-input harness is available as `forge run -p ksip-sip --example fuzz_stdin < fixture` in Linux Docker. It reads at most 65,536 bytes, parses with default limits and checks semantic serialization round trips for accepted inputs. It can be driven by a corpus runner or external fuzzer, but is not itself coverage-guided.

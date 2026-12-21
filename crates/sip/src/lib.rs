@@ -95,9 +95,14 @@ fn valid_uri(uri: &str, method: &str) -> bool {
         return false;
     };
     let authority = rest.split([';', '?']).next().unwrap_or("");
-    let hostport = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
+    let hostport = if let Some((user, host)) = authority.rsplit_once('@') {
+        if user.is_empty() || user.contains('@') {
+            return false;
+        }
+        host
+    } else {
+        authority
+    };
     if hostport.starts_with('[') {
         let Some(end) = hostport.find(']') else {
             return false;
@@ -117,9 +122,14 @@ fn valid_uri(uri: &str, method: &str) -> bool {
         .split_once(':')
         .map_or((hostport, None), |(h, p)| (h, Some(p)));
     !host.is_empty()
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
         && port.is_none_or(|p| decimal(p).is_some_and(|n| n <= 65535))
 }
 fn decimal(s: &str) -> Option<usize> {
@@ -127,6 +137,82 @@ fn decimal(s: &str) -> Option<usize> {
         return None;
     }
     s.parse().ok()
+}
+
+// This is a conservative subset of Via and address grammar for safe local replies.
+fn valid_via(value: &str) -> bool {
+    value.split(',').all(|via| {
+        let Some((protocol, rest)) = via.trim().split_once(char::is_whitespace) else {
+            return false;
+        };
+        let Some(transport) = protocol.strip_prefix("SIP/2.0/") else {
+            return false;
+        };
+        let mut parts = rest.trim().split(';');
+        let sent_by = parts.next().unwrap_or("");
+        token(transport)
+            && !sent_by.contains('@')
+            && !sent_by.contains('?')
+            && !sent_by.chars().any(char::is_whitespace)
+            && valid_uri(&format!("sip:{sent_by}"), "OPTIONS")
+            && parts.all(|p| {
+                let (name, value) = p.split_once('=').map_or((p, None), |(n, v)| (n, Some(v)));
+                token(name)
+                    && value.is_none_or(|v| {
+                        !v.is_empty() && v.is_ascii() && !v.bytes().any(|b| b <= 32 || b == 127)
+                    })
+            })
+    })
+}
+
+// Return the To/From tag if one exists. Unsupported syntax fails closed.
+fn address_tag(address: &str) -> Result<Option<&str>, ParseError> {
+    let (uri, params) = if let Some(open) = address.find('<') {
+        let Some(close_offset) = address[open + 1..].find('>') else {
+            return Err(ParseError::InvalidResponse);
+        };
+        let close = open + 1 + close_offset;
+        let display = address[..open].trim();
+        if display.contains(['<', '>']) || address[close + 1..].contains(['<', '>']) {
+            return Err(ParseError::InvalidResponse);
+        }
+        (&address[open + 1..close], &address[close + 1..])
+    } else {
+        if address.contains(['<', '>']) {
+            return Err(ParseError::InvalidResponse);
+        }
+        let end = address.find(';').unwrap_or(address.len());
+        (&address[..end], &address[end..])
+    };
+    if !uri.is_ascii()
+        || uri.bytes().any(|b| b <= 32 || b == 127)
+        || !valid_uri(uri, "OPTIONS")
+        || uri == "*"
+    {
+        return Err(ParseError::InvalidResponse);
+    }
+    let mut tag = None;
+    if !params.is_empty() {
+        let Some(params) = params.strip_prefix(';') else {
+            return Err(ParseError::InvalidResponse);
+        };
+        for param in params.split(';') {
+            let (name, value) = param
+                .trim()
+                .split_once('=')
+                .map_or((param.trim(), None), |(n, v)| (n.trim(), Some(v.trim())));
+            if !token(name) || value.is_some_and(|v| !token(v)) {
+                return Err(ParseError::InvalidResponse);
+            }
+            if name.eq_ignore_ascii_case("tag") {
+                let value = value.ok_or(ParseError::InvalidResponse)?;
+                if tag.replace(value).is_some() {
+                    return Err(ParseError::InvalidResponse);
+                }
+            }
+        }
+    }
+    Ok(tag)
 }
 
 impl Message {
@@ -289,11 +375,7 @@ impl Message {
             return Err(ParseError::InvalidResponse);
         }
         let vias: Vec<_> = self.header_values("via").collect();
-        if vias.is_empty()
-            || vias
-                .iter()
-                .any(|v| v.is_empty() || !v.starts_with("SIP/2.0/"))
-        {
+        if vias.is_empty() || vias.iter().any(|v| !valid_via(v)) {
             return Err(ParseError::InvalidResponse);
         }
         let one = |name| {
@@ -321,33 +403,16 @@ impl Message {
         if parts.next() != Some(method.as_str()) || parts.next().is_some() {
             return Err(ParseError::InvalidResponse);
         }
-        // Only inspect header parameters after the closing name-addr delimiter.
-        let params = to.rsplit_once('>').map_or(to, |(_, p)| p);
-        let tags: Vec<_> = params
-            .split(';')
-            .skip(1)
-            .filter_map(|p| {
-                let (name, value) = p.trim().split_once('=')?;
-                name.trim()
-                    .eq_ignore_ascii_case("tag")
-                    .then_some(value.trim())
-            })
-            .collect();
-        if tags.len() > 1 || tags.iter().any(|tag| !token(tag)) {
-            return Err(ParseError::InvalidResponse);
-        }
-        let to_value = if tags.is_empty() && code != 100 {
-            // Deterministic transaction-derived tag for this local health slice.
-            let mut hash = 0xcbf29ce484222325_u64;
-            for b in vias
-                .iter()
-                .copied()
-                .chain([from, to, call_id, cseq])
-                .flat_map(str::bytes)
-            {
-                hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
-            }
-            format!("{to};tag=ksip-{hash:016x}")
+        address_tag(from)?;
+        let tag = address_tag(to)?;
+        let to_value = if tag.is_none() && code != 100 {
+            use std::hash::{BuildHasher, Hash, Hasher};
+            use std::sync::OnceLock;
+            static TAG_KEY: OnceLock<std::collections::hash_map::RandomState> = OnceLock::new();
+            let mut hash = TAG_KEY.get_or_init(Default::default).build_hasher();
+            vias.hash(&mut hash);
+            (from, to, call_id, cseq).hash(&mut hash);
+            format!("{to};tag=ksip-{:016x}", hash.finish())
         } else {
             to.to_owned()
         };
