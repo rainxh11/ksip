@@ -1,13 +1,13 @@
 //! Phase-zero Component Model feasibility host. This is not a SIP dispatcher.
-use anyhow::{Result, bail};
 use wasmtime::component::{Component, Linker, Resource};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Result, bail};
 
 mod bindings {
     wasmtime::component::bindgen!({
         path: "../../wit",
         world: "router",
-        with: { "ksip:routing/host/context": super::Context },
+        with: { "ksip:routing/host.context": super::Context },
         imports: { default: trappable },
     });
 }
@@ -50,11 +50,7 @@ impl State {
         if ctx.rep() != 0 {
             bail!("invalid context resource");
         }
-        self.calls += 1;
-        if self.calls > MAX_HOST_CALLS {
-            bail!("host call limit exceeded");
-        }
-        Ok(())
+        self.charge()
     }
 }
 
@@ -135,11 +131,11 @@ impl host::HostContext for State {
 /// A compiled but unprivileged router component.
 pub struct Runtime {
     engine: Engine,
-    component: Component,
+    pre: bindings::RouterPre<State>,
 }
 
 impl Runtime {
-    /// Compile the component. Link compatibility is checked at invocation.
+    /// Compile and validate the component imports and exports.
     pub fn compile(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_COMPONENT {
             bail!("component too large");
@@ -154,8 +150,8 @@ impl Runtime {
             |state: &mut State| state,
         )?;
         let pre = linker.instantiate_pre(&component)?;
-        bindings::RouterPre::new(pre)?;
-        Ok(Self { engine, component })
+        let pre = bindings::RouterPre::new(pre)?;
+        Ok(Self { engine, pre })
     }
 
     /// Initialize a fresh isolated instance and execute one request. Guest errors
@@ -204,12 +200,7 @@ impl Runtime {
         );
         store.limiter(|s| &mut s.limits);
         store.set_fuel(FUEL)?;
-        let mut linker = Linker::new(&self.engine);
-        Router::add_to_linker::<_, wasmtime::component::HasSelf<_>>(
-            &mut linker,
-            |state: &mut State| state,
-        )?;
-        let router = Router::instantiate(&mut store, &self.component, &linker)?;
+        let router = self.pre.instantiate(&mut store)?;
         if let Err(error) = router.call_initialize(&mut store, initialization)? {
             return Ok(Err(error));
         }
@@ -251,6 +242,20 @@ mod tests {
         assert!(state.check(Resource::new_borrow(0)).is_err());
     }
 
+    #[test]
+    fn rejects_real_component_with_wasi_import() {
+        let component = wat::parse_str(
+            r#"(component
+            (import "wasi:cli/environment@0.2.0" (instance
+                (export "get-environment" (func)))))"#,
+        )
+        .unwrap();
+        let error = match Runtime::compile(&component) {
+            Ok(_) => panic!("WASI import must be denied"),
+            Err(error) => error,
+        };
+        assert!(format!("{error:#}").contains("wasi:cli/environment"));
+    }
     #[test]
     fn rejects_non_component_and_oversized_component() {
         assert!(Runtime::compile(b"not wasm").is_err());
