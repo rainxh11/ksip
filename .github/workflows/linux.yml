@@ -1,0 +1,20 @@
+name: Linux checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Build pinned toolchain image
+        run: docker build --target dev -t ksip-dev:0.2.2 .
+      - name: Format, lint and test
+        run: |
+          docker run --rm -v "$PWD:/workspace" ksip-dev:0.2.2 forge fmt --all -- --check
+          docker run --rm -v "$PWD:/workspace" ksip-dev:0.2.2 forge clippy --locked --workspace --all-targets -- -D warnings
+          docker run --rm -v "$PWD:/workspace" ksip-dev:0.2.2 forge test --locked --workspace
+      - name: Build runtime image
+        run: docker build -t ksip:ci .
