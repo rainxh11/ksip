@@ -1,6 +1,7 @@
 use ksip::{
     Metrics, Outcome,
     app::{self, Ingress, WorkerPool},
+    generation::{Generation, Manager},
     logging::{Level, Logger, Value},
     process_message, proxy, registration,
 };
@@ -94,18 +95,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     )))?;
     let route_uri = config.as_ref().map(|c| format!("sip:route@{}", c.domain));
     let pool = match (prepared.as_ref(), config.as_ref()) {
-        (Some((runtime, initialization)), Some(config)) => Some(WorkerPool::new(
-            Arc::clone(runtime),
-            Arc::clone(initialization),
-            &socket,
-            config.workers,
-            config.queue_capacity,
-            config.allow_edits,
-        )?),
+        (Some((runtime, initialization)), Some(config)) if config.reload.is_none() => {
+            Some(WorkerPool::new(
+                Arc::clone(runtime),
+                Arc::clone(initialization),
+                &socket,
+                config.workers,
+                config.queue_capacity,
+                config.allow_edits,
+            )?)
+        }
         _ => None,
     };
     let (engine, proxy_workers) = match (prepared.as_ref(), config.as_ref()) {
-        (Some((runtime, initialization)), Some(config)) if config.proxy.is_some() => {
+        (Some(_), Some(config)) if config.proxy.is_some() => {
             let proxy = config.proxy.as_ref().expect("checked proxy");
             let engine = ksip_transaction::Engine::new(ksip_transaction::Config {
                 advertised: proxy.advertised,
@@ -116,45 +119,80 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 alternate: proxy.group.as_ref().map(|group| group.alternate),
                 max_transactions: 1024,
             });
-            let workers = proxy::Workers::new(
-                Arc::clone(runtime),
-                Arc::clone(initialization),
-                proxy::WorkerConfig {
-                    listener: socket.local_addr()?,
-                    trusted: Some(proxy.trusted_ingress),
-                    domain: config.domain.clone(),
-                    target_domain: proxy.target_domain.clone(),
-                    group: proxy.group.clone(),
-                    workers: config.workers,
-                    capacity: config.queue_capacity,
-                },
-            );
+            let workers = proxy::Workers::new(proxy::WorkerConfig {
+                listener: socket.local_addr()?,
+                trusted: Some(proxy.trusted_ingress),
+                domain: config.domain.clone(),
+                target_domain: proxy.target_domain.clone(),
+                group: proxy.group.clone(),
+                workers: config.workers,
+                capacity: config.queue_capacity,
+            });
             (Some(engine), Some(workers))
         }
-        (Some((runtime, initialization)), Some(config)) if config.registrar.is_some() => {
+        (Some(_), Some(config)) if config.registrar.is_some() => {
             let registrar = config.registrar.as_ref().expect("checked registrar");
             let engine = ksip_transaction::Engine::new_registered(
                 registrar.advertised,
                 config.domain.clone(),
                 1024,
             );
-            let workers = proxy::Workers::new(
-                Arc::clone(runtime),
-                Arc::clone(initialization),
-                proxy::WorkerConfig {
-                    listener: socket.local_addr()?,
-                    trusted: None,
-                    domain: config.domain.clone(),
-                    target_domain: String::new(),
-                    group: None,
-                    workers: config.workers,
-                    capacity: config.queue_capacity,
-                },
-            );
+            let workers = proxy::Workers::new(proxy::WorkerConfig {
+                listener: socket.local_addr()?,
+                trusted: None,
+                domain: config.domain.clone(),
+                target_domain: String::new(),
+                group: None,
+                workers: config.workers,
+                capacity: config.queue_capacity,
+            });
             (Some(engine), Some(workers))
         }
         _ => (None, None),
     };
+    let generations = if engine.is_some() {
+        prepared.as_ref().map(|(runtime, initialization)| {
+            Manager::new(Generation::new(
+                Arc::clone(runtime),
+                Arc::clone(initialization),
+            ))
+        })
+    } else {
+        None
+    };
+    let reload = match (
+        config.as_ref().and_then(|config| config.reload.as_ref()),
+        prepared.as_ref(),
+        generations.as_ref(),
+    ) {
+        (Some(reload), Some((_, initialization)), Some(_)) => {
+            let signal = Arc::new(AtomicBool::new(false));
+            signal_hook::flag::register(signal_hook::consts::SIGHUP, Arc::clone(&signal))?;
+            logger.emit(
+                Level::Info,
+                "SIP",
+                None,
+                "Stateless application routing disabled for reload",
+                &[],
+            );
+            logger.emit(
+                Level::Info,
+                "SIP",
+                None,
+                "Routing generation activated",
+                &[("generation", 1_u64.into())],
+            );
+            Some(crate::reload::Controller::new(
+                reload.clone(),
+                Arc::clone(initialization),
+                signal,
+            ))
+        }
+        (Some(_), _, _) => return Err("reload requires a configured proxy".into()),
+        _ => None,
+    };
+    drop(prepared);
+
     let registrar = config
         .as_ref()
         .and_then(|config| {
@@ -195,6 +233,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         pool,
         engine,
         proxy_workers,
+        generations,
+        reload,
         registrar,
         stream_servers,
         logger,
@@ -218,6 +258,8 @@ struct LoopState {
     pool: Option<WorkerPool>,
     engine: Option<ksip_transaction::Engine>,
     proxy_workers: Option<proxy::Workers>,
+    generations: Option<Manager>,
+    reload: Option<crate::reload::Controller>,
     registrar: Option<registration::Server>,
     stream_servers: Option<ksip::stream::StreamServers>,
     logger: Logger,
@@ -229,13 +271,27 @@ struct LoopState {
     proxy_input_burst: usize,
     metrics: Metrics,
 }
+fn service_reload(state: &mut LoopState) {
+    if let (Some(reload), Some(generations), Some(engine)) = (
+        state.reload.as_mut(),
+        state.generations.as_mut(),
+        state.engine.as_mut(),
+    ) {
+        reload.poll(generations, engine, &state.logger);
+    }
+}
 fn service_timers(state: &mut LoopState) {
-    if let (Some(engine), Some(workers)) = (state.engine.as_mut(), state.proxy_workers.as_ref()) {
+    if let (Some(engine), Some(workers), Some(generations)) = (
+        state.engine.as_mut(),
+        state.proxy_workers.as_ref(),
+        state.generations.as_ref(),
+    ) {
         let now = elapsed_ms(state.clock_start);
         let actions = engine.tick(now);
         drive_actions(
             engine,
             workers,
+            generations,
             &state.socket,
             actions,
             now,
@@ -247,6 +303,7 @@ fn service_worker_completions(state: &mut LoopState) {
     let LoopState {
         engine,
         proxy_workers,
+        generations,
         socket,
         registrar,
         clock_start,
@@ -254,7 +311,11 @@ fn service_worker_completions(state: &mut LoopState) {
         proxy_input_burst,
         ..
     } = state;
-    if let (Some(engine), Some(workers)) = (engine.as_mut(), proxy_workers.as_ref()) {
+    if let (Some(engine), Some(workers), Some(generations)) = (
+        engine.as_mut(),
+        proxy_workers.as_ref(),
+        generations.as_ref(),
+    ) {
         // Service queued datagrams, including CANCEL, before policy results.
 
         // Limit the burst so sustained ingress cannot starve completions.
@@ -271,7 +332,18 @@ fn service_worker_completions(state: &mut LoopState) {
                 };
                 let now = elapsed_ms(*clock_start);
                 let actions = engine.tick(now);
-                drive_actions(engine, workers, socket, actions, now, proxy_send_errors);
+                drive_actions(
+                    engine,
+                    workers,
+                    generations,
+                    socket,
+                    actions,
+                    now,
+                    proxy_send_errors,
+                );
+                if engine.transaction_generation(result.id) != Some(result.generation.id) {
+                    continue;
+                }
                 let actions = if let Some(admission) = result.admission.as_ref() {
                     let current = registrar.as_mut().and_then(|registrar| {
                         registrar.resolve_call(
@@ -314,7 +386,15 @@ fn service_worker_completions(state: &mut LoopState) {
                         ),
                     }
                 };
-                drive_actions(engine, workers, socket, actions, now, proxy_send_errors);
+                drive_actions(
+                    engine,
+                    workers,
+                    generations,
+                    socket,
+                    actions,
+                    now,
+                    proxy_send_errors,
+                );
             }
         }
     }
@@ -326,6 +406,8 @@ fn ingress_loop(state: &mut LoopState) {
     while !state.stopping.load(Ordering::Relaxed) {
         service_timers(state);
         service_worker_completions(state);
+        let received = state.socket.recv_from(&mut buffer);
+        service_reload(state);
         let LoopState {
             config,
             socket,
@@ -333,6 +415,7 @@ fn ingress_loop(state: &mut LoopState) {
             pool,
             engine,
             proxy_workers,
+            generations,
             registrar,
             logger,
             clock_start,
@@ -344,7 +427,7 @@ fn ingress_loop(state: &mut LoopState) {
             metrics,
             ..
         } = &mut *state;
-        match socket.recv_from(&mut buffer) {
+        match received {
             Ok((size, peer)) => {
                 if engine.is_some() {
                     *proxy_input_burst = proxy_input_burst.saturating_add(1);
@@ -366,14 +449,18 @@ fn ingress_loop(state: &mut LoopState) {
                     }
                     continue;
                 }
-                if let (Some(engine), Some(workers), Ok(message)) =
-                    (engine.as_mut(), proxy_workers.as_ref(), parsed.as_ref())
-                {
+                if let (Some(engine), Some(workers), Some(generations), Ok(message)) = (
+                    engine.as_mut(),
+                    proxy_workers.as_ref(),
+                    generations.as_ref(),
+                    parsed.as_ref(),
+                ) {
                     let now = elapsed_ms(*clock_start);
                     let outcome = engine.receive(message.clone(), peer, now);
                     drive_actions(
                         engine,
                         workers,
+                        generations,
                         socket,
                         outcome.actions,
                         now,
@@ -498,6 +585,7 @@ fn ingress_loop(state: &mut LoopState) {
                         drive_actions(
                             engine,
                             workers,
+                            generations,
                             socket,
                             outcome.actions,
                             now,
@@ -723,6 +811,7 @@ fn elapsed_ms(start: Instant) -> u64 {
 fn drive_actions(
     engine: &mut ksip_transaction::Engine,
     workers: &proxy::Workers,
+    generations: &Manager,
     socket: &UdpSocket,
     actions: Vec<ksip_transaction::Action>,
     now: u64,
@@ -743,6 +832,18 @@ fn drive_actions(
                 peer,
                 admission,
             } => {
+                let Some(generation) = engine
+                    .transaction_generation(id)
+                    .and_then(|id| generations.get(id))
+                else {
+                    actions.extend(engine.complete_route(
+                        id,
+                        revision,
+                        ksip_transaction::RouteDecision::Failed,
+                        now,
+                    ));
+                    continue;
+                };
                 let job = proxy::Job {
                     id,
                     revision,
@@ -750,6 +851,7 @@ fn drive_actions(
                     peer,
                     queued_at: Instant::now(),
                     admission,
+                    generation,
                 };
                 if let Err((id, revision)) = workers.submit(job) {
                     actions.extend(engine.complete_route(

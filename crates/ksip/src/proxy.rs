@@ -1,5 +1,6 @@
 //! Bounded asynchronous policy evaluation for native proxy transactions.
-use ksip_runtime::{Decision, Header, Initialization, Metadata, Request, Runtime, Transport};
+use crate::generation::Generation;
+use ksip_runtime::{Decision, Header, Metadata, Request, Transport};
 use ksip_sip::{Message, StartLine};
 use ksip_transaction::{RegisteredAdmission, RouteDecision, TransactionId};
 use std::{
@@ -20,6 +21,7 @@ pub struct Job {
     pub peer: SocketAddr,
     pub queued_at: Instant,
     pub admission: Option<RegisteredAdmission>,
+    pub generation: Arc<Generation>,
 }
 pub struct Completion {
     pub id: TransactionId,
@@ -27,6 +29,7 @@ pub struct Completion {
     pub decision: WorkDecision,
     pub peer: SocketAddr,
     pub admission: Option<RegisteredAdmission>,
+    pub generation: Arc<Generation>,
 }
 pub enum WorkDecision {
     Native(RouteDecision),
@@ -55,7 +58,7 @@ pub struct Workers {
     threads: Vec<JoinHandle<()>>,
 }
 impl Workers {
-    pub fn new(runtime: Arc<Runtime>, init: Arc<Initialization>, config: WorkerConfig) -> Self {
+    pub fn new(config: WorkerConfig) -> Self {
         let WorkerConfig {
             listener,
             trusted,
@@ -79,8 +82,6 @@ impl Workers {
         let mut threads = Vec::with_capacity(workers);
         for _ in 0..workers {
             let jobs = Arc::clone(&jobs);
-            let runtime = Arc::clone(&runtime);
-            let init = Arc::clone(&init);
             let results = results.clone();
             let stats = Arc::clone(&stats);
             let policy = Arc::clone(&policy);
@@ -98,7 +99,7 @@ impl Workers {
                         WorkDecision::Native(RouteDecision::Failed)
                     } else {
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            evaluate(&runtime, &init, &policy, &job)
+                            evaluate(&policy, &job)
                         }))
                         .unwrap_or(WorkDecision::Native(RouteDecision::Failed))
                     };
@@ -117,6 +118,7 @@ impl Workers {
                             decision,
                             peer: job.peer,
                             admission: job.admission,
+                            generation: job.generation,
                         })
                         .is_err()
                     {
@@ -171,7 +173,7 @@ struct Policy {
     target_domain: String,
     group: Option<ksip_config::Group>,
 }
-fn evaluate(runtime: &Runtime, init: &Initialization, policy: &Policy, job: &Job) -> WorkDecision {
+fn evaluate(policy: &Policy, job: &Job) -> WorkDecision {
     let failed = || WorkDecision::Native(RouteDecision::Failed);
     let StartLine::Request { method, uri } = job.message.start_line() else {
         return failed();
@@ -217,7 +219,11 @@ fn evaluate(runtime: &Runtime, init: &Initialization, policy: &Policy, job: &Job
             .collect(),
         body: job.message.body().to_vec(),
     };
-    let Ok(Ok(decision)) = runtime.invoke_for_proxy(init, request) else {
+    let Ok(Ok(decision)) = job
+        .generation
+        .runtime
+        .invoke_for_proxy(&job.generation.init, request)
+    else {
         return failed();
     };
     if job.admission.is_some() {
