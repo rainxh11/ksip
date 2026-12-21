@@ -1,0 +1,51 @@
+# Illustrative local lab only. No executable routing statements.
+[server]
+name = "ksip-lab"
+workers = 4
+
+[[listeners]]
+name = "lab-udp"
+transport = "udp"
+address = "0.0.0.0:5060"
+
+[transactions]
+# Policy deadlines, not replacements for RFC transaction timers.
+request_policy_timeout_ms = 8000
+invite_policy_timeout_ms = 30000
+max_branches = 8
+
+[wasm]
+engine = "wasmtime"
+memory_limit_mib = 32
+callback_deadline_ms = 10
+pool_size = 64
+max_host_calls = 128
+
+[routing]
+active = "/routers/router-v2.ksip"
+fallback = "/routers/router-v1.ksip"
+require_signed_packages = true
+hot_reload = true
+
+[security]
+# Only an illustrative lab policy; implementation must authorize every relay.
+allow_raw_guest_network = false
+allow_guest_filesystem = false
+
+[services.http.authentication]
+base_url = "http://mock-http:8080"
+timeout_ms = 2000
+
+[services.redis.cache]
+url = "redis://redis:6379"
+
+[application]
+domain = "sip.lab.invalid"
+enable_jwt = false
+enable_push = false
+
+[application.dispatcher]
+destinations = ["sip:asterisk-a:5060", "sip:asterisk-b:5060"]
+
+[application.push]
+timeout_ms = 30000

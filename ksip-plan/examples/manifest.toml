@@ -1,0 +1,23 @@
+# Proposed package manifest, not an existing format.
+[application]
+name = "lab-router"
+version = "0.1.0"
+world = "ksip:routing/router@0.1.0"
+state_read_versions = [1]
+state_write_version = 1
+
+[permissions]
+sip_read = true
+sip_modify = true
+sip_relay = true
+registrar = true
+http_services = ["authentication"]
+redis_services = ["cache"]
+databases = []
+crypto_keys = []
+filesystem = false
+raw_network = false
+
+[resources]
+memory_limit_mib = 32
+callback_deadline_ms = 10

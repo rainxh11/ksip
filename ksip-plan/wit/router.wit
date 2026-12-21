@@ -1,0 +1,73 @@
+// Proposed v0.1 vertical-slice contract; validate with pinned toolchain.
+package ksip:routing@0.1.0;
+
+interface types {
+    enum error-code {
+        invalid-input, invalid-phase, unauthorized, stale-resource,
+        conflict, limit-exceeded, unavailable, timeout, cancelled, unsupported,
+    }
+    record host-error { code: error-code, detail: string }
+    enum transport { udp, tcp, tls, ws, wss }
+    record header { name: string, value: list<u8> }
+    record metadata {
+        method: string,
+        request-uri: string,
+        source-address: string,
+        listener: string,
+        protocol: transport,
+        transaction-id: option<string>,
+        revision: u64,
+    }
+    record target { uri: string, listener: option<string> }
+    record reply { status: u16, reason: option<string> }
+    record initialization {
+        generation: u64,
+        config-json: list<u8>,
+        config-digest: string,
+        state-schema: u32,
+    }
+    // Initial async example: expand typed operation variants in later phases.
+    record http-operation {
+        service: string,
+        method: string,
+        path: string,
+        headers: list<header>,
+        body: list<u8>,
+        timeout-ms: u32,
+    }
+    record suspension { operation: http-operation, continuation: list<u8> }
+    variant decision {
+        respond(reply), relay(target), drop, continue-native, suspend(suspension),
+    }
+    record http-response { status: u16, body: list<u8> }
+    record completion {
+        operation-id: string,
+        continuation: list<u8>,
+        outcome: result<http-response, host-error>,
+    }
+    variant event { io-complete(completion), cancelled, timer(string) }
+}
+
+interface host {
+    use types.{metadata, header, host-error};
+    // Every resource is scoped to the invocation; all edits are staged.
+    resource context {
+        request-metadata: func() -> result<metadata, host-error>;
+        headers: func(name: string) -> result<list<header>, host-error>;
+        body: func() -> result<list<u8>, host-error>;
+        set-request-uri: func(uri: string) -> result<_, host-error>;
+        append-header: func(value: header) -> result<_, host-error>;
+        remove-header: func(name: string) -> result<_, host-error>;
+    }
+    log: func(level: string, message: string) -> result<_, host-error>;
+}
+
+world router {
+    import types;
+    import host;
+    use types.{initialization, decision, event, host-error};
+    use host.{context};
+    export initialize: func(config: initialization) -> result<_, host-error>;
+    export on-request: func(ctx: borrow<context>) -> result<decision, host-error>;
+    export on-event: func(ctx: borrow<context>, ev: event) -> result<decision, host-error>;
+}

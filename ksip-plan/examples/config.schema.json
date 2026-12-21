@@ -1,0 +1,20 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Lab router configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["domain", "enable_jwt", "enable_push", "dispatcher", "push"],
+  "properties": {
+    "domain": {"type": "string", "minLength": 1, "maxLength": 253},
+    "enable_jwt": {"type": "boolean"},
+    "enable_push": {"type": "boolean"},
+    "dispatcher": {
+      "type": "object", "additionalProperties": false, "required": ["destinations"],
+      "properties": {"destinations": {"type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": true, "items": {"type": "string", "pattern": "^sips?:", "maxLength": 2048}}}
+    },
+    "push": {
+      "type": "object", "additionalProperties": false, "required": ["timeout_ms"],
+      "properties": {"timeout_ms": {"type": "integer", "minimum": 1000, "maximum": 60000}}
+    }
+  }
+}

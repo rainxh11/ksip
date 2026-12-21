@@ -1,0 +1,40 @@
+# BLUEPRINT ONLY: images, routers and fixtures must be built by implementation phases.
+# No public ports, external trunks or production secrets.
+services:
+  ksip:
+    image: ${KSIP_IMAGE:?build and specify a pinned KSIP image}
+    command: ["--config", "/etc/ksip/server.toml"]
+    volumes:
+      - ./server.toml:/etc/ksip/server.toml:ro
+      - ./routers:/routers:ro
+    networks: [lab]
+    depends_on: [asterisk-a, asterisk-b]
+  asterisk-a:
+    image: ${ASTERISK_IMAGE:?build and specify a pinned lab Asterisk image}
+    volumes:
+      - ./asterisk:/etc/asterisk:ro
+    networks: [lab]
+  asterisk-b:
+    image: ${ASTERISK_IMAGE:?build and specify a pinned lab Asterisk image}
+    volumes:
+      - ./asterisk:/etc/asterisk:ro
+    networks: [lab]
+  mock-http:
+    image: ${MOCK_HTTP_IMAGE:?build and specify a pinned mock service image}
+    networks: [lab]
+  redis:
+    image: ${REDIS_IMAGE:?specify a pinned Redis lab image}
+    networks: [lab]
+  sipp:
+    image: ${SIPP_IMAGE:?build and specify a pinned SIPp runner image}
+    profiles: [test]
+    networks: [lab]
+    depends_on: [ksip]
+    volumes:
+      - ./scenarios:/scenarios:ro
+      - ./artifacts:/artifacts
+    # Future runner must perform readiness checks and assert packet semantics.
+    command: ["/scenarios/run.sh"]
+networks:
+  lab:
+    internal: true
