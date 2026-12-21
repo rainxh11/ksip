@@ -21,12 +21,12 @@ its full roadmap gate regardless of the percentage.
 | Go SDK | 100% | 100% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
 | C# SDK | 100% | 100% | Mockable request API, component build without ambient I/O, opt-in clock host conformance, routed SIPp scenarios |
 | Transactions and Asterisk | 100% | 100% | INVITE and non-INVITE timers, ACK and CANCEL races, forks and aggregation, two-PBX calls and failover |
-| Registration and transport | 50% | 50% | Digest and relay authorization, contacts and expiry, dialog route sets, TCP TLS and DNS |
+| Registration and transport | 75% | 75% | Digest and relay authorization, contacts and expiry, dialog route sets, TCP TLS and DNS |
 | Configuration and lifecycle | 25% | 25% | TOML and schema, generation pinning and live swaps, safe fallback and recovery, rollback and revocation |
 | Named services | 0% | 0% | PostgreSQL, MariaDB, REST, bounded continuations and cancellation |
 | Browser and media | 0% | 0% | SIP.js React over WS/WSS, browser calls, RTPengine offer/answer/delete and mute, second leg after Asterisk answer |
 | Call features | 0% | 0% | Forwarding, do not disturb, attended transfer, unattended transfer |
-| **Total** | **64.6%** | **64.6%** | **31 source and 31 acceptance checkpoints** |
+| **Total** | **66.7%** | **66.7%** | **32 source and 32 acceptance checkpoints** |
 
 ## Evidence log
 
@@ -100,11 +100,26 @@ review fixes. The laboratory uses static peers on an internal network.
 | Orchestrator | Docker image bf4301cb7f9a, 33,668,888 bytes, packaged with Forge v0.2.2 and Alpine | Exit 0. Asterisk A and B 7/7 each, group 4/4, fault injection 5/5, forks 6/6, Rust and Go routing 42/42, C# 7/7. Two-client registration 22/22. |
 | Runtime and UDP | Registered call lab, same image, 166bbce | Exit 0. Two authenticated bindings, 100 then 180 then 200, proxy Record-Route, ACK and BYE/200 after the caller binding expired. Unregistered, foreign, spoofed and expired calls denied. Bob observed zero further INVITEs. Authorization relies on a matching registered UDP endpoint in an isolated network. No INVITE challenge or media check. |
 
+### Phase 4 gate
+
+| Owner | Check | Result |
+|---|---|---|
+| Stream lab and transport | `sh lab/stream/run.sh` scenarios on bf4301cb7f9a | 10/10. SIPp 3.7.3 completed TCP but failed TLS writes against KSIP and a separate OpenSSL server. Checksum-pinned SIPp 3.7.9 completed TLS. Independent Python clients verified hostname, CA and client certificate rejection, ACK silence, fragmented and combined frames, invalid lengths, deadlines and recovery. Local health only. |
+| Runtime | `failure_conformance` and registered guest failure, 9f8b51d and 53111c1 | Real Wasmtime trap. After correcting a test health URI, admitted INVITE returned 100 then 500. Spoofed caller received 403 without 100. Bob observed zero INVITEs. Health returned 200 before and after. |
+| UDP and orchestrator | Rebuilt clean 4a11813 after separating the ingress loop and timers | Asterisk group 4/4, zero late or lost completions, queue overflows or send errors. |
+| Orchestrator | Clean 53111c1 archive, image 8eb7705d6ff4, 33,664,473 bytes | Exit 0. Workspace fmt, strict Clippy and 148 tests, optional transport tests 20/20, proxy and C# guest conformance, audit of 211 packages with no findings. Both registered calling modes passed. The first stream reproduction regenerated the CA after server startup. With `run --rm --no-deps probe` in c99e241, the same image passed 10/10. |
+| DNS | b305cfa, `forge test --locked -p ksip-transport --features dns-hickory` | Seven selector tests and one synthetic UDP nameserver test passed, including aggregate deadline. No system DNS or public network used. |
+
+The phase 4 acceptance gate passed for isolated registered UDP calls using a
+single pinned Record-Route, plus local TCP and mutual TLS framing. DNS is a
+standalone selector. The live proxy still uses explicit upstream addresses.
+The combined transport checkpoint remains open pending integrated selection.
+
 ## Open gates
 
-Next verify execution failure during registered calling, dialog target refresh
-and the full TCP/TLS lab. DNS selection has synthetic coverage only. Fixed
-upstreams still use the explicit addresses in the lab configuration.
+Next verify signed routing-only swaps, call affinity and generation draining,
+then restricted fallback before any upstream send. Retest in-dialog target
+refresh independently of initial dialog establishment.
 Registration success alone does not authorize relay. Direct RTP echo does not
 exercise RTPengine or browser media. The local routing lab exercises
 overlapping requests but offers no guarantee that they executed concurrently.
