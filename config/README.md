@@ -23,3 +23,17 @@ start at 1. No host paths or worker settings cross the ABI.
 
 This format supports one local lab deployment. General application schemas,
 signed packages, named services and reload semantics are later gates.
+
+# Proxy configuration fixture
+
+The optional `[proxy]` table is host-only; it is not included in the guest JSON snapshot or its digest. Omit it to leave proxy forwarding unconfigured. When present all fields are required and unknown fields are rejected:
+
+```toml
+[proxy]
+advertised = "172.29.83.10:5060"
+trusted_ingress = "172.29.83.12:5060"
+upstream = "172.29.83.11:5060"
+target_domain = "target.lab.invalid"
+```
+
+Endpoints must be numeric unicast IP addresses with nonzero ports and pairwise distinct; IPv4-mapped IPv6 addresses are normalized. The upstream may not equal the advertised endpoint or a specifically bound listener. For a wildcard listener, an upstream on the same port is permitted, so deployment must ensure it is not another address of the local host. A target domain is a lowercase DNS name, not an IP literal. Validation does not itself enable forwarding or establish authorization. The example addresses are synthetic.

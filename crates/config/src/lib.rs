@@ -5,7 +5,7 @@ use std::{
     fmt,
     fs::{File, OpenOptions},
     io::Read,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Component, Path},
 };
 
@@ -22,6 +22,18 @@ pub struct Config {
     pub config_json: Vec<u8>,
     pub config_digest: String,
     pub allow_edits: bool,
+    /// Trusted, explicitly configured forwarding fixture; absent means no proxy.
+    pub proxy: Option<Proxy>,
+}
+
+/// Host-only endpoint configuration for the restricted forwarding fixture.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Proxy {
+    pub advertised: SocketAddr,
+    pub trusted_ingress: SocketAddr,
+    pub upstream: SocketAddr,
+    pub target_domain: String,
 }
 
 // Avoid accidentally logging deployment data or component bytes.
@@ -47,6 +59,7 @@ struct RawConfig {
     server: Server,
     routing: Routing,
     application: Application,
+    proxy: Option<Proxy>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +79,55 @@ struct Routing {
 #[serde(deny_unknown_fields)]
 struct Application {
     domain: String,
+}
+
+fn normalize_endpoint(addr: SocketAddr) -> Result<SocketAddr, ConfigError> {
+    let addr = match addr {
+        SocketAddr::V6(v6) if v6.scope_id() != 0 => {
+            return Err(ConfigError("invalid proxy endpoint"));
+        }
+        SocketAddr::V6(v6) => v6.ip().to_ipv4_mapped().map_or(SocketAddr::V6(v6), |ip| {
+            SocketAddr::new(IpAddr::V4(ip), v6.port())
+        }),
+        _ => addr,
+    };
+    let valid_ip = match addr.ip() {
+        IpAddr::V4(ip) => {
+            let first = ip.octets()[0];
+            first != 0 && first < 224 && !ip.is_broadcast()
+        }
+        IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_multicast(),
+    };
+    if addr.port() == 0 || !valid_ip {
+        return Err(ConfigError("invalid proxy endpoint"));
+    }
+    Ok(addr)
+}
+
+fn validate_proxy(mut proxy: Proxy, listen: SocketAddr) -> Result<Proxy, ConfigError> {
+    proxy.advertised = normalize_endpoint(proxy.advertised)?;
+    proxy.trusted_ingress = normalize_endpoint(proxy.trusted_ingress)?;
+    proxy.upstream = normalize_endpoint(proxy.upstream)?;
+    if !valid_domain(&proxy.target_domain) || proxy.target_domain.parse::<IpAddr>().is_ok() {
+        return Err(ConfigError("invalid proxy target domain"));
+    }
+    if proxy.advertised == proxy.trusted_ingress
+        || proxy.advertised == proxy.upstream
+        || proxy.trusted_ingress == proxy.upstream
+    {
+        return Err(ConfigError("proxy endpoints must be distinct"));
+    }
+    let listen_ip = match listen.ip() {
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(IpAddr::V6(ip), IpAddr::V4),
+        ip => ip,
+    };
+    if listen.port() == proxy.upstream.port()
+        && !listen_ip.is_unspecified()
+        && listen_ip == proxy.upstream.ip()
+    {
+        return Err(ConfigError("proxy upstream conflicts with listener"));
+    }
+    Ok(proxy)
 }
 
 fn read_bounded(file: File, limit: u64, error: &'static str) -> Result<Vec<u8>, ConfigError> {
@@ -144,6 +206,10 @@ impl Config {
         if !valid_domain(&raw.application.domain) {
             return Err(ConfigError("invalid application domain"));
         }
+        let proxy = raw
+            .proxy
+            .map(|proxy| validate_proxy(proxy, raw.server.listen))
+            .transpose()?;
         let name = &raw.routing.component;
         let mut parts = Path::new(name).components();
         if !matches!(parts.next(), Some(Component::Normal(_)))
@@ -194,6 +260,7 @@ impl Config {
                 config_json,
                 config_digest,
                 allow_edits: raw.routing.allow_edits,
+                proxy,
             })
         }
     }

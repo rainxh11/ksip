@@ -40,6 +40,7 @@ fn loads_guest_snapshot_and_defaults() {
         "ea7fa6c24c09e2d67c379202d1dd8a0f9b74c75a2b11a20b64c64060e26fbf16"
     );
     assert!(!config.allow_edits);
+    assert!(config.proxy.is_none());
     let enabled = Lab::new()
         .load(&VALID.replace(
             "component = 'router.wasm'",
@@ -118,4 +119,63 @@ fn rejects_fifos_without_blocking() {
             .is_err()
     );
     assert!(Config::load(&fifo).is_err());
+}
+
+const PROXY: &str = "[proxy]\nadvertised = '172.29.83.10:5060'\ntrusted_ingress = '172.29.83.12:5060'\nupstream = '172.29.83.11:5060'\ntarget_domain = 'target.lab.invalid'\n";
+
+#[test]
+fn proxy_is_host_only_and_validates_wildcard_listener() {
+    let lab = Lab::new();
+    let base = lab.load(VALID).unwrap();
+    let config = lab
+        .load(&format!(
+            "{}{PROXY}",
+            VALID.replace("127.0.0.1:5060", "0.0.0.0:5060")
+        ))
+        .unwrap();
+    let proxy = config.proxy.unwrap();
+    assert_eq!(proxy.advertised.to_string(), "172.29.83.10:5060");
+    assert_eq!(proxy.trusted_ingress.to_string(), "172.29.83.12:5060");
+    assert_eq!(proxy.upstream.to_string(), "172.29.83.11:5060");
+    assert_eq!(proxy.target_domain, "target.lab.invalid");
+    assert_eq!(config.config_json, base.config_json);
+    assert_eq!(config.config_digest, base.config_digest);
+    let mapped = PROXY.replace("172.29.83.12:5060", "[::ffff:172.29.83.12]:5060");
+    assert_eq!(
+        lab.load(&format!("{VALID}{mapped}"))
+            .unwrap()
+            .proxy
+            .unwrap()
+            .trusted_ingress
+            .to_string(),
+        "172.29.83.12:5060"
+    );
+}
+
+#[test]
+fn rejects_invalid_proxy_and_loop() {
+    let lab = Lab::new();
+    for bad in [
+        PROXY.replace("target_domain = 'target.lab.invalid'\n", ""),
+        format!("{PROXY}extra = 'bad'\n"),
+        PROXY.replace("172.29.83.10:5060", "localhost:5060"),
+        PROXY.replace("172.29.83.10:5060", "0.0.0.0:5060"),
+        PROXY.replace("172.29.83.10:5060", "224.0.0.1:5060"),
+        PROXY.replace("172.29.83.10:5060", "255.255.255.255:5060"),
+        PROXY.replace("172.29.83.10:5060", "172.29.83.10:0"),
+        PROXY.replace("172.29.83.10:5060", "[::]:5060"),
+        PROXY.replace("172.29.83.10:5060", "[ff02::1]:5060"),
+        PROXY.replace("172.29.83.11:5060", "172.29.83.10:5060"),
+        PROXY.replace("172.29.83.11:5060", "[::ffff:172.29.83.10]:5060"),
+        PROXY.replace("172.29.83.12:5060", "172.29.83.11:5060"),
+        PROXY.replace("172.29.83.11:5060", "127.0.0.1:5060"),
+        PROXY.replace("target.lab.invalid", "Bad.invalid"),
+        PROXY.replace("target.lab.invalid", "bad..invalid"),
+        PROXY.replace("target.lab.invalid", "127.0.0.1"),
+    ] {
+        assert!(
+            lab.load(&format!("{VALID}{bad}")).is_err(),
+            "accepted {bad}"
+        );
+    }
 }
