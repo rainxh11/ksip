@@ -19,14 +19,14 @@ its full roadmap gate regardless of the percentage.
 | Component host | 100% | 100% | Typed scoped context, isolated instance and budgets, cross-language conformance, live routing and interruption |
 | Rust SDK | 100% | 100% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
 | Go SDK | 100% | 100% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
-| C# SDK | 50% | 25% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
+| C# SDK | 75% | 75% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
 | Transactions and Asterisk | 0% | 0% | INVITE and non-INVITE timers, ACK and CANCEL races, forks and aggregation, two-PBX calls and failover |
 | Registration and transport | 0% | 0% | Digest and relay authorization, contacts and expiry, dialog route sets, TCP TLS and DNS |
 | Configuration and lifecycle | 25% | 25% | TOML and schema, generation pinning and live swaps, safe fallback and recovery, rollback and revocation |
 | Named services | 0% | 0% | PostgreSQL, MariaDB, REST, bounded continuations and cancellation |
 | Browser and media | 0% | 0% | SIP.js React over WS/WSS, browser calls, RTPengine offer/answer/delete and mute, second leg after Asterisk answer |
 | Call features | 0% | 0% | Forwarding, do not disturb, attended transfer, unattended transfer |
-| **Total** | **45.8%** | **43.8%** | **22 source and 21 acceptance checkpoints** |
+| **Total** | **47.9%** | **47.9%** | **23 source and 23 acceptance checkpoints** |
 
 ## Evidence log
 
@@ -51,7 +51,9 @@ existing development image and were repeated in KSIP containers.
 | Orchestrator | Forge workspace format, tests, strict Clippy and audit at afed509 | All exited 0. 29 tests passed. Replaced chrono with time. Audit reported 142 packages, zero warnings and vulnerabilities. |
 | Config | `forge test --locked -p ksip-config` | Exit 0. Five tests cover the fixed application schema, guest snapshot, host-only settings, bounds, symlinks and FIFOs. No general schema engine. |
 | SDKs | `forge run --locked -p ksip-runtime --bin conformance -- --phase2 artifacts/rust.wasm artifacts/go.wasm` | Exit 0. Header lookup, private edit visibility, denied edits, invalid status and reason, loop and recovery passed for both. Production conformance separately verified test-only methods return 405. |
-| C# | Pinned .NET AOT followed by wasi-virt and wasm-tools validation | The component built. The raw artifact was denied due to WASI imports. A composed no-WASI build hit the fuel limit during GC initialization. Higher limits in an isolated diagnostic exposed a monotonic clock requirement. No acceptance credit for live execution yet. |
+| C# | Pinned .NET AOT followed by wasi-virt and wasm-tools validation | The raw artifact was denied due to WASI imports. A composed no-WASI build hit the fuel limit during GC initialization. Higher limits in an isolated diagnostic exposed a monotonic clock requirement. |
+| Runtime | `conformance --csharp artifacts/csharp-clock.wasm`, b42859a | Exit 0 in a non-root, network-disabled Alpine container with 512 MiB and two CPUs. Default rejection and five opt-in checks passed, including trap recovery and invalid initialization. Nine runtime tests passed. Only monotonic time and resolution are enabled. The separate limits of 128 MiB, 100M fuel and 500 ms are experimental. |
+| Config and SIP | Forge package tests and strict Clippy, 96de131 and 394b21a | Exit 0. Eight configuration tests, eleven SIP tests. Covers restricted profiles, host-only proxy settings, Via processing, Max-Forwards and branch-specific ACK/CANCEL generation. |
 
 ## Open gates
 
