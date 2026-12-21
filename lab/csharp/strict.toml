@@ -1,0 +1,8 @@
+[server]
+listen = "0.0.0.0:5060"
+workers = 2
+queue_capacity = 16
+[routing]
+component = "router.wasm"
+[application]
+domain = "sip.lab.invalid"

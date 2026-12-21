@@ -1,0 +1,5 @@
+# C# packaged SIP feasibility lab
+
+Build the example with the test trap and compose it with explicit clocks as documented in `sdks/csharp/README.md`, producing `artifacts/csharp-clock.wasm`. Build the current packaged image as `ksip:lab`. From the repository root on a Linux Docker host run `sh lab/csharp/run.sh`, then `docker compose -p ksip-csharp-lab -f lab/csharp/compose.yml down --volumes`.
+
+The first check starts the packaged server with strict profile, no network and the clock-importing component; it requires a nonzero exit identifying component compilation failure. The isolated internal-network lab uses the explicit `csharp-clock` profile, at most two workers and no proxy or staged edits. It verifies native health, three SIPp OPTIONS calls (200), three unknown-method calls (405), a test-only trap (500) and subsequent OPTIONS recovery. Logs and reports are written under ignored `artifacts/csharp-lab/`. It does not establish production readiness or general WASI access. The package test is independent of native mock tests and direct host conformance.

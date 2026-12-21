@@ -1,0 +1,9 @@
+[server]
+listen = "0.0.0.0:5060"
+workers = 2
+queue_capacity = 16
+[routing]
+component = "router.wasm"
+profile = "csharp-clock"
+[application]
+domain = "sip.lab.invalid"
