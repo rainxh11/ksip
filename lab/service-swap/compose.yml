@@ -1,0 +1,58 @@
+services:
+  signer:
+    build: {context: ../.., dockerfile: lab/service-swap/Dockerfile}
+    command: ["sh", "/fixtures/signer-init.sh"]
+    network_mode: none
+    volumes:
+      - deploy:/deploy
+      - private:/keys
+      - type: bind
+        source: ../../artifacts/services.wasm
+        target: /input/services.wasm
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ../../artifacts/phase5-deny.wasm
+        target: /input/phase5-deny.wasm
+        read_only: true
+        bind: {create_host_path: false}
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /deploy/candidate.toml.sig && test -s /deploy/signing.pub"]
+      interval: 1s
+      timeout: 1s
+      retries: 20
+  ksip:
+    image: ksip:lab
+    command: ["--config", "/lab/server.toml"]
+    environment: {NO_COLOR: "1"}
+    volumes: ["deploy:/lab:ro"]
+    depends_on:
+      signer: {condition: service_healthy}
+    networks:
+      lab: {ipv4_address: 172.29.90.10}
+  service:
+    build: {context: ../.., dockerfile: lab/service-swap/Dockerfile}
+    command: ["python3", "/fixtures/service.py"]
+    volumes: ["../../artifacts/service-swap:/artifacts"]
+    networks:
+      lab: {ipv4_address: 172.29.90.30}
+  upstream:
+    build: {context: ../.., dockerfile: lab/service-swap/Dockerfile}
+    command: ["python3", "/fixtures/uas.py"]
+    volumes: ["../../artifacts/service-swap:/artifacts"]
+    networks:
+      lab: {ipv4_address: 172.29.90.11}
+  probe:
+    build: {context: ../.., dockerfile: lab/service-swap/Dockerfile}
+    command: ["python3", "/fixtures/probe.py"]
+    volumes: ["../../artifacts/service-swap:/artifacts"]
+    networks:
+      lab: {ipv4_address: 172.29.90.20}
+volumes:
+  deploy: {}
+  private: {}
+networks:
+  lab:
+    internal: true
+    ipam:
+      config: [{subnet: 172.29.90.0/24}]
