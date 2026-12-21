@@ -1,0 +1,49 @@
+services:
+  ksip:
+    image: ksip:lab
+    command: ["--config", "/lab/server.toml"]
+    volumes:
+      - type: bind
+        source: ./server.toml
+        target: /lab/server.toml
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ../../artifacts/proxy.wasm
+        target: /lab/router.wasm
+        read_only: true
+        bind: {create_host_path: false}
+    networks:
+      lab: {ipv4_address: 172.29.84.10}
+  upstream:
+    build: {context: ../.., dockerfile: lab/faults/Dockerfile}
+    command: ["python3", "/lab/upstream.py"]
+    volumes: ["../../artifacts/faults:/artifacts"]
+    networks:
+      lab: {ipv4_address: 172.29.84.11}
+  alternate:
+    build: {context: ../.., dockerfile: lab/faults/Dockerfile}
+    command: ["python3", "/lab/alternate.py"]
+    volumes: ["../../artifacts/faults:/artifacts"]
+    networks:
+      lab: {ipv4_address: 172.29.84.12}
+  capture:
+    build: {context: ../.., dockerfile: lab/faults/Dockerfile}
+    entrypoint: ["tcpdump", "--immediate-mode", "-i", "any", "-U", "-s", "0", "-w", "/artifacts/upstream.pcap", "udp port 5060"]
+    cap_add: [NET_RAW]
+    network_mode: service:upstream
+    volumes: ["../../artifacts/faults:/artifacts"]
+    depends_on: [upstream]
+  probe:
+    build: {context: ../.., dockerfile: lab/faults/Dockerfile}
+    command: ["python3", "/lab/probe.py"]
+    volumes: ["../../artifacts/faults:/artifacts"]
+    depends_on: [ksip, upstream, alternate, capture]
+    networks:
+      lab: {ipv4_address: 172.29.84.20}
+networks:
+  lab:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.84.0/24
