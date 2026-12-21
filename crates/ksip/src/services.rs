@@ -644,7 +644,7 @@ mod tests {
     fn service_names_select_only_their_configured_endpoints() {
         let mut addresses = Vec::new();
         let mut servers = Vec::new();
-        for body in [b'A', b'B', b'C'] {
+        for body in *b"ABC" {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             addresses.push(listener.local_addr().unwrap());
             servers.push(thread::spawn(move || {
