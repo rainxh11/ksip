@@ -8,3 +8,6 @@ wasm-tools validate --features component-model artifacts/rust-production.wasm
 CARGO_TARGET_DIR=sdks/rust/target/fixture forge build --manifest-path sdks/rust/Cargo.toml --locked --release --target wasm32-unknown-unknown --features test-trap
 wasm-tools component new sdks/rust/target/fixture/wasm32-unknown-unknown/release/ksip_rust_router.wasm -o artifacts/rust.wasm
 wasm-tools validate --features component-model artifacts/rust.wasm
+CARGO_TARGET_DIR=sdks/rust/target/proxy forge build --manifest-path sdks/rust/Cargo.toml --locked --release --target wasm32-unknown-unknown --features proxy-lab
+wasm-tools component new sdks/rust/target/proxy/wasm32-unknown-unknown/release/ksip_rust_router.wasm -o artifacts/proxy.wasm
+wasm-tools validate --features component-model artifacts/proxy.wasm

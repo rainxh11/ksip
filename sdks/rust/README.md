@@ -27,3 +27,9 @@ it is visible in the invocation overlay. PROTECTED attempts a Via edit and
 returns 403 on authorization denial. These methods are absent from the
 production component and unknown methods there return 405. Staged edits are
 host-controlled and the tests do not establish SIP transaction correctness.
+
+The separately built `artifacts/proxy.wasm` uses the `proxy-lab` feature. It
+only relays exact INVITE URIs for users 100, 101 and 102 at `sip.lab.invalid`
+to their corresponding `asterisk-a.invalid` targets; OPTIONS receives 200 and
+all other requests receive 403. This fixture relies on independent native host
+authorization and target configuration. It does not enable fixture traps.

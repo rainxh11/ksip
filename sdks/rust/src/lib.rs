@@ -35,6 +35,40 @@ pub fn route_request<R: Request>(request: &R) -> Result<Reply, R::Error> {
     Ok(route(&request.method()?))
 }
 
+/// Narrow policy for the isolated proxy lab. The host must separately authorize
+/// and resolve every proposed target.
+#[cfg(feature = "proxy-lab")]
+#[derive(Debug, PartialEq, Eq)]
+pub enum LabDecision {
+    Reply(Reply),
+    Relay(&'static str),
+}
+
+#[cfg(feature = "proxy-lab")]
+pub fn route_proxy_lab(method: &str, uri: &str) -> LabDecision {
+    if method == "OPTIONS" {
+        return LabDecision::Reply(Reply {
+            status: 200,
+            reason: "OK",
+        });
+    }
+    if method == "INVITE" {
+        let target = match uri {
+            "sip:100@sip.lab.invalid" => Some("sip:100@asterisk-a.invalid"),
+            "sip:101@sip.lab.invalid" => Some("sip:101@asterisk-a.invalid"),
+            "sip:102@sip.lab.invalid" => Some("sip:102@asterisk-a.invalid"),
+            _ => None,
+        };
+        if let Some(target) = target {
+            return LabDecision::Relay(target);
+        }
+    }
+    LabDecision::Reply(Reply {
+        status: 403,
+        reason: "Forbidden",
+    })
+}
+
 /// Test fixture operations; edits remain staged and under host control.
 #[cfg(feature = "test-trap")]
 pub trait FixtureRequest: Request {
@@ -102,13 +136,16 @@ pub fn route_fixture<R: FixtureRequest>(request: &R, method: &str) -> Result<Rep
 }
 
 #[cfg(target_arch = "wasm32")]
+#[allow(clippy::too_many_arguments)] // Generated canonical ABI functions reflect WIT signatures.
 mod component {
     wit_bindgen::generate!({ path: "../../wit", world: "router" });
     #[cfg(feature = "test-trap")]
     use ksip::routing::types::Header;
     use ksip::routing::types::{ErrorCode, Reply};
 
+    #[cfg(any(feature = "test-trap", not(feature = "proxy-lab")))]
     struct HostRequest<'a>(&'a Context);
+    #[cfg(any(feature = "test-trap", not(feature = "proxy-lab")))]
     impl super::Request for HostRequest<'_> {
         type Error = HostError;
         fn method(&self) -> Result<String, Self::Error> {
@@ -160,8 +197,27 @@ mod component {
                 }
                 super::route_fixture(&request, &method)?
             };
-            #[cfg(not(feature = "test-trap"))]
+            #[cfg(all(feature = "proxy-lab", not(feature = "test-trap")))]
+            {
+                let metadata = ctx.request_metadata()?;
+                Ok(
+                    match super::route_proxy_lab(&metadata.method, &metadata.request_uri) {
+                        super::LabDecision::Reply(reply) => Decision::Respond(Reply {
+                            status: reply.status,
+                            reason: Some(reply.reason.into()),
+                        }),
+                        super::LabDecision::Relay(uri) => {
+                            Decision::Relay(ksip::routing::types::Target {
+                                uri: uri.into(),
+                                listener: None,
+                            })
+                        }
+                    },
+                )
+            }
+            #[cfg(not(any(feature = "test-trap", feature = "proxy-lab")))]
             let reply = super::route_request(&HostRequest(ctx))?;
+            #[cfg(any(feature = "test-trap", not(feature = "proxy-lab")))]
             Ok(Decision::Respond(Reply {
                 status: reply.status,
                 reason: Some(reply.reason.into()),
@@ -225,6 +281,42 @@ mod tests {
         assert_eq!(
             route_request(&MockRequest(Err("unavailable"))),
             Err("unavailable")
+        );
+    }
+
+    #[cfg(feature = "proxy-lab")]
+    #[test]
+    fn proxy_lab_is_exact_and_fail_closed() {
+        for (uri, target) in [
+            ("sip:100@sip.lab.invalid", "sip:100@asterisk-a.invalid"),
+            ("sip:101@sip.lab.invalid", "sip:101@asterisk-a.invalid"),
+            ("sip:102@sip.lab.invalid", "sip:102@asterisk-a.invalid"),
+        ] {
+            assert_eq!(route_proxy_lab("INVITE", uri), LabDecision::Relay(target));
+        }
+        for (method, uri) in [
+            ("INVITE", "sip:100@other.invalid"),
+            ("INVITE", "sip:103@sip.lab.invalid"),
+            ("BYE", "sip:100@sip.lab.invalid"),
+            ("invite", "sip:100@sip.lab.invalid"),
+            ("INVITE", "sip:100@sip.lab.invalid;transport=udp"),
+            ("INVITE", "sip:100@sip.lab.invalid\r\nX: bad"),
+            ("TRAP", "sip:100@sip.lab.invalid"),
+        ] {
+            assert_eq!(
+                route_proxy_lab(method, uri),
+                LabDecision::Reply(Reply {
+                    status: 403,
+                    reason: "Forbidden"
+                })
+            );
+        }
+        assert_eq!(
+            route_proxy_lab("OPTIONS", "sip:health@sip.lab.invalid"),
+            LabDecision::Reply(Reply {
+                status: 200,
+                reason: "OK"
+            })
         );
     }
 
