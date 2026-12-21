@@ -83,7 +83,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     socket.set_read_timeout(Some(Duration::from_millis(
-        if config.as_ref().is_some_and(|c| c.proxy.is_some()) {
+        if config
+            .as_ref()
+            .is_some_and(|c| c.proxy.is_some() || c.registrar.is_some())
+        {
             20
         } else {
             250
@@ -118,10 +121,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Arc::clone(initialization),
                 proxy::WorkerConfig {
                     listener: socket.local_addr()?,
-                    trusted: proxy.trusted_ingress,
+                    trusted: Some(proxy.trusted_ingress),
                     domain: config.domain.clone(),
                     target_domain: proxy.target_domain.clone(),
                     group: proxy.group.clone(),
+                    workers: config.workers,
+                    capacity: config.queue_capacity,
+                },
+            );
+            (Some(engine), Some(workers))
+        }
+        (Some((runtime, initialization)), Some(config)) if config.registrar.is_some() => {
+            let registrar = config.registrar.as_ref().expect("checked registrar");
+            let engine = ksip_transaction::Engine::new_registered(
+                registrar.advertised,
+                config.domain.clone(),
+                1024,
+            );
+            let workers = proxy::Workers::new(
+                Arc::clone(runtime),
+                Arc::clone(initialization),
+                proxy::WorkerConfig {
+                    listener: socket.local_addr()?,
+                    trusted: None,
+                    domain: config.domain.clone(),
+                    target_domain: String::new(),
+                    group: None,
                     workers: config.workers,
                     capacity: config.queue_capacity,
                 },
@@ -193,8 +218,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         now,
                         &mut proxy_send_errors,
                     );
-                    let actions =
-                        engine.complete_route(result.id, result.revision, result.decision, now);
+                    let actions = if let Some(admission) = result.admission.as_ref() {
+                        let current = registrar.as_mut().and_then(|registrar| {
+                            registrar.resolve_call(
+                                &admission.source_aor,
+                                &admission.source_contact,
+                                result.peer,
+                                &admission.recipient_aor,
+                                clock_start.elapsed().as_secs(),
+                            )
+                        });
+                        match (current, result.decision) {
+                            (Some(destination), proxy::WorkDecision::Location(uri)) => engine
+                                .complete_registered(
+                                    result.id,
+                                    result.revision,
+                                    &uri,
+                                    admission,
+                                    &destination.uri,
+                                    destination.peer,
+                                    now,
+                                ),
+                            (Some(_), proxy::WorkDecision::Native(decision)) => {
+                                engine.complete_route(result.id, result.revision, decision, now)
+                            }
+                            (None, _) => {
+                                engine.abandon_pending(result.id, result.revision);
+                                Vec::new()
+                            }
+                        }
+                    } else {
+                        match result.decision {
+                            proxy::WorkDecision::Native(decision) => {
+                                engine.complete_route(result.id, result.revision, decision, now)
+                            }
+                            proxy::WorkDecision::Location(_) => engine.complete_route(
+                                result.id,
+                                result.revision,
+                                ksip_transaction::RouteDecision::Failed,
+                                now,
+                            ),
+                        }
+                    };
                     drive_actions(
                         engine,
                         workers,
@@ -292,6 +357,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         .is_some_and(|group| peer == group.alternate)
                             })
                     {
+                        continue;
+                    }
+                    if let (Some(registrar), Some(config)) = (registrar.as_mut(), config.as_ref())
+                        && matches!(message.start_line(), ksip_sip::StartLine::Request { method, .. } if method == "INVITE")
+                    {
+                        let fields = match message.location_invite(&config.domain, peer) {
+                            Ok(fields) => fields,
+                            Err(ksip_sip::RegisterError::Malformed) => continue,
+                            Err(ksip_sip::RegisterError::Unauthorized) => {
+                                if let Ok(response) = message.local_response(403, "Forbidden")
+                                    && socket.send_to(&response, peer).is_err()
+                                {
+                                    proxy_send_errors = proxy_send_errors.saturating_add(1);
+                                }
+                                continue;
+                            }
+                        };
+                        let now_seconds = clock_start.elapsed().as_secs();
+                        if !registrar.source_active(
+                            &fields.source_aor,
+                            fields.caller_contact_uri,
+                            peer,
+                            now_seconds,
+                        ) {
+                            if let Ok(response) = message.local_response(403, "Forbidden")
+                                && socket.send_to(&response, peer).is_err()
+                            {
+                                proxy_send_errors = proxy_send_errors.saturating_add(1);
+                            }
+                            continue;
+                        }
+                        if registrar
+                            .resolve(&fields.recipient_aor, now_seconds)
+                            .is_none()
+                        {
+                            if let Ok(response) = message.local_response(404, "Not Found")
+                                && socket.send_to(&response, peer).is_err()
+                            {
+                                proxy_send_errors = proxy_send_errors.saturating_add(1);
+                            }
+                            continue;
+                        }
+                        let admission = ksip_transaction::RegisteredAdmission {
+                            source_aor: fields.source_aor,
+                            source_contact: fields.caller_contact_uri.to_owned(),
+                            recipient_aor: fields.recipient_aor,
+                        };
+                        let now = elapsed_ms(clock_start);
+                        let outcome =
+                            engine.receive_registered(message.clone(), peer, admission, now);
+                        if outcome.handled {
+                            proxy_received = proxy_received.saturating_add(1);
+                            if proxy_received == 1 || proxy_received.is_multiple_of(1024) {
+                                logger.emit(
+                                    Level::Info,
+                                    "SIP",
+                                    Some("INVITE"),
+                                    "Proxy datagram processed",
+                                    &[
+                                        ("bytes", (size as u64).into()),
+                                        ("received", proxy_received.into()),
+                                    ],
+                                );
+                            }
+                        }
+                        drive_actions(
+                            engine,
+                            workers,
+                            &socket,
+                            outcome.actions,
+                            now,
+                            &mut proxy_send_errors,
+                        );
                         continue;
                     }
                 }
@@ -510,7 +648,7 @@ fn drive_actions(
                 revision,
                 message,
                 peer,
-                ..
+                admission,
             } => {
                 let job = proxy::Job {
                     id,
@@ -518,6 +656,7 @@ fn drive_actions(
                     message,
                     peer,
                     queued_at: Instant::now(),
+                    admission,
                 };
                 if let Err((id, revision)) = workers.submit(job) {
                     actions.extend(engine.complete_route(

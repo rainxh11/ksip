@@ -1,7 +1,7 @@
 //! Bounded asynchronous policy evaluation for native proxy transactions.
 use ksip_runtime::{Decision, Header, Initialization, Metadata, Request, Runtime, Transport};
 use ksip_sip::{Message, StartLine};
-use ksip_transaction::{RouteDecision, TransactionId};
+use ksip_transaction::{RegisteredAdmission, RouteDecision, TransactionId};
 use std::{
     net::SocketAddr,
     sync::{
@@ -19,11 +19,18 @@ pub struct Job {
     pub message: Message,
     pub peer: SocketAddr,
     pub queued_at: Instant,
+    pub admission: Option<RegisteredAdmission>,
 }
 pub struct Completion {
     pub id: TransactionId,
     pub revision: u64,
-    pub decision: RouteDecision,
+    pub decision: WorkDecision,
+    pub peer: SocketAddr,
+    pub admission: Option<RegisteredAdmission>,
+}
+pub enum WorkDecision {
+    Native(RouteDecision),
+    Location(String),
 }
 #[derive(Default)]
 pub struct Stats {
@@ -34,7 +41,7 @@ pub struct Stats {
 }
 pub struct WorkerConfig {
     pub listener: SocketAddr,
-    pub trusted: SocketAddr,
+    pub trusted: Option<SocketAddr>,
     pub domain: String,
     pub target_domain: String,
     pub group: Option<ksip_config::Group>,
@@ -88,16 +95,16 @@ impl Workers {
                     };
                     let decision = if job.queued_at.elapsed() > Duration::from_millis(250) {
                         stats.late.fetch_add(1, Ordering::Relaxed);
-                        RouteDecision::Failed
+                        WorkDecision::Native(RouteDecision::Failed)
                     } else {
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             evaluate(&runtime, &init, &policy, &job)
                         }))
-                        .unwrap_or(RouteDecision::Failed)
+                        .unwrap_or(WorkDecision::Native(RouteDecision::Failed))
                     };
                     let decision = if job.queued_at.elapsed() > Duration::from_millis(500) {
                         stats.late.fetch_add(1, Ordering::Relaxed);
-                        RouteDecision::Failed
+                        WorkDecision::Native(RouteDecision::Failed)
                     } else {
                         decision
                     };
@@ -108,6 +115,8 @@ impl Workers {
                             id: job.id,
                             revision: job.revision,
                             decision,
+                            peer: job.peer,
+                            admission: job.admission,
                         })
                         .is_err()
                     {
@@ -157,34 +166,43 @@ impl Drop for Workers {
 }
 struct Policy {
     listener: SocketAddr,
-    trusted: SocketAddr,
+    trusted: Option<SocketAddr>,
     domain: String,
     target_domain: String,
     group: Option<ksip_config::Group>,
 }
-fn evaluate(runtime: &Runtime, init: &Initialization, policy: &Policy, job: &Job) -> RouteDecision {
-    let Policy {
-        listener,
-        trusted,
-        domain,
-        target_domain,
-        group,
-    } = policy;
-    if job.peer != *trusted {
-        return RouteDecision::Failed;
-    }
+fn evaluate(runtime: &Runtime, init: &Initialization, policy: &Policy, job: &Job) -> WorkDecision {
+    let failed = || WorkDecision::Native(RouteDecision::Failed);
     let StartLine::Request { method, uri } = job.message.start_line() else {
-        return RouteDecision::Failed;
+        return failed();
     };
-    let Some(user) = numeric_user(uri, domain) else {
-        return RouteDecision::Failed;
+    let user = match (&job.admission, policy.trusted) {
+        (None, Some(trusted)) if job.peer == trusted => {
+            let Some(user) = numeric_user(uri, &policy.domain) else {
+                return failed();
+            };
+            user.to_owned()
+        }
+        (Some(admission), None) => {
+            let Ok(fields) = job.message.location_invite(&policy.domain, job.peer) else {
+                return failed();
+            };
+            if fields.source_aor != admission.source_aor
+                || fields.caller_contact_uri != admission.source_contact
+                || fields.recipient_aor != admission.recipient_aor
+            {
+                return failed();
+            }
+            fields.recipient_user.to_owned()
+        }
+        _ => return failed(),
     };
     let request = Request {
         metadata: Metadata {
             method: method.clone(),
             request_uri: uri.clone(),
             source_address: job.peer.to_string(),
-            listener: listener.to_string(),
+            listener: policy.listener.to_string(),
             protocol: Transport::Udp,
             transaction_id: Some(job.id.to_string()),
             revision: job.revision,
@@ -200,9 +218,35 @@ fn evaluate(runtime: &Runtime, init: &Initialization, policy: &Policy, job: &Job
         body: job.message.body().to_vec(),
     };
     let Ok(Ok(decision)) = runtime.invoke_for_proxy(init, request) else {
-        return RouteDecision::Failed;
+        return failed();
     };
-    translate(decision, user, target_domain, group.as_ref())
+    if job.admission.is_some() {
+        registered_decision(decision, &user)
+    } else {
+        WorkDecision::Native(translate(
+            decision,
+            &user,
+            &policy.target_domain,
+            policy.group.as_ref(),
+        ))
+    }
+}
+fn registered_decision(decision: Decision, recipient_user: &str) -> WorkDecision {
+    match decision {
+        Decision::Relay(target)
+            if target.listener.is_none()
+                && ksip_sip::valid_location_target(&target.uri, recipient_user) =>
+        {
+            WorkDecision::Location(target.uri)
+        }
+        Decision::Respond(reply) => WorkDecision::Native(translate(
+            Decision::Respond(reply),
+            recipient_user,
+            "",
+            None,
+        )),
+        _ => WorkDecision::Native(RouteDecision::Failed),
+    }
 }
 fn numeric_user<'a>(uri: &'a str, domain: &str) -> Option<&'a str> {
     let user = uri
@@ -371,6 +415,50 @@ mod tests {
                 None
             ),
             RouteDecision::Failed
+        ));
+    }
+    #[test]
+    fn registered_decision_only_accepts_exact_logical_recipient() {
+        let target = |uri: &str, listener: Option<&str>| {
+            Decision::Relay(Target {
+                uri: uri.into(),
+                listener: listener.map(str::to_owned),
+            })
+        };
+        assert!(matches!(
+            registered_decision(target("sip:bob@location.invalid", None), "bob"),
+            WorkDecision::Location(_)
+        ));
+        for (uri, listener) in [
+            ("sip:alice@location.invalid", None),
+            ("sip:bob@outside.invalid", None),
+            ("sip:bob@location.invalid;transport=udp", None),
+            ("sip:bob@location.invalid", Some("other")),
+        ] {
+            assert!(matches!(
+                registered_decision(target(uri, listener), "bob"),
+                WorkDecision::Native(RouteDecision::Failed)
+            ));
+        }
+        assert!(matches!(
+            registered_decision(
+                Decision::Respond(Reply {
+                    status: 200,
+                    reason: None
+                }),
+                "bob"
+            ),
+            WorkDecision::Native(RouteDecision::Failed)
+        ));
+        assert!(matches!(
+            registered_decision(
+                Decision::Respond(Reply {
+                    status: 403,
+                    reason: Some("Forbidden".into())
+                }),
+                "bob"
+            ),
+            WorkDecision::Native(RouteDecision::Reply { status: 403, .. })
         ));
     }
 }

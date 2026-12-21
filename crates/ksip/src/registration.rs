@@ -21,6 +21,11 @@ struct Cached {
     response: Vec<u8>,
     expires_at: u64,
 }
+/// A host-owned, currently registered destination.
+pub struct Resolved {
+    pub uri: String,
+    pub peer: SocketAddr,
+}
 /// Exclusive ownership serializes nonce use, binding commits and transaction cache updates.
 pub struct Server {
     domain: String,
@@ -48,6 +53,47 @@ impl Server {
             registrar,
             cache: Vec::new(),
         })
+    }
+    /// Check that an authenticated registration still contains this exact source flow.
+    pub fn source_active(&mut self, aor: &str, contact: &str, peer: SocketAddr, now: u64) -> bool {
+        self.registrar.lookup(now, aor).is_ok_and(|bindings| {
+            bindings.iter().any(|binding| {
+                binding.uri == contact
+                    && binding
+                        .flow
+                        .as_deref()
+                        .and_then(|flow| flow.parse::<SocketAddr>().ok())
+                        == Some(peer)
+            })
+        })
+    }
+    /// Resolve the highest-priority live host-validated flow for a local AoR.
+    pub fn resolve(&mut self, aor: &str, now: u64) -> Option<Resolved> {
+        self.registrar
+            .lookup(now, aor)
+            .ok()?
+            .into_iter()
+            .find_map(|binding| {
+                let peer = binding.flow.as_deref()?.parse::<SocketAddr>().ok()?;
+                Some(Resolved {
+                    uri: binding.uri,
+                    peer,
+                })
+            })
+    }
+    /// Recheck both ends immediately before an uncommitted call is forwarded.
+    pub fn resolve_call(
+        &mut self,
+        source_aor: &str,
+        source_contact: &str,
+        source_peer: SocketAddr,
+        recipient_aor: &str,
+        now: u64,
+    ) -> Option<Resolved> {
+        if !self.source_active(source_aor, source_contact, source_peer, now) {
+            return None;
+        }
+        self.resolve(recipient_aor, now)
     }
     /// Process a syntactically parsed REGISTER. Responses are returned for sending
     /// only to the datagram source; malformed requests do not receive a response.
@@ -379,5 +425,185 @@ mod tests {
         assert!(next.starts_with(b"SIP/2.0 401 "));
         assert_ne!(nonce(&first), nonce(&next));
         assert_eq!(server.cache.len(), 1);
+    }
+    #[test]
+    fn registered_flow_resolution_rechecks_identity_source_and_expiry() {
+        let peer: SocketAddr = "127.0.0.1:5061".parse().unwrap();
+        let ha1 = hash("alice:sip.lab.invalid:synthetic-password");
+        let credentials = Credentials::parse(
+            format!("alice:sip.lab.invalid:{ha1}\n").as_bytes(),
+            "sip.lab.invalid",
+        )
+        .unwrap();
+        let mut server = Server::new("sip.lab.invalid".into(), credentials, 30).unwrap();
+        let contact = "Contact: <sip:alice@127.0.0.1:5061>;expires=2\r\n";
+        let n = challenge(&mut server, peer, 0, 1, "flow-c", contact);
+        assert!(
+            send(
+                &mut server,
+                &request(2, "flow", contact, Some(&authorization(&n, None))),
+                peer,
+                0
+            )
+            .starts_with(b"SIP/2.0 200 ")
+        );
+        let aor = "sip:alice@sip.lab.invalid";
+        let uri = "sip:alice@127.0.0.1:5061";
+        assert!(server.source_active(aor, uri, peer, 1));
+        assert!(!server.source_active(aor, uri, "127.0.0.1:5062".parse().unwrap(), 1));
+        assert!(!server.source_active(aor, "sip:alice@127.0.0.1:5062", peer, 1));
+        let resolved = server.resolve(aor, 1).unwrap();
+        assert_eq!((resolved.uri.as_str(), resolved.peer), (uri, peer));
+        assert!(!server.source_active(aor, uri, peer, 2));
+        assert!(server.resolve(aor, 2).is_none());
+    }
+    #[test]
+    fn pending_call_rechecks_source_and_destination_expiry_and_unregister() {
+        let domain = "sip.lab.invalid";
+        let alice = "sip:alice@sip.lab.invalid";
+        let bob = "sip:bob@sip.lab.invalid";
+        let alice_peer: SocketAddr = "127.0.0.1:5061".parse().unwrap();
+        let bob_peer: SocketAddr = "127.0.0.1:5062".parse().unwrap();
+        let alice_uri = "sip:alice@127.0.0.1:5061";
+        let bob_uri = "sip:bob@127.0.0.1:5062";
+        let alice_ha1 = hash("alice:sip.lab.invalid:synthetic-password");
+        let bob_ha1 = hash("bob:sip.lab.invalid:synthetic-password");
+        let credentials = Credentials::parse(
+            format!("alice:{domain}:{alice_ha1}\nbob:{domain}:{bob_ha1}\n").as_bytes(),
+            domain,
+        )
+        .unwrap();
+        let mut server = Server::new(domain.into(), credentials, 30).unwrap();
+        let bind = |aor: &str, uri: &str, peer: SocketAddr, expiry: u32| Registration {
+            aor: aor.into(),
+            call_id: format!("call-{aor}"),
+            cseq: 1,
+            updates: Changes::Contacts(vec![ContactUpdate {
+                uri: uri.into(),
+                expires: expiry,
+                q: 1000,
+                flow: Some(peer.to_string()),
+            }]),
+        };
+        server
+            .registrar
+            .register(0, alice, bind(alice, alice_uri, alice_peer, 2))
+            .unwrap();
+        server
+            .registrar
+            .register(0, bob, bind(bob, bob_uri, bob_peer, 4))
+            .unwrap();
+        assert_eq!(
+            server
+                .resolve_call(alice, alice_uri, alice_peer, bob, 1)
+                .unwrap()
+                .peer,
+            bob_peer
+        );
+        assert!(
+            server
+                .resolve_call(alice, alice_uri, alice_peer, bob, 2)
+                .is_none()
+        );
+        server
+            .registrar
+            .register(
+                2,
+                alice,
+                Registration {
+                    aor: alice.into(),
+                    call_id: "renew-a".into(),
+                    cseq: 1,
+                    updates: Changes::Contacts(vec![ContactUpdate {
+                        uri: alice_uri.into(),
+                        expires: 10,
+                        q: 1000,
+                        flow: Some(alice_peer.to_string()),
+                    }]),
+                },
+            )
+            .unwrap();
+        assert!(
+            server
+                .resolve_call(alice, alice_uri, alice_peer, bob, 4)
+                .is_none()
+        );
+        server
+            .registrar
+            .register(
+                4,
+                bob,
+                Registration {
+                    aor: bob.into(),
+                    call_id: "renew-b".into(),
+                    cseq: 1,
+                    updates: Changes::Contacts(vec![ContactUpdate {
+                        uri: bob_uri.into(),
+                        expires: 10,
+                        q: 1000,
+                        flow: Some(bob_peer.to_string()),
+                    }]),
+                },
+            )
+            .unwrap();
+        assert!(
+            server
+                .resolve_call(alice, alice_uri, alice_peer, bob, 4)
+                .is_some()
+        );
+        server
+            .registrar
+            .register(
+                4,
+                bob,
+                Registration {
+                    aor: bob.into(),
+                    call_id: "remove-b".into(),
+                    cseq: 1,
+                    updates: Changes::Wildcard,
+                },
+            )
+            .unwrap();
+        assert!(
+            server
+                .resolve_call(alice, alice_uri, alice_peer, bob, 4)
+                .is_none()
+        );
+        server
+            .registrar
+            .register(
+                4,
+                bob,
+                Registration {
+                    aor: bob.into(),
+                    call_id: "restore-b".into(),
+                    cseq: 1,
+                    updates: Changes::Contacts(vec![ContactUpdate {
+                        uri: bob_uri.into(),
+                        expires: 10,
+                        q: 1000,
+                        flow: Some(bob_peer.to_string()),
+                    }]),
+                },
+            )
+            .unwrap();
+        server
+            .registrar
+            .register(
+                4,
+                alice,
+                Registration {
+                    aor: alice.into(),
+                    call_id: "remove-a".into(),
+                    cseq: 1,
+                    updates: Changes::Wildcard,
+                },
+            )
+            .unwrap();
+        assert!(
+            server
+                .resolve_call(alice, alice_uri, alice_peer, bob, 4)
+                .is_none()
+        );
     }
 }
