@@ -21,11 +21,20 @@ jobs:
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge fmt --manifest-path sdks/rust/Cargo.toml -- --check
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge clippy --manifest-path sdks/rust/Cargo.toml --locked --all-targets -- -D warnings
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge test --manifest-path sdks/rust/Cargo.toml --locked
-          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 sh sdks/rust/build.sh
+          docker build -f sdks/rust/Dockerfile -t ksip-rust-sdk:0.1.0 .
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache -w /workspace ksip-rust-sdk:0.1.0 sh sdks/rust/build.sh
+      - name: TinyGo SDK and component
+        run: |
+          docker build -f sdks/go/Dockerfile -t ksip-go-sdk:0.1 .
+          docker run --rm -v "$PWD:/work" ksip-go-sdk:0.1
+      - name: Cross-language component conformance
+        run: docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin conformance -- artifacts/rust.wasm artifacts/go.wasm
       - name: Build runtime image
         run: docker build -t ksip:ci .
       - name: SIPp integration
         run: |
           trap 'docker compose -f lab/sipp/compose.yml down --volumes' EXIT
           docker compose -f lab/sipp/compose.yml up --build --abort-on-container-exit --exit-code-from sipp
+
+
 
