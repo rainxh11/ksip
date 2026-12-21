@@ -114,6 +114,20 @@ struct Dialog {
     peer: SocketAddr,
     caller: SocketAddr,
     expires: u64,
+    caller_cseq: u32,
+    callee_cseq: u32,
+    terminating: bool,
+}
+#[derive(Clone)]
+struct Refresh {
+    call_id: String,
+    caller_tag: String,
+    callee_tag: String,
+    caller: SocketAddr,
+    peer: SocketAddr,
+    initiator_is_caller: bool,
+    proposed_contact: String,
+    awaiting_ack: bool,
 }
 struct Transaction {
     id: TransactionId,
@@ -140,6 +154,7 @@ struct Transaction {
     timed_out: bool,
     timer_c_cancelled: bool,
     reserved: bool,
+    refresh: Option<Refresh>,
 }
 pub struct Engine {
     config: EngineConfig,
@@ -177,6 +192,38 @@ fn contact_target(message: &Message) -> Option<String> {
         return None;
     }
     Some(uri.to_owned())
+}
+// A refresh can change its user part but cannot select a new authority or transport.
+fn refresh_authority(uri: &str) -> Option<&str> {
+    let rest = uri.strip_prefix("sip:")?;
+    if rest.contains('?') {
+        return None;
+    }
+    let (authority, params) = rest
+        .split_once(';')
+        .map_or((rest, None), |(a, p)| (a, Some(p)));
+    if params.is_some_and(|p| !p.eq_ignore_ascii_case("transport=udp")) {
+        return None;
+    }
+    let (user, hostport) = authority.rsplit_once('@')?;
+    if user.is_empty() || hostport.is_empty() || !ksip_sip::valid_uri(uri, "INVITE") {
+        return None;
+    }
+    Some(hostport)
+}
+fn same_refresh_authority(previous: &str, proposed: &str) -> bool {
+    refresh_authority(previous)
+        .zip(refresh_authority(proposed))
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+impl Refresh {
+    fn matches(&self, dialog: &Dialog) -> bool {
+        self.call_id == dialog.call_id
+            && self.caller_tag == dialog.caller_tag
+            && self.callee_tag == dialog.callee_tag
+            && self.caller == dialog.caller
+            && self.peer == dialog.peer
+    }
 }
 fn local(message: &Message, peer: SocketAddr, code: u16, reason: &str) -> Option<Action> {
     (if code == 405 {
@@ -603,6 +650,9 @@ impl Engine {
                         == incoming_tag
             }) {
                 tx.server_retransmit = None;
+                if let Some(refresh) = &mut tx.refresh {
+                    refresh.awaiting_ack = false;
+                }
                 return handled(vec![]);
             }
             let tag = message.transaction_fields().ok().and_then(|f| f.to_tag);
@@ -614,27 +664,161 @@ impl Engine {
                 if route.header_values("route").next().is_some() {
                     return handled(vec![]);
                 }
+                let matching_refresh = self.transactions.iter().position(|tx| {
+                    tx.source == peer
+                        && tx.key.cseq == key.cseq
+                        && tx.refresh.as_ref().is_some_and(|r| {
+                            r.call_id == key.call_id
+                                && if r.initiator_is_caller {
+                                    key.from_tag.as_deref() == Some(r.caller_tag.as_str())
+                                        && tag == Some(r.callee_tag.as_str())
+                                } else {
+                                    key.from_tag.as_deref() == Some(r.callee_tag.as_str())
+                                        && tag == Some(r.caller_tag.as_str())
+                                }
+                        })
+                });
+                if matching_refresh.is_some_and(|i| {
+                    self.transactions[i]
+                        .last_status
+                        .is_none_or(|s| !(200..300).contains(&s))
+                }) {
+                    return handled(vec![]);
+                }
+                if self.next_id == u64::MAX {
+                    return handled(vec![]);
+                }
                 let branch = self.branch(TransactionId(self.next_id));
-                self.next_id = self.next_id.saturating_add(1);
+                self.next_id += 1;
+                let Ok(forwarded) =
+                    route.forward_request(&self.config.advertised.to_string(), &branch, None, None)
+                else {
+                    return handled(vec![]);
+                };
+                if let Some(i) = matching_refresh
+                    && let Some(refresh) = &mut self.transactions[i].refresh
+                {
+                    refresh.awaiting_ack = false;
+                }
+                return handled(vec![send(destination, &forwarded)]);
+            }
+            return handled(vec![]);
+        }
+        let tag = message.transaction_fields().ok().and_then(|f| f.to_tag);
+        let is_initial = tag.is_none()
+            && (Some(peer) == self.config.trusted_ingress || admission.is_some())
+            && method == "INVITE"
+            && (admission.is_some() || user_for(uri, &self.config.domain).is_some());
+        let dialog_destination = self.dialog_destination(&key, tag, peer, uri);
+        let in_dialog =
+            matches!(method, "BYE" | "INVITE") && dialog_destination.is_some() && !is_initial;
+        if !is_initial && !in_dialog {
+            if method == "INVITE" && tag.is_some() {
+                return handled(vec![]);
+            }
+            return unhandled();
+        }
+        if method == "BYE"
+            && self.dialogs.iter().any(|d| {
+                d.terminating
+                    && d.call_id == key.call_id
+                    && ((d.caller == peer
+                        && key.from_tag.as_deref() == Some(d.caller_tag.as_str())
+                        && tag == Some(d.callee_tag.as_str()))
+                        || (d.peer == peer
+                            && key.from_tag.as_deref() == Some(d.callee_tag.as_str())
+                            && tag == Some(d.caller_tag.as_str())))
+            })
+        {
+            return handled(
+                local(&message, peer, 491, "Request Pending")
+                    .into_iter()
+                    .collect(),
+            );
+        }
+        let mut refresh = None;
+        if in_dialog && method == "INVITE" {
+            let Some(dialog) = self.dialogs.iter().find(|d| {
+                d.call_id == key.call_id
+                    && ((peer == d.caller
+                        && key.from_tag.as_deref() == Some(&d.caller_tag)
+                        && tag == Some(d.callee_tag.as_str()))
+                        || (peer == d.peer
+                            && key.from_tag.as_deref() == Some(&d.callee_tag)
+                            && tag == Some(d.caller_tag.as_str())))
+            }) else {
+                return handled(vec![]);
+            };
+            if dialog.terminating {
                 return handled(
-                    route
-                        .forward_request(&self.config.advertised.to_string(), &branch, None, None)
-                        .ok()
-                        .map(|m| send(destination, &m))
+                    local(&message, peer, 491, "Request Pending")
                         .into_iter()
                         .collect(),
                 );
             }
-            return handled(vec![]);
-        }
-        let is_initial = (Some(peer) == self.config.trusted_ingress || admission.is_some())
-            && method == "INVITE"
-            && (admission.is_some() || user_for(uri, &self.config.domain).is_some());
-        let tag = message.transaction_fields().ok().and_then(|f| f.to_tag);
-        let dialog_destination = self.dialog_destination(&key, tag, peer, uri);
-        let in_dialog = method == "BYE" && dialog_destination.is_some();
-        if !is_initial && !in_dialog {
-            return unhandled();
+            if self.transactions.iter().any(|t| {
+                t.refresh.as_ref().is_some_and(|r| {
+                    r.matches(dialog) && (t.last_status.is_none_or(|s| s < 200) || r.awaiting_ack)
+                })
+            }) {
+                return handled(
+                    local(&message, peer, 491, "Request Pending")
+                        .into_iter()
+                        .collect(),
+                );
+            }
+            let from_caller = peer == dialog.caller;
+            if key.cseq
+                <= if from_caller {
+                    dialog.caller_cseq
+                } else {
+                    dialog.callee_cseq
+                }
+            {
+                return handled(
+                    local(&message, peer, 500, "Server Internal Error")
+                        .into_iter()
+                        .collect(),
+                );
+            }
+            let previous = if from_caller {
+                &dialog.caller_target
+            } else {
+                &dialog.callee_target
+            };
+            let Some(contact) =
+                contact_target(&message).filter(|c| same_refresh_authority(previous, c))
+            else {
+                return handled(
+                    local(&message, peer, 488, "Not Acceptable Here")
+                        .into_iter()
+                        .collect(),
+                );
+            };
+            if message.local_response(100, "Trying").is_err() {
+                return handled(vec![]);
+            }
+            match message.max_forwards() {
+                Ok(Some(0)) => {
+                    return handled(
+                        local(&message, peer, 483, "Too Many Hops")
+                            .into_iter()
+                            .collect(),
+                    );
+                }
+                Err(_) => return handled(vec![]),
+                _ => {}
+            }
+            refresh = Some(Refresh {
+                call_id: dialog.call_id.clone(),
+                caller_tag: dialog.caller_tag.clone(),
+                callee_tag: dialog.callee_tag.clone(),
+                caller: dialog.caller,
+                peer: dialog.peer,
+                initiator_is_caller: from_caller,
+                proposed_contact: contact,
+                awaiting_ack: false,
+            });
         }
         if is_initial {
             if message.local_response(100, "Trying").is_err() {
@@ -743,6 +927,7 @@ impl Engine {
             timed_out: false,
             timer_c_cancelled: false,
             reserved: false,
+            refresh,
         };
         let actions = if is_initial {
             let mut out = Vec::new();
@@ -776,11 +961,43 @@ impl Engine {
                     }
                 });
             if let Some(request) = request {
+                if let Some(refresh) = &tx.refresh
+                    && let Some(dialog) = self.dialogs.iter_mut().find(|d| refresh.matches(d))
+                {
+                    if refresh.initiator_is_caller {
+                        dialog.caller_cseq = tx.key.cseq;
+                    } else {
+                        dialog.callee_cseq = tx.key.cseq;
+                    }
+                }
+                if method == "BYE"
+                    && let Some(dialog) = self.dialogs.iter_mut().find(|d| {
+                        d.call_id == tx.key.call_id
+                            && ((d.caller == peer
+                                && Some(d.peer) == destination
+                                && tx.key.from_tag.as_deref() == Some(d.caller_tag.as_str())
+                                && tag == Some(d.callee_tag.as_str()))
+                                || (d.peer == peer
+                                    && Some(d.caller) == destination
+                                    && tx.key.from_tag.as_deref() == Some(d.callee_tag.as_str())
+                                    && tag == Some(d.caller_tag.as_str())))
+                    })
+                {
+                    dialog.terminating = true;
+                }
                 tx.forwarded = Some(request.clone());
                 tx.retransmit = Some(now.saturating_add(T1));
-                destination
-                    .map(|p| vec![send(p, &request)])
-                    .unwrap_or_default()
+                let mut actions = Vec::new();
+                if tx.refresh.is_some()
+                    && let Some(Action::Send { peer, bytes }) = local(&message, peer, 100, "Trying")
+                {
+                    tx.cached = Some(bytes.clone());
+                    actions.push(Action::Send { peer, bytes });
+                }
+                if let Some(destination) = destination {
+                    actions.push(send(destination, &request));
+                }
+                actions
             } else {
                 return handled(vec![]);
             }
@@ -917,6 +1134,34 @@ impl Engine {
         if tx.forwarded.is_none() {
             return handled(vec![]);
         }
+        if let Some(refresh) = &tx.refresh {
+            let expected_tag = if refresh.initiator_is_caller {
+                &refresh.callee_tag
+            } else {
+                &refresh.caller_tag
+            };
+            if message.transaction_fields().ok().and_then(|f| f.to_tag)
+                != Some(expected_tag.as_str())
+            {
+                return handled(vec![]);
+            }
+            if (200..300).contains(&status) {
+                let Some(dialog) = self.dialogs.iter().find(|d| refresh.matches(d)) else {
+                    return handled(vec![]);
+                };
+                let previous = if refresh.initiator_is_caller {
+                    &dialog.callee_target
+                } else {
+                    &dialog.caller_target
+                };
+                if contact_target(&message).is_none_or(|c| !same_refresh_authority(previous, &c)) {
+                    return handled(vec![]);
+                }
+                if tx.last_status.is_some_and(|s| s >= 300) {
+                    return handled(vec![]);
+                }
+            }
+        }
         if tx.timed_out {
             if tx.key.method == "INVITE" && status >= 300 {
                 return handled(
@@ -993,6 +1238,12 @@ impl Engine {
             return handled(vec![]);
         };
         let bytes = forwarded_response.serialize();
+        if tx.refresh.is_some()
+            && previous_final.is_some()
+            && tx.cached.as_deref() != Some(bytes.as_slice())
+        {
+            return handled(vec![]);
+        }
         if previous_final.is_some()
             && status >= 300
             && tx.cached.as_deref() != Some(bytes.as_slice())
@@ -1022,6 +1273,9 @@ impl Engine {
             }
         } else {
             tx.retransmit = None;
+            if let Some(refresh) = &mut tx.refresh {
+                refresh.awaiting_ack = true;
+            }
             if previous_final.is_none() {
                 tx.deadline = now.saturating_add(LIFETIME);
                 if tx.key.method == "INVITE" && status >= 300 {
@@ -1033,7 +1287,25 @@ impl Engine {
             {
                 actions.push(send(destination, &ack));
             }
+            if previous_final.is_none()
+                && (200..300).contains(&status)
+                && let Some(refresh) = &tx.refresh
+                && let Some(dialog) = self
+                    .dialogs
+                    .iter_mut()
+                    .find(|d| refresh.matches(d) && !d.terminating)
+                && let Some(contact) = contact_target(&message)
+            {
+                if refresh.initiator_is_caller {
+                    dialog.caller_target = refresh.proposed_contact.clone();
+                    dialog.callee_target = contact;
+                } else {
+                    dialog.callee_target = refresh.proposed_contact.clone();
+                    dialog.caller_target = contact;
+                }
+            }
             if tx.key.method == "INVITE"
+                && tx.refresh.is_none()
                 && (200..300).contains(&status)
                 && let Ok(fields) = message.transaction_fields()
                 && let (Some(from), Some(to)) = (fields.from_tag, fields.to_tag)
@@ -1053,6 +1325,9 @@ impl Engine {
                     peer,
                     caller: tx.source,
                     expires: now.saturating_add(DIALOG_LIFETIME),
+                    caller_cseq: tx.key.cseq,
+                    callee_cseq: 0,
+                    terminating: false,
                 });
             }
             if previous_final.is_none() && tx.key.method == "BYE" && (200..300).contains(&status) {
@@ -1069,6 +1344,22 @@ impl Engine {
                     });
                 }
             }
+            if previous_final.is_none() && tx.key.method == "BYE" && status >= 300 {
+                let tags = tx
+                    .original
+                    .transaction_fields()
+                    .ok()
+                    .map(|f| (f.from_tag.map(str::to_owned), f.to_tag.map(str::to_owned)));
+                if let Some((Some(from), Some(to))) = tags {
+                    for d in self.dialogs.iter_mut().filter(|d| {
+                        d.call_id == tx.key.call_id
+                            && ((d.caller_tag == from && d.callee_tag == to)
+                                || (d.caller_tag == to && d.callee_tag == from))
+                    }) {
+                        d.terminating = false;
+                    }
+                }
+            }
         }
         handled(actions)
     }
@@ -1081,6 +1372,7 @@ impl Engine {
         }
         let mut actions = Vec::new();
         let mut timeouts = Vec::new();
+        let mut failed_byes = Vec::new();
         self.dialogs.retain(|d| now < d.expires);
         let mut groups = std::collections::HashMap::with_capacity(self.forks.len() * 2);
         for group in &self.forks {
@@ -1122,6 +1414,19 @@ impl Engine {
                     {
                         tx.cached = Some(bytes.clone());
                         tx.last_status = Some(408);
+                        if let Some(refresh) = &mut tx.refresh {
+                            refresh.awaiting_ack = true;
+                        }
+                        if tx.key.method == "BYE"
+                            && let Ok(fields) = tx.original.transaction_fields()
+                            && let (Some(from), Some(to)) = (fields.from_tag, fields.to_tag)
+                        {
+                            failed_byes.push((
+                                tx.key.call_id.clone(),
+                                from.to_owned(),
+                                to.to_owned(),
+                            ));
+                        }
                         tx.timed_out = true;
                         tx.revision = tx.revision.saturating_add(1);
                         tx.deadline = now.saturating_add(LIFETIME);
@@ -1177,6 +1482,15 @@ impl Engine {
             true
         });
         drop(groups);
+        for (call_id, from, to) in failed_byes {
+            for dialog in self.dialogs.iter_mut().filter(|d| {
+                d.call_id == call_id
+                    && ((d.caller_tag == from && d.callee_tag == to)
+                        || (d.caller_tag == to && d.callee_tag == from))
+            }) {
+                dialog.terminating = false;
+            }
+        }
         for (id, source, bytes) in timeouts {
             actions.extend(
                 self.fork_response(

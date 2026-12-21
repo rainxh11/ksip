@@ -937,3 +937,361 @@ fn simultaneous_parallel_timeouts_produce_one_aggregate_response() {
         ksip_sip::StartLine::Response { status: 408, .. }
     ));
 }
+
+fn refresh_dialog() -> (Engine, String) {
+    let mut engine = engine();
+    let (_, _, forwarded) = route(&mut engine);
+    let ok = response(&forwarded, 200, "OK");
+    let tag = ok.transaction_fields().unwrap().to_tag.unwrap().to_owned();
+    assert_eq!(
+        engine.receive(ok, addr("127.0.0.1:5070"), 20).actions.len(),
+        1
+    );
+    (engine, tag)
+}
+fn in_dialog(
+    method: &str,
+    uri: &str,
+    tag: &str,
+    cseq: u32,
+    branch: &str,
+    contact: Option<&str>,
+) -> Message {
+    let contact = contact
+        .map(|c| format!("Contact: <{c}>\r\n"))
+        .unwrap_or_default();
+    msg(&format!(
+        "{method} {uri} SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch={branch}\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:100@sip.lab.invalid>;tag={tag}\r\nCall-ID: c1\r\nCSeq: {cseq} {method}\r\nRoute: <sip:127.0.0.1:5060;lr>\r\nMax-Forwards: 70\r\n{contact}Content-Length: 0\r\n\r\n"
+    ))
+}
+fn refresh_response(request: &Message, status: u16, contact: Option<&str>) -> Message {
+    let wire = String::from_utf8(
+        request
+            .local_response(status, if status == 200 { "OK" } else { "Busy Here" })
+            .unwrap(),
+    )
+    .unwrap();
+    if let Some(contact) = contact {
+        msg(&wire.replace(
+            "Content-Length:",
+            &format!("Contact: <{contact}>\r\nContent-Length:"),
+        ))
+    } else {
+        msg(&wire)
+    }
+}
+#[test]
+fn reinvite_refresh_is_staged_and_uses_pinned_peer_without_guest() {
+    let (mut e, tag) = refresh_dialog();
+    let refresh = in_dialog(
+        "INVITE",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        2,
+        "z9hG4bK-refresh",
+        Some("sip:new-a@client.invalid"),
+    );
+    let out = e.receive(refresh.clone(), addr("127.0.0.1:5061"), 21);
+    assert_eq!(out.actions.len(), 2);
+    assert_eq!(sent(&out.actions[1]).0, addr("127.0.0.1:5070"));
+    assert!(
+        out.actions
+            .iter()
+            .all(|a| !matches!(a, Action::Route { .. }))
+    );
+    let forwarded = sent(&out.actions[1]).1;
+    let retrans = e.receive(refresh, addr("127.0.0.1:5061"), 22);
+    assert!(matches!(
+        sent(&retrans.actions[0]).1.start_line(),
+        ksip_sip::StartLine::Response { status: 100, .. }
+    ));
+    let invalid = refresh_response(&forwarded, 200, Some("sip:new@attacker.invalid"));
+    assert!(
+        e.receive(invalid, addr("127.0.0.1:5070"), 23)
+            .actions
+            .is_empty()
+    );
+    let ack_old = in_dialog(
+        "ACK",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        2,
+        "z9hG4bK-early-ack",
+        None,
+    );
+    assert!(
+        e.receive(ack_old, addr("127.0.0.1:5061"), 24)
+            .actions
+            .is_empty()
+    );
+    let ok = refresh_response(&forwarded, 200, Some("sip:new-100@asterisk-a.invalid"));
+    assert_eq!(e.receive(ok, addr("127.0.0.1:5070"), 25).actions.len(), 1);
+    let old = in_dialog(
+        "ACK",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        2,
+        "z9hG4bK-old-ack",
+        None,
+    );
+    assert!(
+        e.receive(old, addr("127.0.0.1:5061"), 26)
+            .actions
+            .is_empty()
+    );
+    let ack = in_dialog(
+        "ACK",
+        "sip:new-100@asterisk-a.invalid",
+        &tag,
+        2,
+        "z9hG4bK-good-ack",
+        None,
+    );
+    assert_eq!(e.receive(ack, addr("127.0.0.1:5061"), 27).actions.len(), 1);
+}
+#[test]
+fn reinvite_overlap_and_wrong_contact_fail_closed() {
+    let (mut e, tag) = refresh_dialog();
+    let wrong = in_dialog(
+        "INVITE",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        2,
+        "z9hG4bK-wrong",
+        Some("sip:a@attacker.invalid"),
+    );
+    let out = e.receive(wrong, addr("127.0.0.1:5061"), 21);
+    assert!(matches!(
+        sent(&out.actions[0]).1.start_line(),
+        ksip_sip::StartLine::Response { status: 488, .. }
+    ));
+    let first = in_dialog(
+        "INVITE",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        2,
+        "z9hG4bK-first",
+        Some("sip:a@client.invalid"),
+    );
+    let fwd = sent(&e.receive(first, addr("127.0.0.1:5061"), 22).actions[1]).1;
+    let overlap = in_dialog(
+        "INVITE",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        3,
+        "z9hG4bK-overlap",
+        Some("sip:a@client.invalid"),
+    );
+    let out = e.receive(overlap.clone(), addr("127.0.0.1:5061"), 23);
+    assert!(matches!(
+        sent(&out.actions[0]).1.start_line(),
+        ksip_sip::StartLine::Response { status: 491, .. }
+    ));
+    e.receive(
+        refresh_response(&fwd, 200, Some("sip:100@asterisk-a.invalid")),
+        addr("127.0.0.1:5070"),
+        24,
+    );
+    assert!(matches!(
+        sent(
+            &e.receive(overlap.clone(), addr("127.0.0.1:5061"), 25)
+                .actions[0]
+        )
+        .1
+        .start_line(),
+        ksip_sip::StartLine::Response { status: 491, .. }
+    ));
+    let ack = in_dialog(
+        "ACK",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        2,
+        "z9hG4bK-2xxack",
+        None,
+    );
+    e.receive(ack, addr("127.0.0.1:5061"), 26);
+    assert!(
+        matches!(sent(&e.receive(overlap,addr("127.0.0.1:5061"),27).actions[1]).1.start_line(),ksip_sip::StartLine::Request{method,..} if method=="INVITE")
+    );
+}
+#[test]
+fn reinvite_cancel_failure_keeps_previous_targets_and_allows_ack() {
+    let (mut e, tag) = refresh_dialog();
+    let refresh = in_dialog(
+        "INVITE",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        2,
+        "z9hG4bK-cancel-refresh",
+        Some("sip:new-a@client.invalid"),
+    );
+    let fwd = sent(
+        &e.receive(refresh.clone(), addr("127.0.0.1:5061"), 21)
+            .actions[1],
+    )
+    .1;
+    let cancel = refresh.derive_cancel().unwrap();
+    assert_eq!(
+        e.receive(cancel, addr("127.0.0.1:5061"), 22).actions.len(),
+        1
+    );
+    let provisional = refresh_response(&fwd, 180, None);
+    assert_eq!(
+        e.receive(provisional, addr("127.0.0.1:5070"), 23)
+            .actions
+            .len(),
+        2
+    );
+    let failed = refresh_response(&fwd, 487, None);
+    assert_eq!(
+        e.receive(failed, addr("127.0.0.1:5070"), 24).actions.len(),
+        2
+    );
+    let ack = in_dialog(
+        "ACK",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        2,
+        "z9hG4bK-cancel-refresh",
+        None,
+    );
+    assert!(
+        e.receive(ack, addr("127.0.0.1:5061"), 25)
+            .actions
+            .is_empty()
+    );
+    let bye = in_dialog(
+        "BYE",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        3,
+        "z9hG4bK-bye-after",
+        None,
+    );
+    assert_eq!(
+        sent(&e.receive(bye, addr("127.0.0.1:5061"), 26).actions[0]).0,
+        addr("127.0.0.1:5070")
+    );
+}
+
+#[test]
+fn reverse_direction_refresh_keeps_both_peers_pinned() {
+    let (mut e, tag) = refresh_dialog();
+    let wire = format!(
+        "INVITE sip:a@client.invalid SIP/2.0\r\nVia: SIP/2.0/UDP asterisk-a.invalid:5070;branch=z9hG4bK-reverse\r\nFrom: <sip:100@sip.lab.invalid>;tag={tag}\r\nTo: <sip:a@client.invalid>;tag=caller\r\nCall-ID: c1\r\nCSeq: 1 INVITE\r\nRoute: <sip:127.0.0.1:5060;lr>\r\nMax-Forwards: 70\r\nContact: <sip:new-100@asterisk-a.invalid>\r\nContent-Length: 0\r\n\r\n"
+    );
+    let out = e.receive(msg(&wire), addr("127.0.0.1:5070"), 21);
+    assert_eq!(sent(&out.actions[1]).0, addr("127.0.0.1:5061"));
+    let fwd = sent(&out.actions[1]).1;
+    assert_eq!(
+        e.receive(
+            refresh_response(&fwd, 200, Some("sip:new-a@client.invalid")),
+            addr("127.0.0.1:5061"),
+            22
+        )
+        .actions
+        .len(),
+        1
+    );
+    let ack = wire
+        .replace(
+            "INVITE sip:a@client.invalid",
+            "ACK sip:new-a@client.invalid",
+        )
+        .replace("CSeq: 1 INVITE", "CSeq: 1 ACK")
+        .replace("z9hG4bK-reverse", "z9hG4bK-reverse-ack")
+        .replace("Contact: <sip:new-100@asterisk-a.invalid>\r\n", "");
+    let out = e.receive(msg(&ack), addr("127.0.0.1:5070"), 23);
+    assert_eq!(sent(&out.actions[0]).0, addr("127.0.0.1:5061"));
+}
+#[test]
+fn bye_completion_prevents_late_refresh_from_recreating_dialog() {
+    let (mut e, tag) = refresh_dialog();
+    let refresh = in_dialog(
+        "INVITE",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        2,
+        "z9hG4bK-bye-race-refresh",
+        Some("sip:new-a@client.invalid"),
+    );
+    let fwd_refresh = sent(&e.receive(refresh, addr("127.0.0.1:5061"), 21).actions[1]).1;
+    let bye = in_dialog(
+        "BYE",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        3,
+        "z9hG4bK-bye-race",
+        None,
+    );
+    let fwd_bye = sent(&e.receive(bye, addr("127.0.0.1:5061"), 22).actions[0]).1;
+    assert_eq!(
+        e.receive(
+            refresh_response(&fwd_bye, 200, None),
+            addr("127.0.0.1:5070"),
+            23
+        )
+        .actions
+        .len(),
+        1
+    );
+    assert!(
+        e.receive(
+            refresh_response(&fwd_refresh, 200, Some("sip:new@asterisk-a.invalid")),
+            addr("127.0.0.1:5070"),
+            24
+        )
+        .actions
+        .is_empty()
+    );
+    let ack = in_dialog(
+        "ACK",
+        "sip:new@asterisk-a.invalid",
+        &tag,
+        2,
+        "z9hG4bK-late-ack",
+        None,
+    );
+    assert!(
+        e.receive(ack, addr("127.0.0.1:5061"), 25)
+            .actions
+            .is_empty()
+    );
+}
+#[test]
+fn refresh_rejects_route_escape_and_wrong_response_tag() {
+    let (mut e, tag) = refresh_dialog();
+    let bad = in_dialog(
+        "INVITE",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        2,
+        "z9hG4bK-bad-param",
+        Some("sip:a@client.invalid;maddr=attacker.invalid"),
+    );
+    assert!(matches!(
+        sent(&e.receive(bad, addr("127.0.0.1:5061"), 21).actions[0])
+            .1
+            .start_line(),
+        ksip_sip::StartLine::Response { status: 488, .. }
+    ));
+    let invite = in_dialog(
+        "INVITE",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        2,
+        "z9hG4bK-valid-refresh",
+        Some("sip:a@client.invalid"),
+    );
+    let fwd = sent(&e.receive(invite, addr("127.0.0.1:5061"), 22).actions[1]).1;
+    let good = refresh_response(&fwd, 200, Some("sip:new@asterisk-a.invalid"));
+    let wrong = msg(&String::from_utf8(good.serialize())
+        .unwrap()
+        .replace(&format!(";tag={tag}"), ";tag=forged"));
+    assert!(
+        e.receive(wrong, addr("127.0.0.1:5070"), 23)
+            .actions
+            .is_empty()
+    );
+    assert_eq!(e.receive(good, addr("127.0.0.1:5070"), 24).actions.len(), 1);
+}

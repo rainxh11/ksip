@@ -148,6 +148,7 @@ impl Engine {
             timed_out: false,
             timer_c_cancelled: false,
             reserved: !parallel,
+            refresh: None,
         });
         if parallel {
             actions.push(send(alternate, &alternate_message));
