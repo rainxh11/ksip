@@ -19,7 +19,14 @@ SIPp sends all initial requests to KSIP, and tests assert signaling through
 KSIP for the answer/ACK/BYE, busy/ACK and CANCEL flows. A separate synthetic
 RTP exchange checks PCMU echo to the selected PBX. Packet captures at both
 Asterisk namespaces and call IDs from SIPp traces verify the selected target,
-one sent to the other PBX, and one logical downstream INVITE branch per call.
+no INVITE sent to the other PBX, and one logical downstream INVITE branch per call.
 Logs, JUnit, JSON and captures are under `artifacts/asterisk/a/` and `/b/`.
 The fixed network is internal and test-only. Separate A/B runs show routing to
 both configured targets; they do not demonstrate dispatcher policy or failover.
+
+
+The separately invoked `sh lab/asterisk/run-group.sh` exercises extension 110
+when `config/proxy-group.toml` and the corresponding proxy implementation are
+available: A returns 503 and B answers. It requires A's 503 before the B INVITE,
+distinct A/B branches, ACK to each PBX, and BYE to B. This group scenario is a
+separate gate and is not included in `run.sh`.

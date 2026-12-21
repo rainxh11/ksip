@@ -16,8 +16,8 @@ for pattern in ('*.log', 'results.json', 'junit.xml'):
     for old in OUT.glob(pattern):
         old.unlink()
 TARGET = os.environ.get('LAB_TARGET', 'a')
-assert TARGET in ('a', 'b')
-PBX = {'a': '172.29.83.11', 'b': '172.29.83.12'}[TARGET]
+assert TARGET in ('a', 'b', 'group')
+PBX = {'a': '172.29.83.11', 'b': '172.29.83.12', 'group': '172.29.83.12'}[TARGET]
 KSIP = ('172.29.83.10', 5060)
 SOURCE = ('172.29.83.20', 5061)
 RESULTS = []
@@ -161,7 +161,7 @@ def media_echo():
     CALLS['media'] = callid
 
 
-def packets(path):
+def timed_packets(path):
     data = path.read_bytes()
     assert len(data) >= 24, f'empty capture {path}'
     magic = data[:4]
@@ -170,7 +170,8 @@ def packets(path):
     link = struct.unpack_from(order + 'I', data, 20)[0]
     offset = 24
     while offset + 16 <= len(data):
-        captured = struct.unpack_from(order + 'I', data, offset + 8)[0]
+        seconds, fraction, captured = struct.unpack_from(order + 'III', data, offset)
+        timestamp = seconds + fraction / (1_000_000_000 if magic in (b'\x4d\x3c\xb2\xa1', b'\xa1\xb2\x3c\x4d') else 1_000_000)
         start = offset + 16
         if start + captured > len(data):
             break
@@ -185,7 +186,12 @@ def packets(path):
             continue
         source = socket.inet_ntoa(frame[ipstart + 12:ipstart + 16])
         destination = socket.inet_ntoa(frame[ipstart + 16:ipstart + 20])
-        yield source, destination, frame[ipstart + ihl + 8:].decode('ascii', errors='replace')
+        yield timestamp, source, destination, frame[ipstart + ihl + 8:].decode('ascii', errors='replace')
+
+
+def packets(path):
+    for _, source, destination, packet in timed_packets(path):
+        yield source, destination, packet
 
 
 def upstream_assertions():
@@ -206,13 +212,58 @@ def upstream_assertions():
     (OUT / 'upstream-summary.json').write_text(json.dumps({'target': TARGET, 'calls': CALLS, 'one_branch_each': True}, indent=2) + '\n')
 
 
+def group_upstream_assertions():
+    assert 'group' in CALLS, f'group call missing: {CALLS}'
+    time.sleep(.5)
+    callid = CALLS['group']
+    def for_call(target):
+        return [(ts, src, dst, packet) for ts, src, dst, packet in timed_packets(OUT / f'{target}.pcap')
+                if re.search(r'(?im)^Call-ID:\s*' + re.escape(callid) + r'\s*\r?$', packet)]
+    a, b = for_call('a'), for_call('b')
+    def sent_to(rows, ip, method):
+        return [(ts, packet) for ts, src, dst, packet in rows
+                if src == KSIP[0] and dst == ip and packet.startswith(method + ' ')]
+    first = sent_to(a, '172.29.83.11', 'INVITE')
+    second = sent_to(b, '172.29.83.12', 'INVITE')
+    def branches(items):
+        return {re.search(r'(?im)^Via:.*?;branch=([^;\s\r\n]+)', packet).group(1) for _, packet in items}
+    ab, bb = branches(first), branches(second)
+    assert len(ab) == len(bb) == 1 and ab != bb, f'expected distinct single branches: {ab}, {bb}'
+    failures = [ts for ts, src, dst, packet in a if src == '172.29.83.11' and dst == KSIP[0]
+                and packet.startswith('SIP/2.0 503 ') and re.search(r'(?im)^CSeq:\s*1 INVITE', packet)]
+    assert failures, 'Asterisk A did not send INVITE 503'
+    assert min(failures) < min(ts for ts, _ in second), 'B INVITE preceded A 503'
+    assert sent_to(a, '172.29.83.11', 'ACK'), 'no non-2xx ACK to A'
+    assert sent_to(b, '172.29.83.12', 'ACK'), 'no 2xx ACK to B'
+    assert sent_to(b, '172.29.83.12', 'BYE'), 'no BYE to B'
+    (OUT / 'upstream-summary.json').write_text(json.dumps({
+        'call_id': callid, 'a_branches': sorted(ab), 'b_branches': sorted(bb),
+        'a_503_before_b_invite': True, 'acks_to_both': True, 'bye_to_b': True,
+    }, indent=2) + '\n')
+
+
+def wait_for_capture_assertions(operation):
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            operation()
+            return
+        except AssertionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.2)
+
+
 def main():
     ready = check('captures-ready', captures_ready) & check('ksip-health', health)
-    if ready:
+    if ready and TARGET == 'group':
+        check('sipp-group', lambda: run_sipp('group'))
+        check('group-upstream-signaling', lambda: wait_for_capture_assertions(group_upstream_assertions))
+    elif ready:
         for name in ('answer', 'reject', 'cancel'):
             check('sipp-' + name, lambda name=name: run_sipp(name))
         check('rtp-echo', media_echo)
-        check('upstream-signaling', upstream_assertions)
+        check('upstream-signaling', lambda: wait_for_capture_assertions(upstream_assertions))
     failures = sum(item['error'] is not None for item in RESULTS)
     suite = ET.Element('testsuite', name='ksip-asterisk', tests=str(len(RESULTS)), failures=str(failures))
     for item in RESULTS:
@@ -227,3 +278,5 @@ def main():
 
 if __name__ == '__main__':
     raise SystemExit(main())
+
+

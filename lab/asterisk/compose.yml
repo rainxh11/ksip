@@ -5,7 +5,8 @@ services:
       ASTERISK_TERMINAL_OPTS: "-n"
     volumes:
       - ./pjsip.conf:/etc/asterisk/pjsip.conf:ro
-      - ./extensions.conf:/etc/asterisk/extensions.conf:ro
+      - ./extensions.conf:/etc/asterisk/extensions-common.conf:ro
+      - ./extensions-a.conf:/etc/asterisk/extensions.conf:ro
       - ./rtp.conf:/etc/asterisk/rtp.conf:ro
     healthcheck:
       test: ["CMD-SHELL", "asterisk -rx 'core show uptime' | grep -q 'System uptime'"]
@@ -17,6 +18,11 @@ services:
         ipv4_address: 172.29.83.11
   asterisk-b:
     <<: *asterisk
+    volumes:
+      - ./pjsip.conf:/etc/asterisk/pjsip.conf:ro
+      - ./extensions.conf:/etc/asterisk/extensions-common.conf:ro
+      - ./extensions-b.conf:/etc/asterisk/extensions.conf:ro
+      - ./rtp.conf:/etc/asterisk/rtp.conf:ro
     networks:
       lab:
         ipv4_address: 172.29.83.12
@@ -43,7 +49,7 @@ services:
     build:
       context: ../..
       dockerfile: lab/asterisk/Dockerfile
-    entrypoint: ["tcpdump", "-i", "any", "-U", "-s", "0", "-w", "/artifacts/a.pcap", "udp port 5060"]
+    entrypoint: ["tcpdump", "--immediate-mode", "-i", "any", "-U", "-s", "0", "-w", "/artifacts/a.pcap", "udp port 5060"]
     cap_add: [NET_RAW]
     network_mode: service:asterisk-a
     volumes: ["../../artifacts/asterisk/${LAB_TARGET:-a}:/artifacts"]
@@ -54,7 +60,7 @@ services:
     build:
       context: ../..
       dockerfile: lab/asterisk/Dockerfile
-    entrypoint: ["tcpdump", "-i", "any", "-U", "-s", "0", "-w", "/artifacts/b.pcap", "udp port 5060"]
+    entrypoint: ["tcpdump", "--immediate-mode", "-i", "any", "-U", "-s", "0", "-w", "/artifacts/b.pcap", "udp port 5060"]
     cap_add: [NET_RAW]
     network_mode: service:asterisk-b
     volumes: ["../../artifacts/asterisk/${LAB_TARGET:-a}:/artifacts"]
@@ -78,4 +84,3 @@ networks:
     ipam:
       config:
         - subnet: 172.29.83.0/24
-
