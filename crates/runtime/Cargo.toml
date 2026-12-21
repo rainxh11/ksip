@@ -13,4 +13,3 @@ wasmtime = { version = "=48.0.12", default-features = false, features = ["anyhow
 
 [dev-dependencies]
 wat = "=1.240.0"
-

@@ -19,3 +19,6 @@ ksip-plan
 artifacts
 **/artifacts
 sdks/*/gen
+sdks/csharp/**/obj
+sdks/csharp/**/bin
+**/node_modules

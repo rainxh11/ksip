@@ -44,4 +44,3 @@ services:
 networks:
   lab:
     internal: true
-
