@@ -72,7 +72,9 @@ review fixes. The laboratory uses static peers on an internal network.
 | Build | Asterisk lab, separate runs to A and B | First packet capture read lagged the last two calls. With immediate capture, 7/7 passed for A and 7/7 for B. Each run covered answer/ACK/BYE, busy/ACK, cancellation, direct PCMU echo and one captured downstream INVITE branch per call. No INVITE to the unselected PBX. |
 | Fault lab | SIPp UAS and synthetic client | Exit 0, 5/5 checks including readiness, retransmission, early cancellation, crossed CANCEL and 200, and a silent upstream timing out after 32 seconds. |
 | Transaction review | 22b2667 with independent tests at 009d41d | 13 engine and nine independent regression cases passed. Reordered Via parameters retain hop identity. Altered Via chains, merged requests, and wrong-tag failure ACKs no longer affect the matching transaction. |
-| Build and orchestrator | Image built from a clean archive of 2ca96d4, ID prefix `2873702a13b3`, 31,169,242 bytes | A and B again passed 7/7 each. C# passed 7/7. The stricter Via check exposed a broken fault fixture that copied CANCEL headers into an INVITE 487. Correction and rerun required. |
+| Build and orchestrator | Image built from a clean archive of 2ca96d4, ID prefix `2873702a13b3`, 31,169,242 bytes | A and B again passed 7/7 each. C# passed 7/7. The stricter Via check exposed a broken fault fixture that copied CANCEL headers into an INVITE 487. |
+| Fault lab | Corrected SIPp UAS at 6949da3 on `2873702a13b3` | All 5 checks passed after restoring the caller Via in 487 and waiting for capture visibility. Observed 3, 2, 2 and 7 upstream INVITEs in retransmit, cancellation, crossed 200 and timeout respectively. Each had one logical branch. |
+| Transaction review | 00421e1 and 82a7535 | 13 engine tests and 13 independent edge tests passed. Added in-dialog Contact target and extra Route checks for both ACK and BYE. Pending packaged regression. |
 
 ## Open gates
 

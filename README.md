@@ -81,3 +81,35 @@ JSON and synthetic traces are written under `artifacts/routing/`. The default
 SDK builds also produce rust-production.wasm and go-production.wasm without
 the test methods. Those names distinguish the fixtures and do not certify
 production readiness. The [C# SDK](sdks/csharp/README.md) is experimental.
+
+## Run the stateful proxy labs
+
+The Rust SDK build also produces `artifacts/proxy.wasm`. The guest chooses a
+destination for each initial INVITE. The native proxy checks the ingress
+socket and destination, assigns a branch, and handles retransmissions, ACK,
+CANCEL and BYE. These fixtures trust one exact SIPp address on a private
+network. This is a lab access rule and provides no caller authentication.
+
+After the image and guest builds above, run the lab scripts from the
+repository root on a Linux Docker host.
+
+```sh
+sh lab/asterisk/run.sh
+sh lab/faults/run.sh
+```
+
+The [Asterisk lab](lab/asterisk/README.md) directs SIPp to each PBX in
+separate runs. It captures both sides and checks a direct PCMU echo. Media
+travels between the simulated endpoint and Asterisk. The
+[fault lab](lab/faults/README.md) uses a controlled SIPp responder to check
+retransmissions, cancellation ordering and a silent upstream. The two labs
+reserve private subnets `172.29.83.0/24` and `172.29.84.0/24` respectively.
+
+## Test the experimental C# guest
+
+Follow the [C# build instructions](sdks/csharp/README.md) to produce
+`artifacts/csharp-clock.wasm`, then run `sh lab/csharp/run.sh`. This
+[isolated test](lab/csharp/README.md) first checks rejection by the default
+host. The explicit clock profile permits a monotonic clock and uses higher
+execution limits. Proxy forwarding and SIP edits remain disabled in this
+profile.
