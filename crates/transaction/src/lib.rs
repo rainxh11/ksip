@@ -117,6 +117,7 @@ struct Dialog {
     caller_cseq: u32,
     callee_cseq: u32,
     terminating: bool,
+    generation: u64,
 }
 #[derive(Clone)]
 struct Refresh {
@@ -131,6 +132,7 @@ struct Refresh {
 }
 struct Transaction {
     id: TransactionId,
+    generation: u64,
     revision: u64,
     key: Key,
     original: Message,
@@ -163,6 +165,7 @@ pub struct Engine {
     next_id: u64,
     branch_prefix: u64,
     forks: Vec<ForkGroup>,
+    active_generation: u64,
 }
 
 fn user_for<'a>(uri: &'a str, domain: &str) -> Option<&'a str> {
@@ -301,6 +304,7 @@ impl Engine {
             next_id: 1,
             branch_prefix: hasher.finish(),
             forks: Vec::new(),
+            active_generation: 1,
         }
     }
     fn branch(&self, id: TransactionId) -> String {
@@ -427,13 +431,36 @@ impl Engine {
         tx.retransmit = Some(now.saturating_add(T1));
         vec![send(destination_peer, &forwarded)]
     }
+    /// Select the generation pinned by subsequently admitted initial transactions.
+    pub fn set_active_generation(&mut self, id: u64) {
+        self.active_generation = id;
+    }
+    /// Return the distinct generations still referenced by transactions or dialogs.
+    pub fn live_generations(&self) -> Vec<u64> {
+        let mut generations: Vec<_> = self
+            .transactions
+            .iter()
+            .map(|t| t.generation)
+            .chain(self.dialogs.iter().map(|d| d.generation))
+            .collect();
+        generations.sort_unstable();
+        generations.dedup();
+        generations
+    }
+    /// Read the immutable generation of a live transaction.
+    pub fn transaction_generation(&self, id: TransactionId) -> Option<u64> {
+        self.transactions
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.generation)
+    }
     fn dialog_destination(
         &self,
         key: &Key,
         to_tag: Option<&str>,
         source: SocketAddr,
         uri: &str,
-    ) -> Option<SocketAddr> {
+    ) -> Option<(SocketAddr, u64)> {
         self.dialogs.iter().find_map(|d| {
             if d.call_id != key.call_id {
                 return None;
@@ -443,13 +470,13 @@ impl Engine {
                 && to_tag == Some(&d.callee_tag)
                 && uri == d.callee_target
             {
-                Some(d.peer)
+                Some((d.peer, d.generation))
             } else if source == d.peer
                 && key.from_tag.as_deref() == Some(&d.callee_tag)
                 && to_tag == Some(&d.caller_tag)
                 && uri == d.caller_target
             {
-                Some(d.caller)
+                Some((d.caller, d.generation))
             } else {
                 None
             }
@@ -656,7 +683,8 @@ impl Engine {
                 return handled(vec![]);
             }
             let tag = message.transaction_fields().ok().and_then(|f| f.to_tag);
-            if let Some(destination) = self.dialog_destination(&key, tag, peer, uri) {
+            if let Some((destination, _generation)) = self.dialog_destination(&key, tag, peer, uri)
+            {
                 let route = message.consume_loose_route(&self.proxy_uri()).ok();
                 let Some(route) = route else {
                     return handled(vec![]);
@@ -895,15 +923,20 @@ impl Engine {
         let id = TransactionId(self.next_id);
         self.next_id += 1;
         let branch = self.branch(id);
-        let destination = dialog_destination.or_else(|| {
-            if admission.is_none() {
-                self.config.upstream
-            } else {
-                None
-            }
-        });
+        let generation =
+            dialog_destination.map_or(self.active_generation, |(_, generation)| generation);
+        let destination = dialog_destination
+            .map(|(destination, _)| destination)
+            .or_else(|| {
+                if admission.is_none() {
+                    self.config.upstream
+                } else {
+                    None
+                }
+            });
         let mut tx = Transaction {
             id,
+            generation,
             revision: 1,
             key,
             original: message.clone(),
@@ -1328,6 +1361,7 @@ impl Engine {
                     caller_cseq: tx.key.cseq,
                     callee_cseq: 0,
                     terminating: false,
+                    generation: tx.generation,
                 });
             }
             if previous_final.is_none() && tx.key.method == "BYE" && (200..300).contains(&status) {

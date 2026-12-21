@@ -113,6 +113,7 @@ impl Engine {
         let original = primary.original.clone();
         let key = primary.key.clone();
         let source = primary.source;
+        let generation = primary.generation;
         let cached = primary.cached.clone();
         let mut actions =
             self.complete_route(id, revision, RouteDecision::Relay { uri: uri.clone() }, now);
@@ -125,6 +126,7 @@ impl Engine {
         self.next_id += 1;
         self.transactions.push(Transaction {
             id: sibling_id,
+            generation,
             revision: 1,
             key,
             original,

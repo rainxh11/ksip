@@ -1295,3 +1295,141 @@ fn refresh_rejects_route_escape_and_wrong_response_tag() {
     );
     assert_eq!(e.receive(good, addr("127.0.0.1:5070"), 24).actions.len(), 1);
 }
+
+#[test]
+fn generation_pins_pending_work_retransmission_and_cancel() {
+    let mut e = engine();
+    let first = e.receive(invite(), addr("127.0.0.1:5061"), 0);
+    let (id, rev) = first
+        .actions
+        .iter()
+        .find_map(|a| {
+            if let Action::Route { id, revision, .. } = a {
+                Some((*id, *revision))
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert_eq!(e.transaction_generation(id), Some(1));
+    e.set_active_generation(2);
+    assert_eq!(e.transaction_generation(id), Some(1));
+    let retry = e.receive(invite(), addr("127.0.0.1:5061"), 1);
+    assert!(
+        retry
+            .actions
+            .iter()
+            .all(|a| !matches!(a, Action::Route { .. }))
+    );
+    let next = msg(&String::from_utf8(invite().serialize())
+        .unwrap()
+        .replace("Call-ID: c1", "Call-ID: c2")
+        .replace("z9hG4bK-client", "z9hG4bK-next"));
+    let second = e.receive(next, addr("127.0.0.1:5061"), 2);
+    let second_id = second
+        .actions
+        .iter()
+        .find_map(|a| {
+            if let Action::Route { id, .. } = a {
+                Some(*id)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert_eq!(e.transaction_generation(second_id), Some(2));
+    assert_eq!(e.live_generations(), vec![1, 2]);
+    let cancel = invite().derive_cancel().unwrap();
+    e.receive(cancel, addr("127.0.0.1:5061"), 3);
+    assert_eq!(e.transaction_generation(id), Some(1));
+    assert!(
+        e.complete_route(
+            id,
+            rev,
+            RouteDecision::Relay {
+                uri: "sip:100@asterisk-a.invalid".into()
+            },
+            4
+        )
+        .is_empty()
+    );
+}
+#[test]
+fn fork_branches_inherit_original_generation_after_swap() {
+    let mut e = fork_engine(8);
+    let first = e.receive(invite(), addr("127.0.0.1:5061"), 0);
+    let (id, rev) = first
+        .actions
+        .iter()
+        .find_map(|a| {
+            if let Action::Route { id, revision, .. } = a {
+                Some((*id, *revision))
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    e.set_active_generation(9);
+    let out = e.complete_route(
+        id,
+        rev,
+        RouteDecision::Fork {
+            uri: "sip:100@asterisk-a.invalid".into(),
+            parallel: true,
+        },
+        1,
+    );
+    assert_eq!(out.len(), 2);
+    assert_eq!(e.transaction_generation(id), Some(1));
+    assert_eq!(e.transaction_generation(TransactionId(id.0 + 1)), Some(1));
+    assert_eq!(e.live_generations(), vec![1]);
+}
+#[test]
+fn dialog_refresh_and_bye_keep_generation_until_drain() {
+    let (mut e, tag) = refresh_dialog();
+    e.set_active_generation(7);
+    let refresh = in_dialog(
+        "INVITE",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        2,
+        "z9hG4bK-gen-refresh",
+        Some("sip:a@client.invalid"),
+    );
+    let fwd = sent(&e.receive(refresh, addr("127.0.0.1:5061"), 21).actions[1]).1;
+    assert_eq!(e.transaction_generation(TransactionId(2)), Some(1));
+    e.receive(
+        refresh_response(&fwd, 200, Some("sip:100@asterisk-a.invalid")),
+        addr("127.0.0.1:5070"),
+        22,
+    );
+    let ack = in_dialog(
+        "ACK",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        2,
+        "z9hG4bK-gen-ack",
+        None,
+    );
+    e.receive(ack, addr("127.0.0.1:5061"), 23);
+    e.tick(32023);
+    assert_eq!(e.live_generations(), vec![1]);
+    let bye = in_dialog(
+        "BYE",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        3,
+        "z9hG4bK-gen-bye",
+        None,
+    );
+    let out = e.receive(bye, addr("127.0.0.1:5061"), 32024);
+    let fwd_bye = sent(&out.actions[0]).1;
+    assert_eq!(e.transaction_generation(TransactionId(4)), Some(1));
+    e.receive(
+        refresh_response(&fwd_bye, 200, None),
+        addr("127.0.0.1:5070"),
+        32025,
+    );
+    e.tick(64025);
+    assert!(e.live_generations().is_empty());
+}
