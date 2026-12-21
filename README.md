@@ -5,9 +5,10 @@ protocol state. Routing policies compile to WebAssembly components using the
 [shared WIT contract](wit/router.wit). There is no KEMI, routing language,
 or native plugin loader.
 
-The first slice includes a bounded UDP health responder and a separate
-Wasmtime conformance runner. The health listener accepts
-`sip:health@localhost`. It cannot relay traffic or register users. See
+With no configuration the server answers only local health requests to
+`sip:health@localhost`. The routing lab invokes an actual compiled policy at
+`sip:route@sip.lab.invalid` using bounded workers and fresh Wasmtime stores.
+It permits local replies and no external forwarding. See
 [current evidence](STATUS.md) before using the
 [architecture and roadmap](ksip-plan/README.md) as a feature list.
 
@@ -61,3 +62,22 @@ The runner rejects duplicate binaries and checks OPTIONS, an unknown method,
 an actual runtime trap, a successful new invocation after the trap, and a
 typed initialization error for each guest. The linker grants no WASI access.
 The [Linux workflow](.github/workflows/linux.yml) also runs native SDK checks.
+
+## Exercise routing over UDP
+
+After building the two test components above, run the
+[routing lab](lab/routing/README.md). Both containers use the same Alpine
+binary and [TOML settings](config/README.md) with different mounted components.
+
+```sh
+docker build -t ksip:lab .
+docker compose -f lab/routing/compose.yml up --build --abort-on-container-exit --exit-code-from probe
+docker compose -f lab/routing/compose.yml down --volumes
+```
+
+The probes exercise SIPp traffic, header reads, scoped edits, authorization
+denials, malformed replies, traps, loop interruption and recovery. JUnit,
+JSON and synthetic traces are written under `artifacts/routing/`. The default
+SDK builds also produce rust-production.wasm and go-production.wasm without
+the test methods. Those names distinguish the fixtures and do not certify
+production readiness. The [C# SDK](sdks/csharp/README.md) is experimental.
