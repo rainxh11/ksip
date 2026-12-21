@@ -84,7 +84,8 @@ fn canonical(name: &str) -> &str {
         name
     }
 }
-fn valid_uri(uri: &str, method: &str) -> bool {
+/// Validate the supported conservative request URI subset for a SIP method.
+pub fn valid_uri(uri: &str, method: &str) -> bool {
     if uri == "*" {
         return method == "OPTIONS";
     }

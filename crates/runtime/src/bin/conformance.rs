@@ -1,14 +1,18 @@
 //! Run two independently built guests through the real Wasmtime host.
 use anyhow::{Result, bail};
-use ksip_runtime::{Decision, Initialization, Metadata, Request, Runtime, Transport};
+use ksip_runtime::{Decision, Header, Initialization, Metadata, Request, Runtime, Transport};
 use std::io::Read;
 
 const MAX_COMPONENT: u64 = 8 * 1024 * 1024;
 
 fn main() -> Result<()> {
-    let paths: Vec<_> = std::env::args_os().skip(1).collect();
+    let mut paths: Vec<_> = std::env::args_os().skip(1).collect();
+    let phase2 = paths.first().is_some_and(|p| p == "--phase2");
+    if phase2 {
+        paths.remove(0);
+    }
     if paths.len() != 2 {
-        bail!("usage: conformance RUST_COMPONENT GO_COMPONENT");
+        bail!("usage: conformance [--phase2] RUST_COMPONENT GO_COMPONENT");
     }
     let artifacts: Vec<Vec<u8>> = paths
         .iter()
@@ -41,6 +45,54 @@ fn main() -> Result<()> {
         if !matches!(init_error, Err(ref e) if matches!(e.code, ksip_runtime::ErrorCode::InvalidInput))
         {
             bail!("invalid initialization did not produce invalid-input: {init_error:?}");
+        }
+        if phase2 {
+            if !matches!(runtime.validate(&init(1))?, Ok(())) {
+                bail!("startup validation failed");
+            }
+            if !matches!(runtime.validate(&init(0))?, Err(ref e) if matches!(e.code, ksip_runtime::ErrorCode::InvalidInput))
+            {
+                bail!("startup invalid initialization accepted");
+            }
+            assert_status(&runtime, "DENY", 403)?;
+            assert_status(&runtime, "ECHO", 403)?;
+            let mut echo = request("ECHO");
+            echo.headers.push(Header {
+                name: "x-ksip-test".into(),
+                value: b"no".to_vec(),
+            });
+            echo.headers.push(Header {
+                name: "X-Ksip-Test".into(),
+                value: b"yes".to_vec(),
+            });
+            if !matches!(runtime.invoke(&init(1), echo)?, Ok(Decision::Respond(ref r)) if r.status == 202)
+            {
+                bail!("repeated headers not returned");
+            }
+            if !matches!(runtime.invoke_with_edits(&init(1), request("STAGE"))?, Ok(Decision::Respond(ref r)) if r.status == 202)
+            {
+                bail!("staged read failed");
+            }
+            if !matches!(runtime.invoke(&init(1), request("STAGE"))?, Err(ref e) if matches!(e.code, ksip_runtime::ErrorCode::Unauthorized))
+            {
+                bail!("default edit not denied");
+            }
+            if !matches!(runtime.invoke_with_edits(&init(1), request("PROTECTED"))?, Ok(Decision::Respond(ref r)) if r.status == 403)
+            {
+                bail!("protected header edit not denied");
+            }
+            for method in ["INVALID", "INJECT"] {
+                if runtime.invoke(&init(1), request(method)).is_ok() {
+                    bail!("invalid reply accepted: {method}");
+                }
+            }
+            let start = std::time::Instant::now();
+            if runtime.invoke(&init(1), request("LOOP")).is_ok()
+                || start.elapsed() > std::time::Duration::from_secs(2)
+            {
+                bail!("infinite loop was not bounded");
+            }
+            assert_status(&runtime, "OPTIONS", 200)?;
         }
         println!(
             "{}: OPTIONS=200 UNKNOWN=405 TRAP=trap recovery=200 invalid-init=invalid-input",

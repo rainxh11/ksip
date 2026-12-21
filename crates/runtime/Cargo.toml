@@ -6,9 +6,11 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+ksip-sip = { path = "../sip" }
 anyhow = "=1.0.103"
 wasmtime = { version = "=48.0.12", default-features = false, features = ["anyhow", "component-model", "cranelift", "runtime", "std"] }
 
 
 [dev-dependencies]
 wat = "=1.240.0"
+

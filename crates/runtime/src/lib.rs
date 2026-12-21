@@ -1,6 +1,9 @@
-//! Phase-zero Component Model feasibility host. This is not a SIP dispatcher.
+//! Bounded Component Model host. Decisions require native validation before any effects.
+use std::sync::mpsc::{self, Sender};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use wasmtime::component::{Component, Linker, Resource};
-use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder};
+use wasmtime::{Config, Engine, ResourceLimiter, Store};
 use wasmtime::{Result, bail};
 
 mod bindings {
@@ -13,7 +16,7 @@ mod bindings {
 }
 use bindings::Router;
 pub use bindings::ksip::routing::types::{
-    Decision, ErrorCode, Header, Initialization, Metadata, Transport,
+    Decision, ErrorCode, Header, Initialization, Metadata, Reply, Target, Transport,
 };
 use bindings::ksip::routing::{host, types};
 
@@ -21,6 +24,84 @@ const MAX_COMPONENT: usize = 8 * 1024 * 1024;
 const MAX_INPUT: usize = 64 * 1024;
 const MAX_HOST_CALLS: u32 = 128;
 const FUEL: u64 = 10_000_000;
+const MAX_MEMORY: usize = 32 * 1024 * 1024;
+const MAX_TABLE_ELEMENTS: usize = 10_000;
+const TICK: Duration = Duration::from_millis(10);
+const DEADLINE_TICKS: u64 = 10;
+
+#[derive(Default)]
+struct Limits {
+    memory: usize,
+    table: usize,
+}
+impl ResourceLimiter for Limits {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool> {
+        let delta = desired.saturating_sub(current);
+        if maximum.is_some_and(|m| desired > m) || self.memory.saturating_add(delta) > MAX_MEMORY {
+            return Ok(false);
+        }
+        self.memory += delta;
+        Ok(true)
+    }
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        maximum: Option<usize>,
+    ) -> Result<bool> {
+        let delta = desired.saturating_sub(current);
+        if maximum.is_some_and(|m| desired > m)
+            || self.table.saturating_add(delta) > MAX_TABLE_ELEMENTS
+        {
+            return Ok(false);
+        }
+        self.table += delta;
+        Ok(true)
+    }
+    fn instances(&self) -> usize {
+        20
+    }
+    fn memories(&self) -> usize {
+        20
+    }
+    fn tables(&self) -> usize {
+        20
+    }
+}
+
+struct Ticker {
+    stop: Sender<()>,
+    thread: Option<JoinHandle<()>>,
+}
+impl Ticker {
+    fn start(engine: Engine) -> Result<Self> {
+        let (stop, rx) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("ksip-wasm-epoch".into())
+            .spawn(move || {
+                while rx.recv_timeout(TICK) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    engine.increment_epoch();
+                }
+            })?;
+        Ok(Self {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 /// Opaque, invocation-scoped WIT context.
 pub struct Context;
@@ -33,9 +114,12 @@ pub struct Request {
 }
 
 struct State {
-    limits: StoreLimits,
+    limits: Limits,
     request: Request,
     calls: u32,
+    copied: usize,
+    edits: bool,
+    active: bool,
 }
 
 impl State {
@@ -46,8 +130,15 @@ impl State {
         }
         Ok(())
     }
+    fn bytes(&mut self, size: usize) -> Result<()> {
+        self.copied = self.copied.saturating_add(size);
+        if self.copied > MAX_INPUT {
+            bail!("host copy limit exceeded");
+        }
+        Ok(())
+    }
     fn check(&mut self, ctx: Resource<Context>) -> Result<()> {
-        if ctx.rep() != 0 {
+        if !self.active || ctx.rep() != 0 {
             bail!("invalid context resource");
         }
         self.charge()
@@ -59,6 +150,7 @@ impl types::Host for State {}
 impl host::Host for State {
     fn log(&mut self, _level: String, _message: String) -> Result<Result<(), types::HostError>> {
         self.charge()?;
+        self.bytes(_level.len().saturating_add(_message.len()))?;
         Ok(Err(unsupported()))
     }
 }
@@ -76,6 +168,13 @@ impl host::HostContext for State {
         ctx: Resource<Context>,
     ) -> Result<Result<Metadata, types::HostError>> {
         self.check(ctx)?;
+        let m = &self.request.metadata;
+        let size = m.method.len()
+            + m.request_uri.len()
+            + m.source_address.len()
+            + m.listener.len()
+            + m.transaction_id.as_ref().map_or(0, String::len);
+        self.bytes(size)?;
         Ok(Ok(self.request.metadata.clone()))
     }
     fn headers(
@@ -84,9 +183,15 @@ impl host::HostContext for State {
         name: String,
     ) -> Result<Result<Vec<Header>, types::HostError>> {
         self.check(ctx)?;
-        if name.len() > MAX_INPUT {
-            bail!("header name too large");
-        }
+        let size = self
+            .request
+            .headers
+            .iter()
+            .filter(|h| h.name.eq_ignore_ascii_case(&name))
+            .fold(name.len(), |n, h| {
+                n.saturating_add(h.name.len()).saturating_add(h.value.len())
+            });
+        self.bytes(size)?;
         Ok(Ok(self
             .request
             .headers
@@ -97,34 +202,171 @@ impl host::HostContext for State {
     }
     fn body(&mut self, ctx: Resource<Context>) -> Result<Result<Vec<u8>, types::HostError>> {
         self.check(ctx)?;
+        self.bytes(self.request.body.len())?;
         Ok(Ok(self.request.body.clone()))
     }
     fn set_request_uri(
         &mut self,
         ctx: Resource<Context>,
-        _uri: String,
+        uri: String,
     ) -> Result<Result<(), types::HostError>> {
         self.check(ctx)?;
-        Ok(Err(unsupported()))
+        self.bytes(uri.len())?;
+        if !self.edits {
+            return Ok(Err(host_error(ErrorCode::Unauthorized)));
+        }
+        if uri.len() > 2048
+            || !(uri.starts_with("sip:") || uri.starts_with("sips:"))
+            || uri.bytes().any(|b| b <= 32 || b >= 127)
+            || !ksip_sip::valid_uri(&uri, &self.request.metadata.method)
+        {
+            return Ok(Err(host_error(ErrorCode::InvalidInput)));
+        }
+        let size = request_size(&self.request)
+            .saturating_sub(self.request.metadata.request_uri.len())
+            .saturating_add(uri.len());
+        if size > MAX_INPUT {
+            return Ok(Err(host_error(ErrorCode::LimitExceeded)));
+        }
+        self.request.metadata.request_uri = uri;
+        Ok(Ok(()))
     }
     fn append_header(
         &mut self,
         ctx: Resource<Context>,
-        _value: Header,
+        value: Header,
     ) -> Result<Result<(), types::HostError>> {
         self.check(ctx)?;
-        Ok(Err(unsupported()))
+        self.bytes(value.name.len().saturating_add(value.value.len()))?;
+        if !self.edits || protected(&value.name) {
+            return Ok(Err(host_error(ErrorCode::Unauthorized)));
+        }
+        if !header_name(&value.name)
+            || value
+                .value
+                .iter()
+                .any(|b| (*b < 32 && *b != b'\t') || *b == 127)
+        {
+            return Ok(Err(host_error(ErrorCode::InvalidInput)));
+        }
+        if self.request.headers.len() >= 256
+            || request_size(&self.request)
+                .saturating_add(value.name.len())
+                .saturating_add(value.value.len())
+                > MAX_INPUT
+        {
+            return Ok(Err(host_error(ErrorCode::LimitExceeded)));
+        }
+        self.request.headers.push(value);
+        Ok(Ok(()))
     }
     fn remove_header(
         &mut self,
         ctx: Resource<Context>,
-        _name: String,
+        name: String,
     ) -> Result<Result<(), types::HostError>> {
         self.check(ctx)?;
-        Ok(Err(unsupported()))
+        self.bytes(name.len())?;
+        if !self.edits || protected(&name) {
+            return Ok(Err(host_error(ErrorCode::Unauthorized)));
+        }
+        if !header_name(&name) {
+            return Ok(Err(host_error(ErrorCode::InvalidInput)));
+        }
+        self.request
+            .headers
+            .retain(|h| !h.name.eq_ignore_ascii_case(&name));
+        Ok(Ok(()))
     }
     fn drop(&mut self, _rep: Resource<Context>) -> Result<()> {
         Ok(())
+    }
+}
+
+fn host_error(code: ErrorCode) -> types::HostError {
+    types::HostError {
+        code,
+        detail: "operation denied".into(),
+    }
+}
+fn sanitize_error(error: types::HostError) -> types::HostError {
+    types::HostError {
+        code: error.code,
+        detail: "guest returned an error".into(),
+    }
+}
+fn header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-.!%*_+`'~".contains(&b))
+}
+fn protected(name: &str) -> bool {
+    [
+        "via",
+        "v",
+        "from",
+        "f",
+        "to",
+        "t",
+        "call-id",
+        "i",
+        "cseq",
+        "max-forwards",
+        "content-length",
+        "l",
+        "route",
+        "record-route",
+        "contact",
+        "m",
+        "authorization",
+        "proxy-authorization",
+        "www-authenticate",
+        "proxy-authenticate",
+        "content-type",
+        "c",
+    ]
+    .iter()
+    .any(|n| name.eq_ignore_ascii_case(n))
+}
+fn request_size(request: &Request) -> usize {
+    let m = &request.metadata;
+    [
+        m.method.len(),
+        m.request_uri.len(),
+        m.source_address.len(),
+        m.listener.len(),
+        m.transaction_id.as_ref().map_or(0, String::len),
+        request.body.len(),
+    ]
+    .into_iter()
+    .chain(
+        request
+            .headers
+            .iter()
+            .flat_map(|h| [h.name.len(), h.value.len()]),
+    )
+    .fold(0usize, usize::saturating_add)
+}
+fn init_size(init: &Initialization) -> usize {
+    init.config_json
+        .len()
+        .saturating_add(init.config_digest.len())
+}
+fn empty_request() -> Request {
+    Request {
+        metadata: Metadata {
+            method: String::new(),
+            request_uri: String::new(),
+            source_address: String::new(),
+            listener: String::new(),
+            protocol: Transport::Udp,
+            transaction_id: None,
+            revision: 0,
+        },
+        headers: vec![],
+        body: vec![],
     }
 }
 
@@ -132,6 +374,7 @@ impl host::HostContext for State {
 pub struct Runtime {
     engine: Engine,
     pre: bindings::RouterPre<State>,
+    _ticker: Ticker,
 }
 
 impl Runtime {
@@ -142,6 +385,7 @@ impl Runtime {
         }
         let mut config = Config::new();
         config.consume_fuel(true);
+        config.epoch_interruption(true);
         let engine = Engine::new(&config)?;
         let component = Component::new(&engine, bytes)?;
         let mut linker = Linker::new(&engine);
@@ -151,60 +395,105 @@ impl Runtime {
         )?;
         let pre = linker.instantiate_pre(&component)?;
         let pre = bindings::RouterPre::new(pre)?;
-        Ok(Self { engine, pre })
+        let ticker = Ticker::start(engine.clone())?;
+        Ok(Self {
+            engine,
+            pre,
+            _ticker: ticker,
+        })
     }
 
-    /// Initialize a fresh isolated instance and execute one request. Guest errors
-    /// are returned separately from traps and runtime errors.
+    fn store(&self, request: Request, edits: bool) -> Result<Store<State>> {
+        let mut store = Store::new(
+            &self.engine,
+            State {
+                limits: Limits::default(),
+                request,
+                calls: 0,
+                copied: 0,
+                edits,
+                active: false,
+            },
+        );
+        store.limiter(|s| &mut s.limits);
+        store.set_fuel(FUEL)?;
+        store.set_epoch_deadline(DEADLINE_TICKS);
+        Ok(store)
+    }
+
+    /// Initialize a fresh isolated instance, without granting request resources.
+    pub fn validate(
+        &self,
+        initialization: &Initialization,
+    ) -> Result<Result<(), types::HostError>> {
+        if init_size(initialization) > MAX_INPUT {
+            bail!("initialization input too large");
+        }
+        let mut store = self.store(empty_request(), false)?;
+        let router = self.pre.instantiate(&mut store)?;
+        let result = router.call_initialize(&mut store, initialization)?;
+        if matches!(&result, Err(e) if e.detail.len() > 1024) {
+            bail!("guest error detail too large");
+        }
+        Ok(result.map_err(sanitize_error))
+    }
+
+    /// Execute with mutations denied. Runtime traps and guest errors remain distinct.
     pub fn invoke(
         &self,
         initialization: &Initialization,
         request: Request,
     ) -> Result<Result<Decision, types::HostError>> {
-        let m = &request.metadata;
-        let size = m
-            .method
-            .len()
-            .saturating_add(m.request_uri.len())
-            .saturating_add(m.source_address.len())
-            .saturating_add(m.listener.len())
-            .saturating_add(m.transaction_id.as_ref().map_or(0, String::len))
-            .saturating_add(request.body.len())
-            .saturating_add(request.headers.iter().fold(0usize, |n, h| {
-                n.saturating_add(h.name.len()).saturating_add(h.value.len())
-            }));
+        self.invoke_inner(initialization, request, false)
+    }
+
+    /// Permit safe invocation-private edits; edits are discarded when this call ends.
+    pub fn invoke_with_edits(
+        &self,
+        initialization: &Initialization,
+        request: Request,
+    ) -> Result<Result<Decision, types::HostError>> {
+        self.invoke_inner(initialization, request, true)
+    }
+
+    fn invoke_inner(
+        &self,
+        initialization: &Initialization,
+        request: Request,
+        edits: bool,
+    ) -> Result<Result<Decision, types::HostError>> {
         if request.headers.len() > 256
-            || size > MAX_INPUT
-            || initialization
-                .config_json
-                .len()
-                .saturating_add(initialization.config_digest.len())
-                > MAX_INPUT
+            || request_size(&request).saturating_add(init_size(initialization)) > MAX_INPUT
         {
             bail!("invocation input too large");
         }
-        let limits = StoreLimitsBuilder::new()
-            .memory_size(32 * 1024 * 1024)
-            .instances(20)
-            .memories(20)
-            .tables(20)
-            .table_elements(10_000)
-            .build();
-        let mut store = Store::new(
-            &self.engine,
-            State {
-                limits,
-                request,
-                calls: 0,
-            },
-        );
-        store.limiter(|s| &mut s.limits);
-        store.set_fuel(FUEL)?;
+        let mut store = self.store(request, edits)?;
         let router = self.pre.instantiate(&mut store)?;
         if let Err(error) = router.call_initialize(&mut store, initialization)? {
-            return Ok(Err(error));
+            if error.detail.len() > 1024 {
+                bail!("guest error detail too large");
+            }
+            return Ok(Err(sanitize_error(error)));
         }
-        router.call_on_request(&mut store, Resource::new_borrow(0))
+        store.data_mut().active = true;
+        let decision = router.call_on_request(&mut store, Resource::new_borrow(0))?;
+        match &decision {
+            Ok(Decision::Respond(reply)) => {
+                if !(200..=699).contains(&reply.status)
+                    || reply.reason.as_ref().is_some_and(|r| {
+                        r.len() > 256 || r.bytes().any(|b| (b < 32 && b != b'\t') || b == 127)
+                    })
+                {
+                    bail!("invalid guest reply");
+                }
+            }
+            Ok(Decision::Relay(_) | Decision::Suspend(_) | Decision::ContinueNative) => {
+                bail!("unsupported guest decision")
+            }
+            Err(e) if e.detail.len() > 1024 => bail!("guest error detail too large"),
+            _ => {}
+        }
+        Ok(decision.map_err(sanitize_error))
     }
 }
 
@@ -214,7 +503,7 @@ mod tests {
 
     fn state() -> State {
         State {
-            limits: StoreLimitsBuilder::new().build(),
+            limits: Limits::default(),
             request: Request {
                 metadata: Metadata {
                     method: "OPTIONS".into(),
@@ -229,6 +518,9 @@ mod tests {
                 body: vec![],
             },
             calls: 0,
+            copied: 0,
+            edits: true,
+            active: true,
         }
     }
 
@@ -240,6 +532,135 @@ mod tests {
             assert!(state.check(Resource::new_borrow(0)).is_ok());
         }
         assert!(state.check(Resource::new_borrow(0)).is_err());
+    }
+
+    #[test]
+    fn overlay_is_private_bounded_and_denies_protected_edits() {
+        use host::HostContext;
+        fn ctx() -> Resource<Context> {
+            Resource::new_borrow(0)
+        }
+        let mut state = state();
+        let header = Header {
+            name: "X-Test".into(),
+            value: b"yes".to_vec(),
+        };
+        assert!(state.append_header(ctx(), header).unwrap().is_ok());
+        let found = state.headers(ctx(), "x-test".into()).unwrap().unwrap();
+        assert_eq!(found[0].value, b"yes");
+        assert!(
+            state
+                .set_request_uri(ctx(), "sip:new.invalid".into())
+                .unwrap()
+                .is_ok()
+        );
+        assert_eq!(
+            state.request_metadata(ctx()).unwrap().unwrap().request_uri,
+            "sip:new.invalid"
+        );
+        for uri in ["sip:", "sip:host:bad", "sip:@host", "sip:host\r\nX: y"] {
+            assert!(matches!(
+                state
+                    .set_request_uri(ctx(), uri.into())
+                    .unwrap()
+                    .unwrap_err()
+                    .code,
+                ErrorCode::InvalidInput
+            ));
+        }
+        assert_eq!(
+            state.request_metadata(ctx()).unwrap().unwrap().request_uri,
+            "sip:new.invalid"
+        );
+        for name in ["Via", "v", "Content-Length", "l", "Authorization"] {
+            let error = state
+                .append_header(
+                    ctx(),
+                    Header {
+                        name: name.into(),
+                        value: b"bad".to_vec(),
+                    },
+                )
+                .unwrap()
+                .unwrap_err();
+            assert!(matches!(error.code, ErrorCode::Unauthorized));
+        }
+        let error = state
+            .append_header(
+                ctx(),
+                Header {
+                    name: "X-Test".into(),
+                    value: b"bad\r\nInjected: x".to_vec(),
+                },
+            )
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(error.code, ErrorCode::InvalidInput));
+        assert!(state.remove_header(ctx(), "X-TEST".into()).unwrap().is_ok());
+        assert!(
+            state
+                .headers(ctx(), "x-test".into())
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        let clean = self::state();
+        assert_eq!(clean.request.metadata.request_uri, "sip:test.invalid");
+        assert!(clean.request.headers.is_empty());
+        state.active = false;
+        assert!(state.request_metadata(ctx()).is_err());
+        let mut denied = self::state();
+        denied.edits = false;
+        assert!(matches!(
+            denied
+                .append_header(
+                    ctx(),
+                    Header {
+                        name: "X-Test".into(),
+                        value: vec![]
+                    }
+                )
+                .unwrap()
+                .unwrap_err()
+                .code,
+            ErrorCode::Unauthorized
+        ));
+    }
+
+    #[test]
+    fn aggregate_memory_and_copy_budget_are_bounded() {
+        let mut limits = Limits::default();
+        assert!(limits.memory_growing(0, MAX_MEMORY / 2, None).unwrap());
+        assert!(!limits.memory_growing(0, MAX_MEMORY / 2 + 1, None).unwrap());
+        let mut state = state();
+        assert!(state.bytes(MAX_INPUT).is_ok());
+        assert!(state.bytes(1).is_err());
+    }
+
+    #[test]
+    fn epoch_interrupts_loop_and_runtime_is_thread_safe() {
+        fn send_sync<T: Send + Sync>() {}
+        send_sync::<Runtime>();
+        send_sync::<Initialization>();
+        let mut config = Config::new();
+        config.epoch_interruption(true);
+        let engine = Engine::new(&config).unwrap();
+        let _ticker = Ticker::start(engine.clone()).unwrap();
+        let binary = wat::parse_str("(module (func (export \"spin\") (loop br 0)))").unwrap();
+        let module = wasmtime::Module::new(&engine, binary).unwrap();
+        let mut store = Store::new(&engine, ());
+        store.set_epoch_deadline(2);
+        let instance = wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+        let spin = instance
+            .get_typed_func::<(), ()>(&mut store, "spin")
+            .unwrap();
+        let started = std::time::Instant::now();
+        let error = spin.call(&mut store, ()).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<wasmtime::Trap>(),
+            Some(wasmtime::Trap::Interrupt)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
