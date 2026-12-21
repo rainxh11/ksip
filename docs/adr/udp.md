@@ -1,0 +1,6 @@
+# Phase 0/1 UDP responder boundary
+
+The initial single-threaded UDP listener runs bounded parsing inline and accepts only the exact local URI `sip:health@localhost` and sends local OPTIONS responses, 483 for exhausted Max-Forwards, or 405 with `Allow: OPTIONS` for other requests. ACK and malformed packets are silent; nonlocal requests are dropped. No request is relayed. Responses go to the datagram source, not an untrusted Via address. The parser must validate all mandatory response headers before any reply. This deliberately narrow implementation has no transactions, timers, retransmission handling, configurable routing, or production readiness. It does not yet use the proposed Tokio transport; this keeps the initial health path deterministic while leaving a future transport replacement necessary for scalability and shutdown semantics. Counters are emitted as bounded JSON log records, not a metrics endpoint. An in-memory journal is solely a deterministic test boundary, not a durable effect ledger or delivery guarantee. The fake clock and transport interfaces do not claim timer or network coverage.
+
+Responses do not yet generate a To tag; this is a protocol limitation requiring correction before acceptance as a general SIP user agent or proxy.
+

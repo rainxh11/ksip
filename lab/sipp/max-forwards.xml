@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<scenario name="KSIP exhausted Max-Forwards">
+  <send retrans="500"><![CDATA[
+OPTIONS sip:health@localhost SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=[branch]
+From: <sip:alice@localhost>;tag=[call_number]
+To: <sip:health@localhost>
+Call-ID: [call_id]
+CSeq: 1 OPTIONS
+Max-Forwards: 0
+Content-Length: 0
+
+]]></send>
+  <recv response="483" />
+</scenario>

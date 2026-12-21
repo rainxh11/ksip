@@ -1,0 +1,15 @@
+services:
+  ksip:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    networks: [lab]
+  sipp:
+    build:
+      context: ../..
+      dockerfile: lab/sipp/Dockerfile
+    depends_on: [ksip]
+    networks: [lab]
+networks:
+  lab:
+    internal: true
