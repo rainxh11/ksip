@@ -56,11 +56,17 @@ fn route(engine: &mut Engine) -> (TransactionId, u64, Message) {
     (id, revision, fwd)
 }
 fn response(request: &Message, status: u16, reason: &str) -> Message {
-    Message::parse_datagram(
-        &request.local_response(status, reason).unwrap(),
-        &ParseLimits::default(),
-    )
-    .unwrap()
+    let wire = String::from_utf8(request.local_response(status, reason).unwrap()).unwrap();
+    if status == 200
+        && matches!(request.start_line(), ksip_sip::StartLine::Request { method, .. } if method == "INVITE")
+    {
+        msg(&wire.replace(
+            "Content-Length:",
+            "Contact: <sip:100@asterisk-a.invalid>\r\nContent-Length:",
+        ))
+    } else {
+        msg(&wire)
+    }
 }
 #[test]
 fn retransmission_is_suppressed_and_timeout_is_cached() {

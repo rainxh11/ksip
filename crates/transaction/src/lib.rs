@@ -89,6 +89,8 @@ struct Dialog {
     call_id: String,
     caller_tag: String,
     callee_tag: String,
+    caller_target: String,
+    callee_target: String,
     expires: u64,
 }
 struct Transaction {
@@ -130,6 +132,26 @@ fn user_for<'a>(uri: &'a str, domain: &str) -> Option<&'a str> {
         return None;
     }
     Some(user)
+}
+fn contact_target(message: &Message) -> Option<String> {
+    let mut contacts = message.header_values("contact");
+    let raw = contacts.next()?.trim();
+    if contacts.next().is_some() || raw.contains(',') {
+        return None;
+    }
+    let uri = if let Some(rest) = raw.strip_prefix('<') {
+        let (uri, suffix) = rest.split_once('>')?;
+        if !suffix.is_empty() && !suffix.starts_with(';') {
+            return None;
+        }
+        uri
+    } else {
+        raw
+    };
+    if !ksip_sip::valid_uri(uri, "INVITE") {
+        return None;
+    }
+    Some(uri.to_owned())
 }
 fn local(message: &Message, peer: SocketAddr, code: u16, reason: &str) -> Option<Action> {
     (if code == 405 {
@@ -189,17 +211,25 @@ impl Engine {
     fn proxy_uri(&self) -> String {
         format!("sip:{};lr", self.config.advertised)
     }
-    fn dialog_matches(&self, key: &Key, to_tag: Option<&str>, source: SocketAddr) -> bool {
+    fn dialog_matches(
+        &self,
+        key: &Key,
+        to_tag: Option<&str>,
+        source: SocketAddr,
+        uri: &str,
+    ) -> bool {
         self.dialogs.iter().any(|d| {
             d.call_id == key.call_id
                 && match source {
                     p if p == self.config.trusted_ingress => {
                         key.from_tag.as_deref() == Some(&d.caller_tag)
                             && to_tag == Some(&d.callee_tag)
+                            && uri == d.callee_target
                     }
                     p if p == self.config.upstream => {
                         key.from_tag.as_deref() == Some(&d.callee_tag)
                             && to_tag == Some(&d.caller_tag)
+                            && uri == d.caller_target
                     }
                     _ => false,
                 }
@@ -310,7 +340,7 @@ impl Engine {
                 return handled(vec![]);
             }
             let tag = message.transaction_fields().ok().and_then(|f| f.to_tag);
-            if self.dialog_matches(&key, tag, peer) {
+            if self.dialog_matches(&key, tag, peer, uri) {
                 let destination = if peer == self.config.trusted_ingress {
                     self.config.upstream
                 } else {
@@ -320,6 +350,9 @@ impl Engine {
                 let Some(route) = route else {
                     return handled(vec![]);
                 };
+                if route.header_values("route").next().is_some() {
+                    return handled(vec![]);
+                }
                 let branch = self.branch(TransactionId(self.next_id));
                 self.next_id = self.next_id.saturating_add(1);
                 return handled(
@@ -337,7 +370,7 @@ impl Engine {
             && method == "INVITE"
             && user_for(uri, &self.config.domain).is_some();
         let tag = message.transaction_fields().ok().and_then(|f| f.to_tag);
-        let in_dialog = method == "BYE" && self.dialog_matches(&key, tag, peer);
+        let in_dialog = method == "BYE" && self.dialog_matches(&key, tag, peer, uri);
         if !is_initial && !in_dialog {
             return unhandled();
         }
@@ -463,8 +496,17 @@ impl Engine {
                 .consume_loose_route(&self.proxy_uri())
                 .ok()
                 .and_then(|m| {
-                    m.forward_request(&self.config.advertised.to_string(), &tx.branch, None, None)
+                    if m.header_values("route").next().is_some() {
+                        None
+                    } else {
+                        m.forward_request(
+                            &self.config.advertised.to_string(),
+                            &tx.branch,
+                            None,
+                            None,
+                        )
                         .ok()
+                    }
                 });
             if let Some(request) = request {
                 tx.forwarded = Some(request.clone());
@@ -703,6 +745,8 @@ impl Engine {
                 && (200..300).contains(&status)
                 && let Ok(fields) = message.transaction_fields()
                 && let (Some(from), Some(to)) = (fields.from_tag, fields.to_tag)
+                && let (Some(caller_target), Some(callee_target)) =
+                    (contact_target(&tx.original), contact_target(&message))
                 && self.dialogs.len() < self.config.max_transactions
                 && !self.dialogs.iter().any(|d| {
                     d.call_id == fields.call_id && d.caller_tag == from && d.callee_tag == to
@@ -712,6 +756,8 @@ impl Engine {
                     call_id: fields.call_id.into(),
                     caller_tag: from.into(),
                     callee_tag: to.into(),
+                    caller_target,
+                    callee_target,
                     expires: now.saturating_add(DIALOG_LIFETIME),
                 });
             }
