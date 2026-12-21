@@ -35,6 +35,22 @@ pub struct Config {
     pub stream: Option<StreamConfig>,
     /// Pinned local signed reload policy, limited to the single-proxy profile.
     pub reload: Option<ReloadConfig>,
+    /// Opt-in fixed named service adapters, never exposed to guests as sockets.
+    pub services: Option<Services>,
+}
+
+/// Operator-granted addresses for the three named service adapters.
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Services {
+    pub rest: SocketAddr,
+    pub postgres: SocketAddr,
+    pub mariadb: SocketAddr,
+}
+impl fmt::Debug for Services {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Services { [redacted] }")
+    }
 }
 
 /// Bounded native TCP/TLS listener settings.
@@ -105,6 +121,7 @@ struct RawConfig {
     registrar: Option<RawRegistrar>,
     stream: Option<RawStream>,
     reload: Option<reload::RawReload>,
+    services: Option<Services>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -172,6 +189,43 @@ fn normalize_endpoint(addr: SocketAddr) -> Result<SocketAddr, ConfigError> {
         return Err(ConfigError("invalid proxy endpoint"));
     }
     Ok(addr)
+}
+
+fn validate_services(
+    services: Services,
+    listen: SocketAddr,
+    proxy: &Proxy,
+    stream: Option<&StreamConfig>,
+) -> Result<Services, ConfigError> {
+    let endpoints = [services.rest, services.postgres, services.mariadb];
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        let IpAddr::V4(ip) = endpoint.ip() else {
+            return Err(ConfigError("service endpoints require private IPv4"));
+        };
+        if !ip.is_private() || matches!(ip.octets()[3], 0 | 255) || endpoint.port() == 0 {
+            return Err(ConfigError("invalid service endpoint"));
+        }
+        if endpoints[..index].contains(endpoint)
+            || [proxy.advertised, proxy.trusted_ingress, proxy.upstream].contains(endpoint)
+        {
+            return Err(ConfigError(
+                "service endpoints must be distinct from SIP endpoints",
+            ));
+        }
+        let overlaps = |listener: SocketAddr| {
+            listener.port() == endpoint.port()
+                && (listener.ip().is_unspecified() || listener.ip() == endpoint.ip())
+        };
+        if overlaps(listen)
+            || stream.is_some_and(|s| {
+                s.tcp_listen.is_some_and(overlaps)
+                    || s.tls.as_ref().is_some_and(|tls| overlaps(tls.listen))
+            })
+        {
+            return Err(ConfigError("service endpoint conflicts with listener"));
+        }
+    }
+    Ok(services)
 }
 
 fn validate_proxy(
@@ -459,6 +513,15 @@ impl Config {
         {
             return Err(ConfigError("incompatible reload configuration"));
         }
+        if raw.services.is_some()
+            && (raw.registrar.is_some()
+                || raw.reload.is_some()
+                || csharp_clock
+                || raw.routing.allow_edits
+                || raw.proxy.as_ref().is_none_or(|proxy| proxy.group.is_some()))
+        {
+            return Err(ConfigError("incompatible services configuration"));
+        }
         let registrar = raw
             .registrar
             .map(|setting| load_registrar(path, setting, &raw.application.domain))
@@ -471,6 +534,17 @@ impl Config {
             .stream
             .map(|setting| load_stream(path, setting))
             .transpose()?;
+        let services = match raw.services {
+            Some(services) => Some(validate_services(
+                services,
+                raw.server.listen,
+                proxy
+                    .as_ref()
+                    .ok_or(ConfigError("services require a proxy"))?,
+                stream.as_ref(),
+            )?),
+            None => None,
+        };
         let name = &raw.routing.component;
         let mut parts = Path::new(name).components();
         if !matches!(parts.next(), Some(Component::Normal(_)))
@@ -530,6 +604,7 @@ impl Config {
                 registrar,
                 stream,
                 reload,
+                services,
             })
         }
     }
