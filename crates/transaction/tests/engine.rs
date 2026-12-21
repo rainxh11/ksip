@@ -1,0 +1,385 @@
+use ksip_sip::{Message, ParseLimits};
+use ksip_transaction::{Action, Config, Engine, RouteDecision, TransactionId};
+use std::net::SocketAddr;
+fn addr(s: &str) -> SocketAddr {
+    s.parse().unwrap()
+}
+fn engine() -> Engine {
+    Engine::new(Config {
+        advertised: addr("127.0.0.1:5060"),
+        trusted_ingress: addr("127.0.0.1:5061"),
+        upstream: addr("127.0.0.1:5070"),
+        domain: "sip.lab.invalid".into(),
+        target_domain: "asterisk-a.invalid".into(),
+        max_transactions: 8,
+    })
+}
+fn msg(s: &str) -> Message {
+    Message::parse_datagram(s.as_bytes(), &ParseLimits::default()).unwrap()
+}
+fn invite() -> Message {
+    msg(
+        "INVITE sip:100@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-client\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:100@sip.lab.invalid>\r\nCall-ID: c1\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:a@client.invalid>\r\nContent-Length: 0\r\n\r\n",
+    )
+}
+fn sent(action: &Action) -> (SocketAddr, Message) {
+    match action {
+        Action::Send { peer, bytes } => (
+            *peer,
+            Message::parse_datagram(bytes, &ParseLimits::default()).unwrap(),
+        ),
+        _ => panic!("expected send"),
+    }
+}
+fn route(engine: &mut Engine) -> (TransactionId, u64, Message) {
+    let outcome = engine.receive(invite(), addr("127.0.0.1:5061"), 0);
+    assert!(outcome.handled);
+    let (id, revision) = outcome
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Route { id, revision, .. } => Some((*id, *revision)),
+            _ => None,
+        })
+        .unwrap();
+    let out = engine.complete_route(
+        id,
+        revision,
+        RouteDecision::Relay {
+            uri: "sip:100@asterisk-a.invalid".into(),
+        },
+        10,
+    );
+    assert_eq!(out.len(), 1);
+    let (peer, fwd) = sent(&out[0]);
+    assert_eq!(peer, addr("127.0.0.1:5070"));
+    (id, revision, fwd)
+}
+fn response(request: &Message, status: u16, reason: &str) -> Message {
+    Message::parse_datagram(
+        &request.local_response(status, reason).unwrap(),
+        &ParseLimits::default(),
+    )
+    .unwrap()
+}
+#[test]
+fn retransmission_is_suppressed_and_timeout_is_cached() {
+    let mut e = engine();
+    let (_, _, fwd) = route(&mut e);
+    let dup = e.receive(invite(), addr("127.0.0.1:5061"), 100);
+    assert_eq!(dup.actions.len(), 1);
+    assert_eq!(
+        sent(&dup.actions[0]).1.start_line(),
+        &ksip_sip::StartLine::Response {
+            status: 100,
+            reason: "Trying".into()
+        }
+    );
+    assert_eq!(e.tick(509).len(), 0);
+    assert_eq!(sent(&e.tick(510)[0]).1, fwd);
+    let timeout = e.tick(32000);
+    assert_eq!(timeout.len(), 1);
+    assert_eq!(
+        sent(&timeout[0]).1.start_line(),
+        &ksip_sip::StartLine::Response {
+            status: 408,
+            reason: "Request Timeout".into()
+        }
+    );
+    assert_eq!(
+        e.receive(invite(), addr("127.0.0.1:5061"), 32001)
+            .actions
+            .len(),
+        1
+    );
+    assert_eq!(e.tick(32500).len(), 1);
+}
+#[test]
+fn cancel_pending_invalidates_revision() {
+    let mut e = engine();
+    let invite = invite();
+    let initial = e.receive(invite.clone(), addr("127.0.0.1:5061"), 0);
+    let (id, revision) = initial
+        .actions
+        .iter()
+        .find_map(|a| {
+            if let Action::Route { id, revision, .. } = a {
+                Some((*id, *revision))
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let cancel = invite.derive_cancel().unwrap();
+    let result = e.receive(cancel.clone(), addr("127.0.0.1:5061"), 1);
+    assert_eq!(result.actions.len(), 2);
+    assert!(
+        e.complete_route(
+            id,
+            revision,
+            RouteDecision::Relay {
+                uri: "sip:100@asterisk-a.invalid".into()
+            },
+            2
+        )
+        .is_empty()
+    );
+    assert_eq!(
+        e.receive(cancel, addr("127.0.0.1:5061"), 3).actions.len(),
+        1
+    );
+}
+#[test]
+fn cancel_defers_until_provisional_and_retransmits() {
+    let mut e = engine();
+    let (_, _, fwd) = route(&mut e);
+    let cancel = invite().derive_cancel().unwrap();
+    assert_eq!(
+        e.receive(cancel, addr("127.0.0.1:5061"), 20).actions.len(),
+        1
+    );
+    let provisional = e.receive(response(&fwd, 180, "Ringing"), addr("127.0.0.1:5070"), 30);
+    assert_eq!(provisional.actions.len(), 2);
+    assert!(
+        matches!(sent(&provisional.actions[1]).1.start_line(),ksip_sip::StartLine::Request{method,..} if method=="CANCEL")
+    );
+    assert!(e.tick(530).iter().any(|a| matches!(sent(a).1.start_line(),ksip_sip::StartLine::Request{method,..} if method=="CANCEL")));
+    let final_200 = e.receive(response(&fwd, 200, "OK"), addr("127.0.0.1:5070"), 600);
+    assert_eq!(final_200.actions.len(), 1);
+    assert!(
+        e.receive(
+            response(&fwd, 487, "Request Terminated"),
+            addr("127.0.0.1:5070"),
+            700
+        )
+        .actions
+        .is_empty()
+    );
+}
+#[test]
+fn invalid_ingress_and_spoofed_responses_do_not_relay() {
+    let mut e = engine();
+    let bad = msg(&String::from_utf8(invite().serialize())
+        .unwrap()
+        .replace("Max-Forwards: 70", "Max-Forwards: 0"));
+    let out = e.receive(bad, addr("127.0.0.1:5061"), 0);
+    assert_eq!(out.actions.len(), 1);
+    assert!(matches!(
+        sent(&out.actions[0]).1.start_line(),
+        ksip_sip::StartLine::Response { status: 483, .. }
+    ));
+    let (_, _, fwd) = route(&mut e);
+    assert!(
+        !e.receive(response(&fwd, 200, "OK"), addr("127.0.0.1:5071"), 1)
+            .handled
+    );
+    let altered = msg(&String::from_utf8(response(&fwd, 200, "OK").serialize())
+        .unwrap()
+        .replace("Call-ID: c1", "Call-ID: bad"));
+    assert!(
+        e.receive(altered, addr("127.0.0.1:5070"), 2)
+            .actions
+            .is_empty()
+    );
+}
+#[test]
+fn non2xx_is_acked_and_retransmits_until_caller_ack() {
+    let mut e = engine();
+    let (_, _, fwd) = route(&mut e);
+    let busy = response(&fwd, 486, "Busy Here");
+    let first = e.receive(busy.clone(), addr("127.0.0.1:5070"), 20);
+    assert_eq!(first.actions.len(), 2);
+    assert!(
+        matches!(sent(&first.actions[1]).1.start_line(),ksip_sip::StartLine::Request{method,..} if method=="ACK")
+    );
+    assert_eq!(e.receive(busy, addr("127.0.0.1:5070"), 21).actions.len(), 1);
+    assert_eq!(e.tick(520).len(), 1);
+    let ack = msg(&String::from_utf8(invite().serialize())
+        .unwrap()
+        .replace("INVITE sip:", "ACK sip:")
+        .replace("CSeq: 1 INVITE", "CSeq: 1 ACK"));
+    assert!(
+        e.receive(ack, addr("127.0.0.1:5061"), 521)
+            .actions
+            .is_empty()
+    );
+    assert!(e.tick(1520).is_empty());
+}
+#[test]
+fn no_forged_final_before_guest_and_no_open_relay() {
+    let mut e = engine();
+    let initial = e.receive(invite(), addr("127.0.0.1:5061"), 0);
+    let (id, rev) = initial
+        .actions
+        .iter()
+        .find_map(|a| {
+            if let Action::Route { id, revision, .. } = a {
+                Some((*id, *revision))
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        sent(
+            &e.complete_route(
+                id,
+                rev,
+                RouteDecision::Relay {
+                    uri: "sip:101@asterisk-a.invalid".into()
+                },
+                1
+            )[0]
+        )
+        .1
+        .start_line(),
+        &ksip_sip::StartLine::Response {
+            status: 403,
+            reason: "Forbidden".into()
+        }
+    );
+}
+
+#[test]
+fn expired_route_and_late_completion_cannot_relay() {
+    let mut e = engine();
+    let out = e.receive(invite(), addr("127.0.0.1:5061"), 0);
+    let (id, revision) = out
+        .actions
+        .iter()
+        .find_map(|a| {
+            if let Action::Route { id, revision, .. } = a {
+                Some((*id, *revision))
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let result = e.complete_route(
+        id,
+        revision,
+        RouteDecision::Relay {
+            uri: "sip:100@asterisk-a.invalid".into(),
+        },
+        32000,
+    );
+    assert!(matches!(
+        sent(&result[0]).1.start_line(),
+        ksip_sip::StartLine::Response { status: 408, .. }
+    ));
+    assert!(
+        e.complete_route(id, revision, RouteDecision::Failed, 32001)
+            .is_empty()
+    );
+}
+#[test]
+fn rejects_preloaded_route_and_bad_initial_tags() {
+    let original = String::from_utf8(invite().serialize()).unwrap();
+    for changed in [
+        original.replace(
+            "From: <sip:a@client.invalid>;tag=caller",
+            "From: <sip:a@client.invalid>",
+        ),
+        original.replace(
+            "To: <sip:100@sip.lab.invalid>",
+            "To: <sip:100@sip.lab.invalid>;tag=existing",
+        ),
+        original.replace(
+            "Max-Forwards: 70",
+            "Route: <sip:evil.invalid;lr>\r\nMax-Forwards: 70",
+        ),
+        original.replace(
+            "Via: SIP/2.0/UDP client.invalid:5061",
+            "Via: SIP/2.0/UDP 127.0.0.1:5060",
+        ),
+    ] {
+        let result = engine().receive(msg(&changed), addr("127.0.0.1:5061"), 0);
+        assert!(
+            result
+                .actions
+                .iter()
+                .all(|a| !matches!(a, Action::Route { .. }))
+        );
+    }
+}
+#[test]
+fn provisional_100_is_not_forwarded_or_cached_over_180() {
+    let mut e = engine();
+    let (_, _, fwd) = route(&mut e);
+    assert!(
+        e.receive(response(&fwd, 100, "Trying"), addr("127.0.0.1:5070"), 15)
+            .actions
+            .is_empty()
+    );
+    assert_eq!(
+        e.receive(response(&fwd, 180, "Ringing"), addr("127.0.0.1:5070"), 20)
+            .actions
+            .len(),
+        1
+    );
+    assert!(
+        e.receive(response(&fwd, 100, "Trying"), addr("127.0.0.1:5070"), 21)
+            .actions
+            .is_empty()
+    );
+    assert!(matches!(
+        sent(&e.receive(invite(), addr("127.0.0.1:5061"), 22).actions[0])
+            .1
+            .start_line(),
+        ksip_sip::StartLine::Response { status: 180, .. }
+    ));
+}
+#[test]
+fn timeout_after_provisional_cancels_downstream_and_acks_late_failure() {
+    let mut e = engine();
+    let (_, _, fwd) = route(&mut e);
+    e.receive(response(&fwd, 180, "Ringing"), addr("127.0.0.1:5070"), 20);
+    let out = e.tick(32000);
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().any(|a| matches!(sent(a).1.start_line(),ksip_sip::StartLine::Request{method,..} if method=="CANCEL")));
+    let out = e.receive(
+        response(&fwd, 487, "Request Terminated"),
+        addr("127.0.0.1:5070"),
+        32001,
+    );
+    assert_eq!(out.actions.len(), 1);
+    assert!(
+        matches!(sent(&out.actions[0]).1.start_line(),ksip_sip::StartLine::Request{method,..} if method=="ACK")
+    );
+}
+
+#[test]
+fn successful_dialog_routes_ack_and_bye_and_removes_dialog() {
+    let mut e = engine();
+    let (_, _, fwd) = route(&mut e);
+    let ok = response(&fwd, 200, "OK");
+    let tag = ok.transaction_fields().unwrap().to_tag.unwrap().to_owned();
+    assert_eq!(e.receive(ok, addr("127.0.0.1:5070"), 20).actions.len(), 1);
+    let make = |method: &str, cseq: u32, branch: &str| {
+        msg(&format!(
+            "{method} sip:100@asterisk-a.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch={branch}\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:100@sip.lab.invalid>;tag={tag}\r\nCall-ID: c1\r\nCSeq: {cseq} {method}\r\nRoute: <sip:127.0.0.1:5060;lr>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+        ))
+    };
+    let ack = make("ACK", 1, "z9hG4bK-ack");
+    assert_eq!(
+        e.receive(ack.clone(), addr("127.0.0.1:5061"), 21)
+            .actions
+            .len(),
+        1
+    );
+    let bye = make("BYE", 2, "z9hG4bK-bye");
+    let out = e.receive(bye, addr("127.0.0.1:5061"), 22);
+    assert_eq!(out.actions.len(), 1);
+    let bye_fwd = sent(&out.actions[0]).1;
+    assert_eq!(
+        e.receive(response(&bye_fwd, 200, "OK"), addr("127.0.0.1:5070"), 23)
+            .actions
+            .len(),
+        1
+    );
+    assert!(
+        e.receive(ack, addr("127.0.0.1:5061"), 24)
+            .actions
+            .is_empty()
+    );
+}
