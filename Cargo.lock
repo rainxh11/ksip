@@ -512,6 +512,7 @@ dependencies = [
  "ksip-config",
  "ksip-runtime",
  "ksip-sip",
+ "ksip-transaction",
  "signal-hook",
  "time",
 ]
@@ -540,6 +541,13 @@ dependencies = [
 [[package]]
 name = "ksip-sip"
 version = "0.1.0"
+
+[[package]]
+name = "ksip-transaction"
+version = "0.1.0"
+dependencies = [
+ "ksip-sip",
+]
 
 [[package]]
 name = "leb128fmt"
