@@ -266,3 +266,70 @@ fn rejects_invalid_proxy_group() {
     let invalid_primary = PROXY.replace("target.lab.invalid", "sip.lab.invalid");
     assert!(lab.load(&format!("{VALID}{invalid_primary}")).is_err());
 }
+
+const REGISTRAR: &str = "[registrar]\ncredentials = 'users.ha1'\nnonce_ttl_seconds = 30\nadvertised = '127.0.0.1:5060'\n";
+const TEST_HA1: &str = "3ebb10d34efb8026740b4762f71a19367e06e4a78bafc98ffe2db7a640aef5fc";
+#[test]
+fn registrar_config_loads_private_bounded_credentials() {
+    let lab = Lab::new();
+    std::fs::write(
+        lab.0.join("users.ha1"),
+        format!("alice:sip.lab.invalid:{TEST_HA1}\n"),
+    )
+    .unwrap();
+    let base = lab.load(VALID).unwrap();
+    assert!(base.registrar.is_none());
+    let cfg = lab.load(&format!("{VALID}{REGISTRAR}")).unwrap();
+    assert!(!format!("{cfg:?}").contains(TEST_HA1));
+    let reg = cfg.registrar.unwrap();
+    assert_eq!(reg.nonce_ttl_seconds, 30);
+    assert_eq!(reg.advertised.to_string(), "127.0.0.1:5060");
+    assert_eq!(reg.credentials.aors(), ["sip:alice@sip.lab.invalid"]);
+    assert_eq!(cfg.config_json, base.config_json);
+    assert_eq!(cfg.config_digest, base.config_digest);
+}
+#[test]
+fn registrar_config_rejects_unsafe_files_and_invalid_fields() {
+    let lab = Lab::new();
+    std::fs::write(
+        lab.0.join("users.ha1"),
+        format!("alice:sip.lab.invalid:{TEST_HA1}\n"),
+    )
+    .unwrap();
+    for bad in [
+        REGISTRAR.replace("users.ha1", "../outside.ha1"),
+        REGISTRAR.replace("users.ha1", "/tmp/outside.ha1"),
+        REGISTRAR.replace("users.ha1", "bad.txt"),
+        REGISTRAR.replace("nonce_ttl_seconds = 30", "nonce_ttl_seconds = 0"),
+        REGISTRAR.replace("nonce_ttl_seconds = 30", "nonce_ttl_seconds = 301"),
+        REGISTRAR.replace("127.0.0.1:5060", "0.0.0.0:5060"),
+        format!("{REGISTRAR}extra = 'no'\n"),
+        format!("{REGISTRAR}{PROXY}"),
+    ] {
+        assert!(lab.load(&format!("{VALID}{bad}")).is_err());
+    }
+    let diagnostic = VALID.replace(
+        "component = 'router.wasm'",
+        "component = 'router.wasm'\nprofile = 'csharp-clock'",
+    );
+    assert!(lab.load(&format!("{diagnostic}{REGISTRAR}")).is_err());
+    #[cfg(target_os = "linux")]
+    {
+        std::os::unix::fs::symlink(lab.0.join("users.ha1"), lab.0.join("link.ha1")).unwrap();
+        assert!(
+            lab.load(&format!(
+                "{VALID}{}",
+                REGISTRAR.replace("users.ha1", "link.ha1")
+            ))
+            .is_err()
+        );
+    }
+    std::fs::write(
+        lab.0.join("users.ha1"),
+        format!("alice:wrong.invalid:{TEST_HA1}\n"),
+    )
+    .unwrap();
+    assert!(lab.load(&format!("{VALID}{REGISTRAR}")).is_err());
+    std::fs::write(lab.0.join("users.ha1"), vec![b'x'; 16385]).unwrap();
+    assert!(lab.load(&format!("{VALID}{REGISTRAR}")).is_err());
+}

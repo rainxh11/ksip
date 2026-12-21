@@ -48,3 +48,14 @@ parallel_domain = "parallel.lab.invalid"
 ```
 
 The alternate uses the same unicast and nonzero-port checks and must differ from all other proxy endpoints and a specific local listener. The serial and parallel domains must be distinct lowercase DNS names, different from the primary target and local application domain. The primary target must also differ from the local domain. The alternate shares the primary target domain; group settings remain host-only and do not themselves enable forwarding.
+
+An optional `[registrar]` table enables the restricted native REGISTER fixture:
+
+```toml
+[registrar]
+credentials = "users.ha1"
+nonce_ttl_seconds = 30
+advertised = "172.29.85.10:5060"
+```
+
+`users.ha1` must be a bounded regular file alongside the configuration, with no symlink or traversal. Each nonempty line contains `username:realm:ha1`, where the realm exactly matches the application domain and HA1 is lowercase hexadecimal SHA-256 of `username:realm:password`. Provision this file separately, mount it read-only, and never commit or log it. Usernames are ASCII letters, digits, hyphen, underscore or period. Nonce TTL is 1–300 seconds. The registrar fixture cannot be combined with `[proxy]` or the C# clock profile. The application JSON and digest do not include any registrar settings or credentials.

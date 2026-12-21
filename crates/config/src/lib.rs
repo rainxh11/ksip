@@ -26,6 +26,15 @@ pub struct Config {
     pub csharp_clock: bool,
     /// Trusted, explicitly configured forwarding fixture; absent means no proxy.
     pub proxy: Option<Proxy>,
+    /// Host-only registrar configuration and precomputed credentials.
+    pub registrar: Option<RegistrarConfig>,
+}
+
+/// Host-only registrar settings; deliberately has no Debug implementation.
+pub struct RegistrarConfig {
+    pub credentials: ksip_registrar::auth::Credentials,
+    pub nonce_ttl_seconds: u32,
+    pub advertised: SocketAddr,
 }
 
 /// Host-only endpoint configuration for the restricted forwarding fixture.
@@ -72,6 +81,14 @@ struct RawConfig {
     routing: Routing,
     application: Application,
     proxy: Option<Proxy>,
+    registrar: Option<RawRegistrar>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRegistrar {
+    credentials: String,
+    nonce_ttl_seconds: u32,
+    advertised: SocketAddr,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -180,6 +197,60 @@ fn validate_proxy(
     Ok(proxy)
 }
 
+fn load_registrar(
+    path: &Path,
+    setting: RawRegistrar,
+    realm: &str,
+) -> Result<RegistrarConfig, ConfigError> {
+    if !(1..=300).contains(&setting.nonce_ttl_seconds) {
+        return Err(ConfigError("invalid registrar nonce lifetime"));
+    }
+    let advertised = normalize_endpoint(setting.advertised)?;
+    let name = &setting.credentials;
+    let mut parts = Path::new(name).components();
+    if !matches!(parts.next(), Some(Component::Normal(_)))
+        || parts.next().is_some()
+        || name.contains('\\')
+        || !name.ends_with(".ha1")
+    {
+        return Err(ConfigError("credentials must be a relative HA1 filename"));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(not(target_os = "linux"))]
+    return Err(ConfigError("credential loading requires Linux"));
+    #[cfg(target_os = "linux")]
+    {
+        let credential_file = options
+            .open(path.parent().unwrap_or_else(|| Path::new(".")).join(name))
+            .map_err(|_| ConfigError("cannot open registrar credentials"))?;
+        if !credential_file
+            .metadata()
+            .map_err(|_| ConfigError("cannot inspect registrar credentials"))?
+            .is_file()
+        {
+            return Err(ConfigError("credentials must be a regular file"));
+        }
+        let bytes = read_bounded(
+            credential_file,
+            16 * 1024,
+            "cannot read registrar credentials or size limit exceeded",
+        )?;
+        let credentials = ksip_registrar::auth::Credentials::parse(&bytes, realm)
+            .map_err(|_| ConfigError("invalid registrar credentials"))?;
+        Ok(RegistrarConfig {
+            credentials,
+            nonce_ttl_seconds: setting.nonce_ttl_seconds,
+            advertised,
+        })
+    }
+}
+
 fn read_bounded(file: File, limit: u64, error: &'static str) -> Result<Vec<u8>, ConfigError> {
     let mut bytes = Vec::new();
     file.take(limit + 1)
@@ -262,6 +333,13 @@ impl Config {
         {
             return Err(ConfigError("incompatible C# clock profile configuration"));
         }
+        if raw.registrar.is_some() && (raw.proxy.is_some() || csharp_clock) {
+            return Err(ConfigError("incompatible registrar configuration"));
+        }
+        let registrar = raw
+            .registrar
+            .map(|setting| load_registrar(path, setting, &raw.application.domain))
+            .transpose()?;
         let proxy = raw
             .proxy
             .map(|proxy| validate_proxy(proxy, raw.server.listen, &raw.application.domain))
@@ -318,6 +396,7 @@ impl Config {
                 allow_edits: raw.routing.allow_edits,
                 csharp_clock,
                 proxy,
+                registrar,
             })
         }
     }
