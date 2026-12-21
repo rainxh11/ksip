@@ -37,11 +37,31 @@ pub fn route_request<R: Request>(request: &R) -> Result<Reply, R::Error> {
 
 /// Narrow policy for the isolated proxy lab. The host must separately authorize
 /// and resolve every proposed target.
-#[cfg(feature = "proxy-lab")]
+#[cfg(any(feature = "proxy-lab", feature = "location-lab"))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum LabDecision {
     Reply(Reply),
     Relay(&'static str),
+}
+
+/// A synthetic location-routing policy; the native host must authenticate the
+/// caller and independently authorize and resolve the proposed location.
+#[cfg(feature = "location-lab")]
+pub fn route_location_lab(method: &str, uri: &str) -> LabDecision {
+    if method == "INVITE" {
+        let target = match uri {
+            "sip:alice@sip.lab.invalid" => Some("sip:alice@location.invalid"),
+            "sip:bob@sip.lab.invalid" => Some("sip:bob@location.invalid"),
+            _ => None,
+        };
+        if let Some(target) = target {
+            return LabDecision::Relay(target);
+        }
+    }
+    LabDecision::Reply(Reply {
+        status: 403,
+        reason: "Forbidden",
+    })
 }
 
 #[cfg(feature = "proxy-lab")]
@@ -145,9 +165,15 @@ mod component {
     use ksip::routing::types::Header;
     use ksip::routing::types::{ErrorCode, Reply};
 
-    #[cfg(any(feature = "test-trap", not(feature = "proxy-lab")))]
+    #[cfg(any(
+        feature = "test-trap",
+        not(any(feature = "proxy-lab", feature = "location-lab"))
+    ))]
     struct HostRequest<'a>(&'a Context);
-    #[cfg(any(feature = "test-trap", not(feature = "proxy-lab")))]
+    #[cfg(any(
+        feature = "test-trap",
+        not(any(feature = "proxy-lab", feature = "location-lab"))
+    ))]
     impl super::Request for HostRequest<'_> {
         type Error = HostError;
         fn method(&self) -> Result<String, Self::Error> {
@@ -217,9 +243,37 @@ mod component {
                     },
                 )
             }
-            #[cfg(not(any(feature = "test-trap", feature = "proxy-lab")))]
+            #[cfg(all(
+                feature = "location-lab",
+                not(any(feature = "test-trap", feature = "proxy-lab"))
+            ))]
+            {
+                let metadata = ctx.request_metadata()?;
+                Ok(
+                    match super::route_location_lab(&metadata.method, &metadata.request_uri) {
+                        super::LabDecision::Reply(reply) => Decision::Respond(Reply {
+                            status: reply.status,
+                            reason: Some(reply.reason.into()),
+                        }),
+                        super::LabDecision::Relay(uri) => {
+                            Decision::Relay(ksip::routing::types::Target {
+                                uri: uri.into(),
+                                listener: None,
+                            })
+                        }
+                    },
+                )
+            }
+            #[cfg(not(any(
+                feature = "test-trap",
+                feature = "proxy-lab",
+                feature = "location-lab"
+            )))]
             let reply = super::route_request(&HostRequest(ctx))?;
-            #[cfg(any(feature = "test-trap", not(feature = "proxy-lab")))]
+            #[cfg(any(
+                feature = "test-trap",
+                not(any(feature = "proxy-lab", feature = "location-lab"))
+            ))]
             Ok(Decision::Respond(Reply {
                 status: reply.status,
                 reason: Some(reply.reason.into()),
@@ -284,6 +338,38 @@ mod tests {
             route_request(&MockRequest(Err("unavailable"))),
             Err("unavailable")
         );
+    }
+
+    #[cfg(feature = "location-lab")]
+    #[test]
+    fn location_lab_is_same_user_and_fail_closed() {
+        for (uri, target) in [
+            ("sip:alice@sip.lab.invalid", "sip:alice@location.invalid"),
+            ("sip:bob@sip.lab.invalid", "sip:bob@location.invalid"),
+        ] {
+            assert_eq!(
+                route_location_lab("INVITE", uri),
+                LabDecision::Relay(target)
+            );
+        }
+        for (method, uri) in [
+            ("INVITE", "sip:alice@other.invalid"),
+            ("INVITE", "sip:mallory@sip.lab.invalid"),
+            ("INVITE", "sip:Alice@sip.lab.invalid"),
+            ("INVITE", "sip:alice@sip.lab.invalid;transport=udp"),
+            ("INVITE", "sip:alice@sip.lab.invalid\r\nX: bad"),
+            ("BYE", "sip:alice@sip.lab.invalid"),
+            ("OPTIONS", "sip:alice@sip.lab.invalid"),
+            ("TRAP", "sip:alice@sip.lab.invalid"),
+        ] {
+            assert_eq!(
+                route_location_lab(method, uri),
+                LabDecision::Reply(Reply {
+                    status: 403,
+                    reason: "Forbidden"
+                })
+            );
+        }
     }
 
     #[cfg(feature = "proxy-lab")]

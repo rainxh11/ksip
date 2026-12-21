@@ -36,3 +36,23 @@ These are logical service URIs requiring separate native authorization. OPTIONS 
 all other requests receive 403. This fixture relies on independent native host
 authorization and target configuration. It does not enable fixture traps.
 
+The separate `artifacts/location.wasm` uses `location-lab`: exactly
+`INVITE sip:alice@sip.lab.invalid` and `INVITE sip:bob@sip.lab.invalid`
+propose `sip:alice@location.invalid` and `sip:bob@location.invalid`
+respectively, with no listener. All other requests receive 403. These names are
+synthetic fixtures; guest policy does not authenticate or perform registration
+lookup. The native server must independently authenticate and authorize each
+caller and resolve the live contact at commit. The default build, proxy lab,
+and test-trap fixture retain their existing behavior.
+
+Run the native policy test and real host conformance in Linux Docker:
+
+```sh
+docker run --rm -v "$PWD:/workspace" -w /workspace ksip-rust-sdk:0.1.0 sh -c 'forge test --manifest-path sdks/rust/Cargo.toml --locked --features location-lab'
+docker run --rm -v "$PWD:/workspace" -w /workspace ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin location_conformance -- artifacts/location.wasm artifacts/rust.wasm
+```
+
+The latter checks exact same-user proposals, denial under the default runtime
+profile, invalid requests, and a Wasmtime trap from the separate fixture. It
+does not test server-side authentication, contact lookup or live SIP traffic.
+

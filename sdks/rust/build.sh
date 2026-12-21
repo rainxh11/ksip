@@ -11,3 +11,6 @@ wasm-tools validate --features component-model artifacts/rust.wasm
 CARGO_TARGET_DIR=sdks/rust/target/proxy forge build --manifest-path sdks/rust/Cargo.toml --locked --release --target wasm32-unknown-unknown --features proxy-lab
 wasm-tools component new sdks/rust/target/proxy/wasm32-unknown-unknown/release/ksip_rust_router.wasm -o artifacts/proxy.wasm
 wasm-tools validate --features component-model artifacts/proxy.wasm
+CARGO_TARGET_DIR=sdks/rust/target/location forge build --manifest-path sdks/rust/Cargo.toml --locked --release --target wasm32-unknown-unknown --features location-lab
+wasm-tools component new sdks/rust/target/location/wasm32-unknown-unknown/release/ksip_rust_router.wasm -o artifacts/location.wasm
+wasm-tools validate --features component-model artifacts/location.wasm
