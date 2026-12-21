@@ -254,3 +254,37 @@ fn fallback_requires_opt_in_signed_exact_bootstrap_and_distinct_primary() {
     fs::write(lab.dir.join("candidate.toml"), &authorized).unwrap();
     assert!(reload.candidate(&config.config_digest, 1).is_err());
 }
+
+#[test]
+fn signed_service_profile_is_required_only_for_fixed_services() {
+    let lab = Lab::new();
+    let plain = lab.load();
+    let plain_reload = plain.reload.unwrap();
+    let services = "[services]\nrest='172.29.89.30:8080'\npostgres='172.29.89.31:8080'\nmariadb='172.29.89.32:8080'\n";
+    let configured = lab.config(&format!("{BASE}{RELOAD}{services}")).unwrap();
+    let fixed = configured.services.unwrap();
+    let reload = configured.reload.unwrap();
+    assert_eq!(configured.config_digest, plain.config_digest);
+    let valid = lab.manifest(&configured.config_digest);
+    lab.sign(&valid);
+    assert!(reload.candidate(&configured.config_digest, 1).is_err());
+    let wrong = format!("{valid}service_profile='other'\n");
+    lab.sign(&wrong);
+    assert!(reload.candidate(&configured.config_digest, 1).is_err());
+    let approved = format!("{valid}service_profile='route-lookups-v1'\n");
+    lab.sign(&approved);
+    assert!(
+        !reload
+            .candidate(&configured.config_digest, 1)
+            .unwrap()
+            .allow_fallback
+    );
+    assert!(plain_reload.candidate(&plain.config_digest, 1).is_err());
+    let injected = format!("{approved}rest='172.29.89.99:8080'\n");
+    lab.sign(&injected);
+    assert!(reload.candidate(&configured.config_digest, 1).is_err());
+    assert_eq!(fixed.rest.to_string(), "172.29.89.30:8080");
+    lab.sign(&valid);
+    fs::write(lab.dir.join("candidate.toml"), approved).unwrap();
+    assert!(reload.candidate(&configured.config_digest, 1).is_err());
+}

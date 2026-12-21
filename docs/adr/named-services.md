@@ -7,8 +7,10 @@ exactly `rest`, `postgres` and `mariadb` socket addresses. Each is a distinct,
 nonzero RFC 1918 IPv4 unicast socket; addresses with a final octet of 0 or 255
 are conservatively rejected. They cannot overlap configured SIP endpoints or
 listeners. Host-only values do not enter the guest configuration snapshot.
-Reload, registrar, C# clock, guest edits and proxy groups are incompatible with
-this initial profile. The only guest service names are `route-rest`,
+Registrar, C# clock, guest edits and proxy groups are incompatible with this
+profile. Signed reload is allowed only with fallback disabled and the signed
+manifest field `service_profile = "route-lookups-v1"`. The startup adapter
+addresses remain fixed; the manifest cannot add or change them. The only guest service names are `route-rest`,
 `route-postgres`, and `route-mariadb`; arbitrary guest URLs, sockets, SQL and
 credentials are not granted by this table.
 

@@ -515,7 +515,10 @@ impl Config {
         }
         if raw.services.is_some()
             && (raw.registrar.is_some()
-                || raw.reload.is_some()
+                || raw
+                    .reload
+                    .as_ref()
+                    .is_some_and(|reload| reload.fallback_on_trap)
                 || csharp_clock
                 || raw.routing.allow_edits
                 || raw.proxy.as_ref().is_none_or(|proxy| proxy.group.is_some()))
@@ -585,7 +588,7 @@ impl Config {
             )?;
             let reload = raw
                 .reload
-                .map(|setting| reload::load(path, setting, &component))
+                .map(|setting| reload::load(path, setting, &component, services.is_some()))
                 .transpose()?;
             let config_json = serde_json::to_vec(&raw.application)
                 .map_err(|_| ConfigError("cannot serialize application"))?;

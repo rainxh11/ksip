@@ -20,6 +20,7 @@ pub struct ReloadConfig {
     public_key: [u8; 32],
     manifest: String,
     bootstrap_sha256: String,
+    services_enabled: bool,
     pub fallback_on_trap: bool,
 }
 impl fmt::Debug for ReloadConfig {
@@ -41,7 +42,7 @@ pub(crate) struct RawReload {
     public_key: String,
     manifest: String,
     #[serde(default)]
-    fallback_on_trap: bool,
+    pub(super) fallback_on_trap: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,6 +55,7 @@ struct Manifest {
     state_schema: u64,
     world: String,
     fallback_sha256: Option<String>,
+    service_profile: Option<String>,
 }
 fn valid_name(name: &str, suffix: &str, max: usize) -> bool {
     let mut parts = Path::new(name).components();
@@ -108,6 +110,7 @@ pub(crate) fn load(
     path: &Path,
     raw: RawReload,
     bootstrap: &[u8],
+    services_enabled: bool,
 ) -> Result<ReloadConfig, ConfigError> {
     if !valid_name(&raw.public_key, ".pub", 255) || !valid_name(&raw.manifest, ".toml", 251) {
         return Err(ConfigError("reload requires sibling filenames"));
@@ -126,6 +129,7 @@ pub(crate) fn load(
         public_key: key,
         manifest: raw.manifest,
         bootstrap_sha256: format!("{:x}", Sha256::digest(bootstrap)),
+        services_enabled,
         fallback_on_trap: raw.fallback_on_trap,
     })
 }
@@ -159,6 +163,12 @@ impl ReloadConfig {
             || !valid_digest(&manifest.config_digest)
         {
             return Err(ConfigError("incompatible reload manifest"));
+        }
+        if !matches!(
+            (self.services_enabled, manifest.service_profile.as_deref()),
+            (true, Some("route-lookups-v1")) | (false, None)
+        ) {
+            return Err(ConfigError("incompatible signed service profile"));
         }
         if !valid_name(&manifest.component, ".wasm", 255) || !valid_digest(&manifest.sha256) {
             return Err(ConfigError("invalid reload component metadata"));

@@ -19,7 +19,7 @@ without following a final symlink; FIFOs, traversal and nested paths are
 rejected. The manifest limit is 16 KiB and the component limit is 8 MiB.
 
 The detached signature authenticates the exact manifest bytes. The manifest is
-strict TOML with these required fields and one optional fallback field:
+strict TOML with these required fields and two conditional optional fields:
 
 ```toml
 expected = 1
@@ -30,6 +30,7 @@ config_digest = "<64 lowercase hexadecimal characters>"
 state_schema = 1
 world = "ksip:routing/router@0.1.0"
 # Optional: fallback_sha256 = "<64 lowercase hexadecimal characters>"
+# Required only with [services]: service_profile = "route-lookups-v1"
 ```
 
 The component digest covers the exact bytes returned to the host. The config
@@ -38,6 +39,11 @@ must match the active snapshot. `expected` must equal the active generation,
 and `generation` must be exactly its successor. Bad signatures, incompatible
 schema/world/configuration, stale generation, malformed or changed files fail
 closed with sanitized errors. This validation cannot add guest capabilities.
+
+With fixed startup `[services]` grants, fallback must be disabled and every
+signed manifest must contain `service_profile = "route-lookups-v1"`. The field
+is forbidden when services are absent. A signed candidate cannot modify the
+startup endpoints, service names or permissions; those remain host-owned.
 
 `fallback_on_trap` defaults to false. A candidate authorizes fallback only if
 the operator sets it to true and the signed manifest explicitly includes

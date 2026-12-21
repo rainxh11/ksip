@@ -101,7 +101,7 @@ fn rejects_incompatible_profiles() {
     assert!(lab.load(&format!("{BASE}{PROXY}[proxy.group]\nalternate='172.29.89.12:5060'\nserial_domain='serial.invalid'\nparallel_domain='parallel.invalid'\n{SERVICES}")).is_err());
     assert!(
         lab.load(&format!(
-            "{BASE}{PROXY}[reload]\npublic_key='signing.pub'\nmanifest='candidate.toml'\n{SERVICES}"
+            "{BASE}{PROXY}[reload]\npublic_key='signing.pub'\nmanifest='candidate.toml'\nfallback_on_trap=true\n{SERVICES}"
         ))
         .is_err()
     );
