@@ -187,6 +187,12 @@ fn non2xx_is_acked_and_retransmits_until_caller_ack() {
     let mut e = engine();
     let (_, _, fwd) = route(&mut e);
     let busy = response(&fwd, 486, "Busy Here");
+    let busy_tag = busy
+        .transaction_fields()
+        .unwrap()
+        .to_tag
+        .unwrap()
+        .to_owned();
     let first = e.receive(busy.clone(), addr("127.0.0.1:5070"), 20);
     assert_eq!(first.actions.len(), 2);
     assert!(
@@ -197,7 +203,11 @@ fn non2xx_is_acked_and_retransmits_until_caller_ack() {
     let ack = msg(&String::from_utf8(invite().serialize())
         .unwrap()
         .replace("INVITE sip:", "ACK sip:")
-        .replace("CSeq: 1 INVITE", "CSeq: 1 ACK"));
+        .replace("CSeq: 1 INVITE", "CSeq: 1 ACK")
+        .replace(
+            "To: <sip:100@sip.lab.invalid>",
+            &format!("To: <sip:100@sip.lab.invalid>;tag={busy_tag}"),
+        ));
     assert!(
         e.receive(ack, addr("127.0.0.1:5061"), 521)
             .actions
@@ -409,4 +419,22 @@ fn successful_dialog_routes_ack_and_bye_and_removes_dialog() {
             .actions
             .is_empty()
     );
+}
+
+#[test]
+fn timer_c_starts_on_first_100_and_does_not_reset_on_repeats() {
+    let mut e = engine();
+    let (_, _, fwd) = route(&mut e);
+    assert!(
+        e.receive(response(&fwd, 100, "Trying"), addr("127.0.0.1:5070"), 100)
+            .actions
+            .is_empty()
+    );
+    assert!(
+        e.receive(response(&fwd, 100, "Trying"), addr("127.0.0.1:5070"), 1000)
+            .actions
+            .is_empty()
+    );
+    assert!(e.tick(181099).is_empty());
+    assert!(e.tick(181100).iter().any(|a| matches!(sent(a).1.start_line(),ksip_sip::StartLine::Request{method,..} if method=="CANCEL")));
 }

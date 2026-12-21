@@ -1,6 +1,6 @@
 //! Bounded, deterministic single-upstream UDP transaction engine for the lab.
 //! All clocks and network effects are supplied by the caller.
-use ksip_sip::{Message, StartLine};
+use ksip_sip::{Message, ParseLimits, StartLine};
 use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
 
@@ -285,11 +285,26 @@ impl Engine {
             );
         }
         if method == "ACK" {
+            let incoming_tag = message.transaction_fields().ok().and_then(|f| f.to_tag);
             if let Some(tx) = self.transactions.iter_mut().find(|tx| {
                 tx.source == peer
                     && tx.key.method == "INVITE"
                     && key.matches_invite(&tx.key)
                     && tx.last_status.is_some_and(|s| s >= 300)
+                    && incoming_tag.is_some()
+                    && tx
+                        .cached
+                        .as_ref()
+                        .and_then(|bytes| {
+                            Message::parse_datagram(bytes, &ParseLimits::default()).ok()
+                        })
+                        .and_then(|m| {
+                            m.transaction_fields()
+                                .ok()
+                                .and_then(|f| f.to_tag.map(str::to_owned))
+                        })
+                        .as_deref()
+                        == incoming_tag
             }) {
                 tx.server_retransmit = None;
                 return handled(vec![]);
@@ -336,6 +351,19 @@ impl Engine {
             {
                 return handled(
                     local(&message, peer, 400, "Bad Request")
+                        .into_iter()
+                        .collect(),
+                );
+            }
+            if self.transactions.iter().any(|tx| {
+                tx.source == peer
+                    && tx.key.method == "INVITE"
+                    && tx.key.call_id == key.call_id
+                    && tx.key.from_tag == key.from_tag
+                    && tx.key.cseq == key.cseq
+            }) {
+                return handled(
+                    local(&message, peer, 482, "Loop Detected")
                         .into_iter()
                         .collect(),
                 );
@@ -532,6 +560,26 @@ impl Engine {
         }) else {
             return handled(vec![]);
         };
+        let expected = if key.method == "CANCEL" {
+            tx.cancel_message.as_ref()
+        } else {
+            tx.forwarded.as_ref()
+        };
+        let Some(expected) = expected else {
+            return handled(vec![]);
+        };
+        let (Ok(response_vias), Ok(expected_vias)) = (message.via_chain(), expected.via_chain())
+        else {
+            return handled(vec![]);
+        };
+        if response_vias.len() != expected_vias.len()
+            || !response_vias
+                .iter()
+                .zip(&expected_vias)
+                .all(|(actual, expected)| actual.same_transaction_hop(expected))
+        {
+            return handled(vec![]);
+        }
         if key.method == "CANCEL" {
             if status >= 200 {
                 tx.cancel_retransmit = None;
@@ -572,7 +620,9 @@ impl Engine {
             }
         }
         let previous_final = tx.last_status.filter(|s| *s >= 200);
-        if previous_final.is_some_and(|previous| previous != status) {
+        if previous_final.is_some_and(|previous| {
+            previous != status && !((200..300).contains(&previous) && (200..300).contains(&status))
+        }) {
             return handled(vec![]);
         }
         let ack = if tx.key.method == "INVITE" && status >= 300 {
@@ -601,6 +651,9 @@ impl Engine {
             tx.retransmit = None;
             if tx.last_status.is_none() {
                 tx.last_status = Some(100);
+                if tx.key.method == "INVITE" {
+                    tx.deadline = now.saturating_add(TIMER_C);
+                }
             }
             let mut actions = Vec::new();
             if tx.cancel_pending {
@@ -612,7 +665,10 @@ impl Engine {
             return handled(vec![]);
         };
         let bytes = forwarded_response.serialize();
-        if previous_final.is_some() && tx.cached.as_deref() != Some(bytes.as_slice()) {
+        if previous_final.is_some()
+            && status >= 300
+            && tx.cached.as_deref() != Some(bytes.as_slice())
+        {
             return handled(vec![]);
         }
         if previous_final.is_some() && status >= 300 {
@@ -643,8 +699,7 @@ impl Engine {
             if let Some(ack) = ack {
                 actions.push(send(tx.destination, &ack));
             }
-            if previous_final.is_none()
-                && tx.key.method == "INVITE"
+            if tx.key.method == "INVITE"
                 && (200..300).contains(&status)
                 && let Ok(fields) = message.transaction_fields()
                 && let (Some(from), Some(to)) = (fields.from_tag, fields.to_tag)
@@ -685,7 +740,7 @@ impl Engine {
             if now >= tx.deadline {
                 if tx.last_status.is_none_or(|s| s < 200) {
                     if tx.key.method == "INVITE"
-                        && tx.last_status.is_some_and(|s| s > 100)
+                        && tx.last_status.is_some_and(|s| s >= 100)
                         && tx.forwarded.is_some()
                         && !tx.timer_c_cancelled
                     {
