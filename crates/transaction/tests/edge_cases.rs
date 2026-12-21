@@ -65,11 +65,18 @@ fn begin(e: &mut Engine) -> Message {
     request
 }
 fn response(fwd: &Message, status: u16, reason: &str) -> Message {
-    Message::parse_datagram(
-        &fwd.local_response(status, reason).unwrap(),
-        &ParseLimits::default(),
-    )
-    .unwrap()
+    let bytes = fwd.local_response(status, reason).unwrap();
+    let wire = String::from_utf8(bytes).unwrap();
+    if status == 200
+        && matches!(fwd.start_line(), StartLine::Request { method, .. } if method == "INVITE")
+    {
+        msg(&wire.replace(
+            "Content-Length:",
+            "Contact: <sip:100@asterisk-a.invalid>\r\nContent-Length:",
+        ))
+    } else {
+        msg(&wire)
+    }
 }
 fn dialog_request(method: &str, to_tag: &str, route: &str) -> Message {
     msg(&format!(
@@ -256,4 +263,61 @@ fn equivalent_remaining_via_hostname_case_is_accepted() {
     let out = e.receive(msg(&changed), upstream(), 10);
     assert_eq!(out.actions.len(), 1);
     assert_eq!(sent(&out.actions[0]).0, ingress());
+}
+
+fn rejects_arbitrary_dialog_target(method: &str) {
+    let mut e = engine();
+    let fwd = begin(&mut e);
+    let ok = response(&fwd, 200, "OK");
+    let tag = ok.transaction_fields().unwrap().to_tag.unwrap().to_owned();
+    assert_eq!(e.receive(ok, upstream(), 10).actions.len(), 1);
+    let valid = dialog_request(method, &tag, "sip:127.0.0.1:5060;lr");
+    let forged =
+        msg(&text(&valid).replace("sip:100@asterisk-a.invalid", "sip:attacker@other.invalid"));
+    assert!(
+        e.receive(forged, ingress(), 11).actions.is_empty(),
+        "{method} arbitrary URI was forwarded"
+    );
+}
+
+#[test]
+fn valid_dialog_tags_do_not_authorize_arbitrary_ack_target() {
+    rejects_arbitrary_dialog_target("ACK");
+}
+
+#[test]
+fn valid_dialog_tags_do_not_authorize_arbitrary_bye_target() {
+    rejects_arbitrary_dialog_target("BYE");
+}
+
+fn rejects_extra_dialog_route(method: &str) {
+    let mut e = engine();
+    let fwd = begin(&mut e);
+    let ok = response(&fwd, 200, "OK");
+    let tag = ok.transaction_fields().unwrap().to_tag.unwrap().to_owned();
+    assert_eq!(e.receive(ok, upstream(), 10).actions.len(), 1);
+    let valid = dialog_request(method, &tag, "sip:127.0.0.1:5060;lr");
+    let forged = msg(&text(&valid).replace(
+        "Route: <sip:127.0.0.1:5060;lr>",
+        "Route: <sip:127.0.0.1:5060;lr>\r\nRoute: <sip:evil.invalid;lr>",
+    ));
+    assert!(
+        e.receive(forged, ingress(), 11).actions.is_empty(),
+        "{method} with additional route forwarded"
+    );
+    assert_eq!(
+        e.receive(valid, ingress(), 12).actions.len(),
+        1,
+        "valid {method} should remain usable"
+    );
+}
+
+#[test]
+fn valid_dialog_tags_do_not_authorize_extra_ack_route() {
+    rejects_extra_dialog_route("ACK");
+}
+
+#[test]
+fn valid_dialog_tags_do_not_authorize_extra_bye_route() {
+    rejects_extra_dialog_route("BYE");
 }
