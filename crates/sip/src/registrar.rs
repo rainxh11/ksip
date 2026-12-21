@@ -1,0 +1,257 @@
+//! Conservative REGISTER wire helpers for the isolated UDP registrar.
+//! These helpers do not authenticate or mutate registrar state.
+use super::{Message, ParseError, StartLine, address_tag, token, valid_uri};
+use std::net::SocketAddr;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterError {
+    Malformed,
+    Unauthorized,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterContact<'a> {
+    Query,
+    Wildcard,
+    Binding { uri: &'a str, expires: u32 },
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct RegisterFields<'a> {
+    pub user: &'a str,
+    pub aor: &'a str,
+    pub contact: RegisterContact<'a>,
+    pub authorization: Option<&'a str>,
+    pub call_id: &'a str,
+    pub cseq: u32,
+}
+fn one<'a>(m: &'a Message, name: &'a str) -> Result<&'a str, RegisterError> {
+    let mut values = m.header_values(name);
+    let value = values
+        .next()
+        .filter(|v| !v.is_empty())
+        .ok_or(RegisterError::Malformed)?;
+    if values.next().is_some() {
+        return Err(RegisterError::Malformed);
+    }
+    Ok(value)
+}
+fn optional<'a>(m: &'a Message, name: &'a str) -> Result<Option<&'a str>, RegisterError> {
+    let mut values = m.header_values(name);
+    let first = values.next();
+    if values.next().is_some() || first.is_some_and(|v| v.is_empty()) {
+        return Err(RegisterError::Malformed);
+    }
+    Ok(first)
+}
+fn expiry(value: &str) -> Result<u32, RegisterError> {
+    if value.is_empty() || value.len() > 10 || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(RegisterError::Malformed);
+    }
+    let n = value.parse::<u32>().map_err(|_| RegisterError::Malformed)?;
+    if n > 3600 {
+        return Err(RegisterError::Malformed);
+    }
+    Ok(n)
+}
+fn name_addr(value: &str) -> Result<(&str, &str), RegisterError> {
+    let rest = value
+        .trim()
+        .strip_prefix('<')
+        .ok_or(RegisterError::Malformed)?;
+    let (uri, params) = rest.split_once('>').ok_or(RegisterError::Malformed)?;
+    if uri.is_empty()
+        || uri.len() > 512
+        || !uri.is_ascii()
+        || uri
+            .bytes()
+            .any(|b| b <= 32 || b >= 127 || b"<>,\"".contains(&b))
+        || params.contains(['<', '>', ','])
+    {
+        return Err(RegisterError::Malformed);
+    }
+    Ok((uri, params))
+}
+fn aor_user<'a>(uri: &'a str, domain: &str) -> Result<&'a str, RegisterError> {
+    let value = uri.strip_prefix("sip:").ok_or(RegisterError::Malformed)?;
+    let (user, host) = value.split_once('@').ok_or(RegisterError::Malformed)?;
+    if user.len() > 64 || !token(user) || host.is_empty() || host.contains(['@', ';', '?', ':']) {
+        return Err(RegisterError::Malformed);
+    }
+    if !host.eq_ignore_ascii_case(domain) {
+        return Err(RegisterError::Unauthorized);
+    }
+    Ok(user)
+}
+fn append_header(response: &mut Vec<u8>, name: &str, value: &str) {
+    response.truncate(response.len() - 2);
+    response.extend_from_slice(name.as_bytes());
+    response.extend_from_slice(b": ");
+    response.extend_from_slice(value.as_bytes());
+    response.extend_from_slice(b"\r\n\r\n");
+}
+
+impl Message {
+    /// Parse one local REGISTER, requiring matching From/To and binding Contact to its UDP source.
+    pub fn register_fields<'a>(
+        &'a self,
+        domain: &str,
+        source: SocketAddr,
+    ) -> Result<RegisterFields<'a>, RegisterError> {
+        if domain.is_empty()
+            || domain.len() > 253
+            || !domain.is_ascii()
+            || !domain
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return Err(RegisterError::Malformed);
+        }
+        match self.start_line() {
+            StartLine::Request { method, uri }
+                if method == "REGISTER"
+                    && uri
+                        .strip_prefix("sip:")
+                        .is_some_and(|host| host.eq_ignore_ascii_case(domain)) => {}
+            StartLine::Request { method, .. } if method == "REGISTER" => {
+                return Err(RegisterError::Unauthorized);
+            }
+            _ => return Err(RegisterError::Malformed),
+        }
+        self.max_forwards().map_err(|_| RegisterError::Malformed)?;
+        self.local_response(100, "Trying")
+            .map_err(|_| RegisterError::Malformed)?;
+        let tx = self
+            .transaction_fields()
+            .map_err(|_| RegisterError::Malformed)?;
+        if !tx.via.transport.eq_ignore_ascii_case("UDP")
+            || tx.from_tag.is_none()
+            || tx.to_tag.is_some()
+            || tx.call_id.len() > 128
+        {
+            return Err(RegisterError::Malformed);
+        }
+        let from = one(self, "from")?;
+        let to = one(self, "to")?;
+        address_tag(from).map_err(|_| RegisterError::Malformed)?;
+        address_tag(to).map_err(|_| RegisterError::Malformed)?;
+        let (from_uri, _) = name_addr(from)?;
+        let (to_uri, _) = name_addr(to)?;
+        let user = aor_user(to_uri, domain)?;
+        if aor_user(from_uri, domain)? != user {
+            return Err(RegisterError::Unauthorized);
+        }
+        let header_expiry = optional(self, "expires")?.map(expiry).transpose()?;
+        let contact = match optional(self, "contact")? {
+            None if header_expiry.is_none() => RegisterContact::Query,
+            None => return Err(RegisterError::Malformed),
+            Some("*") if header_expiry == Some(0) => RegisterContact::Wildcard,
+            Some("*") => return Err(RegisterError::Malformed),
+            Some(value) => {
+                let (uri, params) = name_addr(value)?;
+                let rest = uri.strip_prefix("sip:").ok_or(RegisterError::Malformed)?;
+                let (authority, transport) = rest
+                    .split_once(';')
+                    .map_or((rest, None), |(a, p)| (a, Some(p)));
+                if transport.is_some_and(|p| !p.eq_ignore_ascii_case("transport=udp")) {
+                    return Err(RegisterError::Malformed);
+                }
+                let (contact_user, hostport) =
+                    authority.split_once('@').ok_or(RegisterError::Malformed)?;
+                if !token(contact_user) {
+                    return Err(RegisterError::Malformed);
+                }
+                if contact_user != user {
+                    return Err(RegisterError::Unauthorized);
+                }
+                let contact_source = hostport
+                    .parse::<SocketAddr>()
+                    .map_err(|_| RegisterError::Malformed)?;
+                if contact_source.port() == 0 || contact_source != source {
+                    return Err(RegisterError::Unauthorized);
+                }
+                let contact_expiry = if params.is_empty() {
+                    None
+                } else {
+                    Some(expiry(
+                        params
+                            .strip_prefix(";expires=")
+                            .ok_or(RegisterError::Malformed)?,
+                    )?)
+                };
+                if contact_expiry
+                    .zip(header_expiry)
+                    .is_some_and(|(a, b)| a != b)
+                {
+                    return Err(RegisterError::Malformed);
+                }
+                RegisterContact::Binding {
+                    uri,
+                    expires: contact_expiry.or(header_expiry).unwrap_or(3600),
+                }
+            }
+        };
+        let authorization = optional(self, "authorization")?;
+        if authorization.is_some_and(|v| v.len() > 4096 || !v.is_ascii())
+            || optional(self, "proxy-authorization")?.is_some()
+        {
+            return Err(RegisterError::Malformed);
+        }
+        Ok(RegisterFields {
+            user,
+            aor: to_uri,
+            contact,
+            authorization,
+            call_id: tx.call_id,
+            cseq: tx.cseq_number,
+        })
+    }
+
+    /// Construct a bounded SHA-256 Digest challenge. The caller owns nonce generation.
+    pub fn register_challenge(&self, realm: &str, nonce: &str) -> Result<Vec<u8>, ParseError> {
+        if !matches!(self.start_line(), StartLine::Request { method, .. } if method == "REGISTER")
+            || realm.len() > 253
+            || nonce.len() > 256
+            || !token(realm)
+            || !token(nonce)
+        {
+            return Err(ParseError::InvalidResponse);
+        }
+        let mut response = self.local_response(401, "Unauthorized")?;
+        append_header(
+            &mut response,
+            "WWW-Authenticate",
+            &format!(
+                "Digest realm=\"{realm}\", nonce=\"{nonce}\", algorithm=SHA-256, qop=\"auth\""
+            ),
+        );
+        Ok(response)
+    }
+    /// Construct a 200 response containing a bounded set of Contact bindings.
+    pub fn register_ok(&self, contacts: &[(&str, u32)]) -> Result<Vec<u8>, ParseError> {
+        if !matches!(self.start_line(), StartLine::Request { method, .. } if method == "REGISTER")
+            || contacts.len() > 8
+        {
+            return Err(ParseError::InvalidResponse);
+        }
+        let mut response = self.local_response(200, "OK")?;
+        for &(uri, expires) in contacts {
+            if expires > 3600
+                || uri.is_empty()
+                || uri.len() > 512
+                || !uri.is_ascii()
+                || uri
+                    .bytes()
+                    .any(|b| b <= 32 || b >= 127 || b"<>,\"".contains(&b))
+                || !valid_uri(uri, "REGISTER")
+                || !uri.starts_with("sip:")
+            {
+                return Err(ParseError::InvalidResponse);
+            }
+            append_header(
+                &mut response,
+                "Contact",
+                &format!("<{uri}>;expires={expires}"),
+            );
+        }
+        Ok(response)
+    }
+}

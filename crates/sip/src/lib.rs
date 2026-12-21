@@ -2,6 +2,8 @@
 //! This is not a complete RFC 3261 grammar or transaction implementation.
 
 mod proxy;
+mod registrar;
+pub use registrar::{RegisterContact, RegisterError, RegisterFields};
 pub use proxy::{TransactionFields, Via};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -458,3 +460,4 @@ impl Message {
         Ok(out.into_bytes())
     }
 }
+
