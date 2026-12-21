@@ -5,7 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+dns-hickory = ["dep:hickory-proto"]
+
 [dependencies]
 ksip-sip = { path = "../sip" }
 rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
-
+hickory-proto = { version = "=0.26.4", default-features = false, optional = true }
