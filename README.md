@@ -161,6 +161,19 @@ disposable volumes. It checks SIPp OPTIONS, fragmented and coalesced messages,
 invalid lengths, idle deadlines, certificate validation and UDP recovery.
 These listeners handle local health requests only. Calls still use UDP.
 
+## Route with a named service
+
+Run `sh lab/services/run.sh` to start the [service lab](lab/services/README.md)
+with the current server and `artifacts/services.wasm`. The guest can request
+one bounded lookup. The host sends HTTP to a fixed adapter, and the two SQL
+adapters query live PostgreSQL and MariaDB with read-only accounts. The lab
+tests calls, denial, timeout, cancellation, database outages and replay.
+
+Run `sh lab/service-swap/run.sh` to [change the policy during a lookup](lab/service-swap/README.md).
+The existing transaction must resume under its original policy and a new call
+must use the replacement. The [service contract](docs/adr/named-services.md)
+describes the deadlines, permissions and delivery limits.
+
 ## Test the experimental C# guest
 
 Follow the [C# build instructions](sdks/csharp/README.md) to produce

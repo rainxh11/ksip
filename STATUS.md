@@ -23,10 +23,10 @@ its full roadmap gate regardless of the percentage.
 | Transactions and Asterisk | 100% | 100% | INVITE and non-INVITE timers, ACK and CANCEL races, forks and aggregation, two-PBX calls and failover |
 | Registration and transport | 75% | 75% | Digest and relay authorization, contacts and expiry, dialog route sets, TCP TLS and DNS |
 | Configuration and lifecycle | 75% | 75% | TOML and schema, generation pinning and live swaps, safe fallback and recovery, rollback and revocation |
-| Named services | 0% | 0% | PostgreSQL, MariaDB, REST, bounded continuations and cancellation |
+| Named services | 100% | 100% | PostgreSQL, MariaDB, REST, bounded continuations and cancellation |
 | Browser and media | 0% | 0% | SIP.js React over WS/WSS, browser calls, RTPengine offer/answer/delete and mute, second leg after Asterisk answer |
 | Call features | 0% | 0% | Forwarding, do not disturb, attended transfer, unattended transfer |
-| **Total** | **70.8%** | **70.8%** | **34 source and 34 acceptance checkpoints** |
+| **Total** | **79.2%** | **79.2%** | **38 source and 38 acceptance checkpoints** |
 
 ## Evidence log
 
@@ -136,10 +136,23 @@ The rollback check alone does not satisfy the combined revocation checkpoint.
 | Orchestrator | Clean 81acc1b source archive, Docker Forge locked workspace checks | Exit 0. Formatting, strict Clippy, 171 workspace tests, 20 optional transport checks, real guest generation test, failure classification, proxy and C# conformance and audit of 211 packages passed. The guest inputs were prebuilt. |
 | Build and UDP | `sh lab/recovery/run.sh` scenarios at 0607248 with image 10080e6c135f, 33,823,981 bytes | First signer setup failed on a CRLF script. The LF rerun passed. No consent returned 500 on a trap, untrusted ingress was denied and a signed explicit refusal remained 403. A signed approved trap started one fallback. A subsequent swap preserved the transaction, ACK and BYE. The capture had one upstream INVITE packet and one branch, with no denied call delivered. No process restart. |
 
+### Phase 6 named services
+
+| Owner | Check | Result |
+|---|---|---|
+| SDK, runtime, transaction and broker | af529d1, 108536b, cf32bef and 06d99fa | Five Rust fixture tests, 13 runtime tests and nine broker tests passed. The guest conformance process checked three named services, protected continuations, failures, unknown service and nested suspension rejection. Broker tests covered quotas, malformed responses, cancellation and timeout. |
+| Orchestrator | Clean 1a015d7 archive, Docker Forge workspace checks and Alpine build | Exit 0, image 539e9fb9d9a8, 33,967,713 bytes. 194 workspace tests, 20 transport tests with optional DNS, fmt, strict Clippy and audit passed. Explicit real-artifact tests for generation retention and executor identity passed separately. Prebuilt service, trap, proxy and C# components passed conformance. No findings in 212 locked packages using the bundled database. |
+| SIP lab and orchestrator | `sh lab/services/run.sh` on f4ee8e8e6b36 then 539e9fb9d9a8 | Exit 0, 12/12 each. SIPp completed three calls. Three denials, two pending retransmissions with a single lookup, responsive OPTIONS, CANCEL before late result, timeout 504, backend error 503 and malformed proposal 500. One captured downstream branch per allowed call. Read-only SQL users could not INSERT. Real outages returned HTTP 503. Two completed SELECTs per database during the SIP run and five REST lookups. |
+| Runtime and orchestrator | `sh lab/service-swap/run.sh`, 5938676, image 539e9fb9d9a8 | Exit 0. The controlled HTTP response waited 661 ms. Signed generation 2 activated before release. The old call resumed and completed ACK/BYE. A new call got 403. Exactly one service request and one upstream INVITE. |
+
+The phase 6 gate covers one read-only lookup per initial trusted INVITE.
+KSIP connects to fixed HTTP adapters. The SQL connections are in the adapters.
+No direct SQL, durable writes, arbitrary URLs or general service access.
+
 ## Open gates
 
-Next test asynchronous named services with PostgreSQL and MariaDB adapters,
-REST, cancellation, deadline expiry and isolation.
+Next verify RTPengine control and relayed media, WebSocket signaling and
+real browser calls. The phase 7 media and browser labs are separate.
 Registration success alone does not authorize relay. Direct RTP echo does not
 exercise RTPengine or browser media. The local routing lab exercises
 overlapping requests but offers no guarantee that they executed concurrently.

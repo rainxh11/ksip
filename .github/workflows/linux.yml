@@ -43,6 +43,7 @@ jobs:
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin failure_conformance -- artifacts/failure.wasm artifacts/rust.wasm
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin services_conformance -- artifacts/services.wasm
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache -e KSIP_ARTIFACTS=/workspace/artifacts ksip-dev:0.2.2 forge test --locked -p ksip --test generation -- --ignored
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache -e KSIP_ARTIFACTS=/workspace/artifacts ksip-dev:0.2.2 forge test --locked -p ksip --lib service_executor_must_be_the_same_generation_lease -- --ignored
       - name: Build runtime image
         run: docker build -t ksip:lab .
       - name: SIPp integration
@@ -84,6 +85,11 @@ jobs:
       - name: Verify precommit failure recovery and denial isolation
         timeout-minutes: 6
         run: sh lab/recovery/run.sh
+      - name: Route through named services and swap during a lookup
+        timeout-minutes: 10
+        run: |
+          sh lab/services/run.sh
+          sh lab/service-swap/run.sh
       - name: Check the experimental C# clock profile
         timeout-minutes: 35
         run: |
@@ -106,6 +112,8 @@ jobs:
             artifacts/refresh/
             artifacts/lifecycle/
             artifacts/recovery/
+            artifacts/services/
+            artifacts/service-swap/
             artifacts/faults/
             artifacts/faults-fork/
             artifacts/registrar/
