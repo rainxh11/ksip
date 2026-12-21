@@ -1,0 +1,63 @@
+# KSIP
+
+KSIP is an independent Rust SIP proxy project. The native server owns SIP
+protocol state. Routing policies compile to WebAssembly components using the
+[shared WIT contract](wit/router.wit). There is no KEMI, routing language,
+or native plugin loader.
+
+The first slice includes a bounded UDP health responder and a separate
+Wasmtime conformance runner. The health listener accepts
+`sip:health@localhost`. It cannot relay traffic or register users. See
+[current evidence](STATUS.md) before using the
+[architecture and roadmap](ksip-plan/README.md) as a feature list.
+
+## Run the isolated SIPp lab
+
+Use Linux x86-64 containers with Docker Compose and BuildKit. Run from the
+repository root. The lab publishes no SIP ports. It uses only synthetic
+messages and exits nonzero if a check fails.
+
+```sh
+docker compose -f lab/sipp/compose.yml up --build --abort-on-container-exit --exit-code-from sipp
+docker compose -f lab/sipp/compose.yml down --volumes
+```
+
+Console output uses UTC timestamps with microseconds and ANSI colors by
+default. Set `KSIP_LOG_COLOR=auto` for TTY detection or `never` for plain
+text. A nonempty `NO_COLOR` overrides color selection. Set
+`CONSOLE_LOG_SHOW_EXTRA_FIELDS=true` to show optional diagnostic fields.
+
+## Build and test
+
+The multistage build installs [0xtlt Forge](https://github.com/0xtlt/forge)
+v0.2.2 with an archive checksum. The final image runs a musl binary as
+UID 10001 on Alpine. No local Rust installation is needed.
+
+```sh
+docker build --target dev -t ksip-dev:0.2.2 .
+docker run --rm -v "$PWD:/workspace" -v ksip-cache:/cache ksip-dev:0.2.2 sh -ec '
+  forge fmt --all -- --check
+  forge clippy --locked --workspace --all-targets -- -D warnings
+  forge test --locked --workspace'
+docker build -t ksip:local .
+```
+
+## Compare two compiled routing policies
+
+Build the dev image above first. The following commands generate test
+components under `artifacts/`. These fixtures deliberately trap on the
+synthetic method `TRAP`. Keep them out of live deployments.
+
+```sh
+docker build -f sdks/rust/Dockerfile -t ksip-rust-sdk:0.1.0 .
+docker run --rm -v "$PWD:/workspace" -v ksip-cache:/cache ksip-rust-sdk:0.1.0 sh sdks/rust/build.sh
+docker build -f sdks/go/Dockerfile -t ksip-go-sdk:0.1 .
+docker run --rm -v "$PWD:/work" ksip-go-sdk:0.1
+docker run --rm -v "$PWD:/workspace" -v ksip-cache:/cache ksip-dev:0.2.2 \
+  forge run --locked -p ksip-runtime --bin conformance -- artifacts/rust.wasm artifacts/go.wasm
+```
+
+The runner rejects duplicate binaries and checks OPTIONS, an unknown method,
+an actual runtime trap, a successful new invocation after the trap, and a
+typed initialization error for each guest. The linker grants no WASI access.
+The [Linux workflow](.github/workflows/linux.yml) also runs native SDK checks.
