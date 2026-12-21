@@ -96,6 +96,7 @@ repository root on a Linux Docker host.
 ```sh
 sh lab/asterisk/run.sh
 sh lab/asterisk/run-group.sh
+sh lab/refresh/run.sh
 sh lab/faults/run.sh
 sh lab/faults/fork-run.sh
 ```
@@ -111,6 +112,21 @@ The group run uses both PBXs for a single call. Asterisk A returns 503
 before KSIP tries B. The fork suite uses controlled UDP peers to produce
 simultaneous answers, failed branches and cancellation races. See the
 [two-target decision](docs/adr/proxy-groups.md) for the exact retry rules.
+The [refresh lab](lab/refresh/README.md) checks a mid-call SDP re-INVITE,
+its second ACK and BYE on the same Asterisk target.
+
+## Replace a routing component during a call
+
+Run `sh lab/lifecycle/run.sh` with the current image and Rust guest builds.
+The [lifecycle lab](lab/lifecycle/README.md) uses a separate signer and sends
+SIGHUP to stage a candidate. The active dialog must keep working while the
+new policy denies a fresh call. A signed rollback restores routing. Packet
+captures check that the proxy sends no additional logical INVITE.
+
+Reload is opt-in for a single fixed upstream. The server keeps native health
+checks active and disables the stateless application route in that profile.
+Activation state is in memory. Restarting loads the operator's bootstrap
+component. See [deployment limits and trust policy](docs/adr/signed-reload.md).
 
 ## Register two synthetic users
 

@@ -39,7 +39,7 @@ jobs:
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin production_conformance -- artifacts/rust-production.wasm artifacts/go-production.wasm
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin proxy_conformance -- artifacts/proxy.wasm artifacts/rust.wasm
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin location_conformance -- artifacts/location.wasm artifacts/rust.wasm
-          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin failure_conformance -- artifacts/failure.wasm
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin failure_conformance -- artifacts/failure.wasm artifacts/rust.wasm
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache -e KSIP_ARTIFACTS=/workspace/artifacts ksip-dev:0.2.2 forge test --locked -p ksip --test generation -- --ignored
       - name: Build runtime image
         run: docker build -t ksip:lab .
@@ -61,6 +61,7 @@ jobs:
         run: |
           sh lab/asterisk/run.sh
           sh lab/asterisk/run-group.sh
+          sh lab/refresh/run.sh
       - name: Verify retransmissions and cancellation races with SIPp
         timeout-minutes: 6
         run: |
@@ -75,6 +76,9 @@ jobs:
       - name: Check TCP and mutual TLS framing and recovery
         timeout-minutes: 6
         run: sh lab/stream/run.sh
+      - name: Swap routing during a call and verify rollback and retirement
+        timeout-minutes: 6
+        run: sh lab/lifecycle/run.sh
       - name: Check the experimental C# clock profile
         timeout-minutes: 35
         run: |
@@ -94,6 +98,8 @@ jobs:
             artifacts/sipp/
             artifacts/routing/
             artifacts/asterisk/
+            artifacts/refresh/
+            artifacts/lifecycle/
             artifacts/faults/
             artifacts/faults-fork/
             artifacts/registrar/
