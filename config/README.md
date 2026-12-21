@@ -37,3 +37,14 @@ target_domain = "target.lab.invalid"
 ```
 
 Endpoints must be numeric unicast IP addresses with nonzero ports and pairwise distinct; IPv4-mapped IPv6 addresses are normalized. The upstream may not equal the advertised endpoint or a specifically bound listener. For a wildcard listener, an upstream on the same port is permitted, so deployment must ensure it is not another address of the local host. A target domain is a lowercase DNS name, not an IP literal. Validation does not itself enable forwarding or establish authorization. The example addresses are synthetic.
+
+An optional `[proxy.group]` table defines a fixed alternate endpoint and two logical service names. All fields are required when it is present:
+
+```toml
+[proxy.group]
+alternate = "172.29.83.13:5060"
+serial_domain = "serial.lab.invalid"
+parallel_domain = "parallel.lab.invalid"
+```
+
+The alternate uses the same unicast and nonzero-port checks and must differ from all other proxy endpoints and a specific local listener. The serial and parallel domains must be distinct lowercase DNS names, different from the primary target and local application domain. The primary target must also differ from the local domain. The alternate shares the primary target domain; group settings remain host-only and do not themselves enable forwarding.

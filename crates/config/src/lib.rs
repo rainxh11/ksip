@@ -36,6 +36,16 @@ pub struct Proxy {
     pub trusted_ingress: SocketAddr,
     pub upstream: SocketAddr,
     pub target_domain: String,
+    pub group: Option<Group>,
+}
+
+/// Host-only, fixed alternate and logical names for the proxy lab.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Group {
+    pub alternate: SocketAddr,
+    pub serial_domain: String,
+    pub parallel_domain: String,
 }
 
 // Avoid accidentally logging deployment data or component bytes.
@@ -115,11 +125,18 @@ fn normalize_endpoint(addr: SocketAddr) -> Result<SocketAddr, ConfigError> {
     Ok(addr)
 }
 
-fn validate_proxy(mut proxy: Proxy, listen: SocketAddr) -> Result<Proxy, ConfigError> {
+fn validate_proxy(
+    mut proxy: Proxy,
+    listen: SocketAddr,
+    local_domain: &str,
+) -> Result<Proxy, ConfigError> {
     proxy.advertised = normalize_endpoint(proxy.advertised)?;
     proxy.trusted_ingress = normalize_endpoint(proxy.trusted_ingress)?;
     proxy.upstream = normalize_endpoint(proxy.upstream)?;
-    if !valid_domain(&proxy.target_domain) || proxy.target_domain.parse::<IpAddr>().is_ok() {
+    if !valid_domain(&proxy.target_domain)
+        || proxy.target_domain.parse::<IpAddr>().is_ok()
+        || proxy.target_domain == local_domain
+    {
         return Err(ConfigError("invalid proxy target domain"));
     }
     if proxy.advertised == proxy.trusted_ingress
@@ -137,6 +154,28 @@ fn validate_proxy(mut proxy: Proxy, listen: SocketAddr) -> Result<Proxy, ConfigE
         && listen_ip == proxy.upstream.ip()
     {
         return Err(ConfigError("proxy upstream conflicts with listener"));
+    }
+    if let Some(group) = &mut proxy.group {
+        group.alternate = normalize_endpoint(group.alternate)?;
+        if [proxy.advertised, proxy.trusted_ingress, proxy.upstream].contains(&group.alternate)
+            || (listen.port() == group.alternate.port()
+                && !listen_ip.is_unspecified()
+                && listen_ip == group.alternate.ip())
+        {
+            return Err(ConfigError("proxy alternate conflicts with an endpoint"));
+        }
+        for domain in [&group.serial_domain, &group.parallel_domain] {
+            if !valid_domain(domain)
+                || domain.parse::<IpAddr>().is_ok()
+                || domain == local_domain
+                || domain == &proxy.target_domain
+            {
+                return Err(ConfigError("invalid proxy group domain"));
+            }
+        }
+        if group.serial_domain == group.parallel_domain {
+            return Err(ConfigError("proxy group domains must be distinct"));
+        }
     }
     Ok(proxy)
 }
@@ -225,7 +264,7 @@ impl Config {
         }
         let proxy = raw
             .proxy
-            .map(|proxy| validate_proxy(proxy, raw.server.listen))
+            .map(|proxy| validate_proxy(proxy, raw.server.listen, &raw.application.domain))
             .transpose()?;
         let name = &raw.routing.component;
         let mut parts = Path::new(name).components();

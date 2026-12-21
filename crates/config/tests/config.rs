@@ -210,3 +210,59 @@ fn csharp_clock_profile_is_explicit_and_restricted() {
         assert!(lab.load(&bad).is_err(), "accepted {bad}");
     }
 }
+
+const GROUP: &str = "[proxy.group]\nalternate = '172.29.83.13:5060'\nserial_domain = 'serial.lab.invalid'\nparallel_domain = 'parallel.lab.invalid'\n";
+
+#[test]
+fn proxy_group_is_strict_and_host_only() {
+    let lab = Lab::new();
+    let base = lab.load(&format!("{VALID}{PROXY}")).unwrap();
+    assert!(base.proxy.as_ref().unwrap().group.is_none());
+    let config = lab.load(&format!("{VALID}{PROXY}{GROUP}")).unwrap();
+    let group = config.proxy.unwrap().group.unwrap();
+    assert_eq!(group.alternate.to_string(), "172.29.83.13:5060");
+    assert_eq!(group.serial_domain, "serial.lab.invalid");
+    assert_eq!(group.parallel_domain, "parallel.lab.invalid");
+    assert_eq!(config.config_json, base.config_json);
+    assert_eq!(config.config_digest, base.config_digest);
+    let normalized = GROUP.replace("172.29.83.13:5060", "[::ffff:172.29.83.13]:5060");
+    assert_eq!(
+        lab.load(&format!("{VALID}{PROXY}{normalized}"))
+            .unwrap()
+            .proxy
+            .unwrap()
+            .group
+            .unwrap()
+            .alternate
+            .to_string(),
+        "172.29.83.13:5060"
+    );
+}
+
+#[test]
+fn rejects_invalid_proxy_group() {
+    let lab = Lab::new();
+    for bad in [
+        GROUP.replace("parallel_domain = 'parallel.lab.invalid'\n", ""),
+        format!("{GROUP}extra = 'bad'\n"),
+        GROUP.replace("172.29.83.13:5060", "172.29.83.10:5060"),
+        GROUP.replace("172.29.83.13:5060", "172.29.83.11:5060"),
+        GROUP.replace("172.29.83.13:5060", "172.29.83.12:5060"),
+        GROUP.replace("172.29.83.13:5060", "[::ffff:172.29.83.11]:5060"),
+        GROUP.replace("172.29.83.13:5060", "127.0.0.1:5060"),
+        GROUP.replace("172.29.83.13:5060", "224.0.0.1:5060"),
+        GROUP.replace("172.29.83.13:5060", "172.29.83.13:0"),
+        GROUP.replace("serial.lab.invalid", "target.lab.invalid"),
+        GROUP.replace("serial.lab.invalid", "sip.lab.invalid"),
+        GROUP.replace("serial.lab.invalid", "parallel.lab.invalid"),
+        GROUP.replace("serial.lab.invalid", "BAD.invalid"),
+        GROUP.replace("serial.lab.invalid", "127.0.0.1"),
+    ] {
+        assert!(
+            lab.load(&format!("{VALID}{PROXY}{bad}")).is_err(),
+            "accepted {bad}"
+        );
+    }
+    let invalid_primary = PROXY.replace("target.lab.invalid", "sip.lab.invalid");
+    assert!(lab.load(&format!("{VALID}{invalid_primary}")).is_err());
+}
