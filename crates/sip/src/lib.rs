@@ -3,10 +3,12 @@
 
 mod proxy;
 mod registrar;
+mod uri;
 pub use proxy::{TransactionFields, Via};
 pub use registrar::{
     LocationInvite, RegisterContact, RegisterError, RegisterFields, valid_location_target,
 };
+pub use uri::{InvalidUri, SipUri, UriParameter};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
@@ -98,49 +100,7 @@ pub fn valid_uri(uri: &str, method: &str) -> bool {
     if uri == "*" {
         return method == "OPTIONS";
     }
-    let Some(rest) = uri
-        .strip_prefix("sip:")
-        .or_else(|| uri.strip_prefix("sips:"))
-    else {
-        return false;
-    };
-    let authority = rest.split([';', '?']).next().unwrap_or("");
-    let hostport = if let Some((user, host)) = authority.rsplit_once('@') {
-        if user.is_empty() || user.contains('@') {
-            return false;
-        }
-        host
-    } else {
-        authority
-    };
-    if hostport.starts_with('[') {
-        let Some(end) = hostport.find(']') else {
-            return false;
-        };
-        let host = &hostport[1..end];
-        if host.parse::<std::net::Ipv6Addr>().is_err() {
-            return false;
-        }
-        let suffix = &hostport[end + 1..];
-        return suffix.is_empty()
-            || suffix
-                .strip_prefix(':')
-                .and_then(decimal)
-                .is_some_and(|p| p <= 65535);
-    }
-    let (host, port) = hostport
-        .split_once(':')
-        .map_or((hostport, None), |(h, p)| (h, Some(p)));
-    !host.is_empty()
-        && host.split('.').all(|label| {
-            !label.is_empty()
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-        })
-        && port.is_none_or(|p| decimal(p).is_some_and(|n| n <= 65535))
+    SipUri::parse(uri).is_ok()
 }
 fn decimal(s: &str) -> Option<usize> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
@@ -183,7 +143,7 @@ fn address_tag(address: &str) -> Result<Option<&str>, ParseError> {
         };
         let close = open + 1 + close_offset;
         let display = address[..open].trim();
-        if display.contains(['<', '>']) || address[close + 1..].contains(['<', '>']) {
+        if !valid_display_name(display) || address[close + 1..].contains(['<', '>']) {
             return Err(ParseError::InvalidResponse);
         }
         (&address[open + 1..close], &address[close + 1..])
@@ -223,6 +183,31 @@ fn address_tag(address: &str) -> Result<Option<&str>, ParseError> {
         }
     }
     Ok(tag)
+}
+
+// Support token words or one quoted string; reject ambiguous mixed syntax.
+fn valid_display_name(display: &str) -> bool {
+    if display.is_empty() {
+        return true;
+    }
+    if let Some(inner) = display.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        let mut escaped = false;
+        for b in inner.bytes() {
+            if escaped {
+                if !(32..=126).contains(&b) {
+                    return false;
+                }
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' || !(32..=126).contains(&b) {
+                return false;
+            }
+        }
+        !escaped
+    } else {
+        display.split_ascii_whitespace().all(token) && display.is_ascii()
+    }
 }
 
 impl Message {
