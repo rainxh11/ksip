@@ -1,5 +1,6 @@
-//! Narrow, stateless UDP health responder. No forwarding or transaction handling.
+//! Native SIP ingress, routing workers and local health handling.
 pub mod app;
+pub mod generation;
 pub mod logging;
 pub mod proxy;
 pub mod registration;
