@@ -774,6 +774,7 @@ version = "0.1.0"
 dependencies = [
  "ksip-registrar",
  "libc",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
