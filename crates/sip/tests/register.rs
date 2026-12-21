@@ -129,3 +129,72 @@ fn response_builders_are_bounded_and_do_not_inject_headers() {
     );
     assert!(request.register_ok(&[("sip:alice@host", 3601)]).is_err());
 }
+
+fn invite() -> String {
+    "INVITE sip:bob@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-invite\r\nFrom: <sip:alice@sip.lab.invalid>;tag=a\r\nTo: <sip:bob@sip.lab.invalid>\r\nCall-ID: call1\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:alice@127.0.0.1:5061>\r\nContent-Length: 0\r\n\r\n".into()
+}
+#[test]
+fn location_invite_extracts_exact_local_source_and_recipient() {
+    let request = parse(&invite());
+    let fields = request
+        .location_invite("sip.lab.invalid", source())
+        .unwrap();
+    assert_eq!(fields.source_aor, "sip:alice@sip.lab.invalid");
+    assert_eq!(fields.caller_contact_uri, "sip:alice@127.0.0.1:5061");
+    assert_eq!(fields.recipient_aor, "sip:bob@sip.lab.invalid");
+    assert_eq!(fields.recipient_user, "bob");
+    let mixed = parse(&invite().replace("sip.lab.invalid", "SIP.LAB.INVALID"));
+    let normalized = mixed.location_invite("sip.lab.invalid", source()).unwrap();
+    assert_eq!(normalized.source_aor, "sip:alice@sip.lab.invalid");
+    assert_eq!(normalized.recipient_aor, "sip:bob@sip.lab.invalid");
+    assert!(ksip_sip::valid_location_target(
+        "sip:bob@location.invalid",
+        "bob"
+    ));
+    for target in [
+        "sip:alice@location.invalid",
+        "sip:bob@elsewhere.invalid",
+        "sip:bob@location.invalid;transport=udp",
+        "sip:bob@location.invalid:5060",
+    ] {
+        assert!(!ksip_sip::valid_location_target(target, "bob"));
+    }
+}
+#[test]
+fn location_invite_rejects_spoofed_ambiguous_and_preloaded_route() {
+    let base = invite();
+    for wire in [
+        base.replace("From: <sip:alice@", "From: <sip:mallory@"),
+        base.replace("alice@127.0.0.1:5061", "alice@127.0.0.1:5099"),
+        base.replace("INVITE sip:bob@", "INVITE sip:alice@"),
+        base.replace(
+            "INVITE sip:bob@sip.lab.invalid",
+            "INVITE sip:bob@elsewhere.invalid",
+        ),
+    ] {
+        assert!(matches!(
+            parse(&wire).location_invite("sip.lab.invalid", source()),
+            Err(RegisterError::Unauthorized)
+        ));
+    }
+    for wire in [
+        base.replace(
+            "Contact: <sip:alice@127.0.0.1:5061>",
+            "Contact: <sip:alice@127.0.0.1:5061>\r\nContact: <sip:alice@127.0.0.1:5061>",
+        ),
+        base.replace(
+            "Max-Forwards: 70",
+            "Route: <sip:evil.invalid;lr>\r\nMax-Forwards: 70",
+        ),
+        base.replace(
+            "To: <sip:bob@sip.lab.invalid>",
+            "To: <sip:bob@sip.lab.invalid>;tag=existing",
+        ),
+        base.replace("Max-Forwards: 70", "Max-Forwards: invalid"),
+    ] {
+        assert!(matches!(
+            parse(&wire).location_invite("sip.lab.invalid", source()),
+            Err(RegisterError::Malformed)
+        ));
+    }
+}

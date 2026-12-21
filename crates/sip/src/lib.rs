@@ -3,8 +3,10 @@
 
 mod proxy;
 mod registrar;
-pub use registrar::{RegisterContact, RegisterError, RegisterFields};
 pub use proxy::{TransactionFields, Via};
+pub use registrar::{
+    LocationInvite, RegisterContact, RegisterError, RegisterFields, valid_location_target,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
@@ -460,4 +462,3 @@ impl Message {
         Ok(out.into_bytes())
     }
 }
-

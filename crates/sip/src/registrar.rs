@@ -255,3 +255,103 @@ impl Message {
         Ok(response)
     }
 }
+
+/// Validated initial local INVITE identities. Authentication and authorization are native host duties.
+#[derive(Clone, PartialEq, Eq)]
+pub struct LocationInvite<'a> {
+    pub source_aor: String,
+    pub caller_contact_uri: &'a str,
+    pub recipient_aor: String,
+    pub recipient_user: &'a str,
+}
+
+/// Accept only the logical location service for the exact requested user.
+pub fn valid_location_target(uri: &str, recipient_user: &str) -> bool {
+    if recipient_user.len() > 64 || !token(recipient_user) {
+        return false;
+    }
+    let Some((user, host)) = uri
+        .strip_prefix("sip:")
+        .and_then(|rest| rest.split_once('@'))
+    else {
+        return false;
+    };
+    user == recipient_user && host.eq_ignore_ascii_case("location.invalid")
+}
+
+impl Message {
+    /// Extract strict local initial INVITE identities, bound to the UDP source tuple.
+    pub fn location_invite<'a>(
+        &'a self,
+        domain: &str,
+        source: SocketAddr,
+    ) -> Result<LocationInvite<'a>, RegisterError> {
+        if domain.is_empty()
+            || domain.len() > 253
+            || !domain.is_ascii()
+            || !domain
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return Err(RegisterError::Malformed);
+        }
+        let uri = match self.start_line() {
+            StartLine::Request { method, uri } if method == "INVITE" => uri.as_str(),
+            _ => return Err(RegisterError::Malformed),
+        };
+        self.max_forwards().map_err(|_| RegisterError::Malformed)?;
+        self.local_response(100, "Trying")
+            .map_err(|_| RegisterError::Malformed)?;
+        let tx = self
+            .transaction_fields()
+            .map_err(|_| RegisterError::Malformed)?;
+        if !tx.via.transport.eq_ignore_ascii_case("UDP")
+            || tx.from_tag.is_none()
+            || tx.to_tag.is_some()
+            || tx.call_id.len() > 128
+            || self.header_values("route").next().is_some()
+        {
+            return Err(RegisterError::Malformed);
+        }
+        let (from_uri, _) = name_addr(one(self, "from")?)?;
+        let (to_uri, _) = name_addr(one(self, "to")?)?;
+        let caller = aor_user(from_uri, domain)?;
+        let recipient_user = aor_user(to_uri, domain)?;
+        let uri_user = aor_user(uri, domain)?;
+        if uri_user != recipient_user {
+            return Err(RegisterError::Unauthorized);
+        }
+        let (contact_uri, params) = name_addr(one(self, "contact")?)?;
+        if !params.is_empty() {
+            return Err(RegisterError::Malformed);
+        }
+        let rest = contact_uri
+            .strip_prefix("sip:")
+            .ok_or(RegisterError::Malformed)?;
+        let (authority, transport) = rest
+            .split_once(';')
+            .map_or((rest, None), |(a, p)| (a, Some(p)));
+        if transport.is_some_and(|p| !p.eq_ignore_ascii_case("transport=udp")) {
+            return Err(RegisterError::Malformed);
+        }
+        let (contact_user, hostport) = authority.split_once('@').ok_or(RegisterError::Malformed)?;
+        if !token(contact_user) {
+            return Err(RegisterError::Malformed);
+        }
+        if contact_user != caller {
+            return Err(RegisterError::Unauthorized);
+        }
+        let contact_source = hostport
+            .parse::<SocketAddr>()
+            .map_err(|_| RegisterError::Malformed)?;
+        if contact_source.port() == 0 || contact_source != source {
+            return Err(RegisterError::Unauthorized);
+        }
+        Ok(LocationInvite {
+            source_aor: format!("sip:{caller}@{}", domain.to_ascii_lowercase()),
+            caller_contact_uri: contact_uri,
+            recipient_aor: format!("sip:{recipient_user}@{}", domain.to_ascii_lowercase()),
+            recipient_user,
+        })
+    }
+}
