@@ -51,6 +51,16 @@ jobs:
       - name: Verify SIP signaling and direct RTP with both Asterisk servers
         timeout-minutes: 10
         run: sh lab/asterisk/run.sh
+      - name: Check the experimental C# clock profile
+        timeout-minutes: 35
+        run: |
+          docker build -f sdks/csharp/Dockerfile -t ksip-csharp-dev:0.1.0 .
+          docker run --rm --network none -v "$PWD:/workspace" -w /workspace/sdks/csharp ksip-csharp-dev:0.1.0 dotnet run --project Tests/Ksip.Sdk.Tests.csproj --configuration Release
+          docker run --rm -v "$PWD:/workspace" ksip-csharp-dev:0.1.0 sh sdks/csharp/build-guest.sh
+          docker run --rm -v "$PWD:/workspace:ro" -v ksip-wasi-virt-bin:/tools -e WASI_VIRT_OUT=/tools/wasi-virt ksip-dev:0.2.2 sh sdks/csharp/build-wasi-virt.sh
+          docker run --rm -v "$PWD:/workspace" -v ksip-wasi-virt-bin:/tools:ro -e WASI_VIRT=/tools/wasi-virt -e KSIP_CSHARP_ALLOW_CLOCKS=1 ksip-dev:0.2.2 sh sdks/csharp/compose.sh
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin conformance -- --csharp artifacts/csharp-clock.wasm
+          sh lab/csharp/run.sh
       - name: Save integration evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -60,4 +70,5 @@ jobs:
             artifacts/sipp/
             artifacts/routing/
             artifacts/asterisk/
+            artifacts/csharp-lab/
           if-no-files-found: warn
