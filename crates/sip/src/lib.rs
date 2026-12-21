@@ -1,6 +1,7 @@
 //! Bounded, datagram-oriented SIP message parsing for the initial KSIP slice.
 //! This is not a complete RFC 3261 grammar or transaction implementation.
 
+mod media;
 mod proxy;
 mod registrar;
 mod uri;
