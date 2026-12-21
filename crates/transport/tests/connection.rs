@@ -1,0 +1,368 @@
+use ksip_transport::connection::{
+    Admission, Connection, Limits, Listener, client_config, server_config, server_config_pem,
+};
+use ksip_transport::framing::StreamEvent;
+use rustls::RootCertStore;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const REQUEST: &[u8] = b"OPTIONS sip:test@localhost SIP/2.0\r\nContent-Length: 0\r\n\r\n";
+
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "ksip-tls-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let fixture = Self(dir);
+        for ca in ["good", "other"] {
+            fixture.run(&[
+                "req",
+                "-x509",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                &format!("{ca}.key"),
+                "-out",
+                &format!("{ca}.pem"),
+                "-subj",
+                &format!("/CN=KSIP-{ca}"),
+                "-days",
+                "1",
+            ]);
+            fixture.run(&[
+                "x509",
+                "-in",
+                &format!("{ca}.pem"),
+                "-outform",
+                "DER",
+                "-out",
+                &format!("{ca}.der"),
+            ]);
+        }
+        for (name, ca, eku) in [
+            ("server", "good", "serverAuth"),
+            ("client", "good", "clientAuth"),
+            ("bad-client", "other", "clientAuth"),
+        ] {
+            fs::write(fixture.0.join(format!("{name}.ext")), format!("basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage={eku}\nsubjectAltName=DNS:localhost\n")).unwrap();
+            fixture.run(&[
+                "req",
+                "-newkey",
+                "ec",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-nodes",
+                "-keyout",
+                &format!("{name}.key"),
+                "-out",
+                &format!("{name}.csr"),
+                "-subj",
+                "/CN=localhost",
+            ]);
+            fixture.run(&[
+                "x509",
+                "-req",
+                "-in",
+                &format!("{name}.csr"),
+                "-CA",
+                &format!("{ca}.pem"),
+                "-CAkey",
+                &format!("{ca}.key"),
+                "-CAcreateserial",
+                "-out",
+                &format!("{name}.pem"),
+                "-days",
+                "1",
+                "-extfile",
+                &format!("{name}.ext"),
+            ]);
+            fixture.run(&[
+                "x509",
+                "-in",
+                &format!("{name}.pem"),
+                "-outform",
+                "DER",
+                "-out",
+                &format!("{name}.der"),
+            ]);
+            fixture.run(&[
+                "pkcs8",
+                "-topk8",
+                "-inform",
+                "PEM",
+                "-outform",
+                "DER",
+                "-in",
+                &format!("{name}.key"),
+                "-nocrypt",
+                "-out",
+                &format!("{name}.key.der"),
+            ]);
+        }
+        fixture
+    }
+    fn run(&self, args: &[&str]) {
+        let status = Command::new("openssl")
+            .args(args)
+            .current_dir(&self.0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("openssl unavailable");
+        assert!(status.success(), "test certificate generation failed");
+    }
+    fn cert(&self, name: &str) -> CertificateDer<'static> {
+        CertificateDer::from(fs::read(self.0.join(format!("{name}.der"))).unwrap())
+    }
+    fn key(&self, name: &str) -> PrivateKeyDer<'static> {
+        PrivatePkcs8KeyDer::from(fs::read(self.0.join(format!("{name}.key.der"))).unwrap()).into()
+    }
+    fn roots(&self, name: &str) -> RootCertStore {
+        let mut roots = RootCertStore::empty();
+        roots.add(self.cert(name)).unwrap();
+        roots
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn accept(listener: &Listener) -> io::Result<Connection> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Some(connection) = listener.accept()? {
+            return Ok(connection);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "accept timeout"));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+fn addr() -> SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+}
+
+#[test]
+fn plaintext_fragmentation_limits_and_admission() {
+    let limits = Limits {
+        max_connections: 1,
+        ..Limits::default()
+    };
+    let listener = Listener::bind(addr(), limits).unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut connection = accept(&listener).unwrap();
+    assert_eq!(listener.active(), 1);
+    let _second = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    assert!(matches!(listener.accept(), Err(ref e) if e.kind() == io::ErrorKind::WouldBlock));
+    peer.write_all(&REQUEST[..10]).unwrap();
+    peer.write_all(&REQUEST[10..]).unwrap();
+    assert!(matches!(
+        connection.read_event().unwrap(),
+        Some(StreamEvent::Message(_))
+    ));
+    assert_eq!(
+        connection.write_frame(&vec![0; 65_536]).unwrap_err().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    connection.write_frame(REQUEST).unwrap();
+    let mut buf = vec![0; REQUEST.len()];
+    peer.read_exact(&mut buf).unwrap();
+    assert_eq!(buf, REQUEST);
+    drop(connection);
+    assert_eq!(listener.active(), 0);
+    assert!(accept(&listener).is_ok());
+}
+
+#[test]
+fn verified_mutual_tls_and_rejection_paths() {
+    let f = Fixture::new();
+    assert!(
+        server_config_pem(
+            &fs::read(f.0.join("server.pem")).unwrap(),
+            &fs::read(f.0.join("server.key")).unwrap(),
+            &fs::read(f.0.join("good.pem")).unwrap(),
+        )
+        .is_ok()
+    );
+    assert!(server_config_pem(b"bad", b"bad", b"bad").is_err());
+    let server_cfg =
+        server_config(f.roots("good"), vec![f.cert("server")], f.key("server")).unwrap();
+    let client_cfg =
+        client_config(f.roots("good"), vec![f.cert("client")], f.key("client")).unwrap();
+    let limits = Limits::default();
+    let listener = Listener::bind(addr(), limits).unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let server = thread::spawn(move || -> io::Result<()> {
+        let mut conn = accept(&listener)?.into_tls_server(server_cfg)?;
+        assert!(matches!(conn.read_event()?, Some(StreamEvent::Message(_))));
+        conn.write_frame(REQUEST)
+    });
+    let admission = Admission::new(1).unwrap();
+    let mut client = Connection::connect(endpoint, &admission, limits)
+        .unwrap()
+        .into_tls_client("localhost", client_cfg)
+        .unwrap();
+    client.write_frame(REQUEST).unwrap();
+    assert!(matches!(
+        client.read_event().unwrap(),
+        Some(StreamEvent::Message(_))
+    ));
+    server.join().unwrap().unwrap();
+    drop(client);
+    assert_eq!(admission.active(), 0);
+
+    // Incorrect server name and untrusted CA are rejected without fallback.
+    for (roots, name) in [("good", "wrong.invalid"), ("other", "localhost")] {
+        let server_cfg =
+            server_config(f.roots("good"), vec![f.cert("server")], f.key("server")).unwrap();
+        let client_cfg =
+            client_config(f.roots(roots), vec![f.cert("client")], f.key("client")).unwrap();
+        let listener = Listener::bind(addr(), limits).unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server =
+            thread::spawn(move || accept(&listener).and_then(|s| s.into_tls_server(server_cfg)));
+        let admission = Admission::new(1).unwrap();
+        assert!(
+            Connection::connect(endpoint, &admission, limits)
+                .unwrap()
+                .into_tls_client(name, client_cfg)
+                .is_err()
+        );
+        assert!(server.join().unwrap().is_err());
+        assert_eq!(admission.active(), 0);
+    }
+    // The client trusts the server, but the server rejects the client's unrelated CA.
+    let server_cfg =
+        server_config(f.roots("good"), vec![f.cert("server")], f.key("server")).unwrap();
+    let client_cfg = client_config(
+        f.roots("good"),
+        vec![f.cert("bad-client")],
+        f.key("bad-client"),
+    )
+    .unwrap();
+    let listener = Listener::bind(addr(), limits).unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let server =
+        thread::spawn(move || accept(&listener).and_then(|s| s.into_tls_server(server_cfg)));
+    let admission = Admission::new(1).unwrap();
+    let client = Connection::connect(endpoint, &admission, limits)
+        .unwrap()
+        .into_tls_client("localhost", client_cfg);
+    assert!(server.join().unwrap().is_err());
+    drop(client);
+    assert_eq!(admission.active(), 0);
+}
+
+#[test]
+fn tls_handshake_deadline_resists_slow_trickle() {
+    let f = Fixture::new();
+    let server_cfg =
+        server_config(f.roots("good"), vec![f.cert("server")], f.key("server")).unwrap();
+    let limits = Limits {
+        handshake_timeout: Duration::from_millis(150),
+        read_timeout: Duration::from_secs(1),
+        ..Limits::default()
+    };
+    let listener = Listener::bind(addr(), limits).unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let started = Instant::now();
+    let server =
+        thread::spawn(move || accept(&listener).and_then(|s| s.into_tls_server(server_cfg)));
+    let attacker = thread::spawn(move || {
+        let mut peer = TcpStream::connect(endpoint).unwrap();
+        for byte in [0x16, 0x03, 0x03, 0x00, 0x20, 0, 0, 0, 0, 0] {
+            if peer.write_all(&[byte]).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(45));
+        }
+    });
+    assert!(server.join().unwrap().is_err());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "handshake deadline exceeded"
+    );
+    attacker.join().unwrap();
+}
+
+#[test]
+fn plaintext_io_forbids_tls_upgrade_even_after_frames_are_consumed() {
+    let f = Fixture::new();
+    let client_cfg =
+        client_config(f.roots("good"), vec![f.cert("client")], f.key("client")).unwrap();
+    let server_cfg =
+        server_config(f.roots("good"), vec![f.cert("server")], f.key("server")).unwrap();
+    let limits = Limits::default();
+    let listener = Listener::bind(addr(), limits).unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut conn = accept(&listener).unwrap();
+    peer.write_all(REQUEST).unwrap();
+    assert!(matches!(
+        conn.read_event().unwrap(),
+        Some(StreamEvent::Message(_))
+    ));
+    assert!(
+        matches!(conn.into_tls_client("localhost", client_cfg), Err(ref e) if e.kind() == io::ErrorKind::InvalidInput)
+    );
+    let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let mut conn = accept(&listener).unwrap();
+    conn.write_frame(REQUEST).unwrap();
+    assert!(
+        matches!(conn.into_tls_server(server_cfg), Err(ref e) if e.kind() == io::ErrorKind::InvalidInput)
+    );
+}
+
+#[test]
+fn tls_partial_frame_timeout_closes_connection() {
+    let f = Fixture::new();
+    let server_cfg =
+        server_config(f.roots("good"), vec![f.cert("server")], f.key("server")).unwrap();
+    let client_cfg =
+        client_config(f.roots("good"), vec![f.cert("client")], f.key("client")).unwrap();
+    let limits = Limits {
+        read_timeout: Duration::from_millis(150),
+        handshake_timeout: Duration::from_secs(2),
+        ..Limits::default()
+    };
+    let listener = Listener::bind(addr(), limits).unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let mut conn = accept(&listener)
+            .unwrap()
+            .into_tls_server(server_cfg)
+            .unwrap();
+        let start = Instant::now();
+        assert!(conn.read_event().is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(matches!(conn.read_event(), Err(ref e) if e.kind() == io::ErrorKind::BrokenPipe));
+    });
+    let admission = Admission::new(1).unwrap();
+    let mut client = Connection::connect(endpoint, &admission, limits)
+        .unwrap()
+        .into_tls_client("localhost", client_cfg)
+        .unwrap();
+    client
+        .write_frame(b"OPTIONS sip:test@localhost SIP/2.0\r\n")
+        .unwrap();
+    thread::sleep(Duration::from_millis(300));
+    server.join().unwrap();
+}
