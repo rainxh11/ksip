@@ -1,11 +1,12 @@
 # Signed local routing candidate
 
-Status: initial phase 5 slice; host activation and live-call evidence are separate.
+The single-proxy profile supports routing-only replacement via SIGHUP. The
+operator controls the bootstrap, trust key and static host configuration.
 
 An operator may opt in to `[reload]` only for the fixed single-proxy profile.
 Registrar, C# clock, guest edits and proxy groups are incompatible. Native TCP
 and TLS health listeners may remain enabled. In this profile the stateless
-guest `/route@domain` path is disabled; only the configured proxy path uses the
+guest `sip:route@domain` path is disabled. Only the configured proxy path uses the
 routing generation. The initial `router.wasm` remains the trusted bootstrap
 component loaded by the operator at startup.
 
@@ -44,13 +45,46 @@ the operator sets it to true and the signed manifest explicitly includes
 The candidate and bootstrap hashes must differ. A missing field disables
 fallback; an invalid field or a field without operator opt-in rejects the
 candidate. The bootstrap hash is computed from already-loaded component bytes,
-not a later filesystem read. This is authorization only: the host must enforce
-eligible precommit trap classification, equivalent policy and no replay after
-a committed effect. Ordinary denials and post-effect failures must not trigger
-fallback. The signer retains its private key
-outside the server. Signed input establishes authorization and integrity, not
-component safety: the host must still validate imports, compile and initialize
-under quotas, compare-and-swap activation, pin in-flight work and retain the
-previous generation. This change alone implements none of those operations,
-call survival, fallback, persistence or production readiness.
+not a later filesystem read. The signer keeps the private key outside KSIP.
 
+## Activation and retirement
+
+One background worker verifies and compiles the candidate. It initializes a
+fresh guest before offering the result to the ingress loop. Only that loop can
+activate a candidate, after checking the expected generation and unchanged
+configuration. It never replaces a listener or modifies a live guest.
+Transactions and dialogs keep their original generation, including forks and
+retransmissions. Each queued job holds a strong reference. The manager can
+retain four generations including the active one. If a fifth cannot fit,
+activation fails. The host retires an old version only after its transactions,
+dialogs and worker references have drained. Rollback signs a new consecutive
+generation using the previous component bytes.
+
+## Recovery policy
+
+Fallback is restricted to an explicitly approved pair of components under the
+same host policy. A signer who approves this pair must verify that the
+bootstrap enforces equivalent authorization for the affected requests. The
+server cannot infer semantic equivalence from two Wasm binaries. Keep fallback
+disabled when a change revokes permissions or tightens access.
+
+Only an unreachable instruction during the primary request handler qualifies.
+Initialization failures, timeouts, resource exhaustion, typed errors, invalid
+decisions and application responses including 403 and 503 are ineligible.
+An admitted initial INVITE must still be pending with matching revision,
+generation, source and remaining deadline. The native 100 Trying response
+does not create a downstream branch. Any downstream send attempt, ambiguous
+delivery, CANCEL or prior recovery closes the gate. Reserving the sole
+recovery advances the revision before requeueing. A late primary result
+cannot subsequently commit. Both decisions pass the same native destination
+checks. The opt-in profile retains the bootstrap while it can serve recovery.
+
+## Limits
+
+This local lab uses three sibling files instead of a package archive.
+Activation and generation numbers are in memory. A restart loads the
+operator-provided bootstrap again, so the arrangement does not supply
+persistent rollback protection. It also lacks live key revocation, canary
+assignment and a hard wall-clock limit for compilation. Shutdown can wait for
+the single staging worker. See [acceptance evidence](../../STATUS.md) for
+the checks that have run.
