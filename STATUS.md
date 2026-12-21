@@ -1,6 +1,6 @@
 # KSIP implementation and acceptance
 
-The first milestone is the feasibility and local UDP slice from
+The first two labs cover the feasibility, UDP and component routing gates in
 [the contract](ksip-plan/AGENTS.md). The full
 [roadmap](ksip-plan/docs/07-roadmap.md) and
 [test catalog](ksip-plan/docs/08-testing.md) remain in scope.
@@ -14,19 +14,19 @@ its full roadmap gate regardless of the percentage.
 
 | Area | Source code | Acceptance | Checkpoints |
 |---|---:|---:|---|
-| Build and operations | 100% | 75% | Locked Forge workspace, non-root Alpine image, CI checks, colored console logs |
+| Build and operations | 100% | 100% | Locked Forge workspace, non-root Alpine image, CI checks, colored console logs |
 | SIP and UDP | 75% | 75% | Bounded codec, negative corpus and fuzz smoke, SIPp health lab, structured address and framing coverage |
-| Component host | 75% | 75% | Typed scoped context, isolated instance and budgets, cross-language conformance, live routing and interruption |
-| Rust SDK | 75% | 75% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
-| Go SDK | 75% | 75% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
-| C# SDK | 25% | 25% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
+| Component host | 100% | 100% | Typed scoped context, isolated instance and budgets, cross-language conformance, live routing and interruption |
+| Rust SDK | 100% | 100% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
+| Go SDK | 100% | 100% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
+| C# SDK | 50% | 25% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
 | Transactions and Asterisk | 0% | 0% | INVITE and non-INVITE timers, ACK and CANCEL races, forks and aggregation, two-PBX calls and failover |
 | Registration and transport | 0% | 0% | Digest and relay authorization, contacts and expiry, dialog route sets, TCP TLS and DNS |
-| Configuration and lifecycle | 0% | 0% | TOML and schema, generation pinning and live swaps, safe fallback and recovery, rollback and revocation |
+| Configuration and lifecycle | 25% | 25% | TOML and schema, generation pinning and live swaps, safe fallback and recovery, rollback and revocation |
 | Named services | 0% | 0% | PostgreSQL, MariaDB, REST, bounded continuations and cancellation |
 | Browser and media | 0% | 0% | SIP.js React over WS/WSS, browser calls, RTPengine offer/answer/delete and mute, second leg after Asterisk answer |
 | Call features | 0% | 0% | Forwarding, do not disturb, attended transfer, unattended transfer |
-| **Total** | **35.4%** | **33.3%** | **17 source and 16 acceptance checkpoints** |
+| **Total** | **45.8%** | **43.8%** | **22 source and 21 acceptance checkpoints** |
 
 ## Evidence log
 
@@ -46,11 +46,18 @@ existing development image and were repeated in KSIP containers.
 | Runtime | `forge run --locked -p ksip-runtime --bin conformance -- artifacts/rust.wasm artifacts/go.wasm` | Exit 0 on Wasmtime 48.0.12. Each guest returned 200 for OPTIONS and 405 for UNKNOWN, trapped, recovered to 200 and rejected schema 0. No WASI permissions. |
 | Runtime | `forge audit` and `forge audit --lockfile sdks/rust/Cargo.lock` | Initial runtime audit failed. Updated native lock reported zero vulnerabilities and one chrono maintenance warning. Rust guest lock reported zero warnings and vulnerabilities. |
 | C# | .NET 10.0.100 native mock runner in Linux Docker | Three mock checks passed. Generated C# WIT bindings alone do not count as a working component. |
+| Build | Clean source archive of 870b967 | Docker builds, native suites, conformance and local SIPp passed. Build layers and dependency caches reused. |
+| Build | Clean source archive of afed509, commands in README | Exit 0. Alpine x86-64 image 30,815,491 bytes, UID 10001. Both Rust and Go test and regular components rebuilt, phase 2 and fixture-exclusion conformance passed. 20/20 native lab and 42/42 routing lab cases passed. Compose cleanup exited 0. These are local runs of CI commands. |
+| Orchestrator | Forge workspace format, tests, strict Clippy and audit at afed509 | All exited 0. 29 tests passed. Replaced chrono with time. Audit reported 142 packages, zero warnings and vulnerabilities. |
+| Config | `forge test --locked -p ksip-config` | Exit 0. Five tests cover the fixed application schema, guest snapshot, host-only settings, bounds, symlinks and FIFOs. No general schema engine. |
+| SDKs | `forge run --locked -p ksip-runtime --bin conformance -- --phase2 artifacts/rust.wasm artifacts/go.wasm` | Exit 0. Header lookup, private edit visibility, denied edits, invalid status and reason, loop and recovery passed for both. Production conformance separately verified test-only methods return 405. |
+| C# | Pinned .NET AOT followed by wasi-virt and wasm-tools validation | The component built. The raw artifact was denied due to WASI imports. A composed no-WASI build hit the fuel limit during GC initialization. Higher limits in an isolated diagnostic exposed a monotonic clock requirement. No acceptance credit for live execution yet. |
 
 ## Open gates
 
-Repeat all checks from a clean checkout. The UDP listener currently answers
-only a local health URI. Component conformance runs separately from SIPp.
-No stateful calls, registrar, PBX, media, browser or database acceptance yet.
-Later roadmap work includes migration parity, operational security review,
-fault drills, load and soak tests, and release packaging.
+The next gate is stateful SIPp-to-Asterisk signaling with transaction matching,
+timers, ACK and cancellation behavior. The local routing lab exercises
+overlapping requests but offers no guarantee that they executed concurrently.
+Registration, live call features, media, browsers, data services and later
+migration and hardening gates remain outstanding. The percentages cover the
+listed checkpoints only. They do not express readiness for production.
