@@ -1,0 +1,63 @@
+services:
+  secrets:
+    build:
+      context: ../..
+      dockerfile: lab/registrar/Dockerfile
+    entrypoint: ["python3", "/suite/create_credentials.py"]
+    volumes:
+      - secrets:/lab
+      - ../../config/registrar.toml:/suite/server.toml:ro
+    network_mode: none
+  ksip:
+    image: ksip:lab
+    command: ["--config", "/lab/server.toml"]
+    depends_on:
+      secrets:
+        condition: service_completed_successfully
+    volumes:
+      - secrets:/lab:ro
+      - type: bind
+        source: ../../artifacts/location.wasm
+        target: /lab/router.wasm
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      lab:
+        ipv4_address: 172.29.85.10
+  bob:
+    build:
+      context: ../..
+      dockerfile: lab/registrar/Dockerfile
+    entrypoint: ["python3", "/suite/call-bob.py"]
+    environment:
+      LAB_USER: bob
+      LAB_IP: 172.29.85.21
+    volumes:
+      - secrets:/lab:ro
+      - ../../artifacts/registered-call:/artifacts
+    networks:
+      lab:
+        ipv4_address: 172.29.85.21
+  alice:
+    build:
+      context: ../..
+      dockerfile: lab/registrar/Dockerfile
+    entrypoint: ["python3", "/suite/call-alice.py"]
+    environment:
+      LAB_USER: alice
+      LAB_IP: 172.29.85.20
+    volumes:
+      - secrets:/lab:ro
+      - ../../artifacts/registered-call:/artifacts
+    networks:
+      lab:
+        ipv4_address: 172.29.85.20
+volumes:
+  secrets:
+networks:
+  lab:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.85.0/24
