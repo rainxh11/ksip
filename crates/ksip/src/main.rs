@@ -2,10 +2,11 @@ use ksip::{
     Metrics, Outcome,
     app::{self, Ingress, WorkerPool},
     logging::{Level, Logger, Value},
-    process_datagram, process_message,
+    process_datagram, process_message, proxy,
 };
 use ksip_sip::ParseLimits;
 use std::{
+    collections::VecDeque,
     net::{SocketAddr, UdpSocket},
     path::PathBuf,
     sync::{
@@ -53,7 +54,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if !matches!(runtime.validate(&initialization), Ok(Ok(()))) {
             return Err("component initialization failed".into());
         }
-        Some((runtime, initialization))
+        Some((Arc::new(runtime), Arc::new(initialization)))
     } else {
         None
     };
@@ -62,12 +63,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stopping))?;
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stopping))?;
     let socket = UdpSocket::bind(address)?;
-    socket.set_read_timeout(Some(Duration::from_millis(250)))?;
+    if let Some(proxy) = config.as_ref().and_then(|c| c.proxy.as_ref()) {
+        let bound = socket.local_addr()?;
+        if bound.port() == proxy.upstream.port()
+            && normalize_ip(bound.ip()) == normalize_ip(proxy.upstream.ip())
+        {
+            return Err("proxy upstream conflicts with listener".into());
+        }
+    }
+    socket.set_read_timeout(Some(Duration::from_millis(
+        if config.as_ref().is_some_and(|c| c.proxy.is_some()) {
+            20
+        } else {
+            250
+        },
+    )))?;
     let route_uri = config.as_ref().map(|c| format!("sip:route@{}", c.domain));
-    let pool = match (prepared, config.as_ref()) {
+    let pool = match (prepared.as_ref(), config.as_ref()) {
         (Some((runtime, initialization)), Some(config)) => Some(WorkerPool::new(
-            runtime,
-            initialization,
+            Arc::clone(runtime),
+            Arc::clone(initialization),
             &socket,
             config.workers,
             config.queue_capacity,
@@ -75,6 +90,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?),
         _ => None,
     };
+    let (mut engine, proxy_workers) = match (prepared.as_ref(), config.as_ref()) {
+        (Some((runtime, initialization)), Some(config)) if config.proxy.is_some() => {
+            let proxy = config.proxy.as_ref().expect("checked proxy");
+            let engine = ksip_transaction::Engine::new(ksip_transaction::Config {
+                advertised: proxy.advertised,
+                trusted_ingress: proxy.trusted_ingress,
+                upstream: proxy.upstream,
+                domain: config.domain.clone(),
+                target_domain: proxy.target_domain.clone(),
+                max_transactions: 1024,
+            });
+            let workers = proxy::Workers::new(
+                Arc::clone(runtime),
+                Arc::clone(initialization),
+                proxy::WorkerConfig {
+                    listener: socket.local_addr()?,
+                    trusted: proxy.trusted_ingress,
+                    domain: config.domain.clone(),
+                    target_domain: proxy.target_domain.clone(),
+                    workers: config.workers,
+                    capacity: config.queue_capacity,
+                },
+            );
+            (Some(engine), Some(workers))
+        }
+        _ => (None, None),
+    };
+    let clock_start = Instant::now();
+    let mut proxy_send_errors = 0_u64;
+    let mut proxy_input_burst = 0_usize;
     logger.emit(
         Level::Info,
         "SIP",
@@ -86,14 +131,90 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut metrics = Metrics::default();
     let limits = ParseLimits::default();
     while !stopping.load(Ordering::Relaxed) {
+        if let (Some(engine), Some(workers)) = (engine.as_mut(), proxy_workers.as_ref()) {
+            let now = elapsed_ms(clock_start);
+            let actions = engine.tick(now);
+            drive_actions(
+                engine,
+                workers,
+                &socket,
+                actions,
+                now,
+                &mut proxy_send_errors,
+            );
+            // Service queued datagrams, including CANCEL, before policy results.
+            // Limit the burst so sustained ingress cannot starve completions.
+            let mut peek = [0_u8; 1];
+            if proxy_input_burst >= 32 || socket.peek_from(&mut peek).is_err() {
+                proxy_input_burst = 0;
+                for _ in 0..64 {
+                    let Some(result) = workers.try_recv() else {
+                        break;
+                    };
+                    let now = elapsed_ms(clock_start);
+                    let actions = engine.tick(now);
+                    drive_actions(
+                        engine,
+                        workers,
+                        &socket,
+                        actions,
+                        now,
+                        &mut proxy_send_errors,
+                    );
+                    let actions =
+                        engine.complete_route(result.id, result.revision, result.decision, now);
+                    drive_actions(
+                        engine,
+                        workers,
+                        &socket,
+                        actions,
+                        now,
+                        &mut proxy_send_errors,
+                    );
+                }
+            }
+        }
         match socket.recv_from(&mut buffer) {
             Ok((size, peer)) => {
+                if engine.is_some() {
+                    proxy_input_burst = proxy_input_burst.saturating_add(1);
+                }
+                if let (Some(engine), Some(workers)) = (engine.as_mut(), proxy_workers.as_ref())
+                    && let Ok(message) = ksip_sip::Message::parse_datagram(&buffer[..size], &limits)
+                {
+                    let now = elapsed_ms(clock_start);
+                    let outcome = engine.receive(message, peer, now);
+                    drive_actions(
+                        engine,
+                        workers,
+                        &socket,
+                        outcome.actions,
+                        now,
+                        &mut proxy_send_errors,
+                    );
+                    if outcome.handled
+                        || config
+                            .as_ref()
+                            .and_then(|c| c.proxy.as_ref())
+                            .is_some_and(|p| peer == p.upstream)
+                    {
+                        continue;
+                    }
+                }
                 let started = Instant::now();
                 let decision =
                     if let (Some(route_uri), Some(pool)) = (route_uri.as_deref(), pool.as_ref()) {
                         match app::classify(&buffer[..size], &limits, route_uri, peer) {
                             Ingress::Route(job) => {
                                 pool.stats.received.fetch_add(1, Ordering::Relaxed);
+                                if config
+                                    .as_ref()
+                                    .and_then(|c| c.proxy.as_ref())
+                                    .is_some_and(|p| peer != p.trusted_ingress)
+                                {
+                                    pool.stats.dropped.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
                                 pool.submit(job, &socket);
                                 continue;
                             }
@@ -152,6 +273,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             ("ack", metrics.ack.into()),
                             ("unsupported", metrics.unsupported.into()),
                             ("send_errors", metrics.send_errors.into()),
+                            ("proxy_send_errors", proxy_send_errors.into()),
                         ],
                     );
                 }
@@ -171,6 +293,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &[("error_kind", Value::Text(format!("{:?}", error.kind())))],
             ),
         }
+    }
+    let proxy_stats = proxy_workers
+        .as_ref()
+        .map(|workers| Arc::clone(&workers.stats));
+    drop(proxy_workers);
+    if let Some(stats) = proxy_stats {
+        logger.emit(
+            Level::Info,
+            "SIP",
+            None,
+            "Proxy counters",
+            &[
+                (
+                    "queue_full",
+                    stats.queue_full.load(Ordering::Relaxed).into(),
+                ),
+                ("late", stats.late.load(Ordering::Relaxed).into()),
+                (
+                    "lost_completions",
+                    stats.lost_completions.load(Ordering::Relaxed).into(),
+                ),
+                ("send_errors", proxy_send_errors.into()),
+            ],
+        );
     }
     let app_stats = pool.as_ref().map(|pool| Arc::clone(&pool.stats));
     drop(pool);
@@ -211,7 +357,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ("ack", metrics.ack.into()),
             ("unsupported", metrics.unsupported.into()),
             ("send_errors", metrics.send_errors.into()),
+            ("proxy_send_errors", proxy_send_errors.into()),
         ],
     );
     Ok(())
+}
+
+fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(ip) => ip
+            .to_ipv4_mapped()
+            .map_or(std::net::IpAddr::V6(ip), std::net::IpAddr::V4),
+        ip => ip,
+    }
+}
+fn elapsed_ms(start: Instant) -> u64 {
+    start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+fn drive_actions(
+    engine: &mut ksip_transaction::Engine,
+    workers: &proxy::Workers,
+    socket: &UdpSocket,
+    actions: Vec<ksip_transaction::Action>,
+    now: u64,
+    send_errors: &mut u64,
+) {
+    let mut actions = VecDeque::from(actions);
+    while let Some(action) = actions.pop_front() {
+        match action {
+            ksip_transaction::Action::Send { peer, bytes } => {
+                if socket.send_to(&bytes, peer).is_err() {
+                    *send_errors = send_errors.saturating_add(1);
+                }
+            }
+            ksip_transaction::Action::Route {
+                id,
+                revision,
+                message,
+                peer,
+            } => {
+                let job = proxy::Job {
+                    id,
+                    revision,
+                    message,
+                    peer,
+                    queued_at: Instant::now(),
+                };
+                if let Err((id, revision)) = workers.submit(job) {
+                    actions.extend(engine.complete_route(
+                        id,
+                        revision,
+                        ksip_transaction::RouteDecision::Failed,
+                        now,
+                    ));
+                }
+            }
+        }
+    }
 }

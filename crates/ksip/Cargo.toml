@@ -12,3 +12,4 @@ signal-hook = "=0.3.18"
 
 ksip-runtime = { path = "../runtime" }
 ksip-config = { path = "../config" }
+ksip-transaction = { path = "../transaction" }

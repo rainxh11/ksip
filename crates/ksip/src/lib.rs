@@ -1,6 +1,7 @@
 //! Narrow, stateless UDP health responder. No forwarding or transaction handling.
 pub mod app;
 pub mod logging;
+pub mod proxy;
 use ksip_sip::{Message, ParseLimits, StartLine};
 use std::net::SocketAddr;
 use std::time::Duration;

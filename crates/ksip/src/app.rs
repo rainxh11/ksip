@@ -91,8 +91,8 @@ pub struct WorkerPool {
 }
 impl WorkerPool {
     pub fn new(
-        runtime: Runtime,
-        initialization: Initialization,
+        runtime: Arc<Runtime>,
+        initialization: Arc<Initialization>,
         socket: &UdpSocket,
         workers: usize,
         capacity: usize,
@@ -101,8 +101,7 @@ impl WorkerPool {
         let stats = Arc::new(Stats::default());
         let (sender, receiver) = mpsc::sync_channel::<Job>(capacity);
         let receiver = Arc::new(Mutex::new(receiver));
-        let runtime = Arc::new(runtime);
-        let initialization = Arc::new(initialization);
+
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             let receiver = Arc::clone(&receiver);
