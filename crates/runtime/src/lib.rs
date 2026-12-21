@@ -187,6 +187,10 @@ impl host::HostContext for State {
         name: String,
     ) -> Result<Result<Vec<Header>, types::HostError>> {
         self.check(ctx)?;
+        if sensitive_header(&name) {
+            self.bytes(name.len())?;
+            return Ok(Err(host_error(ErrorCode::Unauthorized)));
+        }
         let size = self
             .request
             .headers
@@ -306,33 +310,46 @@ fn header_name(name: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-.!%*_+`'~".contains(&b))
 }
-fn protected(name: &str) -> bool {
+fn sensitive_header(name: &str) -> bool {
     [
-        "via",
-        "v",
-        "from",
-        "f",
-        "to",
-        "t",
-        "call-id",
-        "i",
-        "cseq",
-        "max-forwards",
-        "content-length",
-        "l",
-        "route",
-        "record-route",
-        "contact",
-        "m",
         "authorization",
         "proxy-authorization",
         "www-authenticate",
         "proxy-authenticate",
-        "content-type",
-        "c",
+        "authentication-info",
+        "proxy-authentication-info",
     ]
     .iter()
     .any(|n| name.eq_ignore_ascii_case(n))
+}
+fn protected(name: &str) -> bool {
+    sensitive_header(name)
+        || [
+            "via",
+            "v",
+            "from",
+            "f",
+            "to",
+            "t",
+            "call-id",
+            "i",
+            "cseq",
+            "max-forwards",
+            "content-length",
+            "l",
+            "route",
+            "record-route",
+            "contact",
+            "m",
+            "authorization",
+            "proxy-authorization",
+            "www-authenticate",
+            "proxy-authenticate",
+            "content-type",
+            "c",
+        ]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n))
 }
 fn request_size(request: &Request) -> usize {
     let m = &request.metadata;
@@ -848,6 +865,67 @@ mod tests {
         let second = now.call(&mut store, ()).unwrap().0;
         assert!(second >= first);
         assert_eq!(store.data().calls, 2);
+    }
+
+    #[test]
+    fn credential_headers_are_denied_for_reads_and_edits() {
+        use host::HostContext;
+        let mut state = state();
+        for name in [
+            "Authorization",
+            "PROXY-AUTHORIZATION",
+            "WWW-Authenticate",
+            "Proxy-Authenticate",
+            "Authentication-Info",
+            "PROXY-AUTHENTICATION-INFO",
+        ] {
+            state.request.headers.push(Header {
+                name: name.into(),
+                value: b"synthetic-secret".to_vec(),
+            });
+            assert!(matches!(
+                state
+                    .headers(Resource::new_borrow(0), name.to_ascii_lowercase())
+                    .unwrap()
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Unauthorized
+            ));
+            assert!(matches!(
+                state
+                    .remove_header(Resource::new_borrow(0), name.to_ascii_uppercase())
+                    .unwrap()
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Unauthorized
+            ));
+            assert!(matches!(
+                state
+                    .append_header(
+                        Resource::new_borrow(0),
+                        Header {
+                            name: name.into(),
+                            value: b"x".to_vec()
+                        }
+                    )
+                    .unwrap()
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Unauthorized
+            ));
+        }
+        state.request.headers.push(Header {
+            name: "X-Example".into(),
+            value: b"ok".to_vec(),
+        });
+        assert_eq!(
+            state
+                .headers(Resource::new_borrow(0), "x-example".into())
+                .unwrap()
+                .unwrap()[0]
+                .value,
+            b"ok"
+        );
     }
 
     #[test]
