@@ -2,6 +2,7 @@
 pub mod app;
 pub mod logging;
 pub mod proxy;
+pub mod registration;
 use ksip_sip::{Message, ParseLimits, StartLine};
 use std::net::SocketAddr;
 use std::time::Duration;

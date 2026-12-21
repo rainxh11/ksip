@@ -2,7 +2,7 @@ use ksip::{
     Metrics, Outcome,
     app::{self, Ingress, WorkerPool},
     logging::{Level, Logger, Value},
-    process_message, proxy,
+    process_message, proxy, registration,
 };
 use ksip_sip::ParseLimits;
 use std::{
@@ -130,6 +130,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => (None, None),
     };
+    let mut registrar = config
+        .as_ref()
+        .and_then(|config| {
+            config.registrar.as_ref().map(|registrar| {
+                registration::Server::new(
+                    config.domain.clone(),
+                    registrar.credentials.clone(),
+                    registrar.nonce_ttl_seconds,
+                )
+            })
+        })
+        .transpose()?;
+    let mut registrar_received = 0_u64;
+    let mut registrar_send_errors = 0_u64;
     let clock_start = Instant::now();
     let mut proxy_send_errors = 0_u64;
     let mut proxy_input_burst = 0_usize;
@@ -197,6 +211,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     proxy_input_burst = proxy_input_burst.saturating_add(1);
                 }
                 let parsed = ksip_sip::Message::parse_datagram(&buffer[..size], &limits);
+                if let (Some(registrar), Ok(message)) = (registrar.as_mut(), parsed.as_ref())
+                    && matches!(message.start_line(), ksip_sip::StartLine::Request { method, .. } if method == "REGISTER")
+                {
+                    registrar_received = registrar_received.saturating_add(1);
+                    if let Some(response) = registrar.handle(
+                        message,
+                        &buffer[..size],
+                        peer,
+                        clock_start.elapsed().as_secs(),
+                    ) && socket.send_to(&response, peer).is_err()
+                    {
+                        registrar_send_errors = registrar_send_errors.saturating_add(1);
+                    }
+                    continue;
+                }
                 if let (Some(engine), Some(workers), Ok(message)) =
                     (engine.as_mut(), proxy_workers.as_ref(), parsed.as_ref())
                 {
@@ -324,6 +353,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &[("error_kind", Value::Text(format!("{:?}", error.kind())))],
             ),
         }
+    }
+    if registrar.is_some() {
+        logger.emit(
+            Level::Info,
+            "SIP",
+            None,
+            "Registrar counters",
+            &[
+                ("received", registrar_received.into()),
+                ("send_errors", registrar_send_errors.into()),
+            ],
+        );
     }
     let proxy_stats = proxy_workers
         .as_ref()
