@@ -1,4 +1,5 @@
 //! Narrow, stateless UDP health responder. No forwarding or transaction handling.
+pub mod app;
 pub mod logging;
 use ksip_sip::{Message, ParseLimits, StartLine};
 use std::net::SocketAddr;
@@ -59,6 +60,15 @@ pub fn process_datagram(data: &[u8], limits: &ParseLimits) -> Decision {
     };
     let Ok(message) = Message::parse_datagram(data, limits) else {
         return drop(Outcome::Invalid);
+    };
+    process_message(&message)
+}
+
+/// Process an already parsed datagram without reparsing.
+pub fn process_message(message: &Message) -> Decision {
+    let drop = |outcome| Decision {
+        outcome,
+        response: None,
     };
     let StartLine::Request { method, uri } = message.start_line() else {
         return drop(Outcome::Unsupported);
