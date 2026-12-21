@@ -7,6 +7,9 @@ from pathlib import Path
 
 root = Path('/lab')
 root.mkdir(parents=True, exist_ok=True)
+# The server mounts this volume read-only. Its nested guest bind mount
+# therefore needs an existing, regular file as a mount point.
+(root / 'router.wasm').touch()
 realm = 'sip.lab.invalid'
 lines = []
 for user in ('alice', 'bob'):
@@ -22,4 +25,3 @@ config = Path('/suite/server.toml').read_text(encoding='utf-8')
 assert 'nonce_ttl_seconds = 30' in config, 'unexpected test config'
 (root / 'server.toml').write_text(config.replace('nonce_ttl_seconds = 30', 'nonce_ttl_seconds = 3'), encoding='utf-8')
 os.chmod(root / 'server.toml', 0o444)
-

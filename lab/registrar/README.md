@@ -1,7 +1,6 @@
-# Provisional registrar lab
+# UDP registrar lab
 
-This lab is not yet an acceptance result: the native network, Digest, query and
-wildcard operations are still being integrated. It uses a private network with
+The lab exercises the native registrar using a private network with
 KSIP at `172.29.85.10:5060`, Alice at `172.29.85.20:5061` and Bob at
 `172.29.85.21:5061`. Each client registers an exact source-matching Contact.
 
@@ -14,15 +13,15 @@ nonces and raw SIP packets are not written to reports. `down --volumes` removes
 the generated credentials; do not reuse the volume or place real credentials
 in the lab. Reports contain case names, outcomes and elapsed times only.
 
-Once the missing integration exists, from the repository root on a Linux Docker
-host:
+Build the Rust SDK components as described in the [root README](../../README.md).
+Then run the following commands from the repository root on a Linux Docker host.
 
 ```sh
 docker build -t ksip:lab .
 sh lab/registrar/run.sh
 ```
 
-The harness expects challenge and SHA-256 qop=auth registration, exact
+Each client runs eleven checks covering readiness, SHA-256 qop=auth registration, exact
 retransmission, a new-transaction nonce replay rejection, bad password and
 identity mismatch rejection, source-mismatched Contact rejection, stale CSeq,
 query, contact expiry, nonce expiry and wildcard unregister for both users.
