@@ -17,3 +17,6 @@ wasm-tools validate --features component-model artifacts/location.wasm
 CARGO_TARGET_DIR=sdks/rust/target/failure forge build --manifest-path sdks/rust/Cargo.toml --locked --release --target wasm32-unknown-unknown --features failure-lab
 wasm-tools component new sdks/rust/target/failure/wasm32-unknown-unknown/release/ksip_rust_router.wasm -o artifacts/failure.wasm
 wasm-tools validate --features component-model artifacts/failure.wasm
+CARGO_TARGET_DIR=sdks/rust/target/phase5-deny forge build --manifest-path sdks/rust/Cargo.toml --locked --release --target wasm32-unknown-unknown --features phase5-deny
+wasm-tools component new sdks/rust/target/phase5-deny/wasm32-unknown-unknown/release/ksip_rust_router.wasm -o artifacts/phase5-deny.wasm
+wasm-tools validate --features component-model artifacts/phase5-deny.wasm

@@ -59,3 +59,11 @@ does not test server-side authentication, contact lookup or live SIP traffic.
 The test-only `failure-lab` feature builds `artifacts/failure.wasm`; it traps on
 INVITE and must only be used in isolated failure tests. It is not enabled in the
 production, proxy-lab or location-lab artifacts.
+
+The isolated lifecycle V2 fixture `artifacts/phase5-deny.wasm` uses only the
+`phase5-deny` feature (which includes proxy-lab policy). It returns a deliberate
+403 for exact `INVITE sip:100@sip.lab.invalid`, while the other proxy fixture
+routes remain unchanged. This denial is an application decision and must never
+trigger runtime-failure fallback. The separate `failure.wasm` traps on INVITE
+and is suitable for authorized failure-policy tests only. Neither lifecycle
+fixture is enabled in the production artifact. Do not combine lab features.
