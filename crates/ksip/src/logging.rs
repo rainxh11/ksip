@@ -1,6 +1,6 @@
 //! Minimal console formatter for bounded, redacted operational events.
-use chrono::{DateTime, SecondsFormat, Utc};
-use std::{collections::BTreeMap, io::IsTerminal, time::SystemTime};
+use std::{collections::BTreeMap, io::IsTerminal};
+use time::OffsetDateTime;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Color {
@@ -90,17 +90,10 @@ impl Logger {
         message: &str,
         fields: &[(&str, Value)],
     ) {
-        let timestamp: DateTime<Utc> = SystemTime::now().into();
+        let timestamp = utc_timestamp(OffsetDateTime::now_utc());
         eprintln!(
             "{}",
-            self.format(
-                &timestamp.to_rfc3339_opts(SecondsFormat::Micros, true),
-                level,
-                service,
-                operation,
-                message,
-                fields
-            )
+            self.format(&timestamp, level, service, operation, message, fields)
         );
     }
     fn format(
@@ -281,6 +274,19 @@ impl Logger {
         result
     }
 }
+fn utc_timestamp(timestamp: OffsetDateTime) -> String {
+    let timestamp = timestamp.to_offset(time::UtcOffset::UTC);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
+        timestamp.year(),
+        u8::from(timestamp.month()),
+        timestamp.day(),
+        timestamp.hour(),
+        timestamp.minute(),
+        timestamp.second(),
+        timestamp.microsecond()
+    )
+}
 fn clean(s: &str) -> String {
     s.chars()
         .filter(|c| {
@@ -414,5 +420,15 @@ mod tests {
         assert!(line.contains("bytes_per_second=1.00KB/s"));
         assert!(line.contains("time.busy=2.5ms"));
         assert_eq!(line.matches("[redacted]").count(), 4);
+    }
+    #[test]
+    fn timestamp_is_utc_with_exact_microseconds() {
+        let timestamp =
+            OffsetDateTime::from_unix_timestamp_nanos(1_767_323_045_123_456_789).unwrap();
+        assert_eq!(utc_timestamp(timestamp), "2026-01-02T03:04:05.123456Z");
+        assert_eq!(
+            utc_timestamp(timestamp.to_offset(time::UtcOffset::from_hms(1, 0, 0).unwrap())),
+            "2026-01-02T03:04:05.123456Z"
+        );
     }
 }
