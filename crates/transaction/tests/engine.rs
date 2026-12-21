@@ -1587,3 +1587,107 @@ fn reinvite_accepts_asterisk_host_only_contact_on_same_pinned_authority() {
         addr("127.0.0.1:5070")
     );
 }
+
+#[test]
+fn operation_cas_pins_generation_and_invalidates_original_revision() {
+    let mut e = engine();
+    let (id, rev) = pending_initial(&mut e);
+    assert!(e.begin_operation(id, rev, 9, 1, 100).is_none());
+    assert!(e.begin_operation(id, rev, 1, 1, 0).is_none());
+    let op = e.begin_operation(id, rev, 1, 1, 5000).unwrap();
+    assert!(e.operation_pending(id, op, 1));
+    assert!(!e.operation_pending(id, op, 9));
+    assert!(
+        e.complete_route(id, rev, RouteDecision::Failed, 2)
+            .is_empty()
+    );
+    assert!(
+        e.complete_route(
+            id,
+            op,
+            RouteDecision::Relay {
+                uri: "sip:100@asterisk-a.invalid".into()
+            },
+            2
+        )
+        .is_empty()
+    );
+    assert!(e.begin_recovery(id, op, 1, 2).is_none());
+    e.set_active_generation(99);
+    let resumed = e.finish_operation(id, op, 1, 3).unwrap();
+    let new_rev = match resumed {
+        Action::Route { revision, .. } => revision,
+        _ => panic!("expected route"),
+    };
+    assert!(new_rev > op);
+    assert_eq!(e.transaction_generation(id), Some(1));
+    assert!(!e.operation_pending(id, op, 1));
+    assert!(e.finish_operation(id, op, 1, 4).is_none());
+    assert!(e.begin_operation(id, new_rev, 1, 4, 10).is_none());
+    assert!(e.begin_recovery(id, new_rev, 1, 4).is_none());
+    assert_eq!(
+        e.complete_route(
+            id,
+            new_rev,
+            RouteDecision::Relay {
+                uri: "sip:100@asterisk-a.invalid".into()
+            },
+            5
+        )
+        .len(),
+        1
+    );
+}
+#[test]
+fn operation_deadline_clamped_timeout_and_cancel_are_fail_closed() {
+    let mut e = engine();
+    let (id, rev) = pending_initial(&mut e);
+    let op = e.begin_operation(id, rev, 1, 100, 5000).unwrap();
+    assert_eq!(e.next_deadline(), Some(2100));
+    assert!(e.finish_operation(id, op, 1, 2100).is_none());
+    let timed = e.tick(2100);
+    assert_eq!(timed.len(), 1);
+    assert!(matches!(
+        sent(&timed[0]).1.start_line(),
+        ksip_sip::StartLine::Response { status: 504, .. }
+    ));
+    assert!(!e.operation_pending(id, op, 1));
+    assert!(e.finish_operation(id, op, 1, 2101).is_none());
+    let mut e = engine();
+    let (id, rev) = pending_initial(&mut e);
+    let op = e.begin_operation(id, rev, 1, 1, 500).unwrap();
+    let cancelled = e.receive(invite().derive_cancel().unwrap(), addr("127.0.0.1:5061"), 2);
+    assert_eq!(cancelled.actions.len(), 2);
+    assert!(!e.operation_pending(id, op, 1));
+    assert!(e.finish_operation(id, op, 1, 3).is_none());
+    assert!(e.tick(501).is_empty());
+}
+#[test]
+fn operation_denies_group_registered_recovery_and_post_send() {
+    let mut e = fork_engine(8);
+    let (id, rev) = pending_initial(&mut e);
+    assert!(e.begin_operation(id, rev, 1, 1, 10).is_none());
+    let mut e = Engine::new_registered(addr("127.0.0.1:5060"), "sip.lab.invalid".into(), 8);
+    let (id, rev) = start_registered(&mut e);
+    assert!(e.begin_operation(id, rev, 1, 1, 10).is_none());
+    let mut e = engine();
+    let (id, rev) = pending_initial(&mut e);
+    let Action::Route {
+        revision: new_rev, ..
+    } = e.begin_recovery(id, rev, 1, 1).unwrap()
+    else {
+        panic!("expected route")
+    };
+    assert!(e.begin_operation(id, new_rev, 1, 2, 10).is_none());
+    let mut e = engine();
+    let (id, rev) = pending_initial(&mut e);
+    e.complete_route(
+        id,
+        rev,
+        RouteDecision::Relay {
+            uri: "sip:100@asterisk-a.invalid".into(),
+        },
+        1,
+    );
+    assert!(e.begin_operation(id, rev + 1, 1, 2, 10).is_none());
+}

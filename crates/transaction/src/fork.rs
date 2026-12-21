@@ -72,6 +72,7 @@ impl Engine {
                 && t.revision == revision
                 && t.forwarded.is_none()
                 && t.last_status.is_none()
+                && t.operation_deadline.is_none()
                 && now < t.deadline
         }) else {
             return vec![];
@@ -153,6 +154,8 @@ impl Engine {
             refresh: None,
             recovery_attempted: false,
             relay_attempted: true,
+            operation_attempted: false,
+            operation_deadline: None,
         });
         if parallel {
             actions.push(send(alternate, &alternate_message));

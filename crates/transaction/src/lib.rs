@@ -159,6 +159,8 @@ struct Transaction {
     refresh: Option<Refresh>,
     recovery_attempted: bool,
     relay_attempted: bool,
+    operation_attempted: bool,
+    operation_deadline: Option<u64>,
 }
 pub struct Engine {
     config: EngineConfig,
@@ -487,6 +489,7 @@ impl Engine {
             || tx.cancel_pending
             || tx.recovery_attempted
             || tx.relay_attempted
+            || tx.operation_attempted
         {
             return None;
         }
@@ -499,6 +502,83 @@ impl Engine {
             message: tx.original.clone(),
             peer: tx.source,
             admission: None,
+        })
+    }
+    /// Reserve one bounded pre-effect operation. The host owns I/O, quotas and cancellation.
+    pub fn begin_operation(
+        &mut self,
+        id: TransactionId,
+        revision: u64,
+        generation: u64,
+        now: u64,
+        timeout_ms: u64,
+    ) -> Option<u64> {
+        if timeout_ms == 0
+            || self.config.alternate.is_some()
+            || self.forks.iter().any(|g| g.contains(id))
+        {
+            return None;
+        }
+        let tx = self.transactions.iter_mut().find(|t| t.id == id)?;
+        if tx.revision != revision
+            || tx.generation != generation
+            || now >= tx.deadline
+            || Some(tx.source) != self.config.trusted_ingress
+            || tx.key.method != "INVITE"
+            || tx.admission.is_some()
+            || tx.refresh.is_some()
+            || tx.reserved
+            || tx.forwarded.is_some()
+            || tx.last_status.is_some()
+            || tx.cancel_pending
+            || tx.recovery_attempted
+            || tx.relay_attempted
+            || tx.operation_attempted
+        {
+            return None;
+        }
+        let next = tx.revision.checked_add(1)?;
+        tx.operation_attempted = true;
+        tx.operation_deadline = Some(now.saturating_add(timeout_ms.min(2000)).min(tx.deadline));
+        tx.revision = next;
+        Some(next)
+    }
+    /// Consume the pending operation once and resume its original pinned request.
+    pub fn finish_operation(
+        &mut self,
+        id: TransactionId,
+        revision: u64,
+        generation: u64,
+        now: u64,
+    ) -> Option<Action> {
+        let tx = self.transactions.iter_mut().find(|t| t.id == id)?;
+        if tx.revision != revision
+            || tx.generation != generation
+            || tx.operation_deadline.is_none_or(|deadline| now >= deadline)
+            || now >= tx.deadline
+            || tx.cancel_pending
+            || tx.last_status.is_some()
+        {
+            return None;
+        }
+        let next = tx.revision.checked_add(1)?;
+        tx.operation_deadline = None;
+        tx.revision = next;
+        Some(Action::Route {
+            id,
+            revision: next,
+            message: tx.original.clone(),
+            peer: tx.source,
+            admission: None,
+        })
+    }
+    /// State-only check; callers must advance the engine clock with `tick` before polling.
+    pub fn operation_pending(&self, id: TransactionId, revision: u64, generation: u64) -> bool {
+        self.transactions.iter().any(|tx| {
+            tx.id == id
+                && tx.revision == revision
+                && tx.generation == generation
+                && tx.operation_deadline.is_some()
         })
     }
     fn dialog_destination(
@@ -649,6 +729,7 @@ impl Engine {
                 let mut actions: Vec<_> = local(&message, peer, 200, "OK").into_iter().collect();
                 if tx.last_status.is_none_or(|s| s < 200) {
                     tx.revision = tx.revision.saturating_add(1);
+                    tx.operation_deadline = None;
                     if tx.forwarded.is_none() {
                         if let Some(Action::Send { bytes, .. }) =
                             local(&tx.original, peer, 487, "Request Terminated")
@@ -1010,6 +1091,8 @@ impl Engine {
             refresh,
             recovery_attempted: false,
             relay_attempted: false,
+            operation_attempted: false,
+            operation_deadline: None,
         };
         let actions = if is_initial {
             let mut out = Vec::new();
@@ -1105,7 +1188,11 @@ impl Engine {
             other => other,
         };
         let Some(tx) = self.transactions.iter_mut().find(|t| {
-            t.id == id && t.revision == revision && t.forwarded.is_none() && t.last_status.is_none()
+            t.id == id
+                && t.revision == revision
+                && t.forwarded.is_none()
+                && t.last_status.is_none()
+                && t.operation_deadline.is_none()
         }) else {
             return vec![];
         };
@@ -1478,6 +1565,24 @@ impl Engine {
                 tx.deadline = now;
                 tx.timer_c_cancelled = true;
             }
+            if tx
+                .operation_deadline
+                .is_some_and(|deadline| now >= deadline)
+            {
+                tx.operation_deadline = None;
+                tx.revision = tx.revision.saturating_add(1);
+                if let Some(Action::Send { peer, bytes }) =
+                    local(&tx.original, tx.source, 504, "Server Time-out")
+                {
+                    tx.cached = Some(bytes.clone());
+                    tx.last_status = Some(504);
+                    tx.deadline = now.saturating_add(LIFETIME);
+                    tx.server_retransmit = Some(now.saturating_add(T1));
+                    actions.push(Action::Send { peer, bytes });
+                    return true;
+                }
+                return false;
+            }
             if now >= tx.deadline {
                 if tx.last_status.is_none_or(|s| s < 200) {
                     if tx.key.method == "INVITE"
@@ -1606,6 +1711,7 @@ impl Engine {
                     t.retransmit,
                     t.cancel_retransmit,
                     t.server_retransmit,
+                    t.operation_deadline,
                 ]
             })
             .flatten()
