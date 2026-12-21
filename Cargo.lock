@@ -529,6 +529,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ksip-registrar"
+version = "0.1.0"
+
+[[package]]
 name = "ksip-runtime"
 version = "0.1.0"
 dependencies = [
