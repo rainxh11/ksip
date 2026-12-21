@@ -26,6 +26,7 @@ jobs:
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge test --manifest-path sdks/rust/Cargo.toml --locked
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge test --manifest-path sdks/rust/Cargo.toml --locked --features proxy-lab
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge test --manifest-path sdks/rust/Cargo.toml --locked --features location-lab
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge test --manifest-path sdks/rust/Cargo.toml --locked --features phase5-deny
           docker build -f sdks/rust/Dockerfile -t ksip-rust-sdk:0.1.0 .
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache -w /workspace ksip-rust-sdk:0.1.0 sh sdks/rust/build.sh
       - name: TinyGo SDK and component
@@ -39,6 +40,7 @@ jobs:
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin proxy_conformance -- artifacts/proxy.wasm artifacts/rust.wasm
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin location_conformance -- artifacts/location.wasm artifacts/rust.wasm
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin failure_conformance -- artifacts/failure.wasm
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache -e KSIP_ARTIFACTS=/workspace/artifacts ksip-dev:0.2.2 forge test --locked -p ksip --test generation -- --ignored
       - name: Build runtime image
         run: docker build -t ksip:lab .
       - name: SIPp integration
