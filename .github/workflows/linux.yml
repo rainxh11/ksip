@@ -13,12 +13,19 @@ jobs:
         run: docker build --target dev -t ksip-dev:0.2.2 .
       - name: Format, lint and test
         run: |
-          docker run --rm -v "$PWD:/workspace" ksip-dev:0.2.2 forge fmt --all -- --check
-          docker run --rm -v "$PWD:/workspace" ksip-dev:0.2.2 forge clippy --locked --workspace --all-targets -- -D warnings
-          docker run --rm -v "$PWD:/workspace" ksip-dev:0.2.2 forge test --locked --workspace
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge fmt --all -- --check
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge clippy --locked --workspace --all-targets -- -D warnings
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge test --locked --workspace
+      - name: Rust SDK checks and component
+        run: |
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge fmt --manifest-path sdks/rust/Cargo.toml -- --check
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge clippy --manifest-path sdks/rust/Cargo.toml --locked --all-targets -- -D warnings
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge test --manifest-path sdks/rust/Cargo.toml --locked
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 sh sdks/rust/build.sh
       - name: Build runtime image
         run: docker build -t ksip:ci .
       - name: SIPp integration
         run: |
           trap 'docker compose -f lab/sipp/compose.yml down --volumes' EXIT
           docker compose -f lab/sipp/compose.yml up --build --abort-on-container-exit --exit-code-from sipp
+
