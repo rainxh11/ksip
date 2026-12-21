@@ -1,0 +1,44 @@
+services:
+  ksip:
+    image: ksip:lab
+    command: ["--config", "/lab/server.toml"]
+    volumes:
+      - type: bind
+        source: ./fork-server.toml
+        target: /lab/server.toml
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ../../artifacts/proxy.wasm
+        target: /lab/router.wasm
+        read_only: true
+        bind: {create_host_path: false}
+    networks:
+      lab: {ipv4_address: 172.29.84.10}
+  peer-a:
+    build: {context: ../.., dockerfile: lab/faults/Dockerfile}
+    command: ["python3", "/lab/fork-peer.py"]
+    environment: {PEER_IP: "172.29.84.11", PEER_NAME: "a"}
+    volumes: ["../../artifacts/faults-fork:/artifacts"]
+    networks:
+      lab: {ipv4_address: 172.29.84.11}
+  peer-b:
+    build: {context: ../.., dockerfile: lab/faults/Dockerfile}
+    command: ["python3", "/lab/fork-peer.py"]
+    environment: {PEER_IP: "172.29.84.12", PEER_NAME: "b"}
+    volumes: ["../../artifacts/faults-fork:/artifacts"]
+    networks:
+      lab: {ipv4_address: 172.29.84.12}
+  probe:
+    build: {context: ../.., dockerfile: lab/faults/Dockerfile}
+    command: ["python3", "/lab/fork-probe.py"]
+    volumes: ["../../artifacts/faults-fork:/artifacts"]
+    depends_on: [ksip, peer-a, peer-b]
+    networks:
+      lab: {ipv4_address: 172.29.84.20}
+networks:
+  lab:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.84.0/24
