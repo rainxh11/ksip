@@ -1,8 +1,8 @@
 //! Bounded Component Model host. Decisions require native validation before any effects.
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
-use wasmtime::component::{Component, Linker, Resource};
+use std::time::{Duration, Instant};
+use wasmtime::component::{Component, Linker, Resource, ResourceType};
 use wasmtime::{Config, Engine, ResourceLimiter, Store};
 use wasmtime::{Result, bail};
 
@@ -33,6 +33,7 @@ const DEADLINE_TICKS: u64 = 10;
 struct Limits {
     memory: usize,
     table: usize,
+    max_memory: usize,
 }
 impl ResourceLimiter for Limits {
     fn memory_growing(
@@ -42,7 +43,9 @@ impl ResourceLimiter for Limits {
         maximum: Option<usize>,
     ) -> Result<bool> {
         let delta = desired.saturating_sub(current);
-        if maximum.is_some_and(|m| desired > m) || self.memory.saturating_add(delta) > MAX_MEMORY {
+        if maximum.is_some_and(|m| desired > m)
+            || self.memory.saturating_add(delta) > self.max_memory
+        {
             return Ok(false);
         }
         self.memory += delta;
@@ -120,6 +123,7 @@ struct State {
     copied: usize,
     edits: bool,
     active: bool,
+    clock_origin: Instant,
 }
 
 impl State {
@@ -378,16 +382,66 @@ fn empty_request() -> Request {
     }
 }
 
+// The diagnostic profile declares only the names required by the C# component.
+// Subscription and wall-clock imports are present solely to satisfy linking and trap if called.
+struct Pollable;
+fn add_diagnostic_clocks(linker: &mut Linker<State>) -> Result<()> {
+    let mut poll = linker.instance("wasi:io/poll@0.2.12")?;
+    poll.resource(
+        "pollable",
+        ResourceType::host::<Pollable>(),
+        |_store, _rep| bail!("poll is unavailable"),
+    )?;
+    let mut monotonic = linker.instance("wasi:clocks/monotonic-clock@0.2.12")?;
+    monotonic.func_wrap("now", |mut store, (): ()| {
+        store.data_mut().charge()?;
+        let nanos = store
+            .data()
+            .clock_origin
+            .elapsed()
+            .as_nanos()
+            .min(u64::MAX as u128) as u64;
+        Ok((nanos,))
+    })?;
+    monotonic.func_wrap("resolution", |mut store, (): ()| {
+        store.data_mut().charge()?;
+        Ok((1_000_000u64,))
+    })?;
+    for name in ["subscribe-instant", "subscribe-duration"] {
+        monotonic.func_new(name, |mut store, _, _, _| {
+            store.data_mut().charge()?;
+            bail!("poll is unavailable")
+        })?;
+    }
+    let mut wall = linker.instance("wasi:clocks/wall-clock@0.2.12")?;
+    wall.func_new("now", |mut store, _, _, _| {
+        store.data_mut().charge()?;
+        bail!("wall clock is unavailable")
+    })?;
+    Ok(())
+}
+
 /// A compiled but unprivileged router component.
 pub struct Runtime {
     engine: Engine,
     pre: bindings::RouterPre<State>,
     _ticker: Ticker,
+    csharp: bool,
 }
 
 impl Runtime {
     /// Compile and validate the component imports and exports.
     pub fn compile(bytes: &[u8]) -> Result<Self> {
+        Self::compile_profile(bytes, false)
+    }
+
+    /// Opt in to a diagnostic C# profile with a bounded monotonic clock only.
+    /// Wall-clock and poll operations trap; no filesystem, network or environment is linked.
+    pub fn compile_csharp_diagnostic(bytes: &[u8]) -> Result<Self> {
+        Self::compile_profile(bytes, true)
+    }
+
+    fn compile_profile(bytes: &[u8], csharp: bool) -> Result<Self> {
         if bytes.len() > MAX_COMPONENT {
             bail!("component too large");
         }
@@ -401,6 +455,9 @@ impl Runtime {
             &mut linker,
             |state: &mut State| state,
         )?;
+        if csharp {
+            add_diagnostic_clocks(&mut linker)?;
+        }
         let pre = linker.instantiate_pre(&component)?;
         let pre = bindings::RouterPre::new(pre)?;
         let ticker = Ticker::start(engine.clone())?;
@@ -408,6 +465,7 @@ impl Runtime {
             engine,
             pre,
             _ticker: ticker,
+            csharp,
         })
     }
 
@@ -415,17 +473,25 @@ impl Runtime {
         let mut store = Store::new(
             &self.engine,
             State {
-                limits: Limits::default(),
+                limits: Limits {
+                    max_memory: if self.csharp {
+                        128 * 1024 * 1024
+                    } else {
+                        MAX_MEMORY
+                    },
+                    ..Limits::default()
+                },
                 request,
                 calls: 0,
                 copied: 0,
                 edits,
                 active: false,
+                clock_origin: Instant::now(),
             },
         );
         store.limiter(|s| &mut s.limits);
-        store.set_fuel(FUEL)?;
-        store.set_epoch_deadline(DEADLINE_TICKS);
+        store.set_fuel(if self.csharp { 100_000_000 } else { FUEL })?;
+        store.set_epoch_deadline(if self.csharp { 50 } else { DEADLINE_TICKS });
         Ok(store)
     }
 
@@ -523,7 +589,10 @@ mod tests {
 
     fn state() -> State {
         State {
-            limits: Limits::default(),
+            limits: Limits {
+                max_memory: MAX_MEMORY,
+                ..Limits::default()
+            },
             request: Request {
                 metadata: Metadata {
                     method: "OPTIONS".into(),
@@ -541,6 +610,7 @@ mod tests {
             copied: 0,
             edits: true,
             active: true,
+            clock_origin: Instant::now(),
         }
     }
 
@@ -649,7 +719,10 @@ mod tests {
 
     #[test]
     fn aggregate_memory_and_copy_budget_are_bounded() {
-        let mut limits = Limits::default();
+        let mut limits = Limits {
+            max_memory: MAX_MEMORY,
+            ..Limits::default()
+        };
         assert!(limits.memory_growing(0, MAX_MEMORY / 2, None).unwrap());
         assert!(!limits.memory_growing(0, MAX_MEMORY / 2 + 1, None).unwrap());
         let mut state = state();
@@ -702,6 +775,79 @@ mod tests {
             assert!(!valid_relay(&target(uri, None)));
         }
         assert!(!valid_relay(&target("sip:example.invalid", Some("udp"))));
+    }
+
+    #[test]
+    fn diagnostic_profile_denies_wall_poll_and_unrelated_imports() {
+        fn test_component(interface: &str, function: &str) -> Vec<u8> {
+            let wat = format!(
+                r#"(component
+                (type $t (func))
+                (import "{interface}" (instance $i (export "{function}" (func (type $t)))))
+                (alias export $i "{function}" (func $f))
+                (core func $lowered (canon lower (func $f)))
+                (core module $m (import "" "f" (func $f)) (func (export "run") call $f))
+                (core instance $imports (export "f" (func $lowered)))
+                (core instance $inst (instantiate $m (with "" (instance $imports))))
+                (func $run (type $t) (canon lift (core func $inst "run")))
+                (export "run" (func $run)))"#
+            );
+            wat::parse_str(wat).unwrap()
+        }
+        let engine = Engine::default();
+        for (interface, function) in [
+            ("wasi:clocks/wall-clock@0.2.12", "now"),
+            ("wasi:clocks/monotonic-clock@0.2.12", "subscribe-instant"),
+            ("wasi:clocks/monotonic-clock@0.2.12", "subscribe-duration"),
+        ] {
+            let component = Component::new(&engine, test_component(interface, function)).unwrap();
+            let mut linker = Linker::new(&engine);
+            add_diagnostic_clocks(&mut linker).unwrap();
+            let mut store = Store::new(&engine, state());
+            let instance = linker.instantiate(&mut store, &component).unwrap();
+            let run = instance
+                .get_typed_func::<(), ()>(&mut store, "run")
+                .unwrap();
+            assert!(run.call(&mut store, ()).is_err());
+        }
+        for interface in [
+            "wasi:filesystem/types@0.2.12",
+            "wasi:cli/environment@0.2.12",
+            "wasi:sockets/network@0.2.12",
+            "wasi:io/poll@0.2.12",
+        ] {
+            let component =
+                Component::new(&engine, test_component(interface, "forbidden")).unwrap();
+            let mut linker = Linker::new(&engine);
+            add_diagnostic_clocks(&mut linker).unwrap();
+            assert!(linker.instantiate_pre(&component).is_err());
+        }
+    }
+
+    #[test]
+    fn diagnostic_monotonic_clock_is_charged_and_monotonic() {
+        let engine = Engine::default();
+        let component = Component::new(&engine, wat::parse_str(r#"(component
+            (type $t (func (result u64)))
+            (import "wasi:clocks/monotonic-clock@0.2.12" (instance $i (export "now" (func (type $t)))))
+            (alias export $i "now" (func $now))
+            (core func $lowered (canon lower (func $now)))
+            (core module $m (import "" "f" (func $f (result i64))) (func (export "now") (result i64) call $f))
+            (core instance $imports (export "f" (func $lowered)))
+            (core instance $inst (instantiate $m (with "" (instance $imports))))
+            (func $call (type $t) (canon lift (core func $inst "now")))
+            (export "now" (func $call)))"#).unwrap()).unwrap();
+        let mut linker = Linker::new(&engine);
+        add_diagnostic_clocks(&mut linker).unwrap();
+        let mut store = Store::new(&engine, state());
+        let instance = linker.instantiate(&mut store, &component).unwrap();
+        let now = instance
+            .get_typed_func::<(), (u64,)>(&mut store, "now")
+            .unwrap();
+        let first = now.call(&mut store, ()).unwrap().0;
+        let second = now.call(&mut store, ()).unwrap().0;
+        assert!(second >= first);
+        assert_eq!(store.data().calls, 2);
     }
 
     #[test]

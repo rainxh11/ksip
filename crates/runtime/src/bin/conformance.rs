@@ -8,11 +8,12 @@ const MAX_COMPONENT: u64 = 8 * 1024 * 1024;
 fn main() -> Result<()> {
     let mut paths: Vec<_> = std::env::args_os().skip(1).collect();
     let phase2 = paths.first().is_some_and(|p| p == "--phase2");
-    if phase2 {
+    let csharp = paths.first().is_some_and(|p| p == "--csharp");
+    if phase2 || csharp {
         paths.remove(0);
     }
-    if paths.len() != 2 {
-        bail!("usage: conformance [--phase2] RUST_COMPONENT GO_COMPONENT");
+    if paths.len() != if csharp { 1 } else { 2 } {
+        bail!("usage: conformance [--phase2] RUST_COMPONENT GO_COMPONENT | --csharp COMPONENT");
     }
     let artifacts: Vec<Vec<u8>> = paths
         .iter()
@@ -27,11 +28,18 @@ fn main() -> Result<()> {
             Ok(data)
         })
         .collect::<Result<_>>()?;
-    if artifacts[0] == artifacts[1] {
+    if !csharp && artifacts[0] == artifacts[1] {
         bail!("guest artifacts are identical");
     }
     for (path, artifact) in paths.iter().zip(&artifacts) {
-        let runtime = Runtime::compile(artifact)?;
+        let runtime = if csharp {
+            if Runtime::compile(artifact).is_ok() {
+                bail!("default profile must reject C# clock imports");
+            }
+            Runtime::compile_csharp_diagnostic(artifact)?
+        } else {
+            Runtime::compile(artifact)?
+        };
         assert_status(&runtime, "OPTIONS", 200)?;
         assert_status(&runtime, "UNKNOWN", 405)?;
         let error = runtime
