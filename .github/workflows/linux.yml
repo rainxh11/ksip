@@ -35,6 +35,3 @@ jobs:
         run: |
           trap 'docker compose -f lab/sipp/compose.yml down --volumes' EXIT
           docker compose -f lab/sipp/compose.yml up --build --abort-on-container-exit --exit-code-from sipp
-
-
-

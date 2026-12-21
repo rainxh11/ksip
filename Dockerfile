@@ -24,7 +24,3 @@ RUN addgroup -S -g 10001 ksip && adduser -S -D -H -u 10001 -G ksip ksip
 COPY --from=build /build/ksip /usr/local/bin/ksip
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/ksip"]
-
-
-
-
