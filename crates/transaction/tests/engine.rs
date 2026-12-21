@@ -899,3 +899,41 @@ fn committed_registered_dialog_stays_pinned_after_original_binding_lifetime() {
     assert_eq!(out.actions.len(), 1);
     assert_eq!(sent(&out.actions[0]).0, addr("127.0.0.1:5062"));
 }
+
+#[test]
+fn late_success_stops_retransmission_of_aggregated_negative() {
+    let mut e = fork_engine(8);
+    let (_, a, b) = begin_fork(&mut e, true);
+    let b = b.unwrap();
+    e.receive(response(&a, 486, "Busy Here"), addr("127.0.0.1:5070"), 20);
+    let result = e.receive(response(&b, 404, "Not Found"), addr("127.0.0.1:5080"), 30);
+    assert!(result.actions.iter().any(|a| matches!(
+        sent(a).1.start_line(),
+        ksip_sip::StartLine::Response { status: 404, .. }
+    )));
+    let late = e.receive(response(&a, 200, "OK"), addr("127.0.0.1:5070"), 31);
+    assert!(late.actions.iter().any(|a| matches!(
+        sent(a).1.start_line(),
+        ksip_sip::StartLine::Response { status: 200, .. }
+    )));
+    assert!(e.tick(530).iter().all(|a| !matches!(
+        sent(a).1.start_line(),
+        ksip_sip::StartLine::Response { status: 404, .. }
+    )));
+}
+
+#[test]
+fn simultaneous_parallel_timeouts_produce_one_aggregate_response() {
+    let mut e = fork_engine(8);
+    let (_, _, _) = begin_fork(&mut e, true);
+    let out = e.tick(32010);
+    let responses: Vec<_> = out
+        .iter()
+        .filter(|a| matches!(a,Action::Send {peer,..} if *peer==addr("127.0.0.1:5061")))
+        .collect();
+    assert_eq!(responses.len(), 1);
+    assert!(matches!(
+        sent(responses[0]).1.start_line(),
+        ksip_sip::StartLine::Response { status: 408, .. }
+    ));
+}

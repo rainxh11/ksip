@@ -1074,38 +1074,33 @@ impl Engine {
     }
     /// Advance timers. The caller must supply nondecreasing monotonic milliseconds.
     pub fn tick(&mut self, now: u64) -> Vec<Action> {
-        let mut actions = Vec::new();
-        self.dialogs.retain(|d| now < d.expires);
-        let fork_replies: Vec<_> = self
-            .forks
-            .iter()
-            .filter(|g| g.complete && !g.accepted)
-            .filter_map(|g| Some((g.primary, g.cached.clone()?)))
-            .collect();
-        let held: Vec<_> = self
-            .forks
-            .iter()
-            .filter(|g| !g.complete)
-            .flat_map(|g| g.candidates.iter().map(|(id, _, _)| *id))
-            .collect();
-        for group in self
-            .forks
-            .iter()
-            .filter(|g| !g.complete && now >= g.expires)
+        if self.next_deadline().is_none_or(|deadline| deadline > now)
+            && self.dialogs.iter().all(|dialog| dialog.expires > now)
         {
-            for tx in self.transactions.iter_mut().filter(|t| {
-                group.contains(t.id) && !t.reserved && t.last_status.is_none_or(|s| s < 200)
-            }) {
-                tx.deadline = now;
-                tx.timer_c_cancelled = true;
-            }
+            return Vec::new();
         }
+        let mut actions = Vec::new();
+        let mut timeouts = Vec::new();
+        self.dialogs.retain(|d| now < d.expires);
+        let mut groups = std::collections::HashMap::with_capacity(self.forks.len() * 2);
+        for group in &self.forks {
+            groups.insert(group.primary, group);
+            groups.insert(group.alternate, group);
+        }
+        let previous_count = self.transactions.len();
         self.transactions.retain_mut(|tx| {
+            let group = groups.get(&tx.id).copied();
             if tx.reserved {
                 return true;
             }
-            if held.contains(&tx.id) {
+            if group.is_some_and(|g| !g.complete && g.terminal(tx.id)) {
                 return true;
+            }
+            if group.is_some_and(|g| !g.complete && now >= g.expires)
+                && tx.last_status.is_none_or(|s| s < 200)
+            {
+                tx.deadline = now;
+                tx.timer_c_cancelled = true;
             }
             if now >= tx.deadline {
                 if tx.last_status.is_none_or(|s| s < 200) {
@@ -1134,7 +1129,11 @@ impl Engine {
                         if tx.key.method == "INVITE" {
                             tx.server_retransmit = Some(now.saturating_add(T1));
                         }
-                        actions.push(Action::Send { peer, bytes });
+                        if group.is_some_and(|g| !g.complete && !g.terminal(tx.id)) {
+                            timeouts.push((tx.id, peer, bytes));
+                        } else {
+                            actions.push(Action::Send { peer, bytes });
+                        }
                         return true;
                     }
                 }
@@ -1162,10 +1161,9 @@ impl Engine {
                 tx.cancel_retransmit = Some(now.saturating_add(tx.cancel_interval));
             }
             if tx.server_retransmit.is_some_and(|at| now >= at) {
-                if let Some(bytes) = fork_replies
-                    .iter()
-                    .find(|(id, _)| *id == tx.id)
-                    .map(|(_, bytes)| bytes)
+                if let Some(bytes) = group
+                    .filter(|g| g.primary == tx.id && g.complete && !g.accepted)
+                    .and_then(|g| g.cached.as_ref())
                     .or(tx.cached.as_ref())
                 {
                     actions.push(Action::Send {
@@ -1178,22 +1176,8 @@ impl Engine {
             }
             true
         });
-        let timeouts: Vec<_> = self
-            .transactions
-            .iter()
-            .filter_map(|tx| {
-                self.forks
-                    .iter()
-                    .find(|g| !g.complete && g.contains(tx.id) && !g.terminal(tx.id))?;
-                if tx.timed_out && tx.last_status == Some(408) {
-                    Some((tx.id, tx.source, tx.cached.clone()?))
-                } else {
-                    None
-                }
-            })
-            .collect();
+        drop(groups);
         for (id, source, bytes) in timeouts {
-            actions.retain(|a| !matches!(a, Action::Send { peer, bytes: sent } if *peer == source && *sent == bytes));
             actions.extend(
                 self.fork_response(
                     id,
@@ -1207,8 +1191,11 @@ impl Engine {
                 .actions,
             );
         }
-        self.forks
-            .retain(|g| self.transactions.iter().any(|t| t.id == g.primary));
+        if self.transactions.len() != previous_count {
+            let live: std::collections::HashSet<_> =
+                self.transactions.iter().map(|t| t.id).collect();
+            self.forks.retain(|g| live.contains(&g.primary));
+        }
         actions
     }
     pub fn next_deadline(&self) -> Option<u64> {

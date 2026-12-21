@@ -38,3 +38,15 @@ contact URI and exact destination tuple, then pins that tuple and the dialog
 contacts for the existing transaction lifetime. A stale source can be abandoned
 without a reply. There is no guest-selected socket or per-pair engine. Host-side
 registration policy and actual call interoperability require separate evidence.
+
+Timer-path microbenchmark: `crates/transaction/examples/tick_bench.rs` creates
+128 completed parallel groups, each with an 8192-byte cached response, and runs
+2000 ticks at an unchanged time before the next deadline. In Linux Docker on an
+AMD Ryzen 5 5600G (12 logical CPUs visible), Rust 1.99.1 and Forge 0.2.2, three
+release runs before the timer change took 1,117,853 / 1,054,423 / 1,105,712 us;
+three after took 1,624 / 978 / 1,744 us. Command inside the KSIP development
+image: `forge run --offline --locked --release -p ksip-transaction --example
+tick_bench`. These are synthetic idle-tick wall times with no load isolation,
+not SIP throughput, latency, or production performance measurements. The
+benchmark source can be copied into the baseline checkout to reproduce the
+before/after comparison.

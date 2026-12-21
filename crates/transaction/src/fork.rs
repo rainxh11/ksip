@@ -272,6 +272,13 @@ impl Engine {
         if status < 300 {
             self.forks[index].accepted = true;
             self.forks[index].cached = Some(bytes.clone());
+            if let Some(tx) = self
+                .transactions
+                .iter_mut()
+                .find(|t| t.id == self.forks[index].primary)
+            {
+                tx.server_retransmit = None;
+            }
             if !self.forks[index].terminal(id) {
                 self.forks[index].candidates.push((id, status, bytes));
             }
