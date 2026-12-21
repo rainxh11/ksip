@@ -221,3 +221,23 @@ fn allow_methods_are_validated() {
             .is_err()
     );
 }
+
+#[test]
+fn via_chain_compares_identity_independent_of_parameters_and_case() {
+    let first = parse(&INVITE.replace("v: SIP/2.0/UDP caller.invalid:5060;branch=z9hG4bK-in", "v: SIP/2.0/UDP Proxy.Invalid:5060;branch=z9hG4bK-proxy;rport, SIP/2.0/UDP caller.invalid:5060;branch=z9hG4bK-in"));
+    let second = parse(&INVITE.replace("v: SIP/2.0/UDP caller.invalid:5060;branch=z9hG4bK-in", "Via: SIP/2.0/udp proxy.invalid:5060;received=127.0.0.1;rport=5060;branch=z9hG4bK-proxy\r\nv: SIP/2.0/UDP CALLER.INVALID:5060;rport;branch=z9hG4bK-in"));
+    let a = first.via_chain().unwrap();
+    let b = second.via_chain().unwrap();
+    assert_eq!(a.len(), 2);
+    assert_eq!(b.len(), 2);
+    assert!(a.iter().zip(&b).all(|(a, b)| a.same_transaction_hop(b)));
+    let different = parse(&INVITE.replace("z9hG4bK-in", "z9hG4bK-other"));
+    assert!(!a[1].same_transaction_hop(&different.via_chain().unwrap()[0]));
+    let missing = parse(&INVITE.replace(";branch=z9hG4bK-in", ""));
+    assert!(missing.via_chain().is_err());
+    let duplicate = parse(&INVITE.replace(
+        ";branch=z9hG4bK-in",
+        ";branch=z9hG4bK-in;branch=z9hG4bK-another",
+    ));
+    assert!(duplicate.via_chain().is_err());
+}

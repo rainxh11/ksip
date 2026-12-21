@@ -12,6 +12,15 @@ pub struct Via<'a> {
     pub branch: &'a str,
 }
 
+impl Via<'_> {
+    /// Compare transaction-relevant identity while ignoring unrelated Via parameters.
+    pub fn same_transaction_hop(&self, other: &Self) -> bool {
+        self.transport.eq_ignore_ascii_case(other.transport)
+            && self.sent_by.eq_ignore_ascii_case(other.sent_by)
+            && self.branch == other.branch
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransactionFields<'a> {
     pub via: Via<'a>,
@@ -34,20 +43,12 @@ fn one<'a>(message: &'a Message, name: &'a str) -> Result<&'a str, ParseError> {
     Ok(value)
 }
 
-fn top_via(message: &Message) -> Result<Via<'_>, ParseError> {
-    let value = message
-        .header_values("via")
-        .next()
-        .ok_or(ParseError::InvalidTransaction)?;
-    if !valid_via(value) {
+fn parse_via(value: &str) -> Result<Via<'_>, ParseError> {
+    if !valid_via(value) || value.contains(',') {
         return Err(ParseError::InvalidTransaction);
     }
-    let first = value
-        .split(',')
-        .next()
-        .ok_or(ParseError::InvalidTransaction)?
-        .trim();
-    let (protocol, rest) = first
+    let (protocol, rest) = value
+        .trim()
         .split_once(char::is_whitespace)
         .ok_or(ParseError::InvalidTransaction)?;
     let transport = protocol
@@ -74,6 +75,22 @@ fn top_via(message: &Message) -> Result<Via<'_>, ParseError> {
         sent_by,
         branch: branch.ok_or(ParseError::InvalidTransaction)?,
     })
+}
+
+fn top_via(message: &Message) -> Result<Via<'_>, ParseError> {
+    let value = message
+        .header_values("via")
+        .next()
+        .ok_or(ParseError::InvalidTransaction)?;
+    if !valid_via(value) {
+        return Err(ParseError::InvalidTransaction);
+    }
+    parse_via(
+        value
+            .split(',')
+            .next()
+            .ok_or(ParseError::InvalidTransaction)?,
+    )
 }
 
 fn checked(message: Message) -> Result<Message, ParseError> {
@@ -108,6 +125,20 @@ fn route_uri(value: &str) -> Result<&str, ParseError> {
 }
 
 impl Message {
+    /// Extract every Via hop in wire order, including comma-separated values.
+    /// All hops require an unambiguous RFC 3261 magic-cookie branch.
+    pub fn via_chain(&self) -> Result<Vec<Via<'_>>, ParseError> {
+        let mut chain = Vec::new();
+        for value in self.header_values("via") {
+            for hop in value.split(',') {
+                chain.push(parse_via(hop)?);
+            }
+        }
+        if chain.is_empty() {
+            return Err(ParseError::InvalidTransaction);
+        }
+        Ok(chain)
+    }
     /// Extract strict RFC 3261 magic-cookie transaction fields. Legacy branches
     /// and ambiguous singleton fields are intentionally unsupported.
     pub fn transaction_fields(&self) -> Result<TransactionFields<'_>, ParseError> {
