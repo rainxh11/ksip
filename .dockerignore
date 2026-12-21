@@ -12,6 +12,7 @@ target
 *.key
 *.p12
 *.pfx
+**/*.ha1
 *.pcap
 *.pcapng
 hypothetical-examples

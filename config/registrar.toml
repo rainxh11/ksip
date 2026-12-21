@@ -1,0 +1,18 @@
+# Volatile local registrar for the isolated synthetic lab.
+# The runner generates users.ha1 and mounts it alongside this file.
+[server]
+listen = "0.0.0.0:5060"
+workers = 2
+queue_capacity = 16
+
+[routing]
+component = "router.wasm"
+allow_edits = false
+
+[application]
+domain = "sip.lab.invalid"
+
+[registrar]
+advertised = "172.29.85.10:5060"
+credentials = "users.ha1"
+nonce_ttl_seconds = 30

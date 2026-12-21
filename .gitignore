@@ -4,6 +4,7 @@ artifacts/
 *.pcap
 *.pcapng
 *.env
+*.ha1
 node_modules/
 __pycache__/
 **/obj/
