@@ -1,0 +1,72 @@
+services:
+  signer:
+    build: {context: ../.., dockerfile: lab/recovery/Dockerfile}
+    command: ["sh", "/fixtures/signer-init.sh"]
+    network_mode: none
+    volumes:
+      - deploy:/deploy
+      - private:/keys
+      - type: bind
+        source: ../../artifacts/proxy.wasm
+        target: /input/proxy.wasm
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ../../artifacts/failure.wasm
+        target: /input/failure.wasm
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ../../artifacts/phase5-deny.wasm
+        target: /input/deny.wasm
+        read_only: true
+        bind: {create_host_path: false}
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /deploy/candidate.toml.sig && test -s /deploy/signing.pub"]
+      interval: 1s
+      timeout: 1s
+      retries: 20
+  ksip:
+    image: ksip:lab
+    command: ["--config", "/lab/server.toml"]
+    environment: {NO_COLOR: "1"}
+    volumes: ["deploy:/lab:ro"]
+    depends_on:
+      signer: {condition: service_healthy}
+    networks:
+      lab: {ipv4_address: 172.29.88.10}
+  upstream:
+    build: {context: ../.., dockerfile: lab/recovery/Dockerfile}
+    entrypoint: ["sipp"]
+    command: ["-i", "172.29.88.11", "-p", "5060", "-sf", "/fixtures/uas.xml", "-m", "1", "-timeout", "120s", "-timeout_error", "-nostdin", "-trace_msg", "-message_file", "/artifacts/uas-messages.log"]
+    volumes: ["../../artifacts/recovery:/artifacts"]
+    networks:
+      lab: {ipv4_address: 172.29.88.11}
+  capture:
+    build: {context: ../.., dockerfile: lab/recovery/Dockerfile}
+    entrypoint: ["tcpdump", "--immediate-mode", "-i", "any", "-U", "-s", "0", "-w", "/artifacts/upstream.pcap", "udp port 5060"]
+    cap_add: [NET_RAW]
+    network_mode: service:upstream
+    volumes: ["../../artifacts/recovery:/artifacts"]
+    depends_on: [upstream]
+  probe: &probe
+    build: {context: ../.., dockerfile: lab/recovery/Dockerfile}
+    entrypoint: ["python3", "/fixtures/probe.py"]
+    volumes: ["../../artifacts/recovery:/artifacts"]
+    networks:
+      lab: {ipv4_address: 172.29.88.20}
+  untrusted:
+    <<: *probe
+    environment: {LAB_SOURCE: "172.29.88.21"}
+    networks:
+      lab: {ipv4_address: 172.29.88.21}
+volumes:
+  deploy:
+  private:
+networks:
+  lab:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.88.0/24
+

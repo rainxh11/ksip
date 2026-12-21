@@ -1,0 +1,19 @@
+[server]
+listen = "0.0.0.0:5060"
+workers = 2
+queue_capacity = 16
+[routing]
+component = "router.wasm"
+allow_edits = false
+[application]
+domain = "sip.lab.invalid"
+[proxy]
+advertised = "172.29.88.10:5060"
+trusted_ingress = "172.29.88.20:5061"
+upstream = "172.29.88.11:5060"
+target_domain = "asterisk-a.invalid"
+[reload]
+public_key = "signing.pub"
+manifest = "candidate.toml"
+fallback_on_trap = true
+
