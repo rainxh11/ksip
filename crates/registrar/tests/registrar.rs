@@ -1,4 +1,6 @@
-use ksip_registrar::{Binding, Changes, ContactUpdate, Error, Limits, Registrar, Registration};
+use ksip_registrar::{
+    Binding, Changes, ContactUpdate, Error, Limits, RegisterError, Registrar, Registration,
+};
 
 const ALICE: &str = "sip:alice@sip.lab.invalid";
 const BOB: &str = "sip:bob@sip.lab.invalid";
@@ -206,4 +208,27 @@ fn rejects_unsafe_contact_uri_syntax() {
             "{uri}"
         );
     }
+}
+
+#[test]
+fn failed_response_preparation_does_not_commit_or_advance_time() {
+    let mut r = registry();
+    let req = request(
+        ALICE,
+        "staged",
+        1,
+        Changes::Contacts(vec![contact("sip:a@host", 30, 500)]),
+    );
+    let result: Result<(), _> = r.register_with(100, ALICE, req.clone(), |_| {
+        Err("response allocation failed")
+    });
+    assert_eq!(
+        result,
+        Err(RegisterError::Prepare("response allocation failed"))
+    );
+    assert!(r.lookup(50, ALICE).unwrap().is_empty());
+    let result: Result<usize, RegisterError<()>> =
+        r.register_with(100, ALICE, req, |b| Ok(b.len()));
+    assert_eq!(result, Ok(1));
+    assert_eq!(r.lookup(100, ALICE).unwrap().len(), 1);
 }

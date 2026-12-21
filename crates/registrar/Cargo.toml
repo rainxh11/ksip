@@ -6,3 +6,5 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+sha2 = "=0.10.9"
+subtle = "=2.6.1"

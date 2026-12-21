@@ -2,6 +2,8 @@
 //! send SIP responses, persist registrations, or implement transaction deduplication.
 //! The caller must supply an authenticated principal and a monotonic clock.
 
+pub mod auth;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy)]
@@ -37,6 +39,13 @@ pub enum Error {
     ClockRegression,
     TimeOverflow,
 }
+/// Distinguishes validation failure from a caller's response-preparation failure.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RegisterError<E> {
+    Registrar(Error),
+    Prepare(E),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContactUpdate {
     pub uri: String,
@@ -81,6 +90,8 @@ struct Sequence {
 }
 
 /// Exclusive mutable access serializes changes; share externally with suitable synchronization.
+/// Clone for staged validation and publish the clone only after response preparation succeeds.
+#[derive(Clone)]
 pub struct Registrar {
     limits: Limits,
     records: BTreeMap<String, Record>,
@@ -227,6 +238,39 @@ impl Registrar {
         principal: &str,
         req: Registration,
     ) -> Result<Vec<Binding>, Error> {
+        match self.register_with(now, principal, req, |bindings| {
+            Ok::<_, std::convert::Infallible>(bindings.to_vec())
+        }) {
+            Ok(result) => Ok(result),
+            Err(RegisterError::Registrar(error)) => Err(error),
+            Err(RegisterError::Prepare(never)) => match never {},
+        }
+    }
+    /// Prepare a bounded response without I/O; commit only if preparation succeeds.
+    pub fn register_with<T, E>(
+        &mut self,
+        now: u64,
+        principal: &str,
+        req: Registration,
+        prepare: impl FnOnce(&[Binding]) -> Result<T, E>,
+    ) -> Result<T, RegisterError<E>> {
+        let aor = req.aor.clone();
+        let (next, bindings) = self
+            .stage(now, principal, req)
+            .map_err(RegisterError::Registrar)?;
+        let response = prepare(&bindings).map_err(RegisterError::Prepare)?;
+        if let Some(next) = next {
+            self.records.insert(aor, next);
+        }
+        self.last_now = now;
+        Ok(response)
+    }
+    fn stage(
+        &self,
+        now: u64,
+        principal: &str,
+        req: Registration,
+    ) -> Result<(Option<Record>, Vec<Binding>), Error> {
         if now < self.last_now {
             return Err(Error::ClockRegression);
         }
@@ -239,8 +283,7 @@ impl Registrar {
         }
         if matches!(&req.updates, Changes::Contacts(items) if items.is_empty()) {
             let result = sorted_active(record, now);
-            self.last_now = now;
-            return Ok(result);
+            return Ok((None, result));
         }
         let mut next = record.clone();
         next.contacts.retain(|_, b| b.expires_at > now);
@@ -315,8 +358,6 @@ impl Registrar {
             },
         );
         let result = sorted_active(&next, now);
-        self.records.insert(req.aor, next);
-        self.last_now = now;
-        Ok(result)
+        Ok((Some(next), result))
     }
 }
