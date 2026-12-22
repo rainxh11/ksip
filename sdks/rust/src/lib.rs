@@ -143,36 +143,57 @@ pub fn route_location_lab(method: &str, uri: &str) -> LabDecision {
 
 #[cfg(feature = "proxy-lab")]
 pub fn route_proxy_lab(method: &str, uri: &str) -> LabDecision {
-    if method == "OPTIONS" {
-        return LabDecision::Reply(Reply {
-            status: 200,
-            reason: "OK",
-        });
-    }
-    if method == "INVITE" {
-        #[cfg(feature = "phase5-deny")]
-        if uri == "sip:100@sip.lab.invalid" {
-            return LabDecision::Reply(Reply {
-                status: 403,
-                reason: "Forbidden",
-            });
-        }
-        let target = match uri {
-            "sip:100@sip.lab.invalid" => Some("sip:100@asterisk-a.invalid"),
-            "sip:101@sip.lab.invalid" => Some("sip:101@asterisk-a.invalid"),
-            "sip:102@sip.lab.invalid" => Some("sip:102@asterisk-a.invalid"),
-            "sip:110@sip.lab.invalid" => Some("sip:110@serial.invalid"),
-            "sip:111@sip.lab.invalid" => Some("sip:111@parallel.invalid"),
+    #[cfg(feature = "ws-lab")]
+    {
+        let target = match (method, uri) {
+            ("INVITE", "sip:1001@sip.lab.invalid") => Some("sip:1001@sip.lab.invalid"),
+            ("INVITE", "sip:1002@sip.lab.invalid") => Some("sip:1002@sip.lab.invalid"),
+            ("INVITE", "sip:1003@sip.lab.invalid") => Some("sip:1003@sip.lab.invalid"),
+            ("INVITE", "sip:2000@sip.lab.invalid") => Some("sip:2000@sip.lab.invalid"),
+            ("INVITE", "sip:2001@sip.lab.invalid") => Some("sip:2001@sip.lab.invalid"),
             _ => None,
         };
-        if let Some(target) = target {
-            return LabDecision::Relay(target);
-        }
+        return target.map_or(
+            LabDecision::Reply(Reply {
+                status: 403,
+                reason: "Forbidden",
+            }),
+            LabDecision::Relay,
+        );
     }
-    LabDecision::Reply(Reply {
-        status: 403,
-        reason: "Forbidden",
-    })
+    #[cfg(not(feature = "ws-lab"))]
+    {
+        if method == "OPTIONS" {
+            return LabDecision::Reply(Reply {
+                status: 200,
+                reason: "OK",
+            });
+        }
+        if method == "INVITE" {
+            #[cfg(feature = "phase5-deny")]
+            if uri == "sip:100@sip.lab.invalid" {
+                return LabDecision::Reply(Reply {
+                    status: 403,
+                    reason: "Forbidden",
+                });
+            }
+            let target = match uri {
+                "sip:100@sip.lab.invalid" => Some("sip:100@asterisk-a.invalid"),
+                "sip:101@sip.lab.invalid" => Some("sip:101@asterisk-a.invalid"),
+                "sip:102@sip.lab.invalid" => Some("sip:102@asterisk-a.invalid"),
+                "sip:110@sip.lab.invalid" => Some("sip:110@serial.invalid"),
+                "sip:111@sip.lab.invalid" => Some("sip:111@parallel.invalid"),
+                _ => None,
+            };
+            if let Some(target) = target {
+                return LabDecision::Relay(target);
+            }
+        }
+        LabDecision::Reply(Reply {
+            status: 403,
+            reason: "Forbidden",
+        })
+    }
 }
 
 /// Test fixture operations; edits remain staged and under host control.
@@ -690,7 +711,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "proxy-lab")]
+    #[cfg(all(feature = "proxy-lab", not(feature = "ws-lab")))]
     #[test]
     fn proxy_lab_is_exact_and_fail_closed() {
         for (uri, target) in [
@@ -732,6 +753,34 @@ mod tests {
                 reason: "OK"
             })
         );
+    }
+
+    #[cfg(feature = "ws-lab")]
+    #[test]
+    fn ws_lab_limits_invites_to_known_extensions() {
+        for uri in [
+            "sip:1001@sip.lab.invalid",
+            "sip:1002@sip.lab.invalid",
+            "sip:1003@sip.lab.invalid",
+            "sip:2000@sip.lab.invalid",
+            "sip:2001@sip.lab.invalid",
+        ] {
+            assert_eq!(route_proxy_lab("INVITE", uri), LabDecision::Relay(uri));
+        }
+        for (method, uri) in [
+            ("INVITE", "sip:1000@sip.lab.invalid"),
+            ("INVITE", "sip:1001@other.invalid"),
+            ("INVITE", "sip:1001@sip.lab.invalid;transport=ws"),
+            ("BYE", "sip:1001@sip.lab.invalid"),
+        ] {
+            assert_eq!(
+                route_proxy_lab(method, uri),
+                LabDecision::Reply(Reply {
+                    status: 403,
+                    reason: "Forbidden"
+                })
+            );
+        }
     }
 
     #[cfg(feature = "phase5-deny")]

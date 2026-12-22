@@ -16,6 +16,7 @@ location-lab = []
 failure-lab = []
 phase5-deny = ["proxy-lab"]
 services-lab = []
+ws-lab = ["proxy-lab"]
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wit-bindgen = "=0.49.0"
