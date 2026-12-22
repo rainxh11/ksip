@@ -25,6 +25,7 @@ function App() {
   const [message, setMessage] = useState("Ready");
   const [dnd, setDnd] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [heldIds, setHeldIds] = useState<string[]>([]);
   const [remoteLevel, setRemoteLevel] = useState(0);
   const agent = useRef<UserAgent>();
   const registerer = useRef<Registerer>();
@@ -88,6 +89,7 @@ function App() {
       if (state === SessionState.Established) attachMedia(session);
       if (state === SessionState.Terminated) {
         callMap.current.delete(id);
+        setHeldIds((previous) => previous.filter((heldId) => heldId !== id));
         clearMeter();
         setMuted(false);
         setSelected((previous) => previous === id ? "" : previous);
@@ -101,6 +103,7 @@ function App() {
       if (agent.current) throw new Error("already connected");
       const uri = UserAgent.makeURI(`sip:${username}@sip.lab.invalid`);
       if (!uri || !/^100[123]$/.test(username) || !password) throw new Error("invalid input");
+      const reportedDiagnostics = new Set<string>();
       const ua = new UserAgent({
         uri,
         authorizationUsername: username,
@@ -109,6 +112,22 @@ function App() {
         sessionDescriptionHandlerFactoryOptions: { peerConnectionConfiguration: { iceServers: [] } },
         logBuiltinEnabled: false,
         logConfiguration: false,
+        logLevel: "warn",
+        logConnector(level, _category, _label, content) {
+          if (level !== "warn" && level !== "error") return;
+          // Only expose fixed classifications; SIP.js messages can contain SIP data.
+          const message = String(content).toLowerCase();
+          let code = level === "error" ? "SIP_ERROR" : "SIP_WARNING";
+          if (message.includes("parse") || message.includes("malformed") || message.includes("crlf")) code = "SIP_PARSE";
+          else if (message.includes("content type unsupported")) code = "SIP_UNSUPPORTED_CONTENT";
+          else if (message.includes("mandatory header")) code = "SIP_MISSING_HEADER";
+          else if (message.includes("body length") || message.includes("content-length")) code = "SIP_LENGTH";
+          else if (message.includes("via sent-by")) code = "SIP_VIA_MISMATCH";
+          else if (message.includes("transport")) code = "SIP_TRANSPORT";
+          if (reportedDiagnostics.has(code)) return;
+          reportedDiagnostics.add(code);
+          window.dispatchEvent(new CustomEvent("ksip-diagnostic", { detail: code }));
+        },
         delegate: {
           onInvite(invitation) {
             if (dndRef.current) {
@@ -155,6 +174,7 @@ function App() {
       registerer.current = undefined;
       agent.current = undefined;
       callMap.current.clear();
+      setHeldIds([]);
       setSelected("");
       refresh();
       setRegistration("disconnected");
@@ -228,6 +248,38 @@ function App() {
     }
   }
 
+  async function attendedTransfer() {
+    try {
+      const original = active();
+      const others = Array.from(callMap.current.values()).filter((call) => call.id !== original.id && call.session.state === SessionState.Established);
+      if (original.session.state !== SessionState.Established || others.length !== 1) throw new Error("two established calls required");
+      await original.session.refer(others[0].session);
+      setMessage("Attended transfer requested");
+    } catch {
+      setMessage("Attended transfer could not start");
+    }
+  }
+
+  async function toggleHold() {
+    try {
+      const call = active();
+      const next = !heldIds.includes(call.id);
+      await call.session.invite({
+        sessionDescriptionHandlerModifiers: next ? [Web.holdModifier] : [],
+        requestDelegate: {
+          onAccept: () => {
+            setHeldIds((previous) => next ? [...previous, call.id] : previous.filter((id) => id !== call.id));
+            setMessage(next ? "Call held" : "Call resumed");
+          },
+          onReject: () => setMessage("Hold change rejected")
+        }
+      });
+      setMessage("Hold change requested");
+    } catch {
+      setMessage("Hold change could not start");
+    }
+  }
+
   useEffect(() => () => { void agent.current?.stop(); clearMeter(); }, []);
 
   return <main>
@@ -242,7 +294,7 @@ function App() {
     <section aria-label="Calls">
       <h2>Calls</h2>
       <label>Destination <input aria-label="Destination" value={destination} onChange={(event) => setDestination(event.target.value)} /></label>
-      <div className="actions"><button onClick={() => void startCall()}>Call</button><button onClick={() => void answer()}>Answer</button><button onClick={() => void hangup()}>Hang up</button><button onClick={toggleMute}>{muted ? "Unmute" : "Mute"}</button><button onClick={() => void transfer()}>Transfer</button></div>
+      <div className="actions"><button onClick={() => void startCall()}>Call</button><button onClick={() => void answer()}>Answer</button><button onClick={() => void hangup()}>Hang up</button><button onClick={toggleMute}>{muted ? "Unmute" : "Mute"}</button><button onClick={() => void toggleHold()}>{heldIds.includes(selected) ? "Resume" : "Hold"}</button><button onClick={() => void transfer()}>Transfer</button><button onClick={() => void attendedTransfer()}>Attended transfer</button></div>
       <label className="toggle"><input aria-label="Do not disturb" type="checkbox" checked={dnd} onChange={(event) => { dndRef.current = event.target.checked; setDnd(event.target.checked); }} /> Do not disturb</label>
       <ul>{calls.map((call) => <li key={call.id}><button data-testid={`call-${call.id}`} aria-pressed={selected === call.id} onClick={() => { setSelected(call.id); if (call.session.state === SessionState.Established) attachMedia(call.session); }}>{call.direction} · {call.session.state}</button></li>)}</ul>
       <p>Status: <span data-testid="message">{message}</span></p>

@@ -17,9 +17,9 @@ try {
   const context = await browser.newContext();
   await context.grantPermissions(["microphone"], { origin: "http://localhost:3000" });
   const page = await context.newPage();
-  page.on("pageerror", (error) => console.error("APP_ERROR", error.message));
-  page.on("requestfailed", (request) => console.error("REQUEST_FAILED", request.url().split("?")[0], request.failure()?.errorText));
-  page.on("response", (response) => { if (response.status() >= 400) console.error("HTTP_ERROR", response.status(), response.url().split("?")[0]); });
+  page.on("pageerror", () => console.error("APP_ERROR"));
+  page.on("requestfailed", () => console.error("REQUEST_FAILED"));
+  page.on("response", (response) => { if (response.status() >= 400) console.error("HTTP_ERROR"); });
   await page.goto("http://localhost:3000");
   await page.getByRole("heading", { name: "Browser phone" }).waitFor({ state: "visible", timeout: 15_000 });
   const peak = await page.evaluate(async () => {

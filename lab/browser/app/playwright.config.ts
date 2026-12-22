@@ -1,7 +1,18 @@
 import { defineConfig } from "@playwright/test";
 
+const phase = process.env.KSIP_BROWSER_PHASE ?? "basic";
+const suites: Record<string, string> = {
+  basic: "basic.spec.ts",
+  denial: "denial.spec.ts",
+  baseline: "baseline.spec.ts",
+  "forward-enabled": "forward.spec.ts",
+  features: "features.spec.ts"
+};
+if (!(phase in suites)) throw new Error("Unsupported browser test phase");
+
 export default defineConfig({
   testDir: "./tests",
+  testMatch: suites[phase],
   timeout: 60_000,
   expect: { timeout: 15_000 },
   fullyParallel: false,

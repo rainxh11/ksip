@@ -8,6 +8,6 @@ COPY lab/browser/app/index.html lab/browser/app/tsconfig.json lab/browser/app/pl
 COPY lab/browser/app/src ./src
 COPY lab/browser/app/tests ./tests
 COPY lab/browser/app/run-tests.sh ./run-tests.sh
-RUN npm run build && chown -R pwuser:pwuser /app
+RUN npm run build && mkdir -p /artifacts && chown -R pwuser:pwuser /app /artifacts
 USER pwuser
 ENTRYPOINT ["sh", "/app/run-tests.sh"]

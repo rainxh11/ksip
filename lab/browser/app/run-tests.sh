@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-case "${KSIP_BROWSER_PHASE:-basic}" in basic) ;; *) printf '%s\n' 'Unsupported browser test phase' >&2; exit 2 ;; esac
+case "${KSIP_BROWSER_PHASE:-basic}" in basic|denial|baseline|forward-enabled|features) ;; *) printf '%s\n' 'Unsupported browser test phase' >&2; exit 2 ;; esac
 nss_db=/home/pwuser/.pki/nssdb
 trap 'rm -rf "$nss_db"; rm -f /tmp/ksip-tone.wav' EXIT
 mkdir -p "$nss_db" /artifacts
