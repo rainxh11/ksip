@@ -1,5 +1,7 @@
 //! Bounded, policy-gated SIP next-hop selection. No network resolver is supplied.
 //! DNS results remain untrusted; this module does not perform network sends or retries.
+#[cfg(feature = "dns-hickory")]
+pub use crate::dns_pin::{StartupPin, StartupPinSpec, resolve_startup_pin};
 use std::{
     net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
