@@ -1,5 +1,6 @@
 services:
   signer:
+    environment: {LAB_MODE: "${LAB_MODE:-baseline}"}
     build: {context: ../.., dockerfile: lab/service-swap/Dockerfile}
     command: ["sh", "/fixtures/signer-init.sh"]
     network_mode: none
@@ -33,19 +34,21 @@ services:
   service:
     build: {context: ../.., dockerfile: lab/service-swap/Dockerfile}
     command: ["python3", "/fixtures/service.py"]
-    volumes: ["../../artifacts/service-swap:/artifacts"]
+    volumes: ["../../artifacts/${KSIP_SWAP_OUT:-service-swap}:/artifacts"]
     networks:
       lab: {ipv4_address: 172.29.90.30}
   upstream:
     build: {context: ../.., dockerfile: lab/service-swap/Dockerfile}
     command: ["python3", "/fixtures/uas.py"]
-    volumes: ["../../artifacts/service-swap:/artifacts"]
+    environment: {LAB_MODE: "${LAB_MODE:-baseline}"}
+    volumes: ["../../artifacts/${KSIP_SWAP_OUT:-service-swap}:/artifacts"]
     networks:
       lab: {ipv4_address: 172.29.90.11}
   probe:
     build: {context: ../.., dockerfile: lab/service-swap/Dockerfile}
     command: ["python3", "/fixtures/probe.py"]
-    volumes: ["../../artifacts/service-swap:/artifacts"]
+    environment: {LAB_MODE: "${LAB_MODE:-baseline}"}
+    volumes: ["../../artifacts/${KSIP_SWAP_OUT:-service-swap}:/artifacts"]
     networks:
       lab: {ipv4_address: 172.29.90.20}
 volumes:

@@ -22,11 +22,11 @@ its full roadmap gate regardless of the percentage.
 | C# SDK | 100% | 100% | Mockable request API, component build without ambient I/O, opt-in clock host conformance, routed SIPp scenarios |
 | Transactions and Asterisk | 100% | 100% | INVITE and non-INVITE timers, ACK and CANCEL races, forks and aggregation, two-PBX calls and failover |
 | Registration and transport | 75% | 75% | Digest and relay authorization, contacts and expiry, dialog route sets, TCP TLS and DNS |
-| Configuration and lifecycle | 75% | 75% | TOML and schema, generation pinning and live swaps, safe fallback and recovery, rollback and revocation |
+| Configuration and lifecycle | 100% | 100% | TOML and schema, generation pinning and live swaps, safe fallback and recovery, rollback and named-service revocation |
 | Named services | 100% | 100% | PostgreSQL, MariaDB, REST, bounded continuations and cancellation |
 | Browser and media | 0% | 0% | SIP.js React over WS/WSS, browser calls, RTPengine offer/answer/delete and mute, second leg after Asterisk answer |
 | Call features | 0% | 0% | Forwarding, do not disturb, attended transfer, unattended transfer |
-| **Total** | **79.2%** | **79.2%** | **38 source and 38 acceptance checkpoints** |
+| **Total** | **81.3%** | **81.3%** | **39 source and 39 acceptance checkpoints** |
 
 ## Evidence log
 
@@ -127,7 +127,7 @@ The combined transport checkpoint remains open pending integrated selection.
 
 The phase 5 swap gate passed for the fixed upstream profile. The [policy](docs/adr/signed-reload.md)
 documents trust and recovery constraints. Generation state is process-local.
-The rollback check alone does not satisfy the combined revocation checkpoint.
+The separate named-service revocation check is recorded below.
 
 ### Precommit recovery
 
@@ -149,6 +149,16 @@ The phase 6 gate covers one read-only lookup per initial trusted INVITE.
 KSIP connects to fixed HTTP adapters. The SQL connections are in the adapters.
 No direct SQL, durable writes, arbitrary URLs or general service access.
 
+### Live service revocation
+
+| Owner | Check | Result |
+|---|---|---|
+| SIP and orchestrator | cc2ae15 and e0dba4d, Docker Forge Clippy and focused tests | Exit 0. Two focused tests for held reads, new submissions, identity checks and single completion. The shared-target run had a transient doc-test failure. A separate locked doc-test run exited 0. |
+| Orchestrator | Alpine image 41c7b5866794, `sh lab/service-swap/run.sh revoke` and baseline | Both exit 0. The same service guest was signed again for generation 2. SIGUSR1 revoked lookups while generation 1 had an outstanding read held for 1,154 ms. Both calls received 403, one lookup occurred and the upstream recorded zero packets. The control held for 525 ms, completed the first call with a single INVITE, then denied the next call under the denial guest. |
+
+Revocation is process-local for named lookups. It cannot recall sent
+bytes or revoke a signing key. See the [operator policy](docs/adr/signed-reload.md).
+
 ## Open gates
 
 Next verify RTPengine control and relayed media, WebSocket signaling and
@@ -156,6 +166,6 @@ real browser calls. The phase 7 media and browser labs are separate.
 Registration success alone does not authorize relay. Direct RTP echo does not
 exercise RTPengine or browser media. The local routing lab exercises
 overlapping requests but offers no guarantee that they executed concurrently.
-Live call features, media, browsers, data services and later
+Live call features, media, browsers and later
 migration and hardening gates remain outstanding. The percentages cover the
 listed checkpoints only. They do not express readiness for production.

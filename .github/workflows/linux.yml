@@ -90,6 +90,7 @@ jobs:
         run: |
           sh lab/services/run.sh
           sh lab/service-swap/run.sh
+          sh lab/service-swap/run.sh revoke
       - name: Check the experimental C# clock profile
         timeout-minutes: 35
         run: |
@@ -114,6 +115,7 @@ jobs:
             artifacts/recovery/
             artifacts/services/
             artifacts/service-swap/
+            artifacts/service-revoke/
             artifacts/faults/
             artifacts/faults-fork/
             artifacts/registrar/

@@ -1,9 +1,12 @@
 """Single persistent SIP client spanning service suspension and activation."""
 import re
+import os
 import socket
 import time
 from pathlib import Path
 OUT = Path('/artifacts'); SERVER = ('172.29.90.10', 5060); SOURCE = ('172.29.90.20', 5061)
+MODE = os.environ.get('LAB_MODE', 'baseline')
+if MODE not in ('baseline', 'revoke'): raise ValueError('invalid mode')
 
 def field(packet, name):
     match = re.search(rf'(?im)^{re.escape(name)}\s*:\s*([^\r\n]+)', packet)
@@ -47,8 +50,22 @@ def main():
     uri = 'sip:100@sip.lab.invalid'; to = '<sip:100@sip.lab.invalid>'
     sock.sendto(request('INVITE', 'swap-active', 'z9hG4bK-active', uri, to), SERVER)
     receive(sock, 'swap-active', 'INVITE', 100, 2)
-    response = receive(sock, 'swap-active', 'INVITE', 200, 5)
-    if not (OUT / 'generation-2').exists() or not (OUT / 'service-release').exists(): raise AssertionError('call completed before activation and release')
+    response = receive(sock, 'swap-active', 'INVITE', 403 if MODE == 'revoke' else 200, 5)
+    if not (OUT / 'generation-2').exists(): raise AssertionError('call completed before activation')
+    if MODE == 'revoke':
+        sock.sendto(request('ACK', 'swap-active', 'z9hG4bK-active', uri, field(response, 'To')), SERVER)
+        sock.sendto(request('INVITE', 'swap-new', 'z9hG4bK-new', uri, to), SERVER)
+        denied = receive(sock, 'swap-new', 'INVITE', 403, 5)
+        sock.sendto(request('ACK', 'swap-new', 'z9hG4bK-new', uri, field(denied, 'To')), SERVER)
+        deadline = time.monotonic() + 3
+        while not (OUT / 'hold-ms').exists():
+            if time.monotonic() >= deadline: raise AssertionError('service did not release held response')
+            time.sleep(.01)
+        time.sleep(1)
+        (OUT / 'probe-done').write_text('done\n', encoding='ascii')
+        print('PASS revoked old completion and new generation both 403', flush=True)
+        return
+    if not (OUT / 'service-release').exists(): raise AssertionError('call completed before release')
     final_to = field(response, 'To'); contact = field(response, 'Contact')
     if contact != '<sip:100@172.29.90.11:5060>': raise AssertionError('unexpected Contact')
     route = field(response, 'Record-Route')

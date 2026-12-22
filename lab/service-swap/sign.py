@@ -4,9 +4,10 @@ import os
 import subprocess
 from pathlib import Path
 root = Path('/deploy')
-component_hash = hashlib.sha256((root / 'deny.wasm').read_bytes()).hexdigest()
+component = 'router.wasm' if os.environ.get('LAB_MODE') == 'revoke' else 'deny.wasm'
+component_hash = hashlib.sha256((root / component).read_bytes()).hexdigest()
 config_hash = hashlib.sha256(b'{"domain":"sip.lab.invalid"}').hexdigest()
-manifest = (f'expected = 1\ngeneration = 2\ncomponent = "deny.wasm"\n'
+manifest = (f'expected = 1\ngeneration = 2\ncomponent = "{component}"\n'
             f'sha256 = "{component_hash}"\nconfig_digest = "{config_hash}"\n'
             'state_schema = 1\nworld = "ksip:routing/router@0.1.0"\n'
             'service_profile = "route-lookups-v1"\n').encode('ascii')

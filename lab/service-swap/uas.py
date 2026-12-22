@@ -1,10 +1,13 @@
 """Synthetic UDP UAS that records counts, not SIP packets."""
 import re
+import os
 import socket
 import time
 from pathlib import Path
 OUT = Path('/artifacts')
 SERVER = ('172.29.90.10', 5060)
+MODE = os.environ.get('LAB_MODE', 'baseline')
+if MODE not in ('baseline', 'revoke'): raise ValueError('invalid mode')
 
 def field(packet, name):
     match = re.search(rf'(?im)^{re.escape(name)}\s*:\s*([^\r\n]+)', packet)
@@ -35,6 +38,7 @@ def main():
         except TimeoutError: continue
         if peer != SERVER: raise AssertionError('unexpected source')
         packet = raw.decode('ascii')
+        if MODE == 'revoke': raise AssertionError('unexpected upstream request after revocation')
         if packet.startswith('INVITE '):
             count += 1
             if count != 1 or not (OUT / 'service-release').exists(): raise AssertionError('unexpected or early INVITE')
@@ -47,6 +51,10 @@ def main():
             if not ack or field(packet, 'Call-ID') != call_id: raise AssertionError('wrong BYE order')
             sock.sendto(reply(packet, 200, 'OK', 'service-swap'), peer); bye = True
     (OUT / 'upstream-count').write_text(str(count), encoding='ascii')
+    if MODE == 'revoke':
+        if not (OUT / 'probe-done').exists() or count != 0: raise AssertionError('incomplete zero-request observation')
+        print('PASS no upstream requests', flush=True)
+        return
     if count != 1 or not ack or not bye: raise AssertionError('incomplete upstream signaling')
     print('PASS upstream one INVITE ACK BYE', flush=True)
 

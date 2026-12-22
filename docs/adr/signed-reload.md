@@ -85,6 +85,22 @@ recovery advances the revision before requeueing. A late primary result
 cannot subsequently commit. Both decisions pass the same native destination
 checks. The opt-in profile retains the bootstrap while it can serve recovery.
 
+## Emergency revocation of named lookups
+
+On a running server with `[services]` enabled, an operator can send SIGUSR1
+to revoke all three named lookups for the rest of the process lifetime.
+Check for `Named services revoked` in the server log. Only use this signal
+on that profile once the listener has started. Other profiles do not
+install the handler.
+
+The flag applies to new and draining generations. Queued work checks the
+flag before network I/O. Pending calls receive 403 and late results cannot
+authorize a branch. The host checks resumed guest results again before
+committing. A request already sent to the adapter cannot be recalled.
+This control affects lookup permissions only. Established dialogs and
+unrelated routing continue. SIGHUP cannot restore access. Check the
+operator configuration before restarting, since the flag is process-local.
+
 ## Limits
 
 This local lab uses three sibling files instead of a package archive.

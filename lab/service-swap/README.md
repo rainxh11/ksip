@@ -15,3 +15,12 @@ With the integrated image and `artifacts/services.wasm` plus
 ```sh
 sh lab/service-swap/run.sh
 ```
+
+`sh lab/service-swap/run.sh revoke` signs the same lookup component again
+so that both generations would normally relay. After activation, the lab
+sends SIGUSR1 and waits for the native service-revocation log
+before releasing the held response. The held call and a new call must receive
+403, the service must record one lookup, and the independent bound upstream
+must observe no requests through a post-response grace period. This tests
+revocation of an in-flight read-only lookup. Bytes already sent cannot be
+recalled. Results go to `artifacts/service-revoke`.
