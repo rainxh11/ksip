@@ -1,0 +1,61 @@
+services:
+  secrets:
+    build: {context: ../.., dockerfile: lab/browser/Dockerfile}
+    network_mode: none
+    volumes:
+      - browser-secrets:/browser
+      - ksip-secrets:/ksip
+      - asterisk-secrets:/asterisk
+  asterisk:
+    image: andrius/asterisk:20.22.0_debian-trixie-amd64@sha256:f7a56d5fb95f5b3438654e538c975eac4228a58c95bc5195eda0970b01e2106d
+    command: ["/usr/sbin/asterisk", "-f", "-U", "asterisk", "-n", "-vvv"]
+    volumes:
+      - asterisk-secrets:/run/asterisk-secrets:ro
+      - ./pjsip.conf:/etc/asterisk/pjsip.conf:ro
+      - ./http.conf:/etc/asterisk/http.conf:ro
+      - ./rtp.conf:/etc/asterisk/rtp.conf:ro
+      - ./extensions.conf:/etc/asterisk/extensions.conf:ro
+    depends_on:
+      secrets: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'core show uptime' | grep -q 'System uptime'"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks:
+      lab: {ipv4_address: 172.29.91.11}
+  ksip:
+    image: ksip:browser
+    command: ["--ws-config", "/lab/ws.toml"]
+    volumes:
+      - ksip-secrets:/lab:ro
+      - ./ws.toml:/lab/ws.toml:ro
+      - type: bind
+        source: ../../artifacts/ws.wasm
+        target: /lab/ws.wasm
+        read_only: true
+        bind: {create_host_path: false}
+    depends_on:
+      secrets: {condition: service_completed_successfully}
+      asterisk: {condition: service_healthy}
+    networks:
+      lab:
+        ipv4_address: 172.29.91.10
+        aliases: [ksip.lab.invalid]
+  probe:
+    build: {context: ../.., dockerfile: lab/browser/app/Dockerfile}
+    volumes:
+      - browser-secrets:/run/browser-secrets:ro
+      - ../../artifacts/browser:/artifacts
+    networks:
+      lab: {ipv4_address: 172.29.91.20}
+volumes:
+  browser-secrets:
+  ksip-secrets:
+  asterisk-secrets:
+networks:
+  lab:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.91.0/24

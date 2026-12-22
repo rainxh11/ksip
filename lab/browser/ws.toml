@@ -1,0 +1,5 @@
+ws_listen = "172.29.91.10:8080"
+wss_listen = "172.29.91.10:8443"
+certificate = "/lab/server.pem"
+private_key = "/lab/server.key"
+component = "/lab/ws.wasm"
