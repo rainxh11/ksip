@@ -7,6 +7,7 @@ use ksip::{
 };
 use ksip_sip::ParseLimits;
 use std::{
+    cell::{Cell, RefCell},
     collections::VecDeque,
     net::{SocketAddr, UdpSocket},
     path::PathBuf,
@@ -68,6 +69,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stopping))?;
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stopping))?;
     let socket = UdpSocket::bind(address)?;
+    if let Some(media) = config.as_ref().and_then(|c| c.media) {
+        let bound = socket.local_addr()?;
+        if bound.port() == media.endpoint.port()
+            && (bound.ip().is_unspecified() || normalize_ip(bound.ip()) == media.endpoint.ip())
+        {
+            return Err("media endpoint conflicts with listener".into());
+        }
+    }
     if let Some(proxy) = config.as_ref().and_then(|c| c.proxy.as_ref()) {
         let bound = socket.local_addr()?;
         let conflicts = |upstream: SocketAddr| {
@@ -107,7 +116,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => None,
     };
-    let (engine, proxy_workers) = match (prepared.as_ref(), config.as_ref()) {
+    let (mut engine, proxy_workers) = match (prepared.as_ref(), config.as_ref()) {
         (Some(_), Some(config)) if config.proxy.is_some() => {
             let proxy = config.proxy.as_ref().expect("checked proxy");
             let engine = ksip_transaction::Engine::new(ksip_transaction::Config {
@@ -152,6 +161,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => (None, None),
     };
+    let media = config
+        .as_ref()
+        .and_then(|c| c.media)
+        .map(|settings| {
+            ksip::media::Coordinator::new(settings)
+                .map(RefCell::new)
+                .map_err(|_| "media initialization failed")
+        })
+        .transpose()?;
+    if media.is_some() && !engine.as_mut().is_some_and(|engine| engine.enable_media()) {
+        return Err("media requires a fresh proxy engine".into());
+    }
     let generations = if engine.is_some() {
         prepared.as_ref().map(|(runtime, initialization)| {
             Manager::new(Generation::new(
@@ -250,6 +271,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         generations,
         reload,
         services,
+        media,
+        media_failures: Cell::new(0),
         registrar,
         stream_servers,
         logger,
@@ -276,6 +299,8 @@ struct LoopState {
     generations: Option<Manager>,
     reload: Option<crate::reload::Controller>,
     services: Option<crate::continuations::Coordinator>,
+    media: Option<RefCell<ksip::media::Coordinator>>,
+    media_failures: Cell<u64>,
     registrar: Option<registration::Server>,
     stream_servers: Option<ksip::stream::StreamServers>,
     logger: Logger,
@@ -304,10 +329,16 @@ fn service_timers(state: &mut LoopState) {
     ) {
         let now = elapsed_ms(state.clock_start);
         let actions = engine.tick(now);
+        if let Some(media) = state.media.as_ref() {
+            media.borrow().cancel_stale(engine);
+        }
         let dispatch = Dispatch {
             workers,
             generations,
             reload: state.reload.as_ref(),
+            media: state.media.as_ref(),
+            logger: &state.logger,
+            media_failures: &state.media_failures,
         };
         drive_actions(
             engine,
@@ -329,12 +360,87 @@ fn service_denial(revoked: bool) -> ksip_transaction::RouteDecision {
         ksip_transaction::RouteDecision::Failed
     }
 }
+fn service_media(state: &mut LoopState) {
+    let (Some(engine), Some(workers), Some(generations), Some(media)) = (
+        state.engine.as_mut(),
+        state.proxy_workers.as_ref(),
+        state.generations.as_ref(),
+        state.media.as_ref(),
+    ) else {
+        return;
+    };
+    media.borrow().cancel_stale(engine);
+    let completions = match media.borrow_mut().poll() {
+        Ok(completions) => completions,
+        Err(_) => return,
+    };
+    let now = elapsed_ms(state.clock_start);
+    let dispatch = Dispatch {
+        workers,
+        generations,
+        reload: state.reload.as_ref(),
+        media: Some(media),
+        logger: &state.logger,
+        media_failures: &state.media_failures,
+    };
+    for completion in completions {
+        let actions = complete_media(engine, completion, now);
+        drive_actions(
+            engine,
+            dispatch,
+            &state.socket,
+            actions,
+            now,
+            &mut state.proxy_send_errors,
+        );
+    }
+}
+fn media_phase(action: ksip_media::Action) -> ksip_transaction::MediaPhase {
+    match action {
+        ksip_media::Action::Offer => ksip_transaction::MediaPhase::Offer,
+        ksip_media::Action::Answer => ksip_transaction::MediaPhase::Answer,
+        ksip_media::Action::Delete => ksip_transaction::MediaPhase::Delete,
+    }
+}
+fn complete_media(
+    engine: &mut ksip_transaction::Engine,
+    completion: ksip_media::Completion,
+    now: u64,
+) -> Vec<ksip_transaction::Action> {
+    let id = ksip_transaction::TransactionId(completion.id);
+    let revision = completion.revision;
+    let phase = media_phase(completion.action);
+    let delete_failed =
+        completion.action == ksip_media::Action::Delete && completion.result.is_err();
+    let mut actions = engine.complete_media(
+        id,
+        revision,
+        completion.generation,
+        phase,
+        completion
+            .result
+            .map(|body| body.unwrap_or_default())
+            .map_err(|_| ()),
+        now,
+    );
+    if delete_failed {
+        actions.push(ksip_transaction::Action::MediaFailure {
+            id,
+            revision,
+            phase,
+        });
+    }
+    actions
+}
 fn service_broker(state: &mut LoopState) {
     let LoopState {
         engine,
         proxy_workers,
         generations,
         reload,
+        media,
+        logger,
+        media_failures,
         services,
         socket,
         clock_start,
@@ -353,6 +459,9 @@ fn service_broker(state: &mut LoopState) {
         workers,
         generations,
         reload: reload.as_ref(),
+        media: media.as_ref(),
+        logger,
+        media_failures,
     };
     let now = elapsed_ms(*clock_start);
     let actions = engine.tick(now);
@@ -430,6 +539,8 @@ fn service_worker_completions(state: &mut LoopState) {
         proxy_workers,
         generations,
         reload,
+        media,
+        media_failures,
         logger,
         services,
         socket,
@@ -448,6 +559,9 @@ fn service_worker_completions(state: &mut LoopState) {
             workers,
             generations,
             reload: reload.as_ref(),
+            media: media.as_ref(),
+            logger,
+            media_failures,
         };
         // Service queued datagrams, including CANCEL, before policy results.
 
@@ -598,6 +712,7 @@ fn ingress_loop(state: &mut LoopState) {
                 .emit(Level::Warn, "SIP", None, "Named services revoked", &[]);
         }
         service_timers(state);
+        service_media(state);
         service_broker(state);
         service_worker_completions(state);
         let received = state.socket.recv_from(&mut buffer);
@@ -611,6 +726,8 @@ fn ingress_loop(state: &mut LoopState) {
             proxy_workers,
             generations,
             reload,
+            media,
+            media_failures,
             services,
             registrar,
             logger,
@@ -655,9 +772,15 @@ fn ingress_loop(state: &mut LoopState) {
                         workers,
                         generations,
                         reload: reload.as_ref(),
+                        media: media.as_ref(),
+                        logger,
+                        media_failures,
                     };
                     let now = elapsed_ms(*clock_start);
                     let outcome = engine.receive(message.clone(), peer, now);
+                    if let Some(media) = media.as_ref() {
+                        media.borrow().cancel_stale(engine);
+                    }
                     if matches!(message.start_line(), ksip_sip::StartLine::Request { method, .. } if method == "CANCEL")
                         && let Some(services) = services.as_mut()
                     {
@@ -721,6 +844,13 @@ fn ingress_loop(state: &mut LoopState) {
                                         .as_ref()
                                         .is_some_and(|group| peer == group.alternate)
                             })
+                    {
+                        continue;
+                    }
+                    // Media renegotiation is not supported by this profile.
+                    // Never route an unmatched UPDATE through another path.
+                    if media.is_some()
+                        && matches!(message.start_line(), ksip_sip::StartLine::Request { method, .. } if method == "UPDATE")
                     {
                         continue;
                     }
@@ -1077,6 +1207,9 @@ struct Dispatch<'a> {
     workers: &'a proxy::Workers,
     generations: &'a Manager,
     reload: Option<&'a crate::reload::Controller>,
+    media: Option<&'a RefCell<ksip::media::Coordinator>>,
+    logger: &'a Logger,
+    media_failures: &'a Cell<u64>,
 }
 fn drive_actions(
     engine: &mut ksip_transaction::Engine,
@@ -1089,6 +1222,69 @@ fn drive_actions(
     let mut actions = VecDeque::from(actions);
     while let Some(action) = actions.pop_front() {
         match action {
+            ksip_transaction::Action::Media(work) => {
+                let action = match work.phase {
+                    ksip_transaction::MediaPhase::Offer => ksip_media::Action::Offer,
+                    ksip_transaction::MediaPhase::Answer => ksip_media::Action::Answer,
+                    ksip_transaction::MediaPhase::Delete => ksip_media::Action::Delete,
+                };
+                let id = work.id;
+                let revision = work.revision;
+                let generation = work.generation;
+                let phase = work.phase;
+                let request = ksip_media::Request {
+                    id: id.0,
+                    revision,
+                    generation,
+                    action,
+                    call_id: work.call_id,
+                    from_tag: work.from_tag,
+                    to_tag: work.to_tag,
+                    sdp: work.sdp,
+                    source_ip: work.source_ip,
+                };
+                let result = dispatch
+                    .media
+                    .ok_or(())
+                    .and_then(|media| media.borrow_mut().begin(request).map_err(|_| ()));
+                match result {
+                    Ok(completions) => {
+                        for completion in completions {
+                            actions.extend(complete_media(engine, completion, now));
+                        }
+                    }
+                    Err(()) => {
+                        actions.extend(engine.complete_media(
+                            id,
+                            revision,
+                            generation,
+                            phase,
+                            Err(()),
+                            now,
+                        ));
+                        if phase == ksip_transaction::MediaPhase::Delete {
+                            actions.push_back(ksip_transaction::Action::MediaFailure {
+                                id,
+                                revision,
+                                phase,
+                            });
+                        }
+                    }
+                }
+            }
+            ksip_transaction::Action::MediaFailure { .. } => {
+                let count = dispatch.media_failures.get().saturating_add(1);
+                dispatch.media_failures.set(count);
+                if count == 1 || count.is_multiple_of(1024) {
+                    dispatch.logger.emit(
+                        Level::Warn,
+                        "SIP",
+                        None,
+                        "Media control failed",
+                        &[("count", count.into())],
+                    );
+                }
+            }
             ksip_transaction::Action::Send { peer, bytes } => {
                 if socket.send_to(&bytes, peer).is_err() {
                     *send_errors = send_errors.saturating_add(1);

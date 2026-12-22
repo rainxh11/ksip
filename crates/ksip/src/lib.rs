@@ -2,6 +2,7 @@
 pub mod app;
 pub mod generation;
 pub mod logging;
+pub mod media;
 pub mod proxy;
 pub mod registration;
 pub mod services;
