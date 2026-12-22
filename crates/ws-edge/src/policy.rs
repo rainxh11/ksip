@@ -501,6 +501,59 @@ mod tests {
     }
 
     #[test]
+    fn stale_registration_response_cannot_reauthorize_and_expiry_denies_new_invites() {
+        let mut flow = Flow::default();
+        let registration = parse(
+            "REGISTER sip:sip.lab.invalid SIP/2.0",
+            "REGISTER",
+            "1001",
+            "1001",
+            "Contact: <sip:random@client.invalid;transport=ws>;expires=300\r\n",
+        );
+        let ok = parse(
+            "SIP/2.0 200 OK",
+            "REGISTER",
+            "1001",
+            "1001",
+            "Contact: <sip:random@client.invalid;transport=ws>;expires=300\r\n",
+        );
+        assert!(flow.client(&registration, false));
+        assert!(flow.upstream(&ok));
+        assert!(!flow.upstream(&ok));
+        flow.registered = Some(("1001".into(), Instant::now() - Duration::from_secs(1)));
+        let invite = parse(
+            "INVITE sip:1002@sip.lab.invalid SIP/2.0",
+            "INVITE",
+            "1001",
+            "1002",
+            "",
+        );
+        assert!(!flow.client(&invite, true));
+    }
+
+    #[test]
+    fn expired_registration_retains_only_a_pinned_dialog() {
+        let mut flow = Flow {
+            registered: Some(("1001".into(), Instant::now() - Duration::from_secs(1))),
+            ..Flow::default()
+        };
+        flow.dialogs.insert(
+            "flow123".into(),
+            Dialog {
+                from: "from1".into(),
+                to: "to1".into(),
+                remote: "sip:asterisk@server.invalid".into(),
+            },
+        );
+        let wire = "BYE sip:asterisk@server.invalid SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bKbye\r\nFrom: <sip:1001@sip.lab.invalid>;tag=from1\r\nTo: <sip:1002@sip.lab.invalid>;tag=to1\r\nCall-ID: flow123\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n";
+        let bye = Message::parse_datagram(wire.as_bytes(), &ParseLimits::default()).unwrap();
+        assert!(flow.client(&bye, false));
+        let wrong = wire.replace("sip:asterisk@server.invalid", "sip:attacker.invalid");
+        let wrong = Message::parse_datagram(wrong.as_bytes(), &ParseLimits::default()).unwrap();
+        assert!(!flow.client(&wrong, false));
+    }
+
+    #[test]
     fn unknown_target_foreign_route_and_unsolicited_final_fail_closed() {
         let mut flow = Flow::default();
         let registration = parse(
