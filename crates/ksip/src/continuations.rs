@@ -4,7 +4,14 @@ use ksip::generation::Generation;
 use ksip::services::{self, Broker};
 use ksip_runtime::{Completion, Suspension};
 use ksip_transaction::{Action, Engine, RouteDecision, TransactionId};
-use std::sync::Arc;
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
+
+// The signal grant is irrevocable for the life of the process, including across
+// coordinator recreation. An in-flight network request cannot be recalled.
+static REVOCATION: OnceLock<std::io::Result<Arc<AtomicBool>>> = OnceLock::new();
 
 const MAX_PENDING: usize = 20;
 struct Pending {
@@ -36,15 +43,35 @@ pub struct Coordinator {
     domain: String,
     pending: Vec<Pending>,
     next_poll_ms: u64,
+    revoked: Arc<AtomicBool>,
 }
 impl Coordinator {
     pub fn new(config: ksip_config::Services, domain: String) -> std::io::Result<Self> {
+        let revoked = REVOCATION
+            .get_or_init(|| {
+                let flag = Arc::new(AtomicBool::new(false));
+                signal_hook::flag::register(signal_hook::consts::SIGUSR1, Arc::clone(&flag))?;
+                Ok(flag)
+            })
+            .as_ref()
+            .map_err(|error| std::io::Error::new(error.kind(), error.to_string()))?;
+        Self::with_revocation(config, domain, Arc::clone(revoked))
+    }
+    fn with_revocation(
+        config: ksip_config::Services,
+        domain: String,
+        revoked: Arc<AtomicBool>,
+    ) -> std::io::Result<Self> {
         Ok(Self {
-            broker: Broker::new(config)?,
+            broker: Broker::with_revocation(config, Arc::clone(&revoked))?,
             domain,
             pending: Vec::new(),
             next_poll_ms: 0,
+            revoked,
         })
+    }
+    pub fn revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
     }
     /// Verify both original SIP target and operation path before committing an I/O intent.
     pub fn begin(&mut self, engine: &mut Engine, submission: Submission, now: u64) -> Vec<Action> {
@@ -57,6 +84,9 @@ impl Coordinator {
         } = submission;
         let failure =
             |engine: &mut Engine| engine.complete_route(id, revision, RouteDecision::Failed, now);
+        if self.revoked() {
+            return engine.complete_route(id, revision, deny(), now);
+        }
         if !valid_operation(engine, id, &self.domain, &user, &suspension)
             || self.pending.len() >= MAX_PENDING
             || self.pending.try_reserve(1).is_err()
@@ -78,7 +108,14 @@ impl Coordinator {
             .submit(id, next_revision, generation.id, suspension)
             .is_err()
         {
-            return fail_operation(engine, id, next_revision, generation.id, now);
+            return finish_failed(
+                engine,
+                id,
+                next_revision,
+                generation.id,
+                now,
+                self.revoked(),
+            );
         }
         self.pending.push(Pending {
             id,
@@ -105,6 +142,23 @@ impl Coordinator {
     }
     /// Call only after ticking the engine at `now` so timed-out operations cannot resume.
     pub fn poll(&mut self, engine: &mut Engine, now: u64) -> Vec<Event> {
+        if self.revoked() {
+            let mut events = Vec::new();
+            for item in self.pending.drain(..) {
+                self.broker
+                    .cancel(item.id, item.revision, item.generation.id);
+                events.push(Event::Native(finish_failed(
+                    engine,
+                    item.id,
+                    item.revision,
+                    item.generation.id,
+                    now,
+                    true,
+                )));
+            }
+            while self.broker.try_recv().is_some() {}
+            return events;
+        }
         if now < self.next_poll_ms {
             return Vec::new();
         }
@@ -124,6 +178,17 @@ impl Coordinator {
             };
             let pending = self.pending.swap_remove(index);
             if !engine.operation_pending(pending.id, pending.revision, pending.generation.id) {
+                continue;
+            }
+            if self.revoked() {
+                events.push(Event::Native(finish_failed(
+                    engine,
+                    pending.id,
+                    pending.revision,
+                    pending.generation.id,
+                    now,
+                    true,
+                )));
                 continue;
             }
             if !correlated(
@@ -158,7 +223,7 @@ impl Coordinator {
     }
     /// Recheck the immutable transaction target again after the resumed guest returns.
     pub fn matches_user(&self, engine: &Engine, id: TransactionId, user: &str) -> bool {
-        matches_user(engine, id, &self.domain, user)
+        !self.revoked() && matches_user(engine, id, &self.domain, user)
     }
 }
 fn valid_operation(
@@ -209,10 +274,33 @@ fn fail_operation(
     generation: u64,
     now: u64,
 ) -> Vec<Action> {
+    finish_failed(engine, id, revision, generation, now, false)
+}
+fn deny() -> RouteDecision {
+    RouteDecision::Reply {
+        status: 403,
+        reason: "Forbidden".into(),
+    }
+}
+fn finish_failed(
+    engine: &mut Engine,
+    id: TransactionId,
+    revision: u64,
+    generation: u64,
+    now: u64,
+    revoked: bool,
+) -> Vec<Action> {
     match engine.finish_operation(id, revision, generation, now) {
-        Some(Action::Route { id, revision, .. }) => {
-            engine.complete_route(id, revision, RouteDecision::Failed, now)
-        }
+        Some(Action::Route { id, revision, .. }) => engine.complete_route(
+            id,
+            revision,
+            if revoked {
+                deny()
+            } else {
+                RouteDecision::Failed
+            },
+            now,
+        ),
         _ => Vec::new(),
     }
 }
@@ -354,5 +442,29 @@ mod tests {
         engine.receive(cancel, "127.0.0.1:5061".parse().unwrap(), 2);
         assert!(!engine.operation_pending(id, pending, 1));
         assert!(engine.finish_operation(id, pending, 1, 2).is_none());
+    }
+    #[test]
+    fn revocation_rejects_target_and_finishes_held_operation_once() {
+        let (mut engine, id, revision) = transaction();
+        let address = "127.0.0.1:12345".parse().unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let coordinator = Coordinator::with_revocation(
+            ksip_config::Services {
+                rest: address,
+                postgres: address,
+                mariadb: address,
+            },
+            "sip.lab.invalid".into(),
+            Arc::clone(&flag),
+        )
+        .unwrap();
+        assert!(coordinator.matches_user(&engine, id, "100"));
+        let pending = engine.begin_operation(id, revision, 1, 1, 1000).unwrap();
+        flag.store(true, Ordering::Release);
+        assert!(coordinator.revoked());
+        assert!(!coordinator.matches_user(&engine, id, "100"));
+        let actions = finish_failed(&mut engine, id, pending, 1, 2, true);
+        assert!(actions.iter().any(|action| matches!(action, Action::Send { bytes, .. } if bytes.starts_with(b"SIP/2.0 403 "))));
+        assert!(finish_failed(&mut engine, id, pending, 1, 2, true).is_empty());
     }
 }

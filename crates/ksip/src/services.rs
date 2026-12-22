@@ -35,6 +35,7 @@ struct Job {
     address: SocketAddr,
     deadline: Instant,
     cancelled: Arc<AtomicBool>,
+    revoked: Arc<AtomicBool>,
 }
 /// A completion is owned by the listener, which must recheck the transaction revision.
 pub struct Output {
@@ -47,6 +48,7 @@ pub struct Output {
 pub enum SubmitError {
     Invalid,
     Busy,
+    Revoked,
 }
 
 /// Owns four fixed workers and one bounded queue; no network work runs on the caller.
@@ -56,9 +58,14 @@ pub struct Broker {
     pending: Arc<Mutex<HashMap<Key, Arc<AtomicBool>>>>,
     workers: Vec<JoinHandle<()>>,
     services: Services,
+    revoked: Arc<AtomicBool>,
 }
 impl Broker {
     pub fn new(services: Services) -> io::Result<Self> {
+        Self::with_revocation(services, Arc::new(AtomicBool::new(false)))
+    }
+    /// Share an irrevocable host capability flag with all queued and active jobs.
+    pub fn with_revocation(services: Services, revoked: Arc<AtomicBool>) -> io::Result<Self> {
         let (sender, receiver) = mpsc::sync_channel::<Job>(QUEUE);
         let (output_tx, outputs) = mpsc::sync_channel::<Output>(MAX_PENDING);
         let receiver = Arc::new(Mutex::new(receiver));
@@ -116,6 +123,7 @@ impl Broker {
             pending,
             workers,
             services,
+            revoked,
         })
     }
     /// Nonblocking submission. The host must separately bind the path to the original user.
@@ -126,6 +134,9 @@ impl Broker {
         generation: u64,
         suspension: Suspension,
     ) -> Result<(), SubmitError> {
+        if self.revoked.load(Ordering::Acquire) {
+            return Err(SubmitError::Revoked);
+        }
         let op = &suspension.operation;
         let user = op
             .path
@@ -159,6 +170,9 @@ impl Broker {
         };
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut pending = self.pending.try_lock().map_err(|_| SubmitError::Busy)?;
+        if self.revoked.load(Ordering::Acquire) {
+            return Err(SubmitError::Revoked);
+        }
         if pending.len() >= MAX_PENDING || pending.contains_key(&key) {
             return Err(SubmitError::Busy);
         }
@@ -168,6 +182,7 @@ impl Broker {
             address,
             deadline: Instant::now() + Duration::from_millis(u64::from(op.timeout_ms)),
             cancelled,
+            revoked: Arc::clone(&self.revoked),
             suspension,
         };
         let result = self.sender.as_ref().ok_or(SubmitError::Busy)?.try_send(job);
@@ -226,7 +241,7 @@ fn failure(code: ErrorCode) -> HttpOutcome {
     })
 }
 fn active(job: &Job) -> Result<Duration, ErrorCode> {
-    if job.cancelled.load(Ordering::Acquire) {
+    if job.cancelled.load(Ordering::Acquire) || job.revoked.load(Ordering::Acquire) {
         return Err(ErrorCode::Cancelled);
     }
     job.deadline
@@ -245,7 +260,7 @@ fn run(job: &Job) -> Result<HttpResponse, ErrorCode> {
     let mut stream =
         TcpStream::connect_timeout(&job.address, remain.min(Duration::from_millis(500))).map_err(
             |e| {
-                if job.cancelled.load(Ordering::Acquire) {
+                if job.cancelled.load(Ordering::Acquire) || job.revoked.load(Ordering::Acquire) {
                     ErrorCode::Cancelled
                 } else if e.kind() == io::ErrorKind::TimedOut {
                     ErrorCode::Timeout
@@ -517,6 +532,36 @@ mod tests {
             matches!(out.completion.outcome,HttpOutcome::Failure(ref e) if matches!(e.code,ErrorCode::Cancelled))
         );
         assert!(started.elapsed() < Duration::from_millis(500));
+        server.join().unwrap();
+    }
+    #[test]
+    fn revoked_flag_blocks_new_and_interrupts_inflight_work() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            started_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        });
+        let revoked = Arc::new(AtomicBool::new(false));
+        let broker = Broker::with_revocation(services(address), Arc::clone(&revoked)).unwrap();
+        broker
+            .submit(TransactionId(20), 1, 1, operation("route-rest", "/route/1"))
+            .unwrap();
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        revoked.store(true, Ordering::Release);
+        assert_eq!(
+            broker.submit(TransactionId(21), 1, 1, operation("route-rest", "/route/1")),
+            Err(SubmitError::Revoked)
+        );
+        assert!(
+            matches!(receive(&broker).completion.outcome, HttpOutcome::Failure(ref error) if matches!(error.code, ErrorCode::Cancelled))
+        );
+        release_tx.send(()).unwrap();
         server.join().unwrap();
     }
     #[test]
