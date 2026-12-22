@@ -48,7 +48,9 @@ jobs:
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge clippy --locked -p ksip --features browser-edge --all-targets -- -D warnings
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache -e KSIP_ARTIFACTS=/workspace/artifacts ksip-dev:0.2.2 forge test --locked -p ksip --lib service_executor_must_be_the_same_generation_lease -- --ignored
       - name: Build runtime image
-        run: docker build -t ksip:lab .
+        run: |
+          docker build -t ksip:lab .
+          docker run --rm --read-only --network none --entrypoint sh -v "$PWD/scripts/check_runtime.sh:/check.sh:ro" ksip:lab /check.sh default
       - name: SIPp integration
         run: |
           trap 'docker compose -f lab/sipp/compose.yml down --volumes' EXIT
@@ -90,6 +92,7 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge clippy --locked -p ksip --features dns-pin --all-targets -- -D warnings
           docker build --build-arg KSIP_FEATURES=dns-pin -t ksip:dns .
+          docker run --rm --read-only --network none --entrypoint sh -v "$PWD/scripts/check_runtime.sh:/check.sh:ro" ksip:dns /check.sh dns-pin
           sh lab/dns/run.sh
       - name: Swap routing during a call and verify rollback and retirement
         timeout-minutes: 6
