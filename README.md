@@ -125,6 +125,31 @@ forwarding. Captures verify media in both directions and cleanup after
 BYE, rejection and CANCEL. See the [media restrictions](docs/adr/rtpengine.md)
 for handling an uncertain answer or delete.
 
+## Make calls with the React and SIP.js phone
+
+Build the Rust guests first to produce `artifacts/ws.wasm`. Then run the
+[browser lab](lab/browser/README.md) in Linux Docker.
+
+```sh
+docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:browser .
+docker run --rm --read-only --network none --entrypoint sh -v "$PWD/scripts/check_runtime.sh:/check.sh:ro" ksip:browser /check.sh browser-edge
+sh lab/browser/run.sh all
+```
+
+Chromium runs the [test phone](lab/browser/app/README.md) in separate
+contexts for Alice, Bob and Carol. The suite checks calls over both WS and
+WSS, remote audio levels during mute and unmute, and rejection of an
+unauthorized destination. Extension 2000 answers before Asterisk dials Bob.
+Extension 2001 reaches Bob first and Carol after forwarding is enabled.
+The remaining cases cover DND and a recovery call, blind transfer and an
+attended transfer with a consultation call and REFER with Replaces.
+
+The optional [WebSocket edge](docs/adr/browser-websocket.md) uses Wasm
+to approve initial destinations. Asterisk authenticates the phones, keeps
+their registrations and handles WebRTC media. This lab uses a fixed PBX
+and synthetic credentials on an isolated network. The RTPengine lab
+exercises a separate UDP call path.
+
 ## Replace a routing component during a call
 
 Run `sh lab/lifecycle/run.sh` with the current image and Rust guest builds.

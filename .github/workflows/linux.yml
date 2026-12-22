@@ -73,6 +73,12 @@ jobs:
       - name: Verify RTPengine media and cleanup through Asterisk
         timeout-minutes: 10
         run: sh lab/media/run.sh
+      - name: Verify WS and WSS browser calls and transfers
+        timeout-minutes: 20
+        run: |
+          docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:browser .
+          docker run --rm --read-only --network none --entrypoint sh -v "$PWD/scripts/check_runtime.sh:/check.sh:ro" ksip:browser /check.sh browser-edge
+          sh lab/browser/run.sh all
       - name: Verify retransmissions and cancellation races with SIPp
         timeout-minutes: 6
         run: |
@@ -128,6 +134,9 @@ jobs:
             artifacts/media/junit.xml
             artifacts/media/results.json
             artifacts/media/capture-summary.json
+            artifacts/browser/browser-*.json
+            artifacts/browser/asterisk-events.log
+            artifacts/browser/ksip-events.log
             artifacts/refresh/
             artifacts/lifecycle/
             artifacts/recovery/
