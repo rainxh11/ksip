@@ -1,25 +1,28 @@
-# RTPengine control for the fixed proxy lab
+# RTPengine single-branch media lab
 
-The optional media profile uses one operator-configured private IPv4 control
-endpoint, relay address and port range. It is restricted to the fixed,
-trusted single-upstream proxy and is mutually exclusive with registrar, proxy
-groups, guest edits, named services and signed reload. The narrow initial lab
-handles a single PCMU offer and answer; it does not support media renegotiation.
+This slice uses a fixed private IPv4 RTPengine NG UDP endpoint and the NG JSON
+format. Each command has a fresh cookie, one UDP send, bounded packet and
+response sizes, and a bounded timeout. A response after an uncertain send is
+not retried; indeterminate sessions remain retained rather than being silently
+replayed. Worker queue rejection is recorded as definitely unsent. The
+listener-owned session table sequences deferred deletion after an in-flight
+operation and bounds retained sessions.
 
-SIP transaction revisions fence a bounded worker queue. The native media
-session journal records an operation before its one NG datagram is sent;
-duplicate SIP traffic cannot replay it. A queued operation invalidated by
-CANCEL or timeout is suppressed before the worker sends it. A send already in
-progress cannot be retracted; its completion is recorded and a pending delete
-is sequenced after it. SDP is released to SIP only after the response has been
-validated against the configured relay address and port range. NG failures do
-not fall back to direct media. A delete with an ambiguous outcome is not retried
-and its journal entry remains retained until process restart.
+Only an initial trusted, single-upstream UDP INVITE with a single PCMU audio
+stream is supported. The input SDP connection must match the authenticated SIP
+peer IP; the returned SDP must use the configured relay IP and port range. ICE,
+additional media, arbitrary codecs, non-UDP transport, guest-selected media
+addresses, early-media SDP, ACK SDP and re-INVITE media renegotiation are not
+supported. SDP is carried as bytes without diagnostic logging; native SIP body
+replacement recomputes Content-Length.
 
-When the upstream has already accepted an INVITE but answer processing fails,
-KSIP does not forward the original SDP or synthesize a 487. The unready dialog
-is retained and its media cleanup is scheduled at dialog expiry, currently up
-to one hour. This can leave an RTPengine allocation until then. On process
-shutdown queued work is stopped rather than initiating fresh cleanup; external
-RTPengine expiry is needed for any remaining allocations. These are lab
-limitations and do not establish production readiness.
+Offer and answer are staged before their corresponding SIP sends and fenced by
+transaction revision and pinned generation. CANCEL before the offer is sent
+invalidates that staged send and schedules deletion after any in-flight NG work.
+After an upstream 2xx, CANCEL must not manufacture 487 or delete the accepted
+leg. If answer processing fails, the proxy suppresses unrewritten SDP and
+preserves accepted state; the media session is deleted at bounded dialog expiry
+(one hour) unless normal teardown occurs. This can leave an answered upstream leg
+until that bound and is not a complete recovery or production-readiness claim.
+A failed initial INVITE schedules deletion after transaction retention so that a
+crossed late 2xx can still be handled. No media effect is blindly retried.
