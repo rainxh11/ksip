@@ -319,6 +319,16 @@ fn service_timers(state: &mut LoopState) {
         );
     }
 }
+fn service_denial(revoked: bool) -> ksip_transaction::RouteDecision {
+    if revoked {
+        ksip_transaction::RouteDecision::Reply {
+            status: 403,
+            reason: "Forbidden".into(),
+        }
+    } else {
+        ksip_transaction::RouteDecision::Failed
+    }
+}
 fn service_broker(state: &mut LoopState) {
     let LoopState {
         engine,
@@ -381,7 +391,7 @@ fn service_broker(state: &mut LoopState) {
                     let actions = engine.complete_route(
                         id,
                         revision,
-                        ksip_transaction::RouteDecision::Failed,
+                        service_denial(services.revoked()),
                         now,
                     );
                     drive_actions(engine, dispatch, socket, actions, now, proxy_send_errors);
@@ -470,7 +480,7 @@ fn service_worker_completions(state: &mut LoopState) {
                     let actions = engine.complete_route(
                         result.id,
                         result.revision,
-                        ksip_transaction::RouteDecision::Failed,
+                        service_denial(services.as_ref().is_some_and(|s| s.revoked())),
                         now,
                     );
                     drive_actions(engine, dispatch, socket, actions, now, proxy_send_errors);
@@ -579,7 +589,14 @@ fn service_worker_completions(state: &mut LoopState) {
 fn ingress_loop(state: &mut LoopState) {
     let mut buffer = [0_u8; 65535];
     let limits = ParseLimits::default();
+    let mut revocation_logged = false;
     while !state.stopping.load(Ordering::Relaxed) {
+        if !revocation_logged && state.services.as_ref().is_some_and(|s| s.revoked()) {
+            revocation_logged = true;
+            state
+                .logger
+                .emit(Level::Warn, "SIP", None, "Named services revoked", &[]);
+        }
         service_timers(state);
         service_broker(state);
         service_worker_completions(state);
