@@ -21,6 +21,7 @@ RUN --mount=type=cache,target=/cache/cargo,sharing=locked \
     case "$KSIP_FEATURES" in \
       "") set -- ;; \
       browser-edge) set -- --features browser-edge ;; \
+      dns-pin) set -- --features dns-pin ;; \
       *) echo "Unsupported KSIP build profile" >&2; exit 1 ;; \
     esac \
     && find crates wit -type f -exec touch {} + \

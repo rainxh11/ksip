@@ -22,8 +22,24 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut listen = None;
     let mut config_path = None;
+    #[cfg(feature = "dns-pin")]
+    let mut dns_pin = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            #[cfg(feature = "dns-pin")]
+            "--dns-pin" if dns_pin.is_none() => {
+                let nameserver = args
+                    .next()
+                    .ok_or("missing DNS nameserver")?
+                    .parse::<SocketAddr>()?;
+                let target = args.next().ok_or("missing DNS target")?;
+                dns_pin = Some((nameserver, target));
+            }
+            "--dns-pin" => {
+                return Err(
+                    "requires one --dns-pin IP:PORT TARGET and dns-pin build feature".into(),
+                );
+            }
             "--listen" if listen.is_none() => {
                 listen = Some(
                     args.next()
@@ -65,6 +81,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let logger = Logger::from_env()?;
+    #[cfg(feature = "dns-pin")]
+    let dns_expiry = dns_pin
+        .map(|(address, target)| resolve_upstream(config.as_ref(), address, target, &logger))
+        .transpose()?;
     let stopping = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stopping))?;
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stopping))?;
@@ -261,6 +281,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let mut state = LoopState {
+        #[cfg(feature = "dns-pin")]
+        dns_expiry,
         config,
         stopping,
         socket,
@@ -289,6 +311,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 struct LoopState {
+    #[cfg(feature = "dns-pin")]
+    dns_expiry: Option<Instant>,
     config: Option<ksip_config::Config>,
     stopping: Arc<AtomicBool>,
     socket: UdpSocket,
@@ -534,6 +558,8 @@ fn service_broker(state: &mut LoopState) {
     }
 }
 fn service_worker_completions(state: &mut LoopState) {
+    #[cfg(feature = "dns-pin")]
+    let dns_expiry = state.dns_expiry;
     let LoopState {
         engine,
         proxy_workers,
@@ -681,6 +707,19 @@ fn service_worker_completions(state: &mut LoopState) {
                     }
                 } else {
                     match result.decision {
+                        #[cfg(feature = "dns-pin")]
+                        proxy::WorkDecision::Native(ksip_transaction::RouteDecision::Relay {
+                            ..
+                        }) if dns_expiry.is_some_and(|end| Instant::now() >= end) => engine
+                            .complete_route(
+                                result.id,
+                                result.revision,
+                                ksip_transaction::RouteDecision::Reply {
+                                    status: 503,
+                                    reason: "Service Unavailable".into(),
+                                },
+                                now,
+                            ),
                         proxy::WorkDecision::Native(decision) => {
                             engine.complete_route(result.id, result.revision, decision, now)
                         }
@@ -698,6 +737,51 @@ fn service_worker_completions(state: &mut LoopState) {
             }
         }
     }
+}
+
+/// Resolve before binding. Start the TTL at the beginning of the lookup so
+/// latency cannot extend the lifetime of any DNS grant.
+#[cfg(feature = "dns-pin")]
+fn resolve_upstream(
+    config: Option<&ksip_config::Config>,
+    nameserver: SocketAddr,
+    target: String,
+    logger: &Logger,
+) -> Result<Instant, &'static str> {
+    use ksip_transport::dns::{StartupPinSpec, resolve_startup_pin};
+    let config = config.ok_or("DNS requires a configured proxy")?;
+    let proxy = config
+        .proxy
+        .as_ref()
+        .ok_or("DNS requires a configured proxy")?;
+    if proxy.group.is_some()
+        || config.media.is_some()
+        || config.services.is_some()
+        || config.reload.is_some()
+        || config.registrar.is_some()
+    {
+        return Err("DNS pinning requires a fixed standalone upstream");
+    }
+    let spec = StartupPinSpec {
+        nameserver,
+        owner: proxy.target_domain.clone(),
+        target,
+        expected: proxy.upstream,
+    };
+    let started = Instant::now();
+    let pin = resolve_startup_pin(&spec, 0, started + Duration::from_secs(2))
+        .map_err(|_| "DNS upstream verification failed")?;
+    if pin.current(started.elapsed().as_secs()) != Ok(proxy.upstream) {
+        return Err("DNS upstream verification failed");
+    }
+    logger.emit(
+        Level::Info,
+        "SIP",
+        None,
+        "DNS upstream verified",
+        &[("ttl_seconds", pin.expires_at.into())],
+    );
+    Ok(started + Duration::from_secs(pin.expires_at))
 }
 
 fn ingress_loop(state: &mut LoopState) {

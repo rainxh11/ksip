@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [features]
+dns-pin = ["ksip-transport/dns-hickory"]
 browser-edge = ["dep:ksip-ws-edge"]
 
 [dependencies]
