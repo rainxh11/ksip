@@ -168,6 +168,7 @@ pub(crate) struct Flow {
     registered: Option<(String, Instant)>,
     pending_register: Option<Key>,
     outbound: HashMap<Key, Option<(String, String, u32)>>,
+    outbound_invites: HashMap<Key, (String, String)>,
     inbound: HashMap<Key, Option<String>>,
     inbound_final: HashSet<Key>,
     inbound_failed: HashMap<Key, (String, String)>,
@@ -321,16 +322,34 @@ impl Flow {
                         {
                             return false;
                         }
-                    }
-                    "ACK" | "CANCEL" if !dialog => {
-                        if !active {
+                        let Some(from) = fields.from_tag else {
+                            return false;
+                        };
+                        if self
+                            .outbound_invites
+                            .get(&k)
+                            .is_some_and(|(target, saved_from)| target != uri || saved_from != from)
+                        {
                             return false;
                         }
+                        self.outbound_invites
+                            .insert(k.clone(), (uri.clone(), from.into()));
+                    }
+                    "ACK" | "CANCEL" if !dialog => {
                         let invite = Key {
                             method: "INVITE".into(),
                             ..k.clone()
                         };
                         if !self.outbound.contains_key(&invite) {
+                            return false;
+                        }
+                        if !self
+                            .outbound_invites
+                            .get(&invite)
+                            .is_some_and(|(target, from)| {
+                                uri == target && fields.from_tag == Some(from.as_str())
+                            })
+                        {
                             return false;
                         }
                         if method == "ACK" {
@@ -652,6 +671,61 @@ mod tests {
         let wrong = wire.replace("sip:asterisk@server.invalid", "sip:attacker.invalid");
         let wrong = Message::parse_datagram(wrong.as_bytes(), &ParseLimits::default()).unwrap();
         assert!(!flow.client(&wrong, false));
+    }
+
+    #[test]
+    fn pending_invite_completion_survives_registration_expiry() {
+        let mut flow = Flow {
+            registered: Some(("1001".into(), Instant::now() + Duration::from_secs(30))),
+            ..Flow::default()
+        };
+        let invite = parse(
+            "INVITE sip:1002@sip.lab.invalid SIP/2.0",
+            "INVITE",
+            "1001",
+            "1002",
+            "",
+        );
+        assert!(flow.client(&invite, true));
+        flow.registered = Some(("1001".into(), Instant::now() - Duration::from_secs(1)));
+        let cancel = parse(
+            "CANCEL sip:1002@sip.lab.invalid SIP/2.0",
+            "CANCEL",
+            "1001",
+            "1002",
+            "",
+        );
+        assert!(flow.client(&cancel, false));
+        let wrong = "CANCEL sip:1002@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bKwrong\r\nFrom: <sip:1001@sip.lab.invalid>;tag=from1\r\nTo: <sip:1002@sip.lab.invalid>\r\nCall-ID: flow123\r\nCSeq: 1 CANCEL\r\nContent-Length: 0\r\n\r\n";
+        assert!(!flow.client(
+            &Message::parse_datagram(wrong.as_bytes(), &ParseLimits::default()).unwrap(),
+            false
+        ));
+        for wrong in [
+            "CANCEL sip:1003@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK123\r\nFrom: <sip:1001@sip.lab.invalid>;tag=from1\r\nTo: <sip:1002@sip.lab.invalid>\r\nCall-ID: flow123\r\nCSeq: 1 CANCEL\r\nContent-Length: 0\r\n\r\n",
+            "CANCEL sip:1002@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK123\r\nFrom: <sip:1001@sip.lab.invalid>;tag=wrong\r\nTo: <sip:1002@sip.lab.invalid>\r\nCall-ID: flow123\r\nCSeq: 1 CANCEL\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            assert!(!flow.client(
+                &Message::parse_datagram(wrong.as_bytes(), &ParseLimits::default()).unwrap(),
+                false
+            ));
+        }
+        let response = "SIP/2.0 487 Request Terminated\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK123\r\nFrom: <sip:1001@sip.lab.invalid>;tag=from1\r\nTo: <sip:1002@sip.lab.invalid>;tag=to1\r\nCall-ID: flow123\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n";
+        assert!(flow.upstream(
+            &Message::parse_datagram(response.as_bytes(), &ParseLimits::default()).unwrap()
+        ));
+        let ack = response
+            .replace(
+                "SIP/2.0 487 Request Terminated",
+                "ACK sip:1002@sip.lab.invalid SIP/2.0",
+            )
+            .replace("CSeq: 1 INVITE", "CSeq: 1 ACK");
+        assert!(flow.client(
+            &Message::parse_datagram(ack.as_bytes(), &ParseLimits::default()).unwrap(),
+            false
+        ));
+        assert!(!flow.client(&cancel, false));
+        assert!(!flow.client(&invite, true));
     }
 
     #[test]
