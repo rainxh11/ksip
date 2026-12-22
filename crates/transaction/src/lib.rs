@@ -58,6 +58,46 @@ pub enum Action {
         peer: SocketAddr,
         admission: Option<RegisteredAdmission>,
     },
+    Media(MediaWork),
+    MediaFailure {
+        id: TransactionId,
+        revision: u64,
+        phase: MediaPhase,
+    },
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaPhase {
+    Offer,
+    Answer,
+    Delete,
+}
+#[derive(Clone)]
+pub struct MediaWork {
+    pub id: TransactionId,
+    pub revision: u64,
+    pub generation: u64,
+    pub phase: MediaPhase,
+    pub call_id: String,
+    pub from_tag: String,
+    pub to_tag: Option<String>,
+    pub sdp: Vec<u8>,
+    pub source_ip: std::net::IpAddr,
+}
+impl std::fmt::Debug for MediaWork {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MediaWork")
+            .field("id", &self.id)
+            .field("revision", &self.revision)
+            .field("generation", &self.generation)
+            .field("phase", &self.phase)
+            .finish_non_exhaustive()
+    }
+}
+struct PendingMedia {
+    phase: MediaPhase,
+    message: Message,
+    peer: SocketAddr,
+    deadline: u64,
 }
 #[derive(Debug, Clone)]
 pub enum RouteDecision {
@@ -118,6 +158,10 @@ struct Dialog {
     callee_cseq: u32,
     terminating: bool,
     generation: u64,
+    media: bool,
+    media_ready: bool,
+    media_id: TransactionId,
+    media_revision: u64,
 }
 #[derive(Clone)]
 struct Refresh {
@@ -161,6 +205,12 @@ struct Transaction {
     relay_attempted: bool,
     operation_attempted: bool,
     operation_deadline: Option<u64>,
+    media_pending: Option<PendingMedia>,
+    media_offered: bool,
+    media_failed: bool,
+    media_cleanup_at: Option<u64>,
+    media_deleted: bool,
+    media_to_tag: Option<String>,
 }
 pub struct Engine {
     config: EngineConfig,
@@ -170,6 +220,7 @@ pub struct Engine {
     branch_prefix: u64,
     forks: Vec<ForkGroup>,
     active_generation: u64,
+    media_enabled: bool,
 }
 
 fn user_for<'a>(uri: &'a str, domain: &str) -> Option<&'a str> {
@@ -255,6 +306,42 @@ fn send(peer: SocketAddr, message: &Message) -> Action {
         bytes: message.serialize(),
     }
 }
+fn media_work(
+    tx: &Transaction,
+    phase: MediaPhase,
+    message: &Message,
+    source: SocketAddr,
+) -> Option<Action> {
+    let fields = message.transaction_fields().ok()?;
+    Some(Action::Media(MediaWork {
+        id: tx.id,
+        revision: tx.revision,
+        generation: tx.generation,
+        phase,
+        call_id: tx.key.call_id.clone(),
+        from_tag: tx.key.from_tag.clone()?,
+        to_tag: fields.to_tag.map(str::to_owned),
+        sdp: if phase == MediaPhase::Delete {
+            Vec::new()
+        } else {
+            message.body().to_vec()
+        },
+        source_ip: source.ip(),
+    }))
+}
+fn dialog_delete(d: &Dialog) -> Action {
+    Action::Media(MediaWork {
+        id: d.media_id,
+        revision: d.media_revision,
+        generation: d.generation,
+        phase: MediaPhase::Delete,
+        call_id: d.call_id.clone(),
+        from_tag: d.caller_tag.clone(),
+        to_tag: Some(d.callee_tag.clone()),
+        sdp: Vec::new(),
+        source_ip: d.caller.ip(),
+    })
+}
 fn start_cancel(tx: &mut Transaction, now: u64, actions: &mut Vec<Action>) {
     if tx.cancel_sent {
         return;
@@ -313,6 +400,7 @@ impl Engine {
             branch_prefix: hasher.finish(),
             forks: Vec::new(),
             active_generation: 1,
+            media_enabled: false,
         }
     }
     fn branch(&self, id: TransactionId) -> String {
@@ -320,6 +408,19 @@ impl Engine {
     }
     fn proxy_uri(&self) -> String {
         format!("sip:{};lr", self.config.advertised)
+    }
+    fn expire_dialogs(&mut self, now: u64) -> Vec<Action> {
+        let mut actions = Vec::new();
+        self.dialogs.retain(|d| {
+            if now < d.expires {
+                return true;
+            }
+            if d.media {
+                actions.push(dialog_delete(d));
+            }
+            false
+        });
+        actions
     }
     /// Admit one initial INVITE only after the host verifies its current source binding.
     pub fn receive_registered(
@@ -329,6 +430,9 @@ impl Engine {
         admission: RegisteredAdmission,
         now: u64,
     ) -> Outcome {
+        if self.media_enabled {
+            return handled(vec![]);
+        }
         let valid = message
             .location_invite(&self.config.domain, peer)
             .ok()
@@ -443,6 +547,19 @@ impl Engine {
     pub fn set_active_generation(&mut self, id: u64) {
         self.active_generation = id;
     }
+    /// Enable the narrow media path before any transaction or dialog exists.
+    pub fn enable_media(&mut self) -> bool {
+        if !self.transactions.is_empty()
+            || !self.dialogs.is_empty()
+            || self.config.alternate.is_some()
+            || self.config.trusted_ingress.is_none()
+            || self.config.upstream.is_none()
+        {
+            return false;
+        }
+        self.media_enabled = true;
+        true
+    }
     /// Return the distinct generations still referenced by transactions or dialogs.
     pub fn live_generations(&self) -> Vec<u64> {
         let mut generations: Vec<_> = self
@@ -474,6 +591,96 @@ impl Engine {
             StartLine::Request { uri, .. } => Some(uri),
             StartLine::Response { .. } => None,
         }
+    }
+    /// Complete an offer or answer only for the still-current staged media event.
+    /// The trusted host must pass SDP validated by the fixed-peer media client.
+    pub fn complete_media(
+        &mut self,
+        id: TransactionId,
+        revision: u64,
+        generation: u64,
+        phase: MediaPhase,
+        result: Result<Vec<u8>, ()>,
+        now: u64,
+    ) -> Vec<Action> {
+        let Some(tx) = self
+            .transactions
+            .iter_mut()
+            .find(|t| t.id == id && t.revision == revision && t.generation == generation)
+        else {
+            return vec![];
+        };
+        let Some(pending) = tx.media_pending.as_ref() else {
+            return vec![];
+        };
+        if pending.phase != phase || now >= pending.deadline {
+            return vec![];
+        }
+        let pending = tx.media_pending.take().expect("checked pending media");
+        tx.revision = tx.revision.saturating_add(1);
+        let rewritten = result
+            .ok()
+            .and_then(|body| pending.message.with_sdp_body(&body).ok());
+        if let Some(message) = rewritten {
+            if phase == MediaPhase::Offer {
+                tx.media_offered = true;
+                tx.forwarded = Some(message.clone());
+                tx.retransmit = Some(now.saturating_add(T1));
+            } else if phase == MediaPhase::Answer {
+                tx.cached = Some(message.serialize());
+                if let Some(dialog) = self.dialogs.iter_mut().find(|d| {
+                    d.media_id == id
+                        && d.generation == generation
+                        && Some(d.callee_tag.as_str()) == tx.media_to_tag.as_deref()
+                }) {
+                    dialog.media_ready = true;
+                }
+            } else {
+                return vec![];
+            }
+            return vec![send(pending.peer, &message)];
+        }
+        tx.media_failed = true;
+        let mut actions = vec![Action::MediaFailure {
+            id,
+            revision: tx.revision,
+            phase,
+        }];
+        if phase == MediaPhase::Offer {
+            if let Some(Action::Send { peer, bytes }) =
+                local(&tx.original, tx.source, 500, "Server Internal Error")
+            {
+                tx.cached = Some(bytes.clone());
+                tx.last_status = Some(500);
+                tx.deadline = now.saturating_add(LIFETIME);
+                tx.server_retransmit = Some(now.saturating_add(T1));
+                actions.push(Action::Send { peer, bytes });
+            }
+            if !tx.media_deleted
+                && let Some(delete) = media_work(tx, MediaPhase::Delete, &tx.original, tx.source)
+            {
+                tx.media_deleted = true;
+                actions.push(delete);
+            }
+        } else {
+            tx.cached = None;
+        }
+        actions
+    }
+    /// State-only fence for queued media jobs; advance the clock with `tick` first.
+    pub fn media_pending(
+        &self,
+        id: TransactionId,
+        revision: u64,
+        generation: u64,
+        phase: MediaPhase,
+    ) -> bool {
+        self.transactions.iter().any(|tx| {
+            tx.id == id
+                && tx.revision == revision
+                && tx.generation == generation
+                && tx.media_pending.as_ref().is_some_and(|p| p.phase == phase)
+        })
     }
     /// Reserve the sole recovery dispatch after the host classifies an eligible
     /// runtime failure and confirms an equivalent security policy. This method
@@ -602,7 +809,7 @@ impl Engine {
         uri: &str,
     ) -> Option<(SocketAddr, u64)> {
         self.dialogs.iter().find_map(|d| {
-            if d.call_id != key.call_id {
+            if d.call_id != key.call_id || (d.media && !d.media_ready) {
                 return None;
             }
             if source == d.caller
@@ -624,7 +831,13 @@ impl Engine {
     }
     /// Accept a parsed datagram at a monotonic time in milliseconds.
     pub fn receive(&mut self, message: Message, peer: SocketAddr, now: u64) -> Outcome {
-        self.dialogs.retain(|d| now < d.expires);
+        let mut due = self.expire_dialogs(now);
+        let mut outcome = self.receive_inner(message, peer, now);
+        due.append(&mut outcome.actions);
+        outcome.actions = due;
+        outcome
+    }
+    fn receive_inner(&mut self, message: Message, peer: SocketAddr, now: u64) -> Outcome {
         if Some(peer) != self.config.trusted_ingress
             && Some(peer) != self.config.upstream
             && Some(peer) != self.config.alternate
@@ -700,6 +913,11 @@ impl Engine {
         uri: &str,
         admission: Option<RegisteredAdmission>,
     ) -> Outcome {
+        if self.media_enabled
+            && ((method == "UPDATE") || (method != "INVITE" && !message.body().is_empty()))
+        {
+            return handled(vec![]);
+        }
         // Duplicate server transaction: replay only the most recent cached response.
         if let Some(tx) = self
             .transactions
@@ -743,6 +961,21 @@ impl Engine {
                 if tx.last_status.is_none_or(|s| s < 200) {
                     tx.revision = tx.revision.saturating_add(1);
                     tx.operation_deadline = None;
+                    if tx
+                        .media_pending
+                        .as_ref()
+                        .is_some_and(|p| p.phase == MediaPhase::Offer)
+                    {
+                        tx.media_pending = None;
+                        tx.forwarded = None;
+                        if !tx.media_deleted
+                            && let Some(delete) =
+                                media_work(tx, MediaPhase::Delete, &tx.original, tx.source)
+                        {
+                            tx.media_deleted = true;
+                            actions.push(delete);
+                        }
+                    }
                     if tx.forwarded.is_none() {
                         if let Some(Action::Send { bytes, .. }) =
                             local(&tx.original, peer, 487, "Request Terminated")
@@ -907,6 +1140,13 @@ impl Engine {
         }
         let mut refresh = None;
         if in_dialog && method == "INVITE" {
+            if self.media_enabled {
+                return handled(
+                    local(&message, peer, 488, "Not Acceptable Here")
+                        .into_iter()
+                        .collect(),
+                );
+            }
             let Some(dialog) = self.dialogs.iter().find(|d| {
                 d.call_id == key.call_id
                     && ((peer == d.caller
@@ -1106,6 +1346,12 @@ impl Engine {
             relay_attempted: false,
             operation_attempted: false,
             operation_deadline: None,
+            media_pending: None,
+            media_offered: false,
+            media_failed: false,
+            media_cleanup_at: None,
+            media_deleted: false,
+            media_to_tag: None,
         };
         let actions = if is_initial {
             let mut out = Vec::new();
@@ -1258,8 +1504,27 @@ impl Engine {
                     Some(&record_route),
                 ) {
                     Ok(message) => {
+                        if self.media_enabled
+                            && tx.original.with_sdp_body(tx.original.body()).is_err()
+                        {
+                            return reply(tx, 488, "Not Acceptable Here");
+                        }
                         tx.revision = tx.revision.saturating_add(1);
                         tx.forwarded = Some(message.clone());
+                        if self.media_enabled {
+                            let Some(destination) = tx.destination else {
+                                return reply(tx, 500, "Server Internal Error");
+                            };
+                            tx.media_pending = Some(PendingMedia {
+                                phase: MediaPhase::Offer,
+                                message,
+                                peer: destination,
+                                deadline: now.saturating_add(2000).min(tx.deadline),
+                            });
+                            return media_work(tx, MediaPhase::Offer, &tx.original, tx.source)
+                                .into_iter()
+                                .collect();
+                        }
                         tx.retransmit = Some(now.saturating_add(T1));
                         tx.destination
                             .map(|p| vec![send(p, &message)])
@@ -1276,6 +1541,12 @@ impl Engine {
             StartLine::Response { status, .. } => *status,
             _ => return unhandled(),
         };
+        if self.media_enabled
+            && !message.body().is_empty()
+            && !(key.method == "INVITE" && (200..300).contains(&status))
+        {
+            return handled(vec![]);
+        }
         let Some(tx) = self.transactions.iter_mut().find(|t| {
             t.destination == Some(peer)
                 && t.branch == key.branch
@@ -1315,6 +1586,20 @@ impl Engine {
             return handled(vec![]);
         }
         if tx.forwarded.is_none() {
+            return handled(vec![]);
+        }
+        if self.media_enabled
+            && tx.key.method == "INVITE"
+            && tx.refresh.is_none()
+            && !tx.media_offered
+        {
+            return handled(vec![]);
+        }
+        if tx
+            .media_pending
+            .as_ref()
+            .is_some_and(|p| p.phase == MediaPhase::Offer)
+        {
             return handled(vec![]);
         }
         if let Some(refresh) = &tx.refresh {
@@ -1420,6 +1705,87 @@ impl Engine {
         let Some(forwarded_response) = message.remove_top_via().ok() else {
             return handled(vec![]);
         };
+        if self.media_enabled
+            && tx.media_offered
+            && tx.key.method == "INVITE"
+            && tx.refresh.is_none()
+            && (200..300).contains(&status)
+        {
+            let Some(fields) = message.transaction_fields().ok() else {
+                return handled(vec![]);
+            };
+            let Some(to_tag) = fields.to_tag else {
+                return handled(vec![]);
+            };
+            if let Some(known) = &tx.media_to_tag {
+                if known != to_tag || tx.media_pending.is_some() || tx.media_failed {
+                    return handled(vec![]);
+                }
+                return handled(
+                    tx.cached
+                        .as_ref()
+                        .map(|bytes| Action::Send {
+                            peer: tx.source,
+                            bytes: bytes.clone(),
+                        })
+                        .into_iter()
+                        .collect(),
+                );
+            }
+            tx.media_to_tag = Some(to_tag.to_owned());
+            tx.media_cleanup_at = None;
+            tx.server_retransmit = None;
+            tx.retransmit = None;
+            tx.revision = tx.revision.saturating_add(1);
+            tx.last_status = Some(status);
+            tx.cached = None;
+            tx.deadline = now.saturating_add(LIFETIME);
+            if let (Some(from), Some(caller_target), Some(callee_target)) = (
+                fields.from_tag,
+                contact_target(&tx.original),
+                contact_target(&message),
+            ) && self.dialogs.len() < self.config.max_transactions
+            {
+                self.dialogs.push(Dialog {
+                    call_id: fields.call_id.into(),
+                    caller_tag: from.into(),
+                    callee_tag: to_tag.into(),
+                    caller_target,
+                    callee_target,
+                    peer,
+                    caller: tx.source,
+                    expires: now.saturating_add(DIALOG_LIFETIME),
+                    caller_cseq: tx.key.cseq,
+                    callee_cseq: 0,
+                    terminating: false,
+                    generation: tx.generation,
+                    media: true,
+                    media_ready: false,
+                    media_id: tx.id,
+                    media_revision: tx.revision,
+                });
+            } else {
+                tx.media_failed = true;
+                tx.media_cleanup_at = Some(now.saturating_add(DIALOG_LIFETIME));
+                tx.deadline = now.saturating_add(DIALOG_LIFETIME);
+                return handled(vec![Action::MediaFailure {
+                    id: tx.id,
+                    revision: tx.revision,
+                    phase: MediaPhase::Answer,
+                }]);
+            }
+            tx.media_pending = Some(PendingMedia {
+                phase: MediaPhase::Answer,
+                message: forwarded_response,
+                peer: tx.source,
+                deadline: now.saturating_add(2000),
+            });
+            return handled(
+                media_work(tx, MediaPhase::Answer, &message, peer)
+                    .into_iter()
+                    .collect(),
+            );
+        }
         let bytes = forwarded_response.serialize();
         if tx.refresh.is_some()
             && previous_final.is_some()
@@ -1461,6 +1827,9 @@ impl Engine {
             }
             if previous_final.is_none() {
                 tx.deadline = now.saturating_add(LIFETIME);
+                if tx.media_offered && status >= 300 && tx.media_to_tag.is_none() {
+                    tx.media_cleanup_at = Some(tx.deadline);
+                }
                 if tx.key.method == "INVITE" && status >= 300 {
                     tx.server_retransmit = Some(now.saturating_add(T1));
                 }
@@ -1512,6 +1881,10 @@ impl Engine {
                     callee_cseq: 0,
                     terminating: false,
                     generation: tx.generation,
+                    media: tx.media_offered,
+                    media_ready: true,
+                    media_id: tx.id,
+                    media_revision: tx.revision,
                 });
             }
             if previous_final.is_none() && tx.key.method == "BYE" && (200..300).contains(&status) {
@@ -1521,6 +1894,17 @@ impl Engine {
                     .ok()
                     .map(|f| (f.from_tag.map(str::to_owned), f.to_tag.map(str::to_owned)));
                 if let Some((Some(from), Some(to))) = tags {
+                    actions.extend(
+                        self.dialogs
+                            .iter()
+                            .filter(|d| {
+                                d.media
+                                    && d.call_id == tx.key.call_id
+                                    && ((d.caller_tag == from && d.callee_tag == to)
+                                        || (d.caller_tag == to && d.callee_tag == from))
+                            })
+                            .map(dialog_delete),
+                    );
                     self.dialogs.retain(|d| {
                         !(d.call_id == tx.key.call_id
                             && ((d.caller_tag == from && d.callee_tag == to)
@@ -1554,10 +1938,9 @@ impl Engine {
         {
             return Vec::new();
         }
-        let mut actions = Vec::new();
+        let mut actions = self.expire_dialogs(now);
         let mut timeouts = Vec::new();
         let mut failed_byes = Vec::new();
-        self.dialogs.retain(|d| now < d.expires);
         let mut groups = std::collections::HashMap::with_capacity(self.forks.len() * 2);
         for group in &self.forks {
             groups.insert(group.primary, group);
@@ -1577,6 +1960,52 @@ impl Engine {
             {
                 tx.deadline = now;
                 tx.timer_c_cancelled = true;
+            }
+            if tx.media_cleanup_at.is_some_and(|deadline| now >= deadline) && !tx.media_deleted {
+                if let Some(delete) = media_work(tx, MediaPhase::Delete, &tx.original, tx.source) {
+                    tx.media_deleted = true;
+                    actions.push(delete);
+                }
+                tx.media_cleanup_at = None;
+            }
+            if tx
+                .media_pending
+                .as_ref()
+                .is_some_and(|pending| now >= pending.deadline)
+            {
+                let phase = tx
+                    .media_pending
+                    .take()
+                    .expect("checked pending media")
+                    .phase;
+                tx.revision = tx.revision.saturating_add(1);
+                tx.media_failed = true;
+                actions.push(Action::MediaFailure {
+                    id: tx.id,
+                    revision: tx.revision,
+                    phase,
+                });
+                if phase == MediaPhase::Offer {
+                    if let Some(Action::Send { peer, bytes }) =
+                        local(&tx.original, tx.source, 504, "Server Time-out")
+                    {
+                        tx.cached = Some(bytes.clone());
+                        tx.last_status = Some(504);
+                        tx.deadline = now.saturating_add(LIFETIME);
+                        tx.server_retransmit = Some(now.saturating_add(T1));
+                        actions.push(Action::Send { peer, bytes });
+                    }
+                    if !tx.media_deleted
+                        && let Some(delete) =
+                            media_work(tx, MediaPhase::Delete, &tx.original, tx.source)
+                    {
+                        tx.media_deleted = true;
+                        actions.push(delete);
+                    }
+                } else {
+                    tx.cached = None;
+                }
+                return true;
             }
             if tx
                 .operation_deadline
@@ -1606,6 +2035,9 @@ impl Engine {
                         start_cancel(tx, now, &mut actions);
                         tx.timer_c_cancelled = true;
                         tx.deadline = now.saturating_add(LIFETIME);
+                        if tx.media_offered && tx.media_to_tag.is_none() {
+                            tx.media_cleanup_at = Some(tx.deadline);
+                        }
                         return true;
                     }
                     if tx.key.method == "INVITE" && tx.last_status.is_some() {
@@ -1725,6 +2157,8 @@ impl Engine {
                     t.cancel_retransmit,
                     t.server_retransmit,
                     t.operation_deadline,
+                    t.media_pending.as_ref().map(|p| p.deadline),
+                    t.media_cleanup_at,
                 ]
             })
             .flatten()

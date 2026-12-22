@@ -40,6 +40,17 @@ impl Engine {
         parallel: bool,
         now: u64,
     ) -> Vec<Action> {
+        if self.media_enabled {
+            return self.complete_route(
+                id,
+                revision,
+                RouteDecision::Reply {
+                    status: 403,
+                    reason: "Forbidden".into(),
+                },
+                now,
+            );
+        }
         let Some(alternate) = self.config.alternate.filter(|p| {
             Some(*p) != self.config.upstream
                 && Some(*p) != self.config.trusted_ingress
@@ -156,6 +167,12 @@ impl Engine {
             relay_attempted: true,
             operation_attempted: false,
             operation_deadline: None,
+            media_pending: None,
+            media_offered: false,
+            media_failed: false,
+            media_cleanup_at: None,
+            media_deleted: false,
+            media_to_tag: None,
         });
         if parallel {
             actions.push(send(alternate, &alternate_message));

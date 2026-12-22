@@ -1729,3 +1729,372 @@ fn operation_deadline_never_exceeds_transaction_deadline() {
     ));
     assert!(e.finish_operation(id, op, 1, 32000).is_none());
 }
+
+fn sdp_body(ip: &str, port: u16) -> Vec<u8> {
+    format!("v=0\r\no=- 1 1 IN IP4 {ip}\r\ns=KSIP\r\nc=IN IP4 {ip}\r\nt=0 0\r\nm=audio {port} RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n").into_bytes()
+}
+fn sdp_message(message: Message, body: &[u8]) -> Message {
+    let wire = String::from_utf8(message.serialize()).unwrap().replace(
+        "Content-Length: 0\r\n\r\n",
+        &format!(
+            "Content-Type: application/sdp\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        ),
+    );
+    let mut bytes = wire.into_bytes();
+    bytes.extend_from_slice(body);
+    Message::parse_datagram(&bytes, &ParseLimits::default()).unwrap()
+}
+fn media_invite() -> Message {
+    sdp_message(invite(), &sdp_body("10.2.0.4", 12000))
+}
+fn begin_media_offer(e: &mut Engine) -> ksip_transaction::MediaWork {
+    let out = e.receive(media_invite(), addr("127.0.0.1:5061"), 0);
+    let (id, revision) = out
+        .actions
+        .iter()
+        .find_map(|a| {
+            if let Action::Route { id, revision, .. } = a {
+                Some((*id, *revision))
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let out = e.complete_route(
+        id,
+        revision,
+        RouteDecision::Relay {
+            uri: "sip:100@asterisk-a.invalid".into(),
+        },
+        1,
+    );
+    match &out[..] {
+        [Action::Media(work)] => work.clone(),
+        _ => panic!("expected one staged offer"),
+    }
+}
+#[test]
+fn media_offer_and_answer_are_staged_before_sip_and_bye_cleans_up() {
+    use ksip_transaction::MediaPhase;
+    let mut e = engine();
+    assert!(e.enable_media());
+    let offer = begin_media_offer(&mut e);
+    assert_eq!(offer.phase, MediaPhase::Offer);
+    assert!(e.media_pending(offer.id, offer.revision, offer.generation, offer.phase));
+    assert!(e.tick(500).is_empty());
+    let relay = sdp_body("10.2.0.12", 30000);
+    let sent_invite = e.complete_media(
+        offer.id,
+        offer.revision,
+        offer.generation,
+        offer.phase,
+        Ok(relay.clone()),
+        501,
+    );
+    assert_eq!(sent_invite.len(), 1);
+    let fwd = sent(&sent_invite[0]).1;
+    assert_eq!(fwd.body(), relay);
+    assert!(
+        e.complete_media(
+            offer.id,
+            offer.revision,
+            offer.generation,
+            offer.phase,
+            Ok(relay.clone()),
+            502
+        )
+        .is_empty()
+    );
+    let response = sdp_message(response(&fwd, 200, "OK"), &sdp_body("10.2.0.11", 14000));
+    let tag = response
+        .transaction_fields()
+        .unwrap()
+        .to_tag
+        .unwrap()
+        .to_owned();
+    let staged = e.receive(response.clone(), addr("127.0.0.1:5070"), 503);
+    let answer = match &staged.actions[..] {
+        [Action::Media(work)] => work.clone(),
+        _ => panic!("expected staged answer"),
+    };
+    assert_eq!(answer.phase, MediaPhase::Answer);
+    assert!(
+        e.receive(response.clone(), addr("127.0.0.1:5070"), 504)
+            .actions
+            .is_empty()
+    );
+    let cancel = e.receive(
+        media_invite().derive_cancel().unwrap(),
+        addr("127.0.0.1:5061"),
+        505,
+    );
+    assert_eq!(cancel.actions.len(), 1);
+    assert!(matches!(
+        sent(&cancel.actions[0]).1.start_line(),
+        ksip_sip::StartLine::Response { status: 200, .. }
+    ));
+    let answer_sdp = sdp_body("10.2.0.12", 30002);
+    let out = e.complete_media(
+        answer.id,
+        answer.revision,
+        answer.generation,
+        answer.phase,
+        Ok(answer_sdp.clone()),
+        506,
+    );
+    assert_eq!(sent(&out[0]).1.body(), answer_sdp);
+    let duplicate = e.receive(response, addr("127.0.0.1:5070"), 507);
+    assert_eq!(sent(&duplicate.actions[0]).1.body(), answer_sdp);
+    let ack = in_dialog(
+        "ACK",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        1,
+        "z9hG4bK-media-ack",
+        None,
+    );
+    assert_eq!(e.receive(ack, addr("127.0.0.1:5061"), 508).actions.len(), 1);
+    let bye = in_dialog(
+        "BYE",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        2,
+        "z9hG4bK-media-bye",
+        None,
+    );
+    let fwd_bye = sent(&e.receive(bye, addr("127.0.0.1:5061"), 509).actions[0]).1;
+    let done = e.receive(
+        refresh_response(&fwd_bye, 200, None),
+        addr("127.0.0.1:5070"),
+        510,
+    );
+    assert!(
+        done.actions
+            .iter()
+            .any(|a| matches!(a,Action::Media(w) if w.phase==MediaPhase::Delete))
+    );
+}
+#[test]
+fn media_cancel_before_offer_send_invalidates_and_schedules_one_delete() {
+    use ksip_transaction::MediaPhase;
+    let mut e = engine();
+    e.enable_media();
+    let offer = begin_media_offer(&mut e);
+    let out = e.receive(
+        media_invite().derive_cancel().unwrap(),
+        addr("127.0.0.1:5061"),
+        2,
+    );
+    assert_eq!(
+        out.actions
+            .iter()
+            .filter(|a| matches!(a,Action::Media(w) if w.phase==MediaPhase::Delete))
+            .count(),
+        1
+    );
+    assert!(out.actions.iter().any(|a| matches!(a,Action::Send{bytes,..} if Message::parse_datagram(bytes,&ParseLimits::default()).unwrap().start_line()==&ksip_sip::StartLine::Response{status:487,reason:"Request Terminated".into()})));
+    assert!(!e.media_pending(offer.id, offer.revision, offer.generation, offer.phase));
+    assert!(
+        e.complete_media(
+            offer.id,
+            offer.revision,
+            offer.generation,
+            offer.phase,
+            Ok(sdp_body("10.2.0.12", 30000)),
+            3
+        )
+        .is_empty()
+    );
+}
+#[test]
+fn media_answer_failure_never_forwards_raw_sdp_or_sends_487() {
+    use ksip_transaction::MediaPhase;
+    let mut e = engine();
+    e.enable_media();
+    let offer = begin_media_offer(&mut e);
+    let fwd = sent(
+        &e.complete_media(
+            offer.id,
+            offer.revision,
+            offer.generation,
+            offer.phase,
+            Ok(sdp_body("10.2.0.12", 30000)),
+            2,
+        )[0],
+    )
+    .1;
+    let response = sdp_message(response(&fwd, 200, "OK"), &sdp_body("10.2.0.11", 14000));
+    let answer = match &e
+        .receive(response.clone(), addr("127.0.0.1:5070"), 3)
+        .actions[..]
+    {
+        [Action::Media(work)] => work.clone(),
+        _ => panic!("expected answer"),
+    };
+    let failed = e.complete_media(
+        answer.id,
+        answer.revision,
+        answer.generation,
+        answer.phase,
+        Err(()),
+        4,
+    );
+    assert!(matches!(
+        &failed[..],
+        [Action::MediaFailure {
+            phase: MediaPhase::Answer,
+            ..
+        }]
+    ));
+    assert!(
+        e.receive(response, addr("127.0.0.1:5070"), 5)
+            .actions
+            .is_empty()
+    );
+    assert!(
+        e.tick(3_600_003)
+            .iter()
+            .any(|a| matches!(a,Action::Media(w) if w.phase==MediaPhase::Delete))
+    );
+}
+
+#[test]
+fn media_offer_timeout_fails_closed_and_late_completion_is_stale() {
+    use ksip_transaction::MediaPhase;
+    let mut e = engine();
+    e.enable_media();
+    let offer = begin_media_offer(&mut e);
+    let out = e.tick(2001);
+    assert!(out.iter().any(|a| matches!(
+        a,
+        Action::MediaFailure {
+            phase: MediaPhase::Offer,
+            ..
+        }
+    )));
+    assert_eq!(
+        out.iter()
+            .filter(|a| matches!(a,Action::Media(w) if w.phase==MediaPhase::Delete))
+            .count(),
+        1
+    );
+    assert!(out.iter().any(|a|matches!(a,Action::Send{bytes,..} if matches!(Message::parse_datagram(bytes,&ParseLimits::default()).unwrap().start_line(),ksip_sip::StartLine::Response{status:504,..}))));
+    assert!(
+        e.complete_media(
+            offer.id,
+            offer.revision,
+            offer.generation,
+            offer.phase,
+            Ok(sdp_body("10.2.0.12", 30000)),
+            2002
+        )
+        .is_empty()
+    );
+}
+#[test]
+fn media_late_success_cancels_negative_cleanup_without_raw_response() {
+    use ksip_transaction::MediaPhase;
+    let mut e = engine();
+    e.enable_media();
+    let offer = begin_media_offer(&mut e);
+    let fwd = sent(
+        &e.complete_media(
+            offer.id,
+            offer.revision,
+            offer.generation,
+            offer.phase,
+            Ok(sdp_body("10.2.0.12", 30000)),
+            2,
+        )[0],
+    )
+    .1;
+    let negative = e.receive(response(&fwd, 486, "Busy Here"), addr("127.0.0.1:5070"), 3);
+    assert!(
+        negative
+            .actions
+            .iter()
+            .all(|a| !matches!(a,Action::Media(w) if w.phase==MediaPhase::Delete))
+    );
+    let late = sdp_message(response(&fwd, 200, "OK"), &sdp_body("10.2.0.11", 14000));
+    let staged = e.receive(late, addr("127.0.0.1:5070"), 32002);
+    assert!(
+        staged
+            .actions
+            .iter()
+            .any(|a| matches!(a,Action::Media(w) if w.phase==MediaPhase::Answer))
+    );
+    assert!(
+        staged
+            .actions
+            .iter()
+            .all(|a| !matches!(a,Action::Media(w) if w.phase==MediaPhase::Delete))
+    );
+}
+#[test]
+fn media_profile_rejects_early_media_ack_sdp_and_renegotiation() {
+    let mut e = engine();
+    e.enable_media();
+    let offer = begin_media_offer(&mut e);
+    let fwd = sent(
+        &e.complete_media(
+            offer.id,
+            offer.revision,
+            offer.generation,
+            offer.phase,
+            Ok(sdp_body("10.2.0.12", 30000)),
+            2,
+        )[0],
+    )
+    .1;
+    let early = sdp_message(
+        response(&fwd, 183, "Session Progress"),
+        &sdp_body("10.2.0.11", 14000),
+    );
+    assert!(
+        e.receive(early, addr("127.0.0.1:5070"), 3)
+            .actions
+            .is_empty()
+    );
+    let ok = sdp_message(response(&fwd, 200, "OK"), &sdp_body("10.2.0.11", 14000));
+    let tag = ok.transaction_fields().unwrap().to_tag.unwrap().to_owned();
+    let staged = e.receive(ok, addr("127.0.0.1:5070"), 4);
+    let work = match &staged.actions[..] {
+        [Action::Media(w)] => w.clone(),
+        _ => panic!("expected answer"),
+    };
+    e.complete_media(
+        work.id,
+        work.revision,
+        work.generation,
+        work.phase,
+        Ok(sdp_body("10.2.0.12", 30002)),
+        5,
+    );
+    let ack = sdp_message(
+        in_dialog(
+            "ACK",
+            "sip:100@asterisk-a.invalid",
+            &tag,
+            1,
+            "z9hG4bK-sdp-ack",
+            None,
+        ),
+        &sdp_body("10.2.0.4", 12000),
+    );
+    assert!(e.receive(ack, addr("127.0.0.1:5061"), 6).actions.is_empty());
+    let refresh = in_dialog(
+        "INVITE",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        2,
+        "z9hG4bK-media-refresh",
+        Some("sip:a@client.invalid"),
+    );
+    assert!(matches!(
+        sent(&e.receive(refresh, addr("127.0.0.1:5061"), 7).actions[0])
+            .1
+            .start_line(),
+        ksip_sip::StartLine::Response { status: 488, .. }
+    ));
+}
