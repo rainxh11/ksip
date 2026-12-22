@@ -346,12 +346,14 @@ impl Flow {
                 });
                 let initial_invite =
                     method == "INVITE" && fields.to_tag.is_none() && self.authenticated();
+                let options = method == "OPTIONS" && self.authenticated();
                 let pending_cancel = method == "CANCEL"
                     && self.inbound.contains_key(&Key {
                         method: "INVITE".into(),
                         ..k.clone()
                     });
                 if !initial_invite
+                    && !options
                     && !pending_cancel
                     && !(dialog
                         && matches!(
@@ -529,6 +531,21 @@ mod tests {
             "",
         );
         assert!(!flow.client(&invite, true));
+    }
+
+    #[test]
+    fn trusted_upstream_options_are_limited_to_active_flows() {
+        let mut flow = Flow::default();
+        let options = parse(
+            "OPTIONS sip:random@client.invalid SIP/2.0",
+            "OPTIONS",
+            "1001",
+            "1001",
+            "",
+        );
+        assert!(!flow.upstream(&options));
+        flow.registered = Some(("1001".into(), Instant::now() + Duration::from_secs(30)));
+        assert!(flow.upstream(&options));
     }
 
     #[test]

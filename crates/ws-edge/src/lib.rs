@@ -291,6 +291,9 @@ fn flow(
                 flow.upstream(&sip)
             };
             if !allowed {
+                if !client_side {
+                    report(&log, "upstream-denied", &sip);
+                }
                 if client_side
                     && matches!(sip.start_line(), StartLine::Request { method, .. } if method != "ACK")
                 {
