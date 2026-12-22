@@ -159,7 +159,24 @@ Run `sh lab/stream/run.sh` with the same server image and Rust guest build.
 The [stream lab](lab/stream/README.md) creates short-lived certificates in
 disposable volumes. It checks SIPp OPTIONS, fragmented and coalesced messages,
 invalid lengths, idle deadlines, certificate validation and UDP recovery.
-These listeners handle local health requests only. Calls still use UDP.
+These listeners handle local health requests only. The stateful proxy lab
+uses UDP. The browser profile has its own WS and WSS listeners.
+
+## Verify the upstream against a DNS pin
+
+The optional [DNS lab](lab/dns/README.md) runs a synthetic SRV and address
+resolver, a fixed UDP proxy and SIPp. It requires the Rust proxy guest.
+
+```sh
+docker build --build-arg KSIP_FEATURES=dns-pin -t ksip:dns .
+sh lab/dns/run.sh
+```
+
+With `--config PATH --dns-pin IP:PORT TARGET`, the service name comes from
+`proxy.target_domain`. The private nameserver must return exactly the
+approved target and configured upstream socket. An invalid answer prevents
+startup. When the TTL expires, new relays receive 503 and current dialogs
+can finish. This profile requires a restart for another lookup.
 
 ## Route with a named service
 
@@ -173,6 +190,10 @@ Run `sh lab/service-swap/run.sh` to [change the policy during a lookup](lab/serv
 The existing transaction must resume under its original policy and a new call
 must use the replacement. The [service contract](docs/adr/named-services.md)
 describes the deadlines, permissions and delivery limits.
+
+Use `sh lab/service-swap/run.sh revoke` to revoke access across two live
+generations. Read the [SIGUSR1 scope and restart behavior](docs/adr/signed-reload.md)
+before operating the named-service profile.
 
 ## Test the experimental C# guest
 

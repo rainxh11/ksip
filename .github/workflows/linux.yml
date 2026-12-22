@@ -82,6 +82,12 @@ jobs:
       - name: Check TCP and mutual TLS framing and recovery
         timeout-minutes: 6
         run: sh lab/stream/run.sh
+      - name: Verify fixed DNS upstream and expiry
+        timeout-minutes: 15
+        run: |
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge clippy --locked -p ksip --features dns-pin --all-targets -- -D warnings
+          docker build --build-arg KSIP_FEATURES=dns-pin -t ksip:dns .
+          sh lab/dns/run.sh
       - name: Swap routing during a call and verify rollback and retirement
         timeout-minutes: 6
         run: sh lab/lifecycle/run.sh
@@ -124,5 +130,6 @@ jobs:
             artifacts/registrar/
             artifacts/registered-call/
             artifacts/stream/
+            artifacts/dns/*.log
             artifacts/csharp-lab/
           if-no-files-found: warn

@@ -21,12 +21,12 @@ its full roadmap gate regardless of the percentage.
 | Go SDK | 100% | 100% | Mockable request API, component build without ambient I/O, host conformance, routed SIPp scenarios |
 | C# SDK | 100% | 100% | Mockable request API, component build without ambient I/O, opt-in clock host conformance, routed SIPp scenarios |
 | Transactions and Asterisk | 100% | 100% | INVITE and non-INVITE timers, ACK and CANCEL races, forks and aggregation, two-PBX calls and failover |
-| Registration and transport | 75% | 75% | Digest and relay authorization, contacts and expiry, dialog route sets, TCP TLS and DNS |
+| Registration and transport | 100% | 100% | Digest and relay authorization, contacts and expiry, dialog route sets, TCP and TLS health with fixed UDP DNS pinning |
 | Configuration and lifecycle | 100% | 100% | TOML and schema, generation pinning and live swaps, safe fallback and recovery, rollback and named-service revocation |
 | Named services | 100% | 100% | PostgreSQL, MariaDB, REST, bounded continuations and cancellation |
 | Browser and media | 0% | 0% | SIP.js React over WS/WSS, browser calls, RTPengine offer/answer/delete and mute, second leg after Asterisk answer |
 | Call features | 0% | 0% | Forwarding, do not disturb, attended transfer, unattended transfer |
-| **Total** | **81.3%** | **81.3%** | **39 source and 39 acceptance checkpoints** |
+| **Total** | **83.3%** | **83.3%** | **40 source and 40 acceptance checkpoints** |
 
 ## Evidence log
 
@@ -111,9 +111,16 @@ review fixes. The laboratory uses static peers on an internal network.
 | DNS | b305cfa, `forge test --locked -p ksip-transport --features dns-hickory` | Seven selector tests and one synthetic UDP nameserver test passed, including aggregate deadline. No system DNS or public network used. |
 
 The phase 4 acceptance gate passed for isolated registered UDP calls using a
-single pinned Record-Route, plus local TCP and mutual TLS framing. DNS is a
-standalone selector. The live proxy still uses explicit upstream addresses.
-The combined transport checkpoint remains open pending integrated selection.
+single pinned Record-Route, plus local TCP and mutual TLS framing. The
+subsequent live DNS check is restricted to an explicitly authorized UDP
+upstream. It does not cover DNS refresh or proxying calls on TCP or TLS.
+
+### Fixed UDP DNS selection
+
+| Owner | Check | Result |
+|---|---|---|
+| Transport and orchestrator | e975ff1 and bc661db, Docker Forge fmt, strict Clippy, DNS transport and server tests | Exit 0. 23 optional transport tests and four binary tests. Stale shared build output initially hid a media method. Rechecking with fresh source timestamps passed. Release builds touch workspace inputs before Forge to handle older archive timestamps. |
+| Transport | 0e628ee, `sh lab/dns/run.sh` on 973502f8601a | Exit 0. A 15-second SRV/A selection admitted a SIPp call. After expiry a new call received 503 and BYE for the first call got 200. Capture showed one logical INVITE. A different private A record prevented startup. |
 
 ### Dialog refresh and routing lifecycle
 
