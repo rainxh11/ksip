@@ -1,0 +1,48 @@
+services:
+  dns:
+    build: {context: ../.., dockerfile: lab/dns/Dockerfile}
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    entrypoint: ["python3", "/fixtures/dns.py"]
+    networks: {lab: {ipv4_address: 172.29.93.53}}
+  dns-bad:
+    build: {context: ../.., dockerfile: lab/dns/Dockerfile}
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    entrypoint: ["python3", "/fixtures/dns.py"]
+    environment: {DNS_TARGET: "172.29.93.12"}
+    networks: {lab: {ipv4_address: 172.29.93.54}}
+  ksip:
+    image: ksip:dns
+    command: ["--config", "/lab/server.toml", "--dns-pin", "172.29.93.53:5353", "node.lab.invalid"]
+    environment: {NO_COLOR: "1"}
+    volumes:
+      - ./server.toml:/lab/server.toml:ro
+      - ../../artifacts/proxy.wasm:/lab/router.wasm:ro
+    networks: {lab: {ipv4_address: 172.29.93.10}}
+  upstream:
+    build: {context: ../.., dockerfile: lab/dns/Dockerfile}
+    entrypoint: ["sipp"]
+    command: ["-i", "172.29.93.11", "-p", "5060", "-sf", "/fixtures/uas.xml", "-m", "1", "-timeout", "60s", "-timeout_error", "-nostdin", "-trace_msg", "-message_file", "/artifacts/uas.log"]
+    volumes: ["../../artifacts/dns:/artifacts"]
+    networks: {lab: {ipv4_address: 172.29.93.11}}
+  capture:
+    build: {context: ../.., dockerfile: lab/dns/Dockerfile}
+    entrypoint: ["tcpdump", "-Z", "root", "--immediate-mode", "-i", "any", "-U", "-s", "0", "-w", "/artifacts/upstream.pcap", "udp port 5060"]
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt: [no-new-privileges:true]
+    network_mode: service:upstream
+    volumes: ["../../artifacts/dns:/artifacts"]
+    depends_on: [upstream]
+  probe:
+    build: {context: ../.., dockerfile: lab/dns/Dockerfile}
+    entrypoint: ["python3", "/fixtures/probe.py"]
+    volumes: ["../../artifacts/dns:/artifacts"]
+    networks: {lab: {ipv4_address: 172.29.93.20}}
+networks:
+  lab:
+    internal: true
+    ipam: {config: [{subnet: 172.29.93.0/24}]}
