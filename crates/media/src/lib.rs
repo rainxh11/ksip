@@ -60,6 +60,7 @@ pub struct Completion {
     pub action: Action,
     pub result: Result<Option<Vec<u8>>, Error>,
     token: u64,
+    unsent: bool,
 }
 /// Opaque one-shot worker item; it is deliberately not Clone.
 pub struct Job {
@@ -315,6 +316,24 @@ impl Sessions {
             false
         }
     }
+    /// Reclaim only an offer rejected by the worker queue before any send and
+    /// only when no other operation or deferred cleanup references the session.
+    pub fn forget_unsent(&mut self, call_id: &str, from_tag: &str) -> bool {
+        let key = SessionKey {
+            call_id: call_id.into(),
+            from_tag: from_tag.into(),
+        };
+        if self.sessions.get(&key).is_some_and(|s| {
+            s.records.len() == 1
+                && s.records[0].request.action == Action::Offer
+                && s.records[0].result.as_ref().is_some_and(|c| c.unsent)
+        }) {
+            self.sessions.remove(&key);
+            true
+        } else {
+            false
+        }
+    }
     pub fn len(&self) -> usize {
         self.sessions.len()
     }
@@ -362,6 +381,7 @@ impl Client {
             action: job.request.action,
             result,
             token: job.token,
+            unsent: false,
         }
     }
     /// Turn a worker-queue rejection into a definite unsent result. Do not call
@@ -374,6 +394,7 @@ impl Client {
             action: job.request.action,
             result: Err(Error::Unavailable),
             token: job.token,
+            unsent: true,
         }
     }
     fn execute_inner(&self, job: &Job) -> Result<Option<Vec<u8>>, Error> {
@@ -769,5 +790,6 @@ mod tests {
         assert!(matches!(c.result, Err(Error::Unavailable)));
         sessions.finish(c).unwrap();
         assert!(!sessions.forget_deleted("call-1", "caller"));
+        assert!(sessions.forget_unsent("call-1", "caller"));
     }
 }
