@@ -10,3 +10,4 @@ __pycache__/
 **/obj/
 **/bin/Debug/
 **/bin/Release/
+/hypothetical-examples/
