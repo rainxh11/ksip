@@ -32,6 +32,7 @@ services:
     networks:
       lab: {ipv4_address: 172.29.90.10}
   service:
+    environment: {LAB_MODE: "${LAB_MODE:-baseline}"}
     build: {context: ../.., dockerfile: lab/service-swap/Dockerfile}
     command: ["python3", "/fixtures/service.py"]
     volumes: ["../../artifacts/${KSIP_SWAP_OUT:-service-swap}:/artifacts"]

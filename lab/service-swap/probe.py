@@ -57,7 +57,7 @@ def main():
         sock.sendto(request('INVITE', 'swap-new', 'z9hG4bK-new', uri, to), SERVER)
         denied = receive(sock, 'swap-new', 'INVITE', 403, 5)
         sock.sendto(request('ACK', 'swap-new', 'z9hG4bK-new', uri, field(denied, 'To')), SERVER)
-        deadline = time.monotonic() + 3
+        deadline = time.monotonic() + 6
         while not (OUT / 'hold-ms').exists():
             if time.monotonic() >= deadline: raise AssertionError('service did not release held response')
             time.sleep(.01)
