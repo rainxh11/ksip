@@ -8,6 +8,7 @@ services:
       - asterisk-secrets:/asterisk
   asterisk:
     image: andrius/asterisk:20.22.0_debian-trixie-amd64@sha256:f7a56d5fb95f5b3438654e538c975eac4228a58c95bc5195eda0970b01e2106d
+    hostname: pbx.lab.invalid
     command: ["/usr/sbin/asterisk", "-f", "-U", "asterisk", "-n", "-vvv"]
     volumes:
       - asterisk-secrets:/run/asterisk-secrets:ro
@@ -25,8 +26,9 @@ services:
     networks:
       lab: {ipv4_address: 172.29.91.11}
   ksip:
-    image: ksip:browser
+    image: ${KSIP_BROWSER_IMAGE:-ksip:browser}
     command: ["--ws-config", "/lab/ws.toml"]
+    environment: {NO_COLOR: "1"}
     volumes:
       - ksip-secrets:/lab:ro
       - ./ws.toml:/lab/ws.toml:ro
@@ -44,11 +46,20 @@ services:
         aliases: [ksip.lab.invalid]
   probe:
     build: {context: ../.., dockerfile: lab/browser/app/Dockerfile}
+    shm_size: 1gb
+    group_add: ["${KSIP_ARTIFACT_GID:-1000}"]
     volumes:
       - browser-secrets:/run/browser-secrets:ro
       - ../../artifacts/browser:/artifacts
     networks:
       lab: {ipv4_address: 172.29.91.20}
+  readiness:
+    image: ksip-browser-secrets
+    entrypoint: ["python3", "/ready.py"]
+    volumes:
+      - browser-secrets:/browser:ro
+      - ./ready.py:/ready.py:ro
+    networks: [lab]
 volumes:
   browser-secrets:
   ksip-secrets:

@@ -13,6 +13,8 @@ runner receives only the CA and credentials; KSIP receives only its WSS key;
 Asterisk receives its DTLS key and generated PJSIP configuration. No secret or
 SIP authentication header belongs in the repository or captured evidence.
 
+The fixed Asterisk hostname `pbx.lab.invalid` keeps generated SIP address hosts
+valid for SIP.js; random digit-leading Docker hostnames can fail its parser.
 Extension 2000 answers first, then waits two seconds before dialing Bob (1002).
 Extension 2001 normally dials Bob; a test-only Asterisk database flag changes
 the same destination to Carol (1003). These are distinct from SIP REFER tests.
@@ -22,5 +24,14 @@ bridge; these tests do not establish general SIP proxy or production readiness.
 
 The browser client and test runner are maintained separately in `app/`. This
 lab depends on the `ksip:browser` image and `artifacts/ws.wasm` built from the
-matching browser-edge source. The full automated run and its limitations are
-documented as the browser and bridge implementations are integrated.
+matching browser-edge source. Run `sh lab/browser/run.sh` from the checkout;
+override the image with `KSIP_BROWSER_IMAGE=ksip:browser-next` if needed. The
+script runs basic WS/WSS, unauthorized WSS target, ordered second-leg answer,
+forwarding, DND, and blind and attended REFER tests. It can also run `basic`,
+`denial`, `baseline`, `forward-enabled`, `routing` (baseline then forwarding),
+or `features` as its sole argument. It checks the Asterisk source ACL, verifies
+the WSS CA and hostname, and cleans up containers and disposable volumes on
+success or failure. Only fixed signaling summaries and test output are saved
+under ignored `artifacts/browser/`; raw SIP messages and credentials are not.
+The script makes that directory group-writable and gives the non-root runner
+its owning group so artifact writes also work on Linux CI bind mounts.

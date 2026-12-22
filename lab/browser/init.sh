@@ -21,6 +21,9 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 install -m 644 ca.crt /browser/ca.crt
 install -m 644 server.crt /ksip/server.pem
 install -m 600 -o 10001 -g 10001 server.key /ksip/server.key
+# Mount points for the separately bound configuration and guest under read-only /lab.
+install -m 644 /dev/null /ksip/ws.toml
+install -m 644 /dev/null /ksip/ws.wasm
 install -m 644 dtls.crt /asterisk/dtls.crt
 install -m 600 -o 1000 -g 999 dtls.key /asterisk/dtls.key
 for user in alice bob carol; do
