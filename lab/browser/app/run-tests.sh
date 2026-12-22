@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+case "${KSIP_BROWSER_PHASE:-basic}" in basic) ;; *) printf '%s\n' 'Unsupported browser test phase' >&2; exit 2 ;; esac
+nss_db=/home/pwuser/.pki/nssdb
+trap 'rm -rf "$nss_db"; rm -f /tmp/ksip-tone.wav' EXIT
+mkdir -p "$nss_db" /artifacts
+test -r /run/browser-secrets/ca.crt
+for identity in alice bob carol; do test -s "/run/browser-secrets/$identity"; done
+certutil -N -d "sql:$nss_db" --empty-password
+certutil -A -d "sql:$nss_db" -n "KSIP synthetic browser lab" -t 'C,,' -i /run/browser-secrets/ca.crt
+node /app/tests/tone.mjs
+npm test
