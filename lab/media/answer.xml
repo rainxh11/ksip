@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<scenario name="Answer ACK BYE through KSIP">
+  <send retrans="500"><![CDATA[
+INVITE sip:100@sip.lab.invalid SIP/2.0
+Via: SIP/2.0/UDP 172.29.92.20:5061;branch=z9hG4bK-answer-[call_number];rport
+From: <sip:caller@sip.lab.invalid>;tag=[call_number]
+To: <sip:100@sip.lab.invalid>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:caller@172.29.92.20:5061>
+Max-Forwards: 70
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=sipp 1 1 IN IP4 172.29.92.20
+s=KSIP synthetic lab
+c=IN IP4 172.29.92.20
+t=0 0
+m=audio 12000 RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+a=sendrecv
+]]></send>
+  <recv response="100" optional="true" />
+  <recv response="180" optional="true" />
+  <recv response="183" optional="true" />
+  <recv response="200" rrs="true" />
+  <send><![CDATA[
+ACK [next_url] SIP/2.0
+Via: SIP/2.0/UDP 172.29.92.20:5061;branch=z9hG4bK-ack-[call_number];rport
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+CSeq: 1 ACK
+[routes]
+Max-Forwards: 70
+Content-Length: 0
+
+]]></send>
+  <pause milliseconds="200" />
+  <send retrans="500"><![CDATA[
+BYE [next_url] SIP/2.0
+Via: SIP/2.0/UDP 172.29.92.20:5061;branch=z9hG4bK-bye-[call_number];rport
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+CSeq: 2 BYE
+[routes]
+Max-Forwards: 70
+Content-Length: 0
+
+]]></send>
+  <recv response="200" />
+</scenario>

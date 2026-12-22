@@ -1,0 +1,86 @@
+services:
+  rtpengine:
+    build: {context: ../.., dockerfile: lab/media/Dockerfile.rtpengine}
+    image: ksip-rtpengine:mr26.1.1.9
+    command:
+      - --foreground
+      - --log-stderr
+      - --table=-1
+      - --interface=172.29.92.12
+      - --listen-ng=172.29.92.12:2223
+      - --port-min=30000
+      - --port-max=30100
+      - --delete-delay=0
+      - --num-threads=2
+      - --media-num-threads=2
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    networks:
+      lab: {ipv4_address: 172.29.92.12}
+  asterisk:
+    build: {context: ../.., dockerfile: lab/media/Dockerfile.asterisk}
+    image: ksip-media-asterisk:20.22.0
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'core show uptime' | grep -q 'System uptime'"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks:
+      lab: {ipv4_address: 172.29.92.11}
+  ksip:
+    image: ksip:lab
+    command: ["--config", "/lab/server.toml"]
+    environment: {NO_COLOR: "1"}
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - type: bind
+        source: ./server.toml
+        target: /lab/server.toml
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ../../artifacts/proxy.wasm
+        target: /lab/router.wasm
+        read_only: true
+        bind: {create_host_path: false}
+    networks:
+      lab: {ipv4_address: 172.29.92.10}
+  capture-relay:
+    build: {context: ../.., dockerfile: lab/media/Dockerfile.probe}
+    entrypoint: ["tcpdump", "-Z", "root", "--immediate-mode", "-i", "any", "-U", "-s", "0", "-w", "/artifacts/relay.pcap", "udp"]
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    network_mode: service:rtpengine
+    volumes: ["../../artifacts/media:/artifacts"]
+    depends_on: [rtpengine]
+  capture-sip:
+    build: {context: ../.., dockerfile: lab/media/Dockerfile.probe}
+    entrypoint: ["tcpdump", "-Z", "root", "--immediate-mode", "-i", "any", "-U", "-s", "0", "-w", "/artifacts/asterisk.pcap", "udp port 5060"]
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    network_mode: service:asterisk
+    volumes: ["../../artifacts/media:/artifacts"]
+    depends_on:
+      asterisk: {condition: service_healthy}
+  probe:
+    build: {context: ../.., dockerfile: lab/media/Dockerfile.probe}
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes: ["../../artifacts/media:/artifacts"]
+    networks:
+      lab: {ipv4_address: 172.29.92.20}
+networks:
+  lab:
+    internal: true
+    ipam:
+      config: [{subnet: 172.29.92.0/24}]
