@@ -31,9 +31,8 @@ impl Message {
             .ok_or(ParseError::InvalidLength)?;
         header.value = body.len().to_string();
         message.body = body.to_vec();
-        if message.serialize().len() > limits.max_message_bytes {
-            return Err(ParseError::LimitExceeded);
-        }
+        // The new decimal length can also increase the serialized header size.
+        Self::parse_datagram(&message.serialize(), &limits)?;
         Ok(message)
     }
 }
