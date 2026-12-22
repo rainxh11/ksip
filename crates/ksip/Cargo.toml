@@ -16,4 +16,5 @@ ksip-transaction = { path = "../transaction" }
 ksip-registrar = { path = "../registrar" }
 sha2 = "=0.10.9"
 ksip-transport = { path = "../transport" }
+ksip-media = { path = "../media" }
 httparse = "=1.10.1"

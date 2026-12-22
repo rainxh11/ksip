@@ -765,6 +765,7 @@ version = "0.1.0"
 dependencies = [
  "httparse",
  "ksip-config",
+ "ksip-media",
  "ksip-registrar",
  "ksip-runtime",
  "ksip-sip",
@@ -787,6 +788,14 @@ dependencies = [
  "sha2",
  "toml",
  "zeroize",
+]
+
+[[package]]
+name = "ksip-media"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
