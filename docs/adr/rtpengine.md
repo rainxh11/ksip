@@ -26,3 +26,10 @@ preserves accepted state; the media session is deleted at bounded dialog expiry
 until that bound and is not a complete recovery or production-readiness claim.
 A failed initial INVITE schedules deletion after transaction retention so that a
 crossed late 2xx can still be handled. No media effect is blindly retried.
+
+The media profile is mutually exclusive with registrar, proxy groups, guest
+edits, named services and signed reload. Queued work invalidated by CANCEL or
+timeout must be suppressed before the worker sends it. During shutdown, queued
+work is stopped rather than starting new cleanup; RTPengine's external expiry
+is needed for any allocations that remain. An ambiguous delete remains in the
+journal until process restart.
