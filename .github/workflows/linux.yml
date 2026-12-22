@@ -68,6 +68,9 @@ jobs:
           sh lab/asterisk/run.sh
           sh lab/asterisk/run-group.sh
           sh lab/refresh/run.sh
+      - name: Verify RTPengine media and cleanup through Asterisk
+        timeout-minutes: 10
+        run: sh lab/media/run.sh
       - name: Verify retransmissions and cancellation races with SIPp
         timeout-minutes: 6
         run: |
@@ -119,6 +122,9 @@ jobs:
             artifacts/sipp/
             artifacts/routing/
             artifacts/asterisk/
+            artifacts/media/junit.xml
+            artifacts/media/results.json
+            artifacts/media/capture-summary.json
             artifacts/refresh/
             artifacts/lifecycle/
             artifacts/recovery/

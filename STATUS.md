@@ -24,9 +24,9 @@ its full roadmap gate regardless of the percentage.
 | Registration and transport | 100% | 100% | Digest and relay authorization, contacts and expiry, dialog route sets, TCP and TLS health with fixed UDP DNS pinning |
 | Configuration and lifecycle | 100% | 100% | TOML and schema, generation pinning and live swaps, safe fallback and recovery, rollback and named-service revocation |
 | Named services | 100% | 100% | PostgreSQL, MariaDB, REST, bounded continuations and cancellation |
-| Browser and media | 0% | 0% | SIP.js React over WS/WSS, browser calls, RTPengine offer/answer/delete and mute, second leg after Asterisk answer |
+| Browser and media | 75% | 75% | SIP.js React over WS/WSS, browser calls, RTPengine offer/answer/delete and mute, second leg after Asterisk answer |
 | Call features | 0% | 0% | Forwarding, do not disturb, attended transfer, unattended transfer |
-| **Total** | **83.3%** | **83.3%** | **40 source and 40 acceptance checkpoints** |
+| **Total** | **89.6%** | **89.6%** | **43 source and 43 acceptance checkpoints** |
 
 ## Evidence log
 
@@ -166,13 +166,27 @@ No direct SQL, durable writes, arbitrary URLs or general service access.
 Revocation is process-local for named lookups. It cannot recall sent
 bytes or revoke a signing key. See the [operator policy](docs/adr/signed-reload.md).
 
+### Phase 7 media and browser interop
+
+| Owner | Check | Result |
+|---|---|---|
+| Orchestrator | bc661db archive in Docker with Forge 0.2.2, prebuilt SDK artifacts | Exit 0. Formatting, strict workspace and all-feature server Clippy, 222 workspace tests and 23 optional DNS transport tests. The three ignored tests passed separately using real artifacts. Service, failure, proxy and C# conformance passed. Audit of 225 locked packages returned zero findings in the bundled DB. |
+| Engine and host | 59c80bf and 7959a3e, Forge transaction, media and server checks | Exit 0. 73 transaction, five media client and 42 server checks. Staged offer and answer, deferred cleanup, cancellation, stale completion, forbidden early SDP and ACK payload coverage. |
+| Media lab | f8497d8, `sh lab/media/run.sh` on 4ad6bc4fc400, 34,231,643 bytes | First run 4/7. The five-second probe stopped before negative transaction expiry. Rerun 7/7, exit 0. Captures verified one branch per call, SDP relay addresses, PCMU echo across four directed legs and one NG delete per session. Rejection and cancellation deleted at 32.010s and 32.022s after the final response. |
+| Browser team | `sh lab/browser/run.sh basic` on af1e049c4cb3 | Exit 0, 2/2 Chromium calls, WS and WSS. Each registered two SIP.js users, exchanged bidirectional audio, muted the caller, measured sustained silence at the receiver, resumed audio and ended with BYE. An earlier run misidentified the 401 ACK. A subsequent call failed to answer on both transports before a passing rerun. The cause of that failure is unconfirmed. |
+| Orchestrator | `sh lab/dns/run.sh` against 4c879d2f680b built from 0e628ee | Exit 0. Established dialog survived TTL expiry, fresh request denied, one INVITE captured and mismatched startup refused. |
+
+Browser media uses Asterisk WebRTC. RTPengine was tested separately with
+single-stream PCMU on UDP. No browser-to-RTPengine or NAT traversal claim.
+Failed answer rewriting can retain an accepted leg for up to one hour.
+See the [media decision](docs/adr/rtpengine.md).
+
 ## Open gates
 
-Next verify RTPengine control and relayed media, WebSocket signaling and
-real browser calls. The phase 7 media and browser labs are separate.
+Next verify the separate second leg, denied destinations and transfer flows.
 Registration success alone does not authorize relay. Direct RTP echo does not
 exercise RTPengine or browser media. The local routing lab exercises
 overlapping requests but offers no guarantee that they executed concurrently.
-Live call features, media, browsers and later
+Advanced call features and later
 migration and hardening gates remain outstanding. The percentages cover the
 listed checkpoints only. They do not express readiness for production.

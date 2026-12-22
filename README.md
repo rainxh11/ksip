@@ -115,6 +115,16 @@ simultaneous answers, failed branches and cancellation races. See the
 The [refresh lab](lab/refresh/README.md) checks a mid-call SDP re-INVITE,
 its second ACK and BYE on the same Asterisk target.
 
+## Relay PCMU through RTPengine
+
+With `ksip:lab` and the Rust proxy guest built, run `sh lab/media/run.sh`.
+The [media lab](lab/media/README.md) uses SIPp, Asterisk and userspace
+RTPengine on an internal network. The host checks the offered SDP, sends a
+bounded NG request and validates the rewritten address and port before
+forwarding. Captures verify media in both directions and cleanup after
+BYE, rejection and CANCEL. See the [media restrictions](docs/adr/rtpengine.md)
+for handling an uncertain answer or delete.
+
 ## Replace a routing component during a call
 
 Run `sh lab/lifecycle/run.sh` with the current image and Rust guest builds.
