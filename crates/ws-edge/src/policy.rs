@@ -169,6 +169,10 @@ pub(crate) struct Flow {
     pending_register: Option<Key>,
     outbound: HashMap<Key, Option<(String, String, u32)>>,
     inbound: HashMap<Key, Option<String>>,
+    inbound_final: HashSet<Key>,
+    inbound_failed: HashMap<Key, (String, String)>,
+    outbound_final: HashSet<Key>,
+    outbound_failed: HashMap<Key, (String, String)>,
     dialogs: HashMap<String, Dialog>,
     rejected: HashSet<Key>,
 }
@@ -214,6 +218,19 @@ impl Flow {
                 let Some(remote) = self.inbound.get(&k) else {
                     return false;
                 };
+                if k.method == "INVITE" && *status >= 200 && self.inbound_final.contains(&k) {
+                    return if *status < 300 {
+                        self.dialogs.get(&k.call_id).is_some_and(|d| {
+                            fields.from_tag == Some(d.from.as_str())
+                                && fields.to_tag == Some(d.to.as_str())
+                        })
+                    } else {
+                        self.inbound_failed.get(&k).is_some_and(|(from, to)| {
+                            fields.from_tag == Some(from.as_str())
+                                && fields.to_tag == Some(to.as_str())
+                        })
+                    };
+                }
                 if k.method == "INVITE" && (200..300).contains(status) {
                     let (Some(from), Some(to)) = (fields.from_tag, fields.to_tag) else {
                         return false;
@@ -232,6 +249,20 @@ impl Flow {
                             remote: remote.clone(),
                         },
                     );
+                }
+                if k.method == "INVITE" && *status >= 200 {
+                    self.inbound_final.insert(k.clone());
+                    if *status >= 300 {
+                        let (Some(from), Some(to)) = (fields.from_tag, fields.to_tag) else {
+                            return false;
+                        };
+                        self.inbound_failed
+                            .insert(k.clone(), (from.into(), to.into()));
+                    }
+                }
+                if k.method == "BYE" && (200..300).contains(status) {
+                    if !self.dialogs.get(&k.call_id).is_some_and(|d| matches!((fields.from_tag, fields.to_tag), (Some(a), Some(b)) if (a == d.from && b == d.to) || (a == d.to && b == d.from))) { return false; }
+                    self.dialogs.remove(&k.call_id);
                 }
                 true
             }
@@ -302,6 +333,16 @@ impl Flow {
                         if !self.outbound.contains_key(&invite) {
                             return false;
                         }
+                        if method == "ACK" {
+                            if !self.outbound_failed.get(&invite).is_some_and(|(from, to)| {
+                                fields.from_tag == Some(from.as_str())
+                                    && fields.to_tag == Some(to.as_str())
+                            }) {
+                                return false;
+                            }
+                        } else if self.outbound_final.contains(&invite) {
+                            return false;
+                        }
                     }
                     "INVITE" | "ACK" | "BYE" | "CANCEL" | "NOTIFY" if dialog => {}
                     "REFER" if dialog => {
@@ -351,10 +392,26 @@ impl Flow {
                     && self.inbound.contains_key(&Key {
                         method: "INVITE".into(),
                         ..k.clone()
+                    })
+                    && !self.inbound_final.contains(&Key {
+                        method: "INVITE".into(),
+                        ..k.clone()
                     });
+                let failed_ack = method == "ACK"
+                    && self
+                        .inbound_failed
+                        .get(&Key {
+                            method: "INVITE".into(),
+                            ..k.clone()
+                        })
+                        .is_some_and(|(from, to)| {
+                            fields.from_tag == Some(from.as_str())
+                                && fields.to_tag == Some(to.as_str())
+                        });
                 if !initial_invite
                     && !options
                     && !pending_cancel
+                    && !failed_ack
                     && !(dialog
                         && matches!(
                             method.as_str(),
@@ -380,6 +437,19 @@ impl Flow {
                 let Some(user) = self.outbound.get(&k) else {
                     return false;
                 };
+                if k.method == "INVITE" && *status >= 200 && self.outbound_final.contains(&k) {
+                    return if *status < 300 {
+                        self.dialogs.get(&k.call_id).is_some_and(|d| {
+                            fields.from_tag == Some(d.from.as_str())
+                                && fields.to_tag == Some(d.to.as_str())
+                        })
+                    } else {
+                        self.outbound_failed.get(&k).is_some_and(|(from, to)| {
+                            fields.from_tag == Some(from.as_str())
+                                && fields.to_tag == Some(to.as_str())
+                        })
+                    };
+                }
                 if k.method == "REGISTER" && (200..300).contains(status) {
                     if self.pending_register.as_ref() != Some(&k) {
                         return false;
@@ -432,6 +502,20 @@ impl Flow {
                             remote,
                         },
                     );
+                }
+                if k.method == "INVITE" && *status >= 200 {
+                    self.outbound_final.insert(k.clone());
+                    if *status >= 300 {
+                        let (Some(from), Some(to)) = (fields.from_tag, fields.to_tag) else {
+                            return false;
+                        };
+                        self.outbound_failed
+                            .insert(k.clone(), (from.into(), to.into()));
+                    }
+                }
+                if k.method == "BYE" && (200..300).contains(status) {
+                    if !self.dialogs.get(&k.call_id).is_some_and(|d| matches!((fields.from_tag, fields.to_tag), (Some(a), Some(b)) if (a == d.from && b == d.to) || (a == d.to && b == d.from))) { return false; }
+                    self.dialogs.remove(&k.call_id);
                 }
                 true
             }
@@ -568,6 +652,90 @@ mod tests {
         let wrong = wire.replace("sip:asterisk@server.invalid", "sip:attacker.invalid");
         let wrong = Message::parse_datagram(wrong.as_bytes(), &ParseLimits::default()).unwrap();
         assert!(!flow.client(&wrong, false));
+    }
+
+    #[test]
+    fn upstream_ack_for_rejected_inbound_invite_requires_exact_transaction_and_tags() {
+        let mut flow = Flow {
+            registered: Some(("1001".into(), Instant::now() + Duration::from_secs(30))),
+            ..Flow::default()
+        };
+        let invite = parse(
+            "INVITE sip:random@client.invalid SIP/2.0",
+            "INVITE",
+            "1002",
+            "1001",
+            "Contact: <sip:1002@server.invalid>\r\n",
+        );
+        assert!(flow.upstream(&invite));
+        let final_response = "SIP/2.0 486 Busy Here\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK123\r\nFrom: <sip:1002@sip.lab.invalid>;tag=from1\r\nTo: <sip:1001@sip.lab.invalid>;tag=to1\r\nCall-ID: flow123\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n";
+        let final_response =
+            Message::parse_datagram(final_response.as_bytes(), &ParseLimits::default()).unwrap();
+        assert!(flow.client(&final_response, false));
+        let ack = "ACK sip:random@client.invalid SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK123\r\nFrom: <sip:1002@sip.lab.invalid>;tag=from1\r\nTo: <sip:1001@sip.lab.invalid>;tag=to1\r\nCall-ID: flow123\r\nCSeq: 1 ACK\r\nContent-Length: 0\r\n\r\n";
+        for bad in [
+            ack.replace("tag=to1", "tag=other"),
+            ack.replace("z9hG4bK123", "z9hG4bKother"),
+            ack.replace("flow123", "other"),
+        ] {
+            assert!(!flow.upstream(
+                &Message::parse_datagram(bad.as_bytes(), &ParseLimits::default()).unwrap()
+            ));
+        }
+        assert!(
+            flow.upstream(
+                &Message::parse_datagram(ack.as_bytes(), &ParseLimits::default()).unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn successful_bye_retires_dialog_in_both_directions() {
+        for client_initiated in [true, false] {
+            let mut flow = Flow::default();
+            flow.dialogs.insert(
+                "flow123".into(),
+                Dialog {
+                    from: "from1".into(),
+                    to: "to1".into(),
+                    remote: "sip:asterisk@server.invalid".into(),
+                },
+            );
+            let request = "BYE sip:asterisk@server.invalid SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bKbye\r\nFrom: <sip:1001@sip.lab.invalid>;tag=from1\r\nTo: <sip:1002@sip.lab.invalid>;tag=to1\r\nCall-ID: flow123\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n";
+            let bye = Message::parse_datagram(request.as_bytes(), &ParseLimits::default()).unwrap();
+            assert!(if client_initiated {
+                flow.client(&bye, false)
+            } else {
+                flow.upstream(&bye)
+            });
+            let response = request.replacen(
+                "BYE sip:asterisk@server.invalid SIP/2.0",
+                "SIP/2.0 200 OK",
+                1,
+            );
+            let response =
+                Message::parse_datagram(response.as_bytes(), &ParseLimits::default()).unwrap();
+            assert!(if client_initiated {
+                flow.upstream(&response)
+            } else {
+                flow.client(&response, false)
+            });
+            assert!(!flow.client(&bye, false));
+            assert!(!flow.upstream(&bye));
+        }
+    }
+
+    #[test]
+    fn stale_invite_final_cannot_restore_a_retired_dialog() {
+        let mut flow = Flow::default();
+        let final_response = "SIP/2.0 200 OK\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK123\r\nFrom: <sip:1001@sip.lab.invalid>;tag=from1\r\nTo: <sip:1002@sip.lab.invalid>;tag=to1\r\nCall-ID: flow123\r\nCSeq: 1 INVITE\r\nContact: <sip:asterisk@server.invalid>\r\nContent-Length: 0\r\n\r\n";
+        let response =
+            Message::parse_datagram(final_response.as_bytes(), &ParseLimits::default()).unwrap();
+        let k = key(&response).unwrap();
+        flow.outbound.insert(k.clone(), None);
+        flow.outbound_final.insert(k);
+        assert!(!flow.upstream(&response));
+        assert!(flow.dialogs.is_empty());
     }
 
     #[test]
