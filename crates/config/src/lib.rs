@@ -37,6 +37,22 @@ pub struct Config {
     pub reload: Option<ReloadConfig>,
     /// Opt-in fixed named service adapters, never exposed to guests as sockets.
     pub services: Option<Services>,
+    /// Fixed RTPengine endpoint and approved relay address, unavailable to guests.
+    pub media: Option<MediaConfig>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaConfig {
+    pub endpoint: SocketAddr,
+    pub relay_ip: IpAddr,
+    pub port_min: u16,
+    pub port_max: u16,
+}
+impl fmt::Debug for MediaConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MediaConfig { [redacted] }")
+    }
 }
 
 /// Operator-granted addresses for the three named service adapters.
@@ -122,6 +138,7 @@ struct RawConfig {
     stream: Option<RawStream>,
     reload: Option<reload::RawReload>,
     services: Option<Services>,
+    media: Option<MediaConfig>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -226,6 +243,40 @@ fn validate_services(
         }
     }
     Ok(services)
+}
+
+fn validate_media(
+    media: MediaConfig,
+    listen: SocketAddr,
+    proxy: &Proxy,
+    stream: Option<&StreamConfig>,
+) -> Result<MediaConfig, ConfigError> {
+    let private = |ip: IpAddr| matches!(ip, IpAddr::V4(v4) if v4.is_private() && !matches!(v4.octets()[3], 0 | 255));
+    if !private(media.endpoint.ip())
+        || !private(media.relay_ip)
+        || media.endpoint.port() == 0
+        || media.port_min < 1024
+        || media.port_max < media.port_min
+        || media.port_max - media.port_min > 2_048
+    {
+        return Err(ConfigError("invalid media endpoint or relay address"));
+    }
+    let overlaps = |listener: SocketAddr| {
+        listener.port() == media.endpoint.port()
+            && (listener.ip().is_unspecified()
+                || listener.ip() == media.endpoint.ip()
+                || matches!(listener.ip(), IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some_and(|mapped| IpAddr::V4(mapped) == media.endpoint.ip())))
+    };
+    if [proxy.advertised, proxy.trusted_ingress, proxy.upstream].contains(&media.endpoint)
+        || overlaps(listen)
+        || stream.is_some_and(|s| {
+            s.tcp_listen.is_some_and(overlaps)
+                || s.tls.as_ref().is_some_and(|tls| overlaps(tls.listen))
+        })
+    {
+        return Err(ConfigError("media endpoint conflicts with SIP endpoint"));
+    }
+    Ok(media)
 }
 
 fn validate_proxy(
@@ -525,6 +576,16 @@ impl Config {
         {
             return Err(ConfigError("incompatible services configuration"));
         }
+        if raw.media.is_some()
+            && (raw.registrar.is_some()
+                || raw.reload.is_some()
+                || raw.services.is_some()
+                || csharp_clock
+                || raw.routing.allow_edits
+                || raw.proxy.as_ref().is_none_or(|proxy| proxy.group.is_some()))
+        {
+            return Err(ConfigError("incompatible media configuration"));
+        }
         let registrar = raw
             .registrar
             .map(|setting| load_registrar(path, setting, &raw.application.domain))
@@ -548,6 +609,19 @@ impl Config {
             )?),
             None => None,
         };
+        let media = raw
+            .media
+            .map(|media| {
+                validate_media(
+                    media,
+                    raw.server.listen,
+                    proxy
+                        .as_ref()
+                        .ok_or(ConfigError("media requires a proxy"))?,
+                    stream.as_ref(),
+                )
+            })
+            .transpose()?;
         let name = &raw.routing.component;
         let mut parts = Path::new(name).components();
         if !matches!(parts.next(), Some(Component::Normal(_)))
@@ -608,6 +682,7 @@ impl Config {
                 stream,
                 reload,
                 services,
+                media,
             })
         }
     }

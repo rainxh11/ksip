@@ -125,6 +125,36 @@ fn rejects_fifos_without_blocking() {
 const PROXY: &str = "[proxy]\nadvertised = '172.29.83.10:5060'\ntrusted_ingress = '172.29.83.12:5060'\nupstream = '172.29.83.11:5060'\ntarget_domain = 'target.lab.invalid'\n";
 
 #[test]
+fn media_is_host_only_and_restricted_to_fixed_proxy() {
+    let lab = Lab::new();
+    let media = "[media]\nendpoint = '172.29.83.14:2223'\nrelay_ip = '172.29.83.14'\nport_min = 30000\nport_max = 30100\n";
+    let baseline = lab.load(&format!("{VALID}{PROXY}")).unwrap();
+    let config = lab.load(&format!("{VALID}{PROXY}{media}")).unwrap();
+    assert_eq!(config.config_json, baseline.config_json);
+    let settings = config.media.unwrap();
+    assert_eq!(settings.endpoint.to_string(), "172.29.83.14:2223");
+    assert!(!format!("{settings:?}").contains("172.29"));
+    assert!(lab.load(&format!("{VALID}{media}")).is_err());
+    for bad in [
+        media.replace("172.29.83.14:2223", "8.8.8.8:2223"),
+        media.replace("172.29.83.14:2223", "172.29.83.11:5060"),
+        media.replace("172.29.83.14:2223", "172.29.83.14:0"),
+        media.replace("relay_ip = '172.29.83.14'", "relay_ip = '127.0.0.1'"),
+        media.replace("port_min = 30000", "port_min = 30101"),
+        format!("{media}extra = true\n"),
+    ] {
+        assert!(lab.load(&format!("{VALID}{PROXY}{bad}")).is_err());
+    }
+    let edited = VALID.replace(
+        "component = 'router.wasm'",
+        "component = 'router.wasm'\nallow_edits = true",
+    );
+    assert!(lab.load(&format!("{edited}{PROXY}{media}")).is_err());
+    assert!(lab.load(&format!("{VALID}{PROXY}{GROUP}{media}")).is_err());
+    assert!(lab.load(&format!("{VALID}{PROXY}{media}[services]\nrest='172.29.83.20:80'\npostgres='172.29.83.21:80'\nmariadb='172.29.83.22:80'\n")).is_err());
+}
+
+#[test]
 fn proxy_is_host_only_and_validates_wildcard_listener() {
     let lab = Lab::new();
     let base = lab.load(VALID).unwrap();
