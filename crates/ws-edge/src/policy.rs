@@ -84,6 +84,78 @@ fn local_user(uri: &str) -> Option<&str> {
     }
 }
 
+// Replaces is the only accepted URI header. Decode strictly and then require an
+// already established dialog in this connection; no decoded data is emitted.
+fn replaces_matches(
+    query: &str,
+    target: &str,
+    current: &str,
+    dialogs: &HashMap<String, Dialog>,
+) -> bool {
+    let Some((name, encoded)) = query.split_once('=') else {
+        return false;
+    };
+    if !name.eq_ignore_ascii_case("replaces") || encoded.contains('&') || encoded.len() > 1024 {
+        return false;
+    }
+    let mut decoded = Vec::with_capacity(encoded.len());
+    let mut bytes = encoded.bytes();
+    while let Some(b) = bytes.next() {
+        let b = if b == b'%' {
+            let (Some(a), Some(b)) = (bytes.next(), bytes.next()) else {
+                return false;
+            };
+            let (Some(a), Some(b)) = ((a as char).to_digit(16), (b as char).to_digit(16)) else {
+                return false;
+            };
+            (a * 16 + b) as u8
+        } else {
+            b
+        };
+        if !(33..=126).contains(&b) {
+            return false;
+        }
+        decoded.push(b);
+    }
+    let Ok(decoded) = std::str::from_utf8(&decoded) else {
+        return false;
+    };
+    let mut parts = decoded.split(';');
+    let Some(call_id) = parts.next().filter(|v| !v.is_empty() && v.len() <= 256) else {
+        return false;
+    };
+    let mut from = None;
+    let mut to = None;
+    for part in parts {
+        let Some((name, value)) = part.split_once('=') else {
+            return false;
+        };
+        if value.is_empty()
+            || value.len() > 256
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-.!%*_+`'~".contains(&b))
+        {
+            return false;
+        }
+        if name.eq_ignore_ascii_case("from-tag") && from.replace(value).is_none() {
+            continue;
+        }
+        if name.eq_ignore_ascii_case("to-tag") && to.replace(value).is_none() {
+            continue;
+        }
+        return false;
+    }
+    if call_id == current {
+        return false;
+    }
+    let Some(dialog) = dialogs.get(call_id) else {
+        return false;
+    };
+    dialog.remote == target
+        && matches!((from, to), (Some(a), Some(b)) if (a == dialog.from && b == dialog.to) || (a == dialog.to && b == dialog.from))
+}
+
 #[derive(Clone)]
 struct Dialog {
     from: String,
@@ -239,16 +311,13 @@ impl Flow {
                         let Ok(parsed) = SipUri::parse(refer) else {
                             return false;
                         };
-                        if parsed.scheme != "sip"
-                            || parsed.host != "sip.lab.invalid"
-                            || parsed.port.is_some()
-                            || parsed.parameters().next().is_some()
-                            || parsed.query.is_some()
-                            || !matches!(
-                                parsed.user,
-                                Some("1001" | "1002" | "1003" | "2000" | "2001")
-                            )
-                        {
+                        let allowed = match parsed.query {
+                            Some(query) => refer.split_once('?').is_some_and(|(target, _)| {
+                                replaces_matches(query, target, &k.call_id, &self.dialogs)
+                            }),
+                            None => local_user(refer).is_some(),
+                        };
+                        if !allowed {
                             return false;
                         }
                     }
@@ -269,11 +338,26 @@ impl Flow {
         };
         match msg.start_line() {
             StartLine::Request { method, .. } => {
-                if self
-                    .registered
-                    .as_ref()
-                    .is_none_or(|(_, until)| Instant::now() >= *until)
-                    || (self.inbound.len() >= MAX_TRANSACTIONS && !self.inbound.contains_key(&k))
+                if self.inbound.len() >= MAX_TRANSACTIONS && !self.inbound.contains_key(&k) {
+                    return false;
+                }
+                let dialog = self.dialogs.get(&k.call_id).is_some_and(|d| {
+                    matches!((fields.from_tag, fields.to_tag), (Some(a), Some(b)) if (a == d.from && b == d.to) || (a == d.to && b == d.from))
+                });
+                let initial_invite =
+                    method == "INVITE" && fields.to_tag.is_none() && self.authenticated();
+                let pending_cancel = method == "CANCEL"
+                    && self.inbound.contains_key(&Key {
+                        method: "INVITE".into(),
+                        ..k.clone()
+                    });
+                if !initial_invite
+                    && !pending_cancel
+                    && !(dialog
+                        && matches!(
+                            method.as_str(),
+                            "INVITE" | "ACK" | "BYE" | "CANCEL" | "REFER" | "NOTIFY"
+                        ))
                 {
                     return false;
                 }
@@ -476,5 +560,51 @@ mod tests {
         assert!(!Flow::default().consume_rejected_ack(&ack));
         assert!(flow.consume_rejected_ack(&ack));
         assert!(!flow.consume_rejected_ack(&ack));
+    }
+
+    #[test]
+    fn replaces_must_name_a_dialog_and_both_tags_on_this_flow() {
+        let mut dialogs = HashMap::new();
+        dialogs.insert(
+            "call@example.invalid".into(),
+            Dialog {
+                from: "alpha".into(),
+                to: "beta".into(),
+                remote: "sip:1001@sip.lab.invalid".into(),
+            },
+        );
+        let valid = "Replaces=call%40example.invalid%3Bto-tag%3Dbeta%3Bfrom-tag%3Dalpha";
+        assert!(replaces_matches(
+            valid,
+            "sip:1001@sip.lab.invalid",
+            "current",
+            &dialogs
+        ));
+        assert!(!replaces_matches(
+            valid,
+            "sip:attacker.invalid",
+            "current",
+            &dialogs
+        ));
+        assert!(!replaces_matches(
+            valid,
+            "sip:1001@sip.lab.invalid",
+            "call@example.invalid",
+            &dialogs
+        ));
+        for bad in [
+            "Replaces=other%40example.invalid%3Bto-tag%3Dbeta%3Bfrom-tag%3Dalpha",
+            "Replaces=call%40example.invalid%3Bto-tag%3Dbeta%3Bfrom-tag%3Dwrong",
+            "Replaces=call%40example.invalid%3Bto-tag%3Dbeta%3Bfrom-tag%3Dalpha&Route=sip:outside.invalid",
+            "Replaces=call%40example.invalid%0D%0A",
+            "Replaces=call%40example.invalid%3Bto-tag%3Dbeta%3Bfrom-tag%3Dalpha%3Bfrom-tag%3Dalpha",
+        ] {
+            assert!(!replaces_matches(
+                bad,
+                "sip:1001@sip.lab.invalid",
+                "current",
+                &dialogs
+            ));
+        }
     }
 }
