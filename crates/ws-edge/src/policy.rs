@@ -344,7 +344,7 @@ impl Flow {
                             return false;
                         }
                     }
-                    "INVITE" | "ACK" | "BYE" | "CANCEL" | "NOTIFY" if dialog => {}
+                    "INVITE" | "ACK" | "BYE" | "NOTIFY" if dialog => {}
                     "REFER" if dialog => {
                         let Some(refer) = one(msg, "refer-to").and_then(address_uri) else {
                             return false;
@@ -415,7 +415,7 @@ impl Flow {
                     && !(dialog
                         && matches!(
                             method.as_str(),
-                            "INVITE" | "ACK" | "BYE" | "CANCEL" | "REFER" | "NOTIFY"
+                            "INVITE" | "ACK" | "BYE" | "REFER" | "NOTIFY"
                         ))
                 {
                     return false;
@@ -703,6 +703,11 @@ mod tests {
             );
             let request = "BYE sip:asterisk@server.invalid SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bKbye\r\nFrom: <sip:1001@sip.lab.invalid>;tag=from1\r\nTo: <sip:1002@sip.lab.invalid>;tag=to1\r\nCall-ID: flow123\r\nCSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n";
             let bye = Message::parse_datagram(request.as_bytes(), &ParseLimits::default()).unwrap();
+            let cancel = request.replace("BYE", "CANCEL");
+            let cancel =
+                Message::parse_datagram(cancel.as_bytes(), &ParseLimits::default()).unwrap();
+            assert!(!flow.client(&cancel, false));
+            assert!(!flow.upstream(&cancel));
             assert!(if client_initiated {
                 flow.client(&bye, false)
             } else {
