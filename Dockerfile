@@ -10,6 +10,7 @@ RUN sh /tmp/install_forge_linux.sh && rm /tmp/install_forge_linux.sh \
 WORKDIR /workspace
 
 FROM dev AS build
+ARG KSIP_FEATURES=
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
 COPY crates ./crates
 COPY wit ./wit
@@ -17,7 +18,13 @@ COPY config ./config
 RUN --mount=type=cache,target=/cache/cargo,sharing=locked \
     --mount=type=cache,target=/cache/forge-target,sharing=locked \
     --mount=type=cache,target=/cache/forge-store,sharing=locked \
-    forge build --locked --release --target x86_64-unknown-linux-musl --bin ksip \
+    case "$KSIP_FEATURES" in \
+      "") set -- ;; \
+      browser-edge) set -- --features browser-edge ;; \
+      *) echo "Unsupported KSIP build profile" >&2; exit 1 ;; \
+    esac \
+    && find crates wit -type f -exec touch {} + \
+    && forge build --locked --release --target x86_64-unknown-linux-musl -p ksip --bin ksip "$@" \
     && install -D /cache/forge-target/x86_64-unknown-linux-musl/release/ksip /build/ksip
 
 FROM alpine:3.24.3@sha256:be2656061b536c1883c4034790e21d0a09c5aaaf51968b89368a3c0371ea2c9a AS runtime

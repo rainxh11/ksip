@@ -28,6 +28,7 @@ jobs:
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge test --manifest-path sdks/rust/Cargo.toml --locked --features location-lab
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge test --manifest-path sdks/rust/Cargo.toml --locked --features phase5-deny
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge test --manifest-path sdks/rust/Cargo.toml --locked --features services-lab
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge test --manifest-path sdks/rust/Cargo.toml --locked --features ws-lab
           docker build -f sdks/rust/Dockerfile -t ksip-rust-sdk:0.1.0 .
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache -w /workspace ksip-rust-sdk:0.1.0 sh sdks/rust/build.sh
       - name: TinyGo SDK and component
@@ -43,6 +44,8 @@ jobs:
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin failure_conformance -- artifacts/failure.wasm artifacts/rust.wasm
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin services_conformance -- artifacts/services.wasm
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache -e KSIP_ARTIFACTS=/workspace/artifacts ksip-dev:0.2.2 forge test --locked -p ksip --test generation -- --ignored
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache -e KSIP_ARTIFACTS=/workspace/artifacts ksip-dev:0.2.2 forge test --locked -p ksip-ws-edge --lib -- --ignored
+          docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache ksip-dev:0.2.2 forge clippy --locked -p ksip --features browser-edge --all-targets -- -D warnings
           docker run --rm -v "$PWD:/workspace" -v ksip-ci-cache:/cache -e KSIP_ARTIFACTS=/workspace/artifacts ksip-dev:0.2.2 forge test --locked -p ksip --lib service_executor_must_be_the_same_generation_lease -- --ignored
       - name: Build runtime image
         run: docker build -t ksip:lab .
