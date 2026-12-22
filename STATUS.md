@@ -1,9 +1,10 @@
 # KSIP implementation and acceptance
 
-The first two labs cover the feasibility, UDP and component routing gates in
-[the contract](ksip-plan/AGENTS.md). The full
+The first release is a thin, independently implemented proxy and registrar.
+This table measures the requested implementation and lab scenarios. The
 [roadmap](ksip-plan/docs/07-roadmap.md) and
-[test catalog](ksip-plan/docs/08-testing.md) remain in scope.
+[test catalog](ksip-plan/docs/08-testing.md) also cover production migration
+and release hardening beyond these checkpoints.
 
 Each row has four equally weighted checkpoints, listed in order. A checkpoint
 earns 25 percentage points for reviewed source and separately 25 points for
@@ -24,9 +25,9 @@ its full roadmap gate regardless of the percentage.
 | Registration and transport | 100% | 100% | Digest and relay authorization, contacts and expiry, dialog route sets, TCP and TLS health with fixed UDP DNS pinning |
 | Configuration and lifecycle | 100% | 100% | TOML and schema, generation pinning and live swaps, safe fallback and recovery, rollback and named-service revocation |
 | Named services | 100% | 100% | PostgreSQL, MariaDB, REST, bounded continuations and cancellation |
-| Browser and media | 75% | 75% | SIP.js React over WS/WSS, browser calls, RTPengine offer/answer/delete and mute, second leg after Asterisk answer |
-| Call features | 0% | 0% | Forwarding, do not disturb, attended transfer, unattended transfer |
-| **Total** | **89.6%** | **89.6%** | **43 source and 43 acceptance checkpoints** |
+| Browser and media | 100% | 100% | SIP.js React over WS/WSS, browser calls, RTPengine offer/answer/delete and mute, second leg after Asterisk answer |
+| Call features | 100% | 100% | Forwarding, do not disturb, attended transfer, unattended transfer |
+| **Total** | **100%** | **100%** | **48 source and 48 acceptance checkpoints** |
 
 ## Evidence log
 
@@ -183,12 +184,31 @@ single-stream PCMU on UDP. No browser-to-RTPengine or NAT traversal claim.
 Failed answer rewriting can retain an accepted leg for up to one hour.
 See the [media decision](docs/adr/rtpengine.md).
 
-## Open gates
+### Combined browser acceptance and final verification
 
-Next verify the separate second leg, denied destinations and transfer flows.
-Registration success alone does not authorize relay. Direct RTP echo does not
-exercise RTPengine or browser media. The local routing lab exercises
-overlapping requests but offers no guarantee that they executed concurrently.
-Advanced call features and later
-migration and hardening gates remain outstanding. The percentages cover the
-listed checkpoints only. They do not express readiness for production.
+| Owner | Check | Result |
+|---|---|---|
+| Browser and edge | 701bc87, 5db6159 and 80ec241, `KSIP_BROWSER_IMAGE=ksip:browser-next sh lab/browser/run.sh all` | Exit 0 on f4dc17611507. Nine of nine passed. Earlier missed calls correlated with a SIP.js parse error and digit-leading Docker hostnames in From and Contact. A stable Asterisk hostname fixed the fixture. The client now checks ACK after the successful INVITE response separately from the authentication challenge. |
+| Orchestrator | Clean Git archive e3d0f8b, `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:browser .`, `sh lab/browser/run.sh all` | Exit 0 on f3472dc7819b, 34,916,667 bytes. Freshly rebuilt and validated Rust guest, four SDK tests, non-root read-only runtime check and 9/9 browser tests passed. WSS certificate and source ACL checks passed. No project containers, network or secret volumes remained after teardown. |
+| Orchestrator | Clean archive e3d0f8b, Linux Docker Forge 0.2.2, `forge fmt --all -- --check`, `forge clippy --offline --locked --workspace --all-features --all-targets -- -D warnings`, `forge test --offline --locked --workspace` | Exit 0, 229 tests passed on the standard Docker bridge. A separate attempt with `--network none` failed four RTPengine client tests that bind the mock daemon to the container's private IPv4 address. The explicit ignored WebSocket component test also passed. Forge audit checked 225 packages against 1,653 bundled advisories with no findings. |
+
+The [browser suite](lab/browser/README.md) verified audio, sustained silence
+after mute, restored audio and teardown on both WS and WSS. In the second
+combined run, Bob received his INVITE 2,043 ms after Alice received 200 OK.
+Extension 2001 reached Bob before forwarding and Carol after the dialplan
+flag changed. DND returned 486, the clients completed ACK processing and a
+new call succeeded. Both transfers produced REFER and a final NOTIFY with a
+200 status fragment. Only the attended call included Replaces. Bob and
+Carol exchanged audio in both directions after each transfer. The unknown
+destination received 403 with no additional upstream INVITE.
+
+## Remaining roadmap work
+
+These checks cover the tested lab profiles. The browser edge depends on
+Asterisk for registration and call features. The UDP registrar and media
+relay have separate tests. See the [edge restrictions](docs/adr/browser-websocket.md).
+General NAT traversal, presence and topology handling remain outside this
+interop evidence. The routing load test does not guarantee concurrent guest
+execution. The production migration and hardening gates still require
+sanitized reference comparisons, cluster and recovery testing, longer load
+tests, security review and release validation. This is not production sign-off.
