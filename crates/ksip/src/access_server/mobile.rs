@@ -385,7 +385,10 @@ impl Mobile {
                 .is_some_and(|alias| alias.eq_ignore_ascii_case(identity));
             if is_mobile && native_aor == format!("sip:{sip_user}.{}@{}", self.tenant, self.domain)
             {
-                return Ok(format!("sip:{sip_user}@{}", self.domain));
+                // Android compares call-event callee_aor with the qualified
+                // SIP account derived from the current login's tenant code.
+                // Binding and wake must use the very same authorized key.
+                return Ok(native_aor.to_owned());
             }
         }
         Err(Error::Denied)
@@ -755,7 +758,7 @@ mod tests {
                         let body: serde_json::Value =
                             serde_json::from_slice(&bytes[end + 4..]).unwrap();
                         assert_eq!(body["tenant"], "example.test");
-                        assert_eq!(body["aor"], "sip:m-alice@example.test");
+                        assert_eq!(body["aor"], "sip:m-alice.customer@example.test");
                         assert_eq!(body["session_expires_at_utc"], "2023-11-14T22:30:00Z");
                         break;
                     }
@@ -1093,7 +1096,7 @@ mod tests {
                         let body: serde_json::Value =
                             serde_json::from_slice(&bytes[end + 4..]).unwrap();
                         assert_eq!(body["tenant"], "example.test");
-                        assert_eq!(body["callee_aor"], "sip:m-alice@example.test");
+                        assert_eq!(body["callee_aor"], "sip:m-alice.customer@example.test");
                         assert_eq!(body["event_type"], "invite");
                         break;
                     }

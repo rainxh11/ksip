@@ -37,9 +37,11 @@ binding. This can leave a PBX contact until its own expiry.
   route for each enabled WS or WSS listener. Header-supplied destinations
   do not expand this list. This profile uses direct PBX WebRTC media.
 - Mobile push is single-tenant. `parking_host` names the PBX parking contact
-  authority. The public domain and original mobile SIP alias identify a
-  gateway binding. The internal tenant code and qualified SIP account
-  remain separate from the administrative introspection header.
+  authority. Bindings, refreshes, removal and call events retain the exact
+  qualified mobile address `sip:m-user.tenant-code@domain`. Android checks
+  this address against the signed-in account before showing a call. The
+  administrative introspection header is independent of that routing code.
+  Existing clients must register again when migrating unqualified bindings.
 - Give the process a private writable directory (0700) for the 0600
   effect journal. The writer reserves up to 4,096 IDs before transmission.
   A reserved ID remains consumed after a crash. A full, locked or corrupt
