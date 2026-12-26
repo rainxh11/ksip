@@ -57,11 +57,55 @@ review found no safe disposable resources and reclaimed zero bytes.
 The audited private copy matches the upstream Android call test and C#
 forwarding test sources. The six phone scenarios do not assert simultaneous
 sibling wake, a second late registration or continuous transfer audio.
-The existing browser lab covers unconditional PBX forwarding and local
-rejection. Verify actual Saylo conditional forwarding, server-side DND
-and multidevice wake with synthetic provisioning and a KSIP signaling trace.
-An unconfigured C# harness can skip its facts. Require actual executions.
 The isolated profile did not redeploy the private Saylo edge.
+
+### Saylo browser forwarding and server DND
+
+On 2026-12-26 Terra 6.1 audited the private Saylo test copy and provisioning
+API. The orchestrator adapted the copied SIP.js browser peers and exercised
+the five behaviors in `CallForwardingTests.cs` through the deployed
+`ksip:ack-85625ff` access service, Asterisk and the Saylo AGI. The browser
+runner used Linux Docker, the existing test tenant and authorized loopback
+tunnels to the VPS. The access image digest matched the running container.
+The direct registrar profile and its local test release stayed separate.
+
+Run `Invoke-Forwarding.ps1 -SshTarget $target -Scenario $case` from the
+ignored Saylo copy as described in its private `FORWARDING.md`. The browser
+captures log methods, directions and status codes. The tests require one
+initial delivery on each intended leg, real decoded audio on both ends of
+answered calls and both BYE responses. All of the following commands exited
+0 with registration and removal confirmed on each connected browser.
+
+| Case | Observed result |
+|---|---|
+| `control`, `direct` | Both synthetic destinations answered independently. |
+| `Unconditional` | Only the forwarded destination received an INVITE. |
+| `Busy` | The first endpoint returned 486 before the destination was invited. |
+| `NoResponse` | The ringing leg received CANCEL, returned 200 and 487, and received ACK before the destination INVITE. |
+| `Unavailable` | The first endpoint had no live browser. Asterisk recorded CHANUNAVAIL and the AGI chose Unavailable. |
+| `answer` | The original callee answered. The Busy destination received no INVITE. |
+| `dnd` | Server DND returned 486 with neither callee receiving an INVITE. |
+| `dndBusy` | Server DND bypassed the original browser and the Busy destination answered. |
+
+The initial browser runs found a tenant check using the administrative
+header instead of the enterprise GUID, unauthenticated unregister requests
+and a race between the browser session ending and receipt of 200 BYE.
+Use the fixture's GUID-to-VoIP-code conversion, pass the explicit SIP.js
+unregister request headers and wait for both BYE responses. An initial Busy
+run returned 486 to the caller. The AGI was using inherited tenant rules.
+The corrected test selects extension rules for conditional cases as in
+the original C# fixture. The server policy stayed unchanged.
+
+Each run removed its own temporary rule by verified ID and restored
+inheritance. The API can disable DND but cannot restore a null value.
+The DND wrapper restored the original NULL with a guarded single-row
+update on the synthetic tenant, refreshed the service cache and compared
+the entire extension snapshot. Asterisk finished each case idle.
+
+These were SIP.js calls over WS with production Saylo services in a test
+deployment. The scenarios use a browser for the mobile account's desktop
+identity. They grant no credit for xUnit execution, private WSS, phone
+media, multi-device wake or fresh Android testing of this deployment.
 
 ### Early CANCEL migration acceptance
 

@@ -15,6 +15,13 @@ exit 0** including [one approved difference](docs/adr/early-cancel.md).
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- The orchestrator verified [Saylo forwarding and server DND](docs/replacement-progress.md#saylo-browser-forwarding-and-server-dnd)
+  on the deployed ACK release. Nine private SIP.js cases passed, including
+  five forwarding scenarios and two server DND cases. The two direct
+  calls verified both destinations. All nine ended with the original
+  extension settings, no temporary rules and idle Asterisk. Terra 6.1
+  reviewed the private source and API behavior. The scripts stay ignored.
+
 - On 2026-12-26 Terra 6.1, Sol 6.1 and the orchestrator added
   [direct registered WebSocket calls](docs/replacement-progress.md#direct-registered-websocket-calls).
   Alpine `ksip:outbound-f882fe3` passed 35/35 wire cases. Forge passed
