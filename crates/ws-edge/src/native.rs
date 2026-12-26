@@ -259,7 +259,16 @@ impl Server {
     }
     /// Set the shared stop flag before joining.
     pub fn join(self) {
-        let _ = self.thread.join();
+        let _ = self.join_with_snapshot();
+    }
+    /// Join the listener and its workers, then capture their final counters.
+    /// This has the same blocking behavior as `join`; a listener panic is returned.
+    pub fn join_with_snapshot(self) -> thread::Result<HandshakeSnapshot> {
+        let Self {
+            thread, counters, ..
+        } = self;
+        thread.join()?;
+        Ok(counters.snapshot())
     }
 }
 

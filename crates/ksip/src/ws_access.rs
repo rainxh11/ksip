@@ -280,8 +280,15 @@ impl Registry {
 
 /// Listener handles and a bounded event queue; messages are consumed by one owner.
 pub struct WebSocketServers {
-    servers: Vec<native::Server>,
+    servers: Vec<(ListenerKind, native::Server)>,
     receiver: Receiver<Event>,
+}
+
+/// Fixed transport labels independent of which listeners are enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListenerKind {
+    Ws,
+    Wss,
 }
 
 impl WebSocketServers {
@@ -297,16 +304,18 @@ impl WebSocketServers {
             .map(|wss| native::server_tls_pem(&wss.certificate, &wss.private_key))
             .transpose()?;
         let (sender, receiver) = mpsc::sync_channel(256);
-        let mut servers: Vec<native::Server> = Vec::new();
+        let mut servers: Vec<(ListenerKind, native::Server)> = Vec::new();
         let listeners = [
-            settings.ws_listen.map(|address| (address, None)),
+            settings
+                .ws_listen
+                .map(|address| (ListenerKind::Ws, address, None)),
             settings
                 .wss
                 .as_ref()
                 .zip(tls)
-                .map(|(wss, tls)| (wss.listen, Some(tls))),
+                .map(|(wss, tls)| (ListenerKind::Wss, wss.listen, Some(tls))),
         ];
-        for (address, tls) in listeners.into_iter().flatten() {
+        for (kind, address, tls) in listeners.into_iter().flatten() {
             match native::Server::start_with_origins(
                 address,
                 tls,
@@ -315,10 +324,10 @@ impl WebSocketServers {
                 stopping.clone(),
                 settings.allowed_origins.clone(),
             ) {
-                Ok(server) => servers.push(server),
+                Ok(server) => servers.push((kind, server)),
                 Err(error) => {
                     stopping.store(true, Ordering::Release);
-                    for server in servers {
+                    for (_, server) in servers {
                         server.join();
                     }
                     return Err(error);
@@ -337,17 +346,31 @@ impl WebSocketServers {
     pub fn addresses(&self) -> Vec<SocketAddr> {
         self.servers
             .iter()
-            .map(native::Server::local_addr)
+            .map(|(_, server)| server.local_addr())
             .collect()
+    }
+    pub fn handshake_snapshots(
+        &self,
+    ) -> impl Iterator<Item = (ListenerKind, native::HandshakeSnapshot)> + '_ {
+        self.servers
+            .iter()
+            .map(|(kind, server)| (*kind, server.handshake_snapshot()))
     }
     pub fn try_recv(&self) -> Option<Event> {
         self.receiver.try_recv().ok()
     }
     /// The shared stop flag must be set before joining.
     pub fn join(self) {
-        for server in self.servers {
+        for (_, server) in self.servers {
             server.join();
         }
+    }
+    /// Joins each listener before capturing its final aggregate counters.
+    pub fn join_with_snapshots(self) -> Vec<(ListenerKind, Option<native::HandshakeSnapshot>)> {
+        self.servers
+            .into_iter()
+            .map(|(kind, server)| (kind, server.join_with_snapshot().ok()))
+            .collect()
     }
 }
 #[cfg(test)]
@@ -358,6 +381,92 @@ mod tests {
         net::TcpStream,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn wss_only_snapshot_is_labeled_and_finalized_after_worker_exit() {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let settings = WebSocketConfig {
+            ws_listen: None,
+            wss: Some(ksip_config::WebSocketTls {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                certificate: include_bytes!("../../../lab/ws-native/test-cert.pem").to_vec(),
+                private_key: include_bytes!("../../../lab/ws-native/test-key.pem")
+                    .to_vec()
+                    .into(),
+            }),
+            allowed_origins: Vec::new(),
+        };
+        let servers =
+            WebSocketServers::start(&settings, stopping.clone(), Arc::new(AtomicU64::new(1)))
+                .unwrap();
+        let initial: Vec<_> = servers.handshake_snapshots().collect();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].0, ListenerKind::Wss);
+        let socket = TcpStream::connect(servers.addresses()[0]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while servers.handshake_snapshots().next().unwrap().1.accepted == 0
+            && Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(servers.handshake_snapshots().next().unwrap().1.accepted, 1);
+        stopping.store(true, Ordering::Release);
+        drop(socket);
+        let final_snapshots = servers.join_with_snapshots();
+        assert_eq!(final_snapshots.len(), 1);
+        assert_eq!(final_snapshots[0].0, ListenerKind::Wss);
+        let final_snapshot = final_snapshots[0].1.unwrap();
+        assert_eq!(final_snapshot.accepted, 1);
+        assert_eq!(final_snapshot.upgraded, 0);
+        assert_eq!(
+            final_snapshot.io_failure
+                + final_snapshot.invalid
+                + final_snapshot.other_failure
+                + final_snapshot.timeout_or_interrupted,
+            1
+        );
+    }
+
+    #[test]
+    fn ws_and_wss_snapshots_keep_distinct_fixed_labels() {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let settings = WebSocketConfig {
+            ws_listen: Some("127.0.0.1:0".parse().unwrap()),
+            wss: Some(ksip_config::WebSocketTls {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                certificate: include_bytes!("../../../lab/ws-native/test-cert.pem").to_vec(),
+                private_key: include_bytes!("../../../lab/ws-native/test-key.pem")
+                    .to_vec()
+                    .into(),
+            }),
+            allowed_origins: Vec::new(),
+        };
+        let servers =
+            WebSocketServers::start(&settings, stopping.clone(), Arc::new(AtomicU64::new(1)))
+                .unwrap();
+        let socket = TcpStream::connect(servers.addresses()[0]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let snapshots: Vec<_> = servers.handshake_snapshots().collect();
+            if snapshots[0].1.accepted == 1 {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let snapshots: Vec<_> = servers.handshake_snapshots().collect();
+        assert_eq!(
+            (snapshots[0].0, snapshots[0].1.accepted),
+            (ListenerKind::Ws, 1)
+        );
+        assert_eq!(
+            (snapshots[1].0, snapshots[1].1.accepted),
+            (ListenerKind::Wss, 0)
+        );
+        stopping.store(true, Ordering::Release);
+        drop(socket);
+        servers.join();
+    }
 
     fn frame(socket: &mut TcpStream, payload: &[u8]) {
         assert!(payload.len() < 126);
@@ -387,6 +496,13 @@ mod tests {
         };
         let servers =
             WebSocketServers::start(&config, stop.clone(), Arc::new(AtomicU64::new(7))).unwrap();
+        assert_eq!(
+            servers
+                .handshake_snapshots()
+                .map(|(kind, _)| kind)
+                .collect::<Vec<_>>(),
+            vec![ListenerKind::Ws]
+        );
         let mut socket = TcpStream::connect(servers.addresses()[0]).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(2)))

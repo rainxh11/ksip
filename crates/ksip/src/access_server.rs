@@ -9,7 +9,7 @@ use ksip::{
     introspection,
     logging::{Level, Logger},
     push,
-    ws_access::{AccessIncoming, Incoming, Registry, WebSocketServers},
+    ws_access::{AccessIncoming, Incoming, ListenerKind, Registry, WebSocketServers},
     ws_upstream::{self as upstream, Begin, Coordinator, Event},
 };
 use ksip_registrar::Registrar;
@@ -25,6 +25,118 @@ use std::{
 };
 
 type Failure = Box<dyn std::error::Error>;
+
+const HANDSHAKE_LOG_INTERVAL: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct HandshakeLogState {
+    last: ksip_ws_edge::native::HandshakeSnapshot,
+    last_at: Option<Duration>,
+}
+impl HandshakeLogState {
+    fn changed(
+        &mut self,
+        current: ksip_ws_edge::native::HandshakeSnapshot,
+        now: Duration,
+        final_snapshot: bool,
+    ) -> bool {
+        if current == self.last
+            || (!final_snapshot
+                && self
+                    .last_at
+                    .is_some_and(|last| now.saturating_sub(last) < HANDSHAKE_LOG_INTERVAL))
+        {
+            return false;
+        }
+        self.last = current;
+        self.last_at = Some(now);
+        true
+    }
+}
+
+#[derive(Default)]
+struct HandshakeReporter {
+    ws: HandshakeLogState,
+    wss: HandshakeLogState,
+}
+impl HandshakeReporter {
+    fn report(
+        &mut self,
+        logger: &Logger,
+        kind: ListenerKind,
+        snapshot: ksip_ws_edge::native::HandshakeSnapshot,
+        now: Duration,
+        final_snapshot: bool,
+    ) {
+        let (state, label) = match kind {
+            ListenerKind::Ws => (&mut self.ws, "WS"),
+            ListenerKind::Wss => (&mut self.wss, "WSS"),
+        };
+        if !state.changed(snapshot, now, final_snapshot) {
+            return;
+        }
+        logger.emit(
+            Level::Info,
+            "SIPWS",
+            Some(label),
+            if final_snapshot {
+                "Handshake counters final"
+            } else {
+                "Handshake counters"
+            },
+            &[
+                ("accepted", snapshot.accepted.into()),
+                ("upgraded", snapshot.upgraded.into()),
+                ("rejected", snapshot.rejected.into()),
+                (
+                    "timeout_or_interrupted",
+                    snapshot.timeout_or_interrupted.into(),
+                ),
+                ("invalid", snapshot.invalid.into()),
+                ("io_failure", snapshot.io_failure.into()),
+                ("other_failure", snapshot.other_failure.into()),
+                ("capacity_saturation", snapshot.capacity_saturation.into()),
+                ("accept_failure", snapshot.accept_failure.into()),
+                ("worker_start_failure", snapshot.worker_start_failure.into()),
+                ("post_upgrade_failure", snapshot.post_upgrade_failure.into()),
+            ],
+        );
+    }
+}
+
+#[test]
+fn handshake_reports_are_per_listener_rate_limited_and_final_only_on_change() {
+    use ksip_ws_edge::native::HandshakeSnapshot;
+    let mut reports = HandshakeReporter::default();
+    let first = HandshakeSnapshot {
+        accepted: 1,
+        ..Default::default()
+    };
+    let second = HandshakeSnapshot {
+        accepted: 2,
+        ..Default::default()
+    };
+    let third = HandshakeSnapshot {
+        accepted: 3,
+        ..Default::default()
+    };
+    assert!(
+        !reports
+            .ws
+            .changed(HandshakeSnapshot::default(), Duration::ZERO, false)
+    );
+    assert!(reports.ws.changed(first, Duration::ZERO, false));
+    assert!(
+        !reports
+            .ws
+            .changed(second, Duration::from_millis(14_999), false)
+    );
+    assert!(reports.wss.changed(first, Duration::from_secs(1), false));
+    assert!(reports.ws.changed(second, Duration::from_secs(15), false));
+    assert!(!reports.ws.changed(second, Duration::from_secs(15), false));
+    assert!(reports.ws.changed(third, Duration::from_secs(16), true));
+    assert!(!reports.ws.changed(third, Duration::from_secs(16), true));
+}
 
 fn wall_time() -> Result<u64, Failure> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
@@ -553,6 +665,7 @@ pub fn run(
         &[],
     );
     let start = Instant::now();
+    let mut handshakes = HandshakeReporter::default();
     let result = loop {
         if stopping.load(Ordering::Acquire) {
             break Ok(());
@@ -560,10 +673,29 @@ pub fn run(
         if let Err(error) = owner.service(&listeners, start, logger) {
             break Err(error);
         }
+        for (kind, snapshot) in listeners.handshake_snapshots() {
+            handshakes.report(logger, kind, snapshot, start.elapsed(), false);
+        }
         std::thread::sleep(Duration::from_millis(5));
     };
     stopping.store(true, Ordering::Release);
-    listeners.join();
+    for (kind, snapshot) in listeners.join_with_snapshots() {
+        if let Some(snapshot) = snapshot {
+            handshakes.report(logger, kind, snapshot, start.elapsed(), true);
+        } else {
+            let label = match kind {
+                ListenerKind::Ws => "WS",
+                ListenerKind::Wss => "WSS",
+            };
+            logger.emit(
+                Level::Warn,
+                "SIPWS",
+                Some(label),
+                "Handshake counters unavailable",
+                &[("join_failure", 1_u64.into())],
+            );
+        }
+    }
     logger.emit(
         Level::Info,
         "SIPWS",
