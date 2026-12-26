@@ -1,5 +1,49 @@
 # Upstream-confirmed access on an isolated network
 
+## WebSocket termination
+
+The native WS and WSS listeners record one terminal category per flow
+successfully delivered to the owner. A failed HTTP upgrade or failed
+handoff of the opening event stays in the handshake counters. An established
+worker records its terminal category before it clears the liveness flag.
+If the terminal event queue is full, the count and cleared flag still
+survive. No address, close reason string, account or SIP data is retained
+in these counters.
+
+After receiving Close, KSIP flushes the queued Close reply once, within
+the existing one-second socket write timeout. It stops sending application
+data immediately. The two-leg browser bridge also sends an empty Close to
+the opposite peer so the first peer's text stays local to its connection.
+This implements [RFC 6455 section 5.5.1](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.5.1).
+A broken socket can prevent delivery. A failed flush does not reclassify
+the initiating Close or trigger a SIP replay.
+
+The access server reports cumulative `Flow close counters` separately
+for WS and WSS. Each listener reports a changed snapshot at most once
+per 15 seconds and writes any unreported change at shutdown. Handshake
+updates have independent clocks. Counts saturate at the maximum unsigned
+64-bit value and reset on process start. Individual fields can be read at
+slightly different instants while workers are active.
+
+| Counter | Interpretation |
+|---|---|
+| `peer_normal` | The peer sent an empty Close or code 1000. |
+| `peer_protocol` | The library delivered a Close event with code 1002. Tungstenite 0.30 also converts forbidden codes such as 1005 to 1002. A capture is needed to distinguish those inputs. |
+| `peer_other` | A different peer Close code reached the worker. |
+| `abrupt` | The read ended with EOF, reset or connection abort without a Close exchange. |
+| `read_io`, `write_io` | Transport errors during reads or writes. Ordinary read polling timeouts keep the connection open. |
+| `protocol`, `capacity` | Local framing or encoding error, or the WebSocket size bound was exceeded. |
+| `invalid_sip` | SIP parsing or outbound validation failed. |
+| `event_queue`, `output_closed` | Inbound handoff failed, or the output sender disappeared. |
+| `rate_limit`, `shutdown`, `other` | Frame budget exceeded, local stop requested, or an uncategorized exit. |
+
+For a dropped call, compare consecutive snapshots from the same process
+and listener with the client and PBX event times. A counter delta alone
+cannot identify a call or attribute a failure to a particular network hop.
+Run `scripts/ws_close_wire.py KSIP_BINARY ACCESS_WASM` with Python 3 in
+a network-isolated Linux Docker container from the repository root. The
+fixture uses the public test TLS identity and verifies the server name.
+
 ## Decision
 
 An opt-in `[access]` profile owns one configured UDP socket toward a trusted
