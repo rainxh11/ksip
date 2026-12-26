@@ -560,6 +560,7 @@ mod tests {
     }
     fn fixture() -> AccessConfig {
         AccessConfig {
+            hide_via_topology: false,
             dial_users: Vec::new(),
             ws_advertised: None,
             wss_advertised: None,

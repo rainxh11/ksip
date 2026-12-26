@@ -17,7 +17,7 @@ pub enum Error {
 struct Entry {
     transaction: u64,
     peer: Endpoint,
-    request: Vec<u8>,
+    request: [u8; 32],
     branch: String,
     transport: String,
     sent_by: String,
@@ -148,7 +148,8 @@ impl Mapper {
             return Err(Error::Invalid);
         }
         let hidden = build(message, &chain[0], &[])?;
-        let request = message.serialize();
+        let digest = ring::digest::digest(&ring::digest::SHA256, &message.serialize());
+        let request: [u8; 32] = digest.as_ref().try_into().map_err(|_| Error::Invalid)?;
         let same = self
             .entries
             .iter()

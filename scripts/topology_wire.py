@@ -1,0 +1,219 @@
+"""No-push opt-in Via privacy wire gate. Run only in network-none Docker."""
+from access_server_wire import *
+
+class CheckedWs(Ws):
+    def recv(self):
+        message = super().recv()
+        if not message.startswith("SIP/2.0 "):
+            vias = fields(message, "Via")
+            assert len(vias) == 1 and "," not in vias[0], "private Via reached websocket"
+        return message
+
+class CheckedPbx(socket.socket):
+    def recvfrom(self, *args, **kwargs):
+        data, peer = super().recvfrom(*args, **kwargs)
+        if not data.startswith((b"SIP/2.0 ", b"REGISTER ")):
+            vias = fields(data.decode(), "Via")
+            assert len(vias) == 1 and "," not in vias[0], "private Via reached PBX"
+        return data, peer
+
+def topology_inbound_invite(ws, pbx, server_port):
+    call_id = secrets.token_hex(8) + "@lab.invalid"
+    branch = "z9hG4bK-" + secrets.token_hex(8)
+    original = (f"INVITE sip:m-alice@{HOST}:{server_port} SIP/2.0\r\nVia: SIP/2.0/UDP {HOST}:{PBX_PORT};branch={branch}\r\n"
+                f"From: <sip:caller@local.sip>;tag=caller\r\nTo: <sip:m-alice.blue@local.sip>\r\nCall-ID: {call_id}\r\n"
+                f"CSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:caller@{HOST}:{PBX_PORT};transport=udp>\r\nContent-Length: 0\r\n\r\n")
+    peer = (HOST, server_port)
+    pbx.sendto(original.encode(), peer)
+    incoming = ws.recv()
+    assert incoming.startswith("INVITE ")
+    routes = fields(incoming, "Record-Route")
+    assert len(routes) == 1
+    ws.send(pbx_reply(incoming, 200, f"Record-Route: {routes[0]}\r\nContact: <sip:m-alice@browser.invalid;transport=ws>\r\n").decode())
+    while True:
+        response, _ = pbx.recvfrom(65535)
+        if response.startswith(b"SIP/2.0 200 "):
+            break
+    response = response.decode()
+    target = fields(response, "Contact")[0].split("<", 1)[1].split(">", 1)[0]
+    route = fields(response, "Record-Route")[0]
+    from_header, to_header = fields(response, "From")[0], fields(response, "To")[0]
+    def dialog(method, seq):
+        return (f"{method} {target} SIP/2.0\r\nVia: SIP/2.0/UDP {HOST}:{PBX_PORT};branch=z9hG4bK-{secrets.token_hex(8)}\r\n"
+                f"From: {from_header}\r\nTo: {to_header}\r\nCall-ID: {call_id}\r\nCSeq: {seq} {method}\r\n"
+                f"Max-Forwards: 70\r\nRoute: {route}\r\nContent-Length: 0\r\n\r\n")
+    pbx.sendto(dialog("ACK", 1).encode(), peer)
+    assert ws.recv().startswith("ACK ")
+    pbx.sendto(dialog("BYE", 2).encode(), peer)
+    bye = ws.recv()
+    assert bye.startswith("BYE ")
+    ws.send(pbx_reply(bye, 200).decode())
+    assert pbx.recvfrom(65535)[0].startswith(b"SIP/2.0 200 ")
+    check("topology preserves PBX-originated INVITE and teardown")
+
+
+def topology_cancel(ws, pbx):
+    invite = request("INVITE", 31, target="sip:100@local.sip")
+    ws.send(invite)
+    raw, peer = pbx.recvfrom(65535)
+    forwarded = raw.decode()
+    assert forwarded.startswith("INVITE ")
+    pbx.sendto(pbx_reply(forwarded, 180), peer)
+    while not ws.recv().startswith("SIP/2.0 180 "):
+        pass
+    cancel = invite.replace("INVITE sip:", "CANCEL sip:", 1).replace("CSeq: 31 INVITE", "CSeq: 31 CANCEL")
+    cancel = "\r\n".join(line for line in cancel.split("\r\n") if not line.lower().startswith("contact:"))
+    ws.send(cancel)
+    raw, source = pbx.recvfrom(65535)
+    assert source == peer and raw.startswith(b"CANCEL ")
+    pbx.sendto(pbx_reply(raw.decode(), 200), peer)
+    pbx.sendto(pbx_reply(forwarded, 487), peer)
+    for _ in range(5):
+        if ws.recv().startswith("SIP/2.0 487 "):
+            break
+    else:
+        raise AssertionError("no final INVITE failure")
+    ack, _ = pbx.recvfrom(65535)
+    assert ack.startswith(b"ACK ")
+    check("topology preserves CANCEL and non-2xx ACK")
+
+
+def topology_digest_retry(ws, pbx):
+    invite = request("INVITE", 41, target="sip:100@local.sip")
+    ws.send(invite)
+    raw, peer = pbx.recvfrom(65535)
+    forwarded = raw.decode()
+    challenge = pbx_reply(forwarded, 401, 'WWW-Authenticate: Digest realm="pbx.invalid", nonce="synthetic-nonce", algorithm=SHA-256, qop="auth"\r\n')
+    pbx.sendto(challenge, peer)
+    ack, _ = pbx.recvfrom(65535)
+    assert ack.startswith(b"ACK ")
+    retry, _ = pbx.recvfrom(65535)
+    assert retry.startswith(b"INVITE ") and fields(retry.decode(), "CSeq") == ["42 INVITE"]
+    assert fields(retry.decode(), "Authorization")
+    final_wire = pbx_reply(retry.decode(), 200, f"Record-Route: {fields(retry.decode(), 'Record-Route')[0]}\r\nContact: <sip:opaque@{HOST}:{PBX_PORT};transport=udp>\r\n")
+    forged = final_wire.replace(b"Call-ID:", b"Via: SIP/2.0/UDP evil.invalid;branch=z9hG4bK-evil\r\nCall-ID:")
+    pbx.sendto(forged, peer)
+    pbx.sendto(final_wire, peer)
+    final = receive_final(ws)
+    assert fields(final, "CSeq") == ["41 INVITE"]
+    assert fields(final, "Via") == fields(invite, "Via"), "original browser Via was not restored"
+    call_id = fields(final, "Call-ID")[0]
+    ws.send(dialog_request("ACK", 41, final, call_id))
+    ack, _ = pbx.recvfrom(65535)
+    assert ack.startswith(b"ACK ")
+    ws.send(dialog_request("BYE", 42, final, call_id))
+    bye, _ = pbx.recvfrom(65535)
+    assert bye.startswith(b"BYE ")
+    pbx.sendto(pbx_reply(bye.decode(), 200), peer)
+    assert receive_final(ws).startswith("SIP/2.0 200 ")
+    check("topology preserves authenticated retry, ACK and teardown")
+
+
+def main():
+    if not Path("/.dockerenv").is_file() or set(os.listdir("/sys/class/net")) != {"lo"}:
+        raise SystemExit("run in Docker --network none")
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: topology_wire.py KSIP_BINARY POLICY_COMPONENT")
+    with tempfile.TemporaryDirectory(prefix="ksip-topology-wire-") as tmp:
+        root = Path(tmp)
+        os.chmod(root, 0o700)
+        (root / "policy.wasm").write_bytes(Path(sys.argv[2]).read_bytes())
+        snapshot = root / "credentials.json"
+        snapshot.write_text(json.dumps({"version": 1, "created_at_unix": int(time.time()), "accounts": [{"username": "m-alice.blue", "password": PASSWORD}]}))
+        snapshot.chmod(0o600)
+        pbx = CheckedPbx(socket.AF_INET, socket.SOCK_DGRAM)
+        pbx.bind((HOST, PBX_PORT))
+        pbx.settimeout(4)
+        http = ThreadingHTTPServer((HOST, 0), Introspection)
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        udp, ws_port = free_port(socket.SOCK_DGRAM), free_port()
+        cfg = root / "server.toml"
+        cfg.write_text(f"""[server]
+listen = '{HOST}:{udp}'
+workers = 1
+queue_capacity = 16
+[routing]
+component = 'policy.wasm'
+[application]
+domain = 'local.sip'
+[websocket]
+ws_listen = '{HOST}:{ws_port}'
+allowed_origins = []
+[access]
+hide_via_topology = true
+dial_users = ['100']
+ws_advertised = '{HOST}:{ws_port}'
+advertised = '{HOST}:{udp}'
+upstream = '{HOST}:{PBX_PORT}'
+allowed_sip_domain = 'local.sip'
+upstream_realm = 'pbx.invalid'
+credential_snapshot = 'credentials.json'
+credential_max_age_seconds = 300
+pending_capacity = 16
+registration_timeout_ms = 4000
+[[access.accounts]]
+sip_user = 'm-alice'
+identity_name = 'alice'
+tenant_code = 'blue'
+upstream_username = 'm-alice.blue'
+[access.introspection]
+endpoint = '{HOST}:{http.server_port}'
+path = '/introspect'
+tenant_header = 'X-Tenant-Id'
+basic_secret_ref = 'env:KSIP_TEST_BASIC'
+issuer = 'https://issuer.invalid'
+audience = 'ksip'
+timeout_ms = 2000
+trusted_isolated_network = true
+""")
+        env = os.environ.copy()
+        env["KSIP_TEST_BASIC"] = BASIC
+        with (root / "server.log").open("w+b") as log:
+            server = subprocess.Popen([sys.argv[1], "--config", str(cfg)], env=env, stdout=log, stderr=log)
+            client = None
+            try:
+                deadline = time.monotonic() + 30
+                while True:
+                    if server.poll() is not None:
+                        raise AssertionError("server exited during startup")
+                    try:
+                        client = CheckedWs(ws_port)
+                        break
+                    except (OSError, ConnectionError):
+                        assert time.monotonic() < deadline
+                        time.sleep(0.05)
+                check("websocket handshake")
+                client.send(request("REGISTER", 1, BAD_TOKEN))
+                assert client.recv().startswith("SIP/2.0 403 ")
+                no_pbx(pbx)
+                check("inactive token denied before PBX")
+                register(client, pbx, 1)
+                call(client, pbx, "topology INVITE, 2xx ACK and BYE", hold=True)
+                topology_inbound_invite(client, pbx, udp)
+                topology_cancel(client, pbx)
+                topology_digest_retry(client, pbx)
+            finally:
+                if client:
+                    client.close()
+                server.terminate()
+                try:
+                    server.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
+                http.shutdown()
+                thread.join(timeout=3)
+                http.server_close()
+                pbx.close()
+                log.flush()
+                log.seek(0)
+                output = log.read()
+                assert all(secret.encode() not in output for secret in (TOKEN, BAD_TOKEN, PASSWORD, BASIC)), "credential in server output"
+                assert server.returncode in (0, -15), f"server exit {server.returncode}"
+        check("server logs do not contain synthetic credentials")
+        check("opt-in topology hides lower Via hops in both directions")
+        print(f"PASS {len(PASSED)} topology-profile scenarios", flush=True)
+
+if __name__ == "__main__":
+    main()

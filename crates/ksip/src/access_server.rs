@@ -4,6 +4,7 @@ mod call_path;
 mod mobile;
 mod park_host;
 mod park_path;
+mod topology;
 use ksip::{
     access::{device, policy, secrets},
     introspection,

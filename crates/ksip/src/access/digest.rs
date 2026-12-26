@@ -98,6 +98,7 @@ mod tests {
         fs::write(&path, r#"{"version":1,"created_at_unix":1000,"accounts":[{"username":"alice.t1","password":"synthetic-password"}]}"#).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let config = AccessConfig {
+            hide_via_topology: false,
             dial_users: vec![],
             ws_advertised: None,
             wss_advertised: None,

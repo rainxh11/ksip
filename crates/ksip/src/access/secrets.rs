@@ -462,6 +462,7 @@ mod tests {
     fn cfg() -> AccessConfig {
         use ksip_config::{AccessAccount, IntrospectionConfig};
         AccessConfig {
+            hide_via_topology: false,
             dial_users: vec![],
             ws_advertised: None,
             wss_advertised: None,

@@ -78,6 +78,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
     let advertised = socket.local_addr().unwrap();
     let upstream = pbx.local_addr().unwrap();
     let config = AccessConfig {
+        hide_via_topology: false,
         dial_users: vec![],
         ws_advertised: None,
         wss_advertised: None,

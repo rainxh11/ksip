@@ -129,6 +129,7 @@ struct Pending {
 }
 pub struct CallPath {
     owner: calls::Owner,
+    topology: Option<super::topology::State>,
     policy: policy::PolicyWorker,
     proofs: BTreeMap<NonZeroU64, Proof>,
     originals: BTreeMap<Key, Original>,
@@ -499,6 +500,11 @@ impl CallPath {
         }
         Ok(Self {
             owner,
+            topology: if profile.hide_via_topology {
+                Some(super::topology::State::new()?)
+            } else {
+                None
+            },
             policy: worker,
             proofs: BTreeMap::new(),
             originals: BTreeMap::new(),
@@ -992,6 +998,11 @@ impl CallPath {
         now_ms: u64,
         wall: u64,
     ) -> Result<(), &'static str> {
+        let message = if let Some(topology) = &self.topology {
+            topology.inbound(endpoint(&flow), &message)?
+        } else {
+            message
+        };
         let original_refresh = if matches!(message.start_line(), StartLine::Request { method, .. } if method == "INVITE")
             && message
                 .transaction_fields()
@@ -1061,6 +1072,11 @@ impl CallPath {
         } else {
             None
         };
+        let reservation = if let Some(topology) = &mut self.topology {
+            topology.stage(endpoint(&flow), &transformed)?
+        } else {
+            None
+        };
         let flow_id = flow.id;
         let output = self
             .owner
@@ -1077,7 +1093,19 @@ impl CallPath {
                     registrar: ctx.registrar,
                 },
             )
-            .map_err(|_| "call ingress denied")?;
+            .map_err(|_| "call ingress denied");
+        let output = match output {
+            Ok(out) => out,
+            Err(e) => {
+                if let Some(topology) = &mut self.topology {
+                    topology.bind(reservation, &[])?;
+                }
+                return Err(e);
+            }
+        };
+        if let Some(topology) = &mut self.topology {
+            topology.bind(reservation, &output)?;
+        }
         if let (Some(original), Some(native)) = (original_refresh.as_ref(), native) {
             self.capture_refresh(
                 Some(flow_id),
@@ -1113,6 +1141,11 @@ impl CallPath {
                 .send_proxy(&response)
                 .map_err(|_| "PBX send failed");
         }
+        let message = if let Some(topology) = &self.topology {
+            topology.inbound(Endpoint::Udp(self.pbx), &message)?
+        } else {
+            message
+        };
         let original_refresh = if matches!(message.start_line(), StartLine::Request { method, .. } if method == "INVITE")
             && message
                 .transaction_fields()
@@ -1194,6 +1227,11 @@ impl CallPath {
         } else {
             None
         };
+        let reservation = if let Some(topology) = &mut self.topology {
+            topology.stage(Endpoint::Udp(self.pbx), &message)?
+        } else {
+            None
+        };
         let output = self
             .owner
             .receive_pbx(
@@ -1208,7 +1246,19 @@ impl CallPath {
                     registrar: ctx.registrar,
                 },
             )
-            .map_err(|_| "PBX call denied")?;
+            .map_err(|_| "PBX call denied");
+        let output = match output {
+            Ok(out) => out,
+            Err(e) => {
+                if let Some(topology) = &mut self.topology {
+                    topology.bind(reservation, &[])?;
+                }
+                return Err(e);
+            }
+        };
+        if let Some(topology) = &mut self.topology {
+            topology.bind(reservation, &output)?;
+        }
         if let (Some(original), Some(native)) = (original_refresh.as_ref(), native) {
             self.capture_refresh(None, Direction::PbxToWs, native, original, &output, now_ms)?;
         }
@@ -1345,6 +1395,18 @@ impl CallPath {
                             if let Some(key) = &refresh_key {
                                 self.activate_refresh_alias(key, &message, now_ms)?;
                             }
+                        }
+                        if let Some(topology) = &mut self.topology {
+                            let dest =
+                                endpoint(&self.proofs.get(&flow).ok_or("missing flow")?.flow);
+                            message = topology.outbound(
+                                flow,
+                                direction,
+                                transaction,
+                                dest,
+                                &self.advertised.to_string(),
+                                &message,
+                            )?;
                         }
                         ctx.flows
                             .send(flow, message.serialize())
@@ -1485,6 +1547,16 @@ impl CallPath {
                             } else {
                                 return Err("ambiguous PBX response");
                             }
+                        }
+                        if let Some(topology) = &mut self.topology {
+                            message = topology.outbound(
+                                flow,
+                                direction,
+                                transaction,
+                                Endpoint::Udp(self.pbx),
+                                &self.advertised.to_string(),
+                                &message,
+                            )?;
                         }
                         ctx.upstream
                             .send_proxy(&message)
@@ -1759,6 +1831,11 @@ impl CallPath {
                     first_error = Some("call timer failed");
                 }
             }
+        }
+        if let Some(topology) = &mut self.topology {
+            topology.reap(&self.owner, |id| {
+                self.proofs.get(&id).map(|proof| proof.flow.clone())
+            });
         }
         self.policy_records
             .retain(|(_, direction, transaction), record| {

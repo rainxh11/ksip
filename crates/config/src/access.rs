@@ -14,6 +14,9 @@ pub struct AccessConfig {
     /// Explicitly dialable local extensions. Empty disables outbound calls.
     #[serde(default)]
     pub dial_users: Vec<String>,
+    /// Hide lower Via hops at this access edge; requires bounded native mappings.
+    #[serde(default)]
+    pub hide_via_topology: bool,
     pub ws_advertised: Option<SocketAddr>,
     pub wss_advertised: Option<SocketAddr>,
     pub advertised: SocketAddr,
@@ -135,7 +138,8 @@ impl AccessConfig {
         ws: Option<SocketAddr>,
         wss: Option<SocketAddr>,
     ) -> Result<(), ConfigError> {
-        if self.allowed_sip_domain != domain
+        if (self.hide_via_topology && self.push.is_some())
+            || self.allowed_sip_domain != domain
             || !valid_domain(&self.allowed_sip_domain)
             || !valid_domain(&self.upstream_realm)
             || !private_endpoint(self.upstream)
@@ -312,6 +316,14 @@ trusted_isolated_network = true
     #[test]
     fn accepts_scoped_synthetic_profile() {
         assert!(check(GOOD).is_ok());
+    }
+    #[test]
+    fn via_topology_is_explicit_and_disallows_push_parking() {
+        assert!(!parse(GOOD).hide_via_topology);
+        let enabled = GOOD.replace("dial_users =", "hide_via_topology = true\ndial_users =");
+        assert!(check(&enabled).is_err());
+        let no_push = enabled.split("[push]").next().unwrap();
+        assert!(check(no_push).is_ok());
     }
     #[test]
     fn rejects_unsafe_fields_and_untrusted_networks() {
