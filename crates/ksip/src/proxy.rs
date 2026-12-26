@@ -15,6 +15,8 @@ use std::{
 };
 
 pub struct Job {
+    /// Native registration snapshot and listener, never supplied to the guest.
+    pub web: Option<(Box<crate::registration::WebProof>, SocketAddr)>,
     pub id: TransactionId,
     pub revision: u64,
     pub message: Message,
@@ -28,6 +30,7 @@ pub struct Job {
     pub resume: Option<ServiceResume>,
 }
 pub struct Completion {
+    pub web: Option<Box<crate::registration::WebProof>>,
     pub id: TransactionId,
     pub revision: u64,
     pub decision: WorkDecision,
@@ -135,6 +138,7 @@ impl Workers {
                     stats.pending.fetch_add(1, Ordering::Release);
                     if results
                         .try_send(Completion {
+                            web: job.web.map(|(proof, _)| proof),
                             id: job.id,
                             revision: job.revision,
                             decision,
@@ -215,14 +219,18 @@ fn evaluate(policy: &Policy, job: &Job) -> WorkDecision {
         (Some(admission), None) => {
             // The native transaction has already admitted this exact request;
             // a guest cannot create admission or choose a transport address.
-            let Ok(fields) = job
-                .message
-                .location_invite(&policy.domain, job.peer)
-                .or_else(|_| {
-                    job.message
-                        .location_invite_received(&policy.domain, job.peer)
-                })
-            else {
+            let fields = if let Some((proof, _)) = &job.web {
+                job.message
+                    .location_invite_websocket(&policy.domain, proof.source().secure)
+            } else {
+                job.message
+                    .location_invite(&policy.domain, job.peer)
+                    .or_else(|_| {
+                        job.message
+                            .location_invite_received(&policy.domain, job.peer)
+                    })
+            };
+            let Ok(fields) = fields else {
                 return failed();
             };
             if fields.source_aor != admission.source_aor
@@ -240,16 +248,28 @@ fn evaluate(policy: &Policy, job: &Job) -> WorkDecision {
             method: method.clone(),
             request_uri: uri.clone(),
             source_address: job.peer.to_string(),
-            listener: policy.listener.to_string(),
-            protocol: match job
-                .message
-                .transaction_fields()
-                .ok()
-                .map(|fields| fields.via.transport.to_ascii_uppercase())
-            {
-                Some(transport) if transport == "TCP" => Transport::Tcp,
-                Some(transport) if transport == "TLS" => Transport::Tls,
-                _ => Transport::Udp,
+            listener: job
+                .web
+                .as_ref()
+                .map_or(policy.listener, |(_, addr)| *addr)
+                .to_string(),
+            protocol: if let Some((proof, _)) = &job.web {
+                if proof.source().secure {
+                    Transport::Wss
+                } else {
+                    Transport::Ws
+                }
+            } else {
+                match job
+                    .message
+                    .transaction_fields()
+                    .ok()
+                    .map(|fields| fields.via.transport.to_ascii_uppercase())
+                {
+                    Some(transport) if transport == "TCP" => Transport::Tcp,
+                    Some(transport) if transport == "TLS" => Transport::Tls,
+                    _ => Transport::Udp,
+                }
             },
             transaction_id: Some(job.id.to_string()),
             revision: job.revision,
@@ -783,6 +803,7 @@ mod tests {
         };
         let now = Instant::now();
         let mut job = Job {
+            web: None,
             id: TransactionId(1),
             revision: 1,
             message,
@@ -854,6 +875,7 @@ mod tests {
         };
         let now = Instant::now();
         let mut job = Job {
+            web: None,
             id,
             revision,
             message,

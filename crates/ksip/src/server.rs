@@ -1,5 +1,7 @@
 mod cluster_owner;
 mod maintenance;
+#[cfg(feature = "browser-edge")]
+mod registered_web;
 mod replica;
 
 use ksip::{
@@ -329,11 +331,19 @@ pub(crate) fn run_with_args(
         }
         (true, Some(config)) if config.registrar.is_some() => {
             let registrar = config.registrar.as_ref().expect("checked registrar");
-            let engine = ksip_transaction::Engine::new_registered(
+            let mut engine = ksip_transaction::Engine::new_registered(
                 registrar.advertised,
                 config.domain.clone(),
                 1024,
             );
+            if let Some(web) = config.websocket.as_ref().filter(|web| web.registrar_calls)
+                && !engine.configure_registered_web(
+                    web.ws_listen.map(|addr| addr.port()),
+                    web.wss.as_ref().map(|tls| tls.listen.port()),
+                )
+            {
+                return Err("invalid WebSocket registrar listener identity".into());
+            }
             let workers = proxy::Workers::new(proxy::WorkerConfig {
                 listener: socket.local_addr()?,
                 trusted: None,
@@ -906,6 +916,11 @@ struct StreamFlow {
     output: StreamOutput,
 }
 enum StreamOutput {
+    #[cfg(feature = "browser-edge")]
+    Web {
+        output: ksip_ws_edge::native::Output,
+        alive: Arc<AtomicBool>,
+    },
     Inbound {
         output: std::sync::mpsc::SyncSender<Vec<u8>>,
         alive: Arc<AtomicBool>,
@@ -915,12 +930,18 @@ enum StreamOutput {
 impl StreamFlow {
     fn alive(&self) -> bool {
         match &self.output {
+            #[cfg(feature = "browser-edge")]
+            StreamOutput::Web { alive, .. } => alive.load(Ordering::Acquire),
             StreamOutput::Inbound { alive, .. } => alive.load(Ordering::Acquire),
             StreamOutput::Outbound(flow) => flow.is_alive(),
         }
     }
     fn send(&self, bytes: Vec<u8>) -> bool {
         match &self.output {
+            #[cfg(feature = "browser-edge")]
+            StreamOutput::Web { output, alive } => {
+                alive.load(Ordering::Acquire) && output.try_send(bytes).is_ok()
+            }
             StreamOutput::Inbound { output, alive } => {
                 alive.load(Ordering::Acquire) && output.try_send(bytes).is_ok()
             }
@@ -931,10 +952,13 @@ impl StreamFlow {
         use ksip_transaction::flow::{Endpoint, FlowId, ReliableTransport};
         Endpoint::Reliable {
             peer,
-            transport: if self.tls {
-                ReliableTransport::Tls
-            } else {
-                ReliableTransport::Tcp
+            transport: match &self.output {
+                #[cfg(feature = "browser-edge")]
+                StreamOutput::Web { .. } if self.tls => ReliableTransport::Wss,
+                #[cfg(feature = "browser-edge")]
+                StreamOutput::Web { .. } => ReliableTransport::Ws,
+                _ if self.tls => ReliableTransport::Tls,
+                _ => ReliableTransport::Tcp,
             },
             id: FlowId::new(self.id).expect("listener allocates nonzero flow IDs"),
         }
@@ -1352,6 +1376,7 @@ fn service_broker(state: &mut LoopState) {
                 }
                 let queued_at = Instant::now();
                 let job = proxy::Job {
+                    web: None,
                     id,
                     revision,
                     message,
@@ -1379,6 +1404,8 @@ fn service_broker(state: &mut LoopState) {
 }
 fn service_worker_completions(state: &mut LoopState) {
     let relay = replica::Relay::new(&state.cluster_routes, &state.cluster);
+    #[cfg(feature = "browser-edge")]
+    let web = state.web.as_ref();
     let received_udp = state
         .config
         .as_ref()
@@ -1444,6 +1471,19 @@ fn service_worker_completions(state: &mut LoopState) {
                     services.cancel_stale(engine);
                 }
                 if engine.transaction_generation(result.id) != Some(result.generation.id) {
+                    continue;
+                }
+                #[cfg(feature = "browser-edge")]
+                if result.web.is_some() {
+                    let actions = registered_web::complete(
+                        engine,
+                        registrar.as_mut(),
+                        web,
+                        stream_flows,
+                        result,
+                        now,
+                    );
+                    drive_actions(engine, dispatch, socket, actions, now, proxy_send_errors);
                     continue;
                 }
                 if let Some(user) = result.resumed_user.as_deref()
@@ -1745,20 +1785,58 @@ struct WebListeners {
 /// Closed events are best effort, so always reap failed flows as well.
 #[cfg(feature = "browser-edge")]
 fn service_web(state: &mut LoopState) {
-    use ksip::ws_access::Incoming;
-    let (Some(web), Some(registrar)) = (&mut state.web, &mut state.registrar) else {
+    use ksip::ws_access::{AccessIncoming, Incoming};
+    let Some(web) = state.web.as_mut() else {
         return;
     };
+    let calls = state
+        .config
+        .as_ref()
+        .and_then(|c| c.websocket.as_ref())
+        .is_some_and(|w| w.registrar_calls);
     let now = state.clock_start.elapsed().as_secs();
     for id in web.flows.reap() {
-        let _ = registrar.disconnect_flow(id, now);
+        if let Some(registrar) = state.registrar.as_mut() {
+            let _ = registrar.disconnect_flow(id, now);
+        }
+    }
+    if calls {
+        registered_web::reap(state);
     }
     for _ in 0..32 {
+        let (Some(web), Some(registrar)) = (&mut state.web, &mut state.registrar) else {
+            return;
+        };
         let Some(event) = web.listeners.try_recv() else {
             break;
         };
-        let Some(incoming) = web.flows.ingest(event) else {
-            continue;
+        let incoming = if calls {
+            web.flows.ingest_access(event)
+        } else {
+            web.flows.ingest(event).map(AccessIncoming::Registration)
+        };
+        let incoming = match incoming {
+            Some(AccessIncoming::Registration(incoming)) => incoming,
+            Some(AccessIncoming::Call {
+                id,
+                peer,
+                secure,
+                alive,
+                message,
+            }) => {
+                registered_web::receive(
+                    state,
+                    registration::Flow {
+                        id,
+                        peer,
+                        secure,
+                        alive,
+                    },
+                    message,
+                );
+                continue;
+            }
+            None => continue,
         };
         let (id, response) = match incoming {
             Incoming::Disconnected { id } => {
@@ -2837,6 +2915,7 @@ fn recover_or_fail(
     let generation_id = result.generation.id;
     let queued_at = Instant::now();
     let job = proxy::Job {
+        web: None,
         id,
         revision,
         message,
@@ -2879,6 +2958,17 @@ fn drive_actions(
     actions: Vec<ksip_transaction::Action>,
     now: u64,
     send_errors: &mut u64,
+) {
+    drive_admitted(engine, dispatch, socket, actions, now, send_errors, None)
+}
+fn drive_admitted(
+    engine: &mut ksip_transaction::Engine,
+    dispatch: Dispatch<'_>,
+    socket: &UdpSocket,
+    actions: Vec<ksip_transaction::Action>,
+    now: u64,
+    send_errors: &mut u64,
+    mut web: Option<(Box<registration::WebProof>, SocketAddr)>,
 ) {
     let mut actions = VecDeque::from(actions);
     while let Some(action) = actions.pop_front() {
@@ -2980,6 +3070,7 @@ fn drive_actions(
                 };
                 let submitted_at = Instant::now();
                 let job = proxy::Job {
+                    web: web.take(),
                     id,
                     revision,
                     message,
