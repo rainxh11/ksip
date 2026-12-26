@@ -349,6 +349,7 @@ struct Transaction {
     forwarded: Option<Message>,
     digest: Option<digest_retry::DigestState>,
     cached: Option<Vec<u8>>,
+    downstream_503: Option<Box<Vec<u8>>>,
     last_status: Option<u16>,
     deadline: u64,
     retransmit: Option<u64>,
@@ -2524,6 +2525,7 @@ impl Engine {
             forwarded: None,
             digest: None,
             cached: None,
+            downstream_503: None,
             last_status: None,
             deadline: now.saturating_add(LIFETIME),
             retransmit: None,
@@ -2846,6 +2848,7 @@ impl Engine {
         };
         if self.media_enabled
             && !message.body().is_empty()
+            && status != 503
             && !(key.method == "INVITE"
                 && ((180..190).contains(&status) || (200..300).contains(&status)))
         {
@@ -3304,15 +3307,20 @@ impl Engine {
             }
         }
         let bytes = forwarded_response.serialize();
+        let previous_bytes = tx
+            .downstream_503
+            .as_deref()
+            .map(Vec::as_slice)
+            .or(tx.cached.as_deref());
         if tx.refresh.is_some()
             && previous_final.is_some()
-            && tx.cached.as_deref() != Some(bytes.as_slice())
+            && previous_bytes != Some(bytes.as_slice())
         {
             return handled(vec![]);
         }
         if previous_final.is_some()
             && status >= 300
-            && tx.cached.as_deref() != Some(bytes.as_slice())
+            && previous_bytes != Some(bytes.as_slice())
         {
             return handled(vec![]);
         }
@@ -3323,6 +3331,16 @@ impl Engine {
                     .collect(),
             );
         }
+        let bytes = if status == 503 {
+            let Ok(local) = tx.original.local_failure_for_unavailable(&forwarded_response) else {
+                return handled(vec![]);
+            };
+            tx.downstream_503 = Some(Box::new(bytes));
+            local
+        } else {
+            tx.downstream_503 = None;
+            bytes
+        };
         let mut actions = vec![Action::Send {
             peer: tx.source,
             bytes: bytes.clone(),

@@ -23,13 +23,14 @@ impl ForkGroup {
         self.candidates.iter().any(|(branch, _, _)| *branch == id)
     }
     // RFC 3261 §16.7 steps 6 and 7. Prefer a global refusal, then the
-    // lowest class. Within 4xx prefer responses that guide resubmission.
+    // lowest class. Within 4xx prefer responses that guide resubmission;
+    // within 5xx prefer an alternative to upstream 503.
     // Retain branch caches unchanged for downstream ACK matching.
     fn negative_final(&self) -> Option<Vec<u8>> {
         let (selected, status, bytes) = self.candidates.iter().min_by_key(|(_, status, _)| {
             let class = if *status >= 600 { 0 } else { status / 100 };
             let actionable = matches!(status, 401 | 407 | 415 | 420 | 484);
-            (class, !actionable, *status)
+            (class, !actionable, *status == 503, *status)
         })?;
         if !matches!(status, 401 | 407) {
             return Some(bytes.clone());
@@ -435,6 +436,7 @@ impl Engine {
             forwarded: Some(message.clone()),
             digest: None,
             cached: None,
+            downstream_503: None,
             last_status: None,
             deadline: primary.deadline,
             retransmit: None,
@@ -689,6 +691,7 @@ impl Engine {
             forwarded: parallel.then_some(alternate_message.clone()),
             digest: None,
             cached: None,
+            downstream_503: None,
             last_status: None,
             deadline: now.saturating_add(LIFETIME),
             retransmit: (parallel && !self.media_enabled).then_some(now.saturating_add(T1)),
