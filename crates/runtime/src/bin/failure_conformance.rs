@@ -237,6 +237,68 @@ fn deferred(directory: &std::ffi::OsStr) -> Result<()> {
     );
     Ok(())
 }
+fn late_fork(directory: &std::ffi::OsStr) -> Result<()> {
+    let root = std::path::Path::new(directory);
+    let config = init(1);
+    let admission = Admission {
+        generation: 1,
+        request_uri: "sip:m-alice.blue@local.sip".into(),
+        revision: 1,
+        registration_revision: 7,
+    };
+    for mode in ["allow", "deny", "trap", "base"] {
+        let name = if mode == "base" {
+            "typed-allow.wasm".to_string()
+        } else {
+            format!("typed-fork-{mode}.wasm")
+        };
+        let runtime = load(root.join(name).as_os_str())?;
+        if runtime.has_late_fork_policy() != (mode != "base") {
+            bail!("unexpected late branch capability for {mode}");
+        }
+        let mut event = RegistrationEvent {
+            generation: 1,
+            request_uri: admission.request_uri.clone(),
+            revision: 2,
+            registration_revision: 8,
+            cause: Trigger::Registration,
+            remaining_ms: 1000,
+            saved: runtime
+                .admit_deferred(&config, &admission)?
+                .ok_or_else(|| anyhow::anyhow!("initial admission refused"))?,
+        };
+        if !matches!(
+            runtime.resume_deferred(&config, &event)?,
+            Resolution::Append
+        ) {
+            bail!("first registration refused for {mode}");
+        }
+        event.registration_revision = 9;
+        match (mode, runtime.authorize_late_fork(&config, &event)) {
+            ("allow", Ok(Resolution::Append))
+            | ("deny", Ok(Resolution::Deny))
+            | ("base", Err(_)) => {}
+            ("trap", Err(e))
+                if matches!(
+                    e.downcast_ref::<wasmtime::Trap>(),
+                    Some(wasmtime::Trap::UnreachableCodeReached)
+                ) => {}
+            _ => bail!("wrong late branch decision for {mode}"),
+        }
+        event.cause = Trigger::Wake;
+        if runtime.authorize_late_fork(&config, &event).is_ok()
+            || !matches!(
+                runtime.resume_deferred(&config, &event)?,
+                Resolution::Append
+            )
+        {
+            bail!("unexpected wake handling or no recovery for {mode}");
+        }
+    }
+    println!("PASS late registration allow, deny, trap, recovery and absent export");
+    Ok(())
+}
+
 /// Validate the actual access component, including the private-target build,
 /// without opening a socket or printing any configured addresses.
 fn access_deferred(path: &std::ffi::OsStr) -> Result<()> {
@@ -262,6 +324,15 @@ fn access_deferred(path: &std::ffi::OsStr) -> Result<()> {
     };
     for cause in [Trigger::Wake, Trigger::Registration] {
         resume.cause = cause;
+        if runtime.has_late_fork_policy() {
+            let result = runtime.authorize_late_fork(&config, &resume);
+            if !matches!(
+                (cause, result),
+                (Trigger::Registration, Ok(Resolution::Append)) | (Trigger::Wake, Err(_))
+            ) {
+                bail!("unexpected access fork authorization");
+            }
+        }
         if !matches!(
             runtime.resume_deferred(&config, &resume)?,
             Resolution::Append
@@ -270,6 +341,14 @@ fn access_deferred(path: &std::ffi::OsStr) -> Result<()> {
         }
     }
     let refuse = |event: &RegistrationEvent| -> Result<()> {
+        if runtime.has_late_fork_policy()
+            && !matches!(
+                runtime.authorize_late_fork(&config, event)?,
+                Resolution::Deny
+            )
+        {
+            bail!("invalid access fork was allowed");
+        }
         if !matches!(runtime.resume_deferred(&config, event)?, Resolution::Deny) {
             bail!("invalid mobile continuation was allowed");
         }
@@ -303,7 +382,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() != 2 {
         bail!(
-            "usage: failure_conformance FAILURE_COMPONENT TEST_COMPONENT | --parking DIRECTORY | --deferred DIRECTORY | --access-deferred COMPONENT"
+            "usage: failure_conformance FAILURE_COMPONENT TEST_COMPONENT | --parking DIRECTORY | --deferred DIRECTORY | --late-fork DIRECTORY | --access-deferred COMPONENT"
         );
     }
     if args[0] == "--parking" {
@@ -311,6 +390,9 @@ fn main() -> Result<()> {
     }
     if args[0] == "--deferred" {
         return deferred(&args[1]);
+    }
+    if args[0] == "--late-fork" {
+        return late_fork(&args[1]);
     }
     if args[0] == "--access-deferred" {
         return access_deferred(&args[1]);
