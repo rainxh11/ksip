@@ -15,13 +15,33 @@ P5 specialist services require a deployment-specific review before inclusion.
 | P0 host | 100% | 100% | Staged relay edits, typed event ABI, deployment conformance, sustained overload and fuzzing |
 | P1 dispatch and operations | 75% | 75% | Registry and probes, live selection and drain, topology and dialog events, CDR and admin |
 | P1 media | 75% | 25% | Branch reservations, WebRTC and codecs, early and late negotiation, real fork teardown and media |
-| P2 access | 100% | 75% | WS and WSS flow transport, revisioned bindings, authenticated registration and NAT, persistent state and disconnect recovery |
+| P2 access | 100% | 100% | WS and WSS flow transport, revisioned bindings, authenticated registration and NAT, persistent state and disconnect recovery |
 | P3 deferred calls | 75% | 75% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
 | P4 operations | 75% | 25% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
 | Saylo | 100% | 100% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
-| **Total** | **87.5%** | **68.75%** | **28 source groups, 22 integrated groups** |
+| **Total** | **87.5%** | **71.875%** | **28 source groups, 23 integrated groups** |
 
 ## Evidence and boundaries
+
+- Registrar owner and orchestrator, `6881adf`, `4310e93` and `546da83`.
+  Clean `c88d8b4` passed formatting, strict workspace Clippy and 550 tests
+  with 11 ignored, exit 0. At clean `546da83`, `docker build` produced
+  non-root Alpine image `sha256:7fa9e9bb550ddeb9b2ac576929fd1322fd09cfe469e84824ca363e2dd27a815e`.
+  With the validated location component
+  `573944caf7b095759dadef96ea55d102575a38d2c3700f78f0f8f76c706f1a1b`,
+  `sh lab/registrar-nat/run.sh` exited 0. A private Contact differed from
+  the observed address. The lab authenticated a new source port, rejected
+  replay from the original port and required fresh authentication there
+  before the SIPp INVITE, ACK and BYE. Expiry and wrong-credential denials
+  passed. The gate covers received-tuple routing under this opt-in profile.
+  It did not traverse a physical NAT or test media. UDP flow proof is
+  incompatible with persistent registration and WS profiles. The registrar
+  owner also ran the existing strict-mode registered call lab, exit 0.
+- Reference owner, frozen `5457664`. [Differential replay](../lab/reference/README.md)
+  passed 5/5 checks on each proxy and both ordered CANCEL checks, exit 0.
+  Strict comparison remained 3/4, exit 1. After the caller had cancelled,
+  Kamailio parsed the 180 and created its downstream CANCEL without
+  relaying the 180. KSIP relayed it. The original strict gate remains open.
 
 - Orchestrator, frozen `5457664`. Linux Docker with 0xtlt Forge 0.2.2
   passed formatting, strict all-target Clippy and all-feature workspace tests
