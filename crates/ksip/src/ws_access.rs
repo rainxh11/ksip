@@ -111,6 +111,20 @@ pub struct Registry {
     flows: HashMap<NonZeroU64, Flow>,
 }
 impl Registry {
+    /// Reconstruct an endpoint only from an open native flow. The caller must
+    /// still check the registration and recheck liveness before each send.
+    pub fn flow(&self, id: NonZeroU64) -> Option<crate::access::calls::Flow> {
+        let flow = self.flows.get(&id)?;
+        flow.alive
+            .load(Ordering::Acquire)
+            .then(|| crate::access::calls::Flow {
+                id,
+                peer: flow.peer,
+                secure: flow.secure,
+                alive: flow.alive.clone(),
+            })
+    }
+
     pub fn ingest(&mut self, event: Event) -> Option<Incoming> {
         match event {
             Event::Open {
@@ -216,8 +230,10 @@ impl Registry {
             return None;
         }
         let fields = message.transaction_fields().ok()?;
-        let transport = if secure { "WSS" } else { "WS" };
-        if !fields.via.transport.eq_ignore_ascii_case(transport)
+        // Some clients use WS in Via even on TLS. Trust native flow metadata
+        // for security and never upgrade a plaintext flow from a header.
+        if !(fields.via.transport.eq_ignore_ascii_case("WS")
+            || (secure && fields.via.transport.eq_ignore_ascii_case("WSS")))
             || fields.from_tag.is_none()
             || !call_method(fields.cseq_method)
         {
@@ -521,7 +537,7 @@ mod tests {
                     secure: true,
                     message
                 })
-                .is_none()
+                .is_some()
         );
         registry.flows.get_mut(&id).unwrap().secure = false;
         drop(socket);

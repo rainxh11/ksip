@@ -1,6 +1,10 @@
 //! Pending upstream registrations. Network I/O and authentication stay with the caller.
+pub mod call_wire;
+pub mod calls;
 pub mod client;
 pub mod device;
+pub mod digest;
+pub mod parking;
 pub mod policy;
 pub mod registration;
 pub mod secrets;
