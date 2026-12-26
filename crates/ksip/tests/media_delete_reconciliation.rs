@@ -233,11 +233,14 @@ fn exercise(result: QueryResult) {
         matches!(owner.begin(replacement.clone()), Err(Error::Conflict)),
         "same-key slot must stay pinned until query proves absence"
     );
+    assert!(owner.plain_generations().eq([delete.generation; 3]));
     release_query.send(()).unwrap();
     let completion = wait_result(&mut owner, &delete);
     if matches!(result, QueryResult::Absent) {
         assert_eq!(completion.result, Ok(None));
+        assert!(owner.plain_generations().next().is_none());
         assert!(owner.begin(replacement.clone()).unwrap().is_empty());
+        assert!(owner.plain_generations().eq([replacement.generation]));
         assert!(
             wait_result(&mut owner, &replacement)
                 .result
@@ -250,6 +253,7 @@ fn exercise(result: QueryResult) {
         );
     } else {
         assert_eq!(completion.result, Err(Error::Indeterminate));
+        assert!(owner.plain_generations().eq([delete.generation; 3]));
         for _ in 0..3 {
             assert!(
                 matches!(owner.begin(replacement.clone()), Err(Error::Conflict)),

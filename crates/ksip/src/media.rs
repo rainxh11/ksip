@@ -388,6 +388,14 @@ impl Coordinator {
             + self.unsent_branches.len()
     }
 
+    /// Pin routing/config generations until native plain-media ownership ends,
+    /// even when SIP transaction/dialog retention has already expired.
+    pub fn plain_generations(&self) -> impl Iterator<Item = u64> + '_ {
+        self.sessions
+            .generations()
+            .chain(self.unsent_sessions.values().map(|owner| owner.1))
+    }
+
     fn check_identity(&self, identity: Identity, session: &Session) -> Result<(), Error> {
         if self
             .identities
@@ -676,6 +684,7 @@ mod tests {
         assert!(result[0].is_unsent());
         assert!(coordinator.sessions.is_empty());
         assert_eq!(coordinator.used_slots(), 1);
+        assert_eq!(coordinator.plain_generations().collect::<Vec<_>>(), vec![1]);
         assert!(matches!(
             coordinator.begin(request.clone()),
             Err(Error::Conflict)
@@ -707,6 +716,7 @@ mod tests {
         assert_eq!(coordinator.worker.outstanding, CAPACITY);
         assert!(coordinator.unsent_sessions.is_empty());
         assert_eq!(coordinator.used_slots(), 0);
+        assert!(coordinator.plain_generations().next().is_none());
         assert!(coordinator.begin(offer(2, "other")).is_ok());
     }
 
@@ -750,6 +760,7 @@ mod tests {
         assert_eq!(coordinator.finish(completion, false).len(), 1);
         assert!(coordinator.unsent_sessions.is_empty());
         assert_eq!(coordinator.sessions.len(), 1);
+        assert_eq!(coordinator.plain_generations().collect::<Vec<_>>(), vec![1]);
         for _ in 0..2 {
             let cached = coordinator.begin(request.clone()).unwrap();
             assert_eq!(cached.len(), 1);
@@ -807,6 +818,10 @@ mod tests {
         assert_eq!(coordinator.finish(completion, false).len(), 1);
         assert_eq!(coordinator.used_slots(), 1);
         assert!(coordinator.unsent_sessions.is_empty());
+        assert_eq!(
+            coordinator.plain_generations().collect::<Vec<_>>(),
+            vec![1, 1]
+        );
         let cached = coordinator.begin(delete).unwrap();
         assert_eq!(cached.len(), 1);
         assert_eq!(cached[0].result, Err(Error::Indeterminate));
@@ -835,6 +850,10 @@ mod tests {
         );
         assert!(coordinator.begin(cleanup(&request)).unwrap().is_empty());
         assert_eq!(coordinator.identities.len(), 2);
+        assert_eq!(
+            coordinator.plain_generations().collect::<Vec<_>>(),
+            vec![1, 1]
+        );
         let result = coordinator.finish(Client::fail_unsent(job), true);
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].action, Action::Offer);
@@ -845,6 +864,7 @@ mod tests {
         assert_eq!(coordinator.worker.outstanding, 0);
         assert_eq!(coordinator.used_slots(), 0);
         assert!(coordinator.identities.is_empty());
+        assert!(coordinator.plain_generations().next().is_none());
     }
 
     #[test]
@@ -874,6 +894,37 @@ mod tests {
         assert_eq!(result[1].result, Err(Error::Unavailable));
         assert_eq!(coordinator.used_slots(), 1);
         assert!(coordinator.unsent_sessions.is_empty());
+    }
+
+    #[test]
+    fn plain_generation_retention_uses_native_sessions_and_excludes_branch_ownership() {
+        let mut coordinator = Coordinator::new(settings()).unwrap();
+        let mut plain = offer(1, "ordinary");
+        plain.generation = 7;
+        let Begin::Dispatch(job) = coordinator.sessions.begin(plain.clone()).unwrap() else {
+            panic!("expected reservation")
+        };
+        let mut branch = offer(2, "fork");
+        branch.generation = 9;
+        assert!(matches!(
+            coordinator.branches.begin("branch-a", branch),
+            Ok(Begin::Dispatch(_))
+        ));
+        // The journal is authoritative even without a live host operation ID.
+        assert!(coordinator.identities.is_empty());
+        assert_eq!(coordinator.plain_generations().collect::<Vec<_>>(), vec![7]);
+        coordinator
+            .sessions
+            .finish(Client::fail_unsent(job))
+            .unwrap();
+        assert_eq!(coordinator.plain_generations().collect::<Vec<_>>(), vec![7]);
+        assert!(
+            coordinator
+                .sessions
+                .forget_unsent(&plain.call_id, &plain.from_tag)
+        );
+        assert!(coordinator.plain_generations().next().is_none());
+        assert_eq!(coordinator.branches.len(), 1);
     }
 
     #[test]

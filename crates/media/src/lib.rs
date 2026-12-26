@@ -531,6 +531,18 @@ impl Sessions {
         self.sessions.is_empty()
     }
 
+    /// Generations retained by authoritative session records, including queued,
+    /// deferred and uncertain effects after their SIP transaction has drained.
+    /// Duplicates are bounded by the session/operation limits and are intentional.
+    pub fn generations(&self) -> impl Iterator<Item = u64> + '_ {
+        self.sessions.values().flat_map(|session| {
+            session
+                .records
+                .iter()
+                .map(|record| record.request.generation)
+        })
+    }
+
     /// Whether a call and caller tag already own a session journal entry.
     pub fn contains(&self, call_id: &str, from_tag: &str) -> bool {
         self.sessions.contains_key(&SessionKey {
@@ -2009,6 +2021,49 @@ mod tests {
         delete.revision = 2;
         delete.to_tag = Some("callee".into());
         delete
+    }
+
+    #[test]
+    fn retained_generations_cover_pending_and_uncertain_deferred_cleanup() {
+        let (c, _) = config();
+        let mut sessions = Sessions::new(c).unwrap();
+        let mut offer = request(Action::Offer, 1, "10.2.0.4".parse().unwrap());
+        offer.generation = 17;
+        let Begin::Dispatch(job) = sessions.begin(offer.clone()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(sessions.generations().collect::<Vec<_>>(), vec![17]);
+        let mut delete = offer;
+        delete.action = Action::Delete;
+        delete.revision += 1;
+        delete.sdp.clear();
+        assert!(matches!(sessions.begin(delete), Ok(Begin::Deferred)));
+        assert_eq!(sessions.generations().collect::<Vec<_>>(), vec![17, 17]);
+        let mut completion = Client::fail_unsent(job);
+        completion.unsent = false;
+        completion.result = Err(Error::Indeterminate);
+        let cleanup = sessions.finish(completion).unwrap().next.unwrap();
+        assert_eq!(sessions.generations().collect::<Vec<_>>(), vec![17, 17]);
+        let mut completion = Client::fail_unsent(cleanup);
+        completion.unsent = false;
+        completion.result = Err(Error::Indeterminate);
+        sessions.finish(completion).unwrap();
+        assert!(!sessions.forget_deleted("call-1", "caller"));
+        assert_eq!(sessions.generations().collect::<Vec<_>>(), vec![17, 17]);
+    }
+
+    #[test]
+    fn retained_generations_release_only_when_confirmed_cleanup_record_is_forgotten() {
+        let (c, _) = config();
+        let mut sessions = confirmed_plain(c);
+        let Begin::Dispatch(job) = sessions.begin(tagged_delete()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(sessions.generations().collect::<Vec<_>>(), vec![1, 1, 1]);
+        sessions.finish(successful(job)).unwrap();
+        assert_eq!(sessions.generations().collect::<Vec<_>>(), vec![1, 1, 1]);
+        assert!(sessions.forget_deleted("call-1", "caller"));
+        assert!(sessions.generations().next().is_none());
     }
 
     #[test]
