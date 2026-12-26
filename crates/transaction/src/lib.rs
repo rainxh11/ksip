@@ -3569,16 +3569,23 @@ impl Engine {
             bytes: bytes.clone(),
         }];
         actions.extend(early_cleanups);
-        if !self.media_enabled
+        if tx.key.method == "INVITE"
+            && (101..200).contains(&status)
+            && !self.media_enabled
             && !self.delayed_enabled
-            && self.config.alternate.is_none()
             && self.cluster_hop.is_none()
-            && Some(tx.source) == self.config.trusted_ingress
-            && tx.destination == self.config.upstream
-            && !self.forks.iter().any(|group| group.contains(tx.id))
+            && let Some(authorization) =
+                prack::branch_authorization(&self.config, &self.forks, tx, &self.prack)
+            && authorization.learn
         {
-            self.prack
-                .observe(tx, &message, status, now, self.config.max_transactions);
+            self.prack.observe(
+                tx,
+                &message,
+                status,
+                now,
+                self.config.max_transactions,
+                authorization,
+            );
         }
         if self.access_update_pbx.is_some()
             && tx.key.method == "INVITE"

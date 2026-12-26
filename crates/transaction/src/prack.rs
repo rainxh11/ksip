@@ -1,6 +1,9 @@
-//! Bounded native early-dialog PRACK correlation for the fixed UDP proxy.
+//! Bounded native early-dialog PRACK correlation for authorized UDP branches.
 //! PRACK has its own ordinary non-INVITE transaction; no guest is invoked.
-use super::{Engine, Key, Transaction, TransactionId, contact_target, flow, refresh_authority};
+use super::{
+    Engine, EngineConfig, ForkGroup, Key, Transaction, TransactionId, contact_target, flow,
+    refresh_authority,
+};
 use ksip_sip::{Message, StartLine};
 use std::{
     collections::{HashMap, HashSet},
@@ -8,7 +11,11 @@ use std::{
 };
 
 struct Early {
+    destination: SocketAddr,
+    generation: u64,
+    grouped: bool,
     tag: Option<String>,
+    multiple_tags: bool,
     contact: Option<String>,
     rseq: Option<u32>,
     response: Option<Message>,
@@ -26,6 +33,63 @@ pub(super) struct Route {
     pub(super) invite: TransactionId,
     pub(super) destination: SocketAddr,
     pub(super) generation: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Authorization {
+    sibling: Option<TransactionId>,
+    pub(super) learn: bool,
+}
+
+/// Only an emitted native branch can create the proof retained in `Early`.
+/// A learned obligation survives its group's removal without authorizing new ones.
+pub(super) fn branch_authorization(
+    config: &EngineConfig,
+    groups: &[ForkGroup],
+    tx: &Transaction,
+    state: &State,
+) -> Option<Authorization> {
+    let destination = tx.destination?;
+    if Some(tx.source) != config.trusted_ingress
+        || tx.source_endpoint != flow::Endpoint::Udp(tx.source)
+        || tx.destination_endpoint != Some(flow::Endpoint::Udp(destination))
+        || tx.reserved
+        || tx.forwarded.is_none()
+    {
+        return None;
+    }
+    match groups.iter().find(|group| group.contains(tx.id)) {
+        Some(group) => {
+            if (tx.id == group.primary && Some(destination) != config.upstream)
+                || (tx.id == group.alternate
+                    && (!group.alternate_started || Some(destination) != config.alternate))
+            {
+                return None;
+            }
+            Some(Authorization {
+                sibling: Some(if tx.id == group.primary {
+                    group.alternate
+                } else {
+                    group.primary
+                }),
+                learn: !group.accepted && !group.complete && !group.cancelled,
+            })
+        }
+        None if Some(destination) == config.upstream => Some(Authorization {
+            sibling: None,
+            learn: true,
+        }),
+        None if state.early.get(&tx.id).is_some_and(|early| {
+            early.grouped && early.destination == destination && early.generation == tx.generation
+        }) =>
+        {
+            Some(Authorization {
+                sibling: None,
+                learn: false,
+            })
+        }
+        None => None,
+    }
 }
 
 impl State {
@@ -54,6 +118,7 @@ impl State {
         status: u16,
         now: u64,
         limit: usize,
+        authorization: Authorization,
     ) {
         if tx.key.method != "INVITE"
             || tx.key.transport != "UDP"
@@ -80,11 +145,38 @@ impl State {
         let Some(fields) = response.transaction_fields().ok() else {
             return;
         };
+        let Some(destination) = tx.destination else {
+            return;
+        };
         if self.early.len() >= limit && !self.early.contains_key(&tx.id) {
             return;
         }
+        // Two branch transactions can share their caller identity and RSeq.
+        // Their early dialog tags must still distinguish the authorized peer.
+        // After a tag switch we cannot prove that new sibling tags are
+        // unique without unbounded history. Preserve an already distinct
+        // sibling unless an observed tag actually collides with it.
+        let new_tag = self
+            .early
+            .get(&tx.id)
+            .is_none_or(|early| early.tag.is_none());
+        let mut ambiguous = false;
+        if let Some(tag) = fields.to_tag
+            && let Some(other) = authorization.sibling.and_then(|id| self.early.get_mut(&id))
+        {
+            if other.tag.as_deref() == Some(tag) {
+                other.blocked = true;
+                ambiguous = true;
+            } else if new_tag && other.multiple_tags {
+                ambiguous = true;
+            }
+        }
         let early = self.early.entry(tx.id).or_insert_with(|| Early {
+            destination,
+            generation: tx.generation,
+            grouped: authorization.sibling.is_some(),
             tag: fields.to_tag.map(str::to_owned),
+            multiple_tags: false,
             contact: None,
             rseq: None,
             response: None,
@@ -92,17 +184,19 @@ impl State {
             caller_cseq: tx.key.cseq,
             blocked: false,
         });
-        if early.blocked {
-            return;
-        }
+        early.blocked |= ambiguous;
         if let Some(tag) = fields.to_tag {
             if early.tag.as_deref().is_some_and(|known| known != tag) {
+                early.multiple_tags = true;
                 early.blocked = true;
                 return;
             }
             if early.tag.is_none() {
                 early.tag = Some(tag.to_owned());
             }
+        }
+        if early.blocked {
+            return;
         }
         let (Ok(required), Ok(rseq)) = (response.requires_100rel(), response.rseq()) else {
             early.blocked = true;
@@ -179,7 +273,6 @@ impl Engine {
         let max_forwards = message.max_forwards().ok()?;
         if self.media_enabled
             || self.delayed_enabled
-            || self.config.alternate.is_some()
             || self.cluster_hop.is_some()
             || Some(peer) != self.config.trusted_ingress
             || self.endpoint_for_peer(peer) != flow::Endpoint::Udp(peer)
@@ -214,9 +307,15 @@ impl Engine {
                 && invite.key.call_id == key.call_id
                 && invite.key.from_tag.as_deref() == Some(from_tag)
                 && invite.key.cseq == rack.cseq
+                && self
+                    .prack
+                    .early
+                    .get(&invite.id)
+                    .is_some_and(|early| early.tag.as_deref() == Some(to_tag))
         })?;
         let early = self.prack.early.get(&invite.id)?;
         let destination = invite.destination?;
+        branch_authorization(&self.config, &self.forks, invite, &self.prack)?;
         if early.blocked
             || early.prack_sent
             || early.rseq != Some(rack.rseq)
@@ -227,9 +326,9 @@ impl Engine {
             || now >= invite.deadline
             || invite.digest.is_some()
             || invite.destination_endpoint != Some(flow::Endpoint::Udp(destination))
+            || early.destination != destination
+            || early.generation != invite.generation
             || self.endpoint_for_peer(destination) != flow::Endpoint::Udp(destination)
-            || invite.destination != self.config.upstream
-            || self.forks.iter().any(|group| group.contains(invite.id))
             || self.dialogs.iter().any(|dialog| {
                 dialog.media_id == invite.id
                     && dialog.callee_tag == to_tag
