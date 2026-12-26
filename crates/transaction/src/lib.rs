@@ -349,7 +349,7 @@ struct Transaction {
     forwarded: Option<Message>,
     digest: Option<digest_retry::DigestState>,
     cached: Option<Vec<u8>>,
-    downstream_503: Option<Box<Vec<u8>>>,
+    downstream_503: Option<Box<[u8]>>,
     last_status: Option<u16>,
     deadline: u64,
     retransmit: Option<u64>,
@@ -3069,6 +3069,9 @@ impl Engine {
             };
             message
         };
+        if previous_final == Some(503) && (200..300).contains(&status) {
+            tx.downstream_503 = None;
+        }
         if self.media_enabled
             && (tx.media_offered || tx.delayed.is_some())
             && tx.key.method == "INVITE"
@@ -3291,6 +3294,41 @@ impl Engine {
                     .collect(),
             );
         }
+        let bytes = forwarded_response.serialize();
+        let previous_bytes = if previous_final == Some(503) {
+            tx.downstream_503.as_deref().or(tx.cached.as_deref())
+        } else {
+            tx.cached.as_deref()
+        };
+        if tx.refresh.is_some()
+            && previous_final.is_some()
+            && previous_bytes != Some(bytes.as_slice())
+        {
+            return handled(vec![]);
+        }
+        if previous_final.is_some() && status >= 300 && previous_bytes != Some(bytes.as_slice()) {
+            return handled(vec![]);
+        }
+        if previous_final.is_some() && status >= 300 {
+            return handled(
+                ack.and_then(|m| tx.destination.map(|p| send(p, &m)))
+                    .into_iter()
+                    .collect(),
+            );
+        }
+        let bytes = if status == 503 {
+            let Ok(local) = tx
+                .original
+                .local_failure_for_unavailable(&forwarded_response)
+            else {
+                return handled(vec![]);
+            };
+            tx.downstream_503 = Some(bytes.into_boxed_slice());
+            local
+        } else {
+            tx.downstream_503 = None;
+            bytes
+        };
         let mut early_cleanups = Vec::new();
         if status >= 300 && self.fork_media_ownership.contains(tx.id, tx.generation) {
             for answer in &mut tx.fork_answers {
@@ -3306,41 +3344,6 @@ impl Engine {
                 }
             }
         }
-        let bytes = forwarded_response.serialize();
-        let previous_bytes = tx
-            .downstream_503
-            .as_deref()
-            .map(Vec::as_slice)
-            .or(tx.cached.as_deref());
-        if tx.refresh.is_some()
-            && previous_final.is_some()
-            && previous_bytes != Some(bytes.as_slice())
-        {
-            return handled(vec![]);
-        }
-        if previous_final.is_some()
-            && status >= 300
-            && previous_bytes != Some(bytes.as_slice())
-        {
-            return handled(vec![]);
-        }
-        if previous_final.is_some() && status >= 300 {
-            return handled(
-                ack.and_then(|m| tx.destination.map(|p| send(p, &m)))
-                    .into_iter()
-                    .collect(),
-            );
-        }
-        let bytes = if status == 503 {
-            let Ok(local) = tx.original.local_failure_for_unavailable(&forwarded_response) else {
-                return handled(vec![]);
-            };
-            tx.downstream_503 = Some(Box::new(bytes));
-            local
-        } else {
-            tx.downstream_503 = None;
-            bytes
-        };
         let mut actions = vec![Action::Send {
             peer: tx.source,
             bytes: bytes.clone(),
