@@ -1,5 +1,49 @@
 # Reference signaling lab
 
+## Additional cancellation after observed ringing
+
+The original early-CANCEL scenario, strict four-trace `compare.py`, and
+KSIP early-provisional assertion remain required and unchanged. A separate
+`cancel-observed` scenario now waits until the caller actually receives 180
+before sending CANCEL. This is additional coverage for SIP-04 in the
+replacement test plan, not a replacement for the early-CANCEL difference
+or acceptance of general reference equivalence. No native server behavior
+or reference routing configuration is changed.
+
+Both systems use the same caller logic and the exact existing SIPp
+`cancel.xml` peer, including its 1,500 ms provisional delay. The reference
+peer controller permits the separate scenario name only when the reference
+image supplies that XML, so its SIPp logs do not overwrite the original
+case and the original fault image keeps its scenario set. The caller uses receipt of the matching 180
+as its barrier rather than an estimated sleep. Its CANCEL retains the
+original INVITE URI, To, From, Call-ID, CSeq number and Via branch. It waits
+for both transaction finals and sends ACK for the INVITE 487. Every peer
+run must also exit successfully after observing the downstream ACK.
+
+`observed_cancel_gate.py` independently reconstructs both PCAP legs. It
+requires peer 180, caller 180, caller CANCEL and downstream CANCEL in that
+order; correlates transaction identities and preserves provisional tags,
+Contact and body; checks both finals and ACKs; and compares caller capture
+semantics with the UAC log. It requires the ordered non-100 responses
+`180 INVITE, 200 CANCEL, 487 INVITE` on each system and strictly compares
+both normalized traces. Its normalization retains the existing comparator's
+rules: remove 100 Trying and repeated method/status pairs, preserve order.
+It also requires both captured caller INVITE/CANCEL inputs to match after
+normalizing only the per-run Call-ID and Via branch.
+The 500 ms forwarding bound is the same local regression bound as the
+early-provisional gate. The captures must share a host clock.
+
+`run.sh` builds the reference probe with this extra driver, executes it
+after the unchanged four-scenario suite on each system, runs its focused
+positive and negative regression tests in Docker, and reports
+`observed_cancel` separately. The runner still exits nonzero if the
+original strict comparison fails. The new artifacts per side are
+`cancel-observed-client.log`, `cancel-observed-result.json`,
+`uas-cancel-observed.log` and `uas-cancel-observed-messages.log`; both cases
+share the independently captured `client.pcap` and `upstream.pcap`.
+The additional driver and gate have no accepted execution evidence until
+the orchestrator runs the Linux Docker checks and both fresh wire suites.
+
 ## Cancellation window recheck at `9021549`
 
 After bounding downstream CANCEL lifetimes, both SIPp probes passed

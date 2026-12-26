@@ -4,3 +4,5 @@ WORKDIR /lab
 COPY lab/faults /lab
 COPY lab/reference/cancel.xml /lab/cancel.xml
 COPY lab/reference/probe.sh /lab/reference-probe.sh
+COPY lab/reference/cancel.xml /lab/cancel-observed.xml
+COPY lab/reference/cancel_gate.py lab/reference/provisional_gate.py lab/reference/observed_cancel.py /lab/

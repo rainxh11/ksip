@@ -8,6 +8,8 @@ from pathlib import Path
 OUT = Path('/artifacts')
 OUT.mkdir(parents=True, exist_ok=True)
 SCENARIOS = {'retransmit', 'cancel', 'race', 'timeout'}
+if Path('/lab/cancel-observed.xml').is_file():
+    SCENARIOS.add('cancel-observed')
 process = None
 log = None
 

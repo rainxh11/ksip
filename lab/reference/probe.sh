@@ -12,4 +12,10 @@ for unused in 1 2 3 4 5 6 7 8 9 10; do
     sleep 0.2
 done
 [ "$ready" -eq 1 ] || { echo 'client capture failed to start' >&2; exit 1; }
+set +e
 python3 /lab/probe.py
+original_exit=$?
+python3 /lab/observed_cancel.py
+observed_exit=$?
+set -e
+[ "$original_exit" -eq 0 ] && [ "$observed_exit" -eq 0 ]
