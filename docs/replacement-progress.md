@@ -28,6 +28,54 @@ production approval or claim of complete Kamailio equivalence.
 
 ## Evidence and boundaries
 
+### Headless Android bridge measurements
+
+On 2026-12-26 the orchestrator ran the private Saylo PowerShell wrapper
+`Invoke-KsipCalls.ps1 -Scenario all` with the bound headless emulator and
+the existing isolated VPS access edge. The image matched `ksip:ack-85625ff`.
+Terra 6.1 implemented the browser monitor and negative audit cases. Sol 6.1
+reviewed the previously reported UPDATE. The orchestrator added the phone
+markers, independent checks and [procedure](transfer-media.md) in `6e4549c`.
+The Flutter and browser changes are confined to the ignored copy.
+
+The run exited 0. Browser audio, both transfers, both push and both
+foreground cases passed. The Linux Docker command in the procedure passed
+44 tests and all three log audits, exit 0. Both registered browser sessions
+remained pinned when established before confirmation. The blind target
+was first established during transfer. The prior ACK retry was a negative
+control. Its original signaling audit still exited 0 while the stronger
+audit exited 2 with no measurement markers.
+
+| Android transfer | Caller / target samples | Longest observed intervals between packet increases | Maximum sample spacing | Decoded receiver windows |
+|---|---:|---:|---:|---:|
+| Unattended | 18 / 15 | 216 / 403 ms | 217 ms | 6/6 |
+| Attended | 13 / 13 | 218 / 218 ms | 219 ms | 6/6 |
+
+Across 12 post-bridge windows each receiver gained 30–31 packets,
+600–610 ms decoded duration and 0.581432–0.591123 totalAudioEnergy.
+These are measurements after the bridge settled. The sampling intervals
+cannot prove gapless handoff during hold or identify individual speakers.
+
+The full log recorded five bidirectional audio and mute checks, two
+background disconnects, two REFER transactions, five NOTIFY transactions
+and three successful local BYEs. During attended teardown an inbound BYE
+crossed the two outbound BYEs. The phone sent 403 to that inbound BYE
+and received 200 for both local requests. The earlier consultation UPDATE
+403 did not recur. The earlier trace showed the phone returning it after
+180 and before the final 200. Its SIP library gates UPDATE on confirmed
+sessions. Neither rejection was converted to a success by the proxy.
+No SignalR error was reported. All raw logs stay private.
+
+All 19 private services remained running. The edge had zero restarts.
+Three dynamic contacts initially remained after client shutdown. The last
+two reached expiry before the PBX removed their rows. A later read of the
+synthetic tenant's realtime contact table found zero dynamic contacts.
+The PBX returned to five baseline contacts, zero calls and zero channels.
+The harness tunnel was closed and all eight forwarded ports plus the
+controller port were free. The 18:28 local Docker review recovered zero
+bytes. Unattributed volumes and images required for labs or rollback were
+left intact.
+
 ### Direct registered WebSocket calls
 
 On 2026-12-26 the orchestrator reviewed and integrated Terra 6.1 SIP,
@@ -54,9 +102,9 @@ queued. Corrected tests share one credential and consume protocol responses.
 The stale caller uses a fresh transaction. The 17:58 local Docker cleanup
 review found no safe disposable resources and reclaimed zero bytes.
 
-The audited private copy matches the upstream Android call test and C#
-forwarding test sources. The six phone scenarios do not assert simultaneous
-sibling wake, a second late registration or continuous transfer audio.
+Before the bridge instrumentation, the private Android call test and C#
+forwarding sources matched the upstream checkout. The six phone scenarios
+still do not assert simultaneous sibling wake or a second late registration.
 The isolated profile did not redeploy the private Saylo edge.
 
 ### Saylo browser forwarding and server DND

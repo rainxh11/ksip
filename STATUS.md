@@ -15,6 +15,12 @@ exit 0** including [one approved difference](docs/adr/early-cancel.md).
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- The [headless Android run](docs/replacement-progress.md#headless-android-bridge-measurements)
+  passed 6/6 cases on the deployed ACK release. Both transfers passed all
+  12 decoded receiver windows and the 44 audit tests passed. One inbound
+  crossed BYE received 403 during attended teardown. All three local BYEs
+  completed with 200. No UPDATE rejection appeared on this run.
+
 - The orchestrator verified [Saylo forwarding and server DND](docs/replacement-progress.md#saylo-browser-forwarding-and-server-dnd)
   on the deployed ACK release. Ten private SIP.js cases passed. The
   mute case verified silence, continued reverse audio and recovery in both
