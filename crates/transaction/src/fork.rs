@@ -234,71 +234,9 @@ impl Engine {
         ) else {
             return vec![];
         };
-        let sibling = Transaction {
-            id: sibling_id,
-            generation: primary.generation,
-            revision: 1,
-            key: primary.key.clone(),
-            original: primary.original.clone(),
-            source: primary.source,
-            source_endpoint: primary.source_endpoint,
-            source_reliable: primary.source_reliable,
-            destination: Some(peer),
-            destination_endpoint: Some(endpoint),
-            admission: None,
-            received_proof: None,
-            branch,
-            forwarded: Some(message.clone()),
-            digest: None,
-            cached: None,
-            last_status: None,
-            deadline: primary.deadline,
-            retransmit: None,
-            interval: T1,
-            cancel_pending: false,
-            cancel_sent: false,
-            cancel_message: None,
-            cancel_retransmit: None,
-            cancel_deadline: None,
-            cancel_invite_deadline: None,
-            cancel_interval: T1,
-            server_retransmit: None,
-            server_interval: T1,
-            timed_out: false,
-            timer_c_cancelled: false,
-            reserved: false,
-            refresh: None,
-            access_update: None,
-            early_access_update_cseq: 0,
-            early_access_tag: None,
-            early_access_ambiguous: false,
-            recovery_attempted: false,
-            relay_attempted: true,
-            operation_attempted: false,
-            operation_deadline: None,
-            media_pending: None,
-            media_offered: false,
-            media_failed: false,
-            media_cleanup_at: None,
-            media_deleted: false,
-            media_to_tag: None,
-            delayed: None,
-            fork_answers: Vec::new(),
-        };
-        let group = ForkGroup {
-            primary: id,
-            alternate: sibling_id,
-            parallel: true,
-            alternate_started: true,
-            cancelled: false,
-            accepted: false,
-            complete: false,
-            cached: primary.cached.clone(),
-            provisional_owner: primary.last_status.map(|_| id),
-            uri: contact.to_owned(),
-            candidates: Vec::new(),
-            expires: now.saturating_add(2 * TIMER_C + 3 * LIFETIME),
-        };
+        let (sibling, group) = Self::ws_sibling(
+            primary, sibling_id, endpoint, contact, branch, &message, now,
+        );
         // All fallible staging precedes this serialized state transition.
         self.next_id = next_id;
         if !self.reliable_endpoints.contains(&endpoint) {
@@ -419,8 +357,54 @@ impl Engine {
             messages.push(message);
         }
         let (endpoint, contact, _) = legs[1];
+        let (sibling, group) = Self::ws_sibling(
+            primary,
+            sibling_id,
+            endpoint,
+            contact,
+            branch,
+            &messages[1],
+            now,
+        );
+        self.next_id = next_id;
+        for (endpoint, _, _) in legs {
+            if !self.reliable_endpoints.contains(&endpoint) {
+                self.reliable_endpoints.push(endpoint);
+            }
+        }
+        let primary = self
+            .transactions
+            .iter_mut()
+            .find(|tx| tx.id == id)
+            .expect("staged primary");
+        primary.destination = Some(legs[0].0.peer());
+        primary.destination_endpoint = Some(legs[0].0);
+        primary.forwarded = Some(messages[0].clone());
+        primary.relay_attempted = true;
+        primary.revision = next_revision;
+        primary.retransmit = None;
+        self.transactions.push(sibling);
+        self.forks.push(group);
+        vec![
+            send(legs[0].0.peer(), &messages[0]),
+            send(legs[1].0.peer(), &messages[1]),
+        ]
+    }
+
+    // Immediate and registration-triggered forks share the same sibling
+    // transaction, timers and response aggregation. A ringing primary keeps
+    // ownership of its provisional response when the second branch joins.
+    fn ws_sibling(
+        primary: &Transaction,
+        sibling_id: TransactionId,
+        endpoint: flow::Endpoint,
+        contact: &str,
+        branch: String,
+        message: &Message,
+        now: u64,
+    ) -> (Transaction, ForkGroup) {
+        let id = primary.id;
         let peer = endpoint.peer();
-        let message = &messages[1];
         let sibling = Transaction {
             id: sibling_id,
             generation: primary.generation,
@@ -481,34 +465,12 @@ impl Engine {
             accepted: false,
             complete: false,
             cached: primary.cached.clone(),
-            provisional_owner: None,
+            provisional_owner: primary.last_status.map(|_| id),
             uri: contact.to_owned(),
             candidates: Vec::new(),
             expires: now.saturating_add(2 * TIMER_C + 3 * LIFETIME),
         };
-        self.next_id = next_id;
-        for (endpoint, _, _) in legs {
-            if !self.reliable_endpoints.contains(&endpoint) {
-                self.reliable_endpoints.push(endpoint);
-            }
-        }
-        let primary = self
-            .transactions
-            .iter_mut()
-            .find(|tx| tx.id == id)
-            .expect("staged primary");
-        primary.destination = Some(legs[0].0.peer());
-        primary.destination_endpoint = Some(legs[0].0);
-        primary.forwarded = Some(messages[0].clone());
-        primary.relay_attempted = true;
-        primary.revision = next_revision;
-        primary.retransmit = None;
-        self.transactions.push(sibling);
-        self.forks.push(group);
-        vec![
-            send(legs[0].0.peer(), &messages[0]),
-            send(legs[1].0.peer(), &messages[1]),
-        ]
+        (sibling, group)
     }
 
     pub(super) fn fork_start(
