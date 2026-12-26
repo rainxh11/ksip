@@ -49,6 +49,9 @@ struct Pending {
     transaction: TransactionId,
     revision: u64,
     event: DeviceEvent,
+    // A sibling can disconnect after this device. Its removal advances the
+    // AoR revision without changing the selected device's inactive proof.
+    registration_baseline: u64,
     identity: Identity,
     caller: String,
     deadline_ms: u64,
@@ -408,44 +411,14 @@ impl ParkHost {
             None => return Ok(false),
         };
         let aor = format!("sip:{}@{}", account.alias, self.domain);
-        // Prefer an already-connected recipient; this path only owns a uniquely
-        // identified offline mobile, and never races an active registration.
-        if self
-            .devices
-            .values()
-            .any(|e| e.active && e.tenant == account.tenant && e.aor == aor)
-        {
+        let Some((event, registration_baseline)) =
+            offline_candidate(&self.devices, ctx, &account.tenant, &aor, now_ms / 1000)
+        else {
             return Ok(false);
-        }
-        let candidates: Vec<_> = self
-            .devices
-            .values()
-            .filter(|e| {
-                !e.active
-                    && e.tenant == account.tenant
-                    && e.aor == aor
-                    && ctx.devices.recheck_inactive(now_ms / 1000, e)
-            })
-            .cloned()
-            .collect();
-        let candidates: Vec<_> = candidates
-            .into_iter()
-            .filter(|e| {
-                ctx.registrar
-                    .recheck(now_ms / 1000, &e.aor, e.registration_revision, None)
-                    .is_ok_and(|snapshot| snapshot.bindings.is_empty())
-            })
-            .collect();
-        if candidates.len() != 1 {
-            return Ok(false);
-        }
+        };
         if self.pending.len() >= self.max || self.next == u64::MAX {
             return Err("offline queue full");
         }
-        let event = candidates
-            .into_iter()
-            .next()
-            .ok_or("offline device missing")?;
         let canonical = self.canonical(&message, &account.alias)?;
         let mut engine = Engine::new(Config {
             advertised: self.advertised,
@@ -490,7 +463,7 @@ impl ParkHost {
                 }),
                 start + Duration::from_millis(deadline_ms),
                 generation.clone(),
-                Some(event.registration_revision),
+                Some(registration_baseline),
             )
             .is_err()
         {
@@ -515,6 +488,7 @@ impl ParkHost {
                 transaction,
                 revision,
                 event,
+                registration_baseline,
                 identity: Identity {
                     tenant: account.tenant,
                     aor,
@@ -918,20 +892,21 @@ impl ParkHost {
                 self.pending.insert(done.id, p);
                 continue;
             }
-            let inactive = ctx.devices.recheck_inactive(now_ms / 1000, &p.event)
-                && ctx
-                    .registrar
-                    .recheck(
-                        now_ms / 1000,
-                        &p.event.aor,
-                        p.event.registration_revision,
-                        None,
-                    )
-                    .is_ok_and(|snapshot| snapshot.bindings.is_empty());
+            let inactive = offline_candidate(
+                &self.devices,
+                ctx,
+                &p.event.tenant,
+                &p.event.aor,
+                now_ms / 1000,
+            )
+            .is_some_and(|(event, revision)| {
+                event == p.event && revision == p.registration_baseline
+            });
             let race = if inactive {
                 None
             } else {
                 registration_race_candidate(&self.devices, &self.ordinary, &p.event, ctx, now_ms)
+                    .filter(|(event, _)| event.registration_revision > p.registration_baseline)
             };
             if !inactive && race.is_none() {
                 let actions = p.engine.complete_route(
@@ -954,7 +929,7 @@ impl ParkHost {
                 p.revision,
                 p.identity.clone(),
                 p.event.device.get(),
-                p.event.registration_revision,
+                p.registration_baseline,
                 now_ms,
                 p.generation.clone(),
             ) {
@@ -1106,6 +1081,31 @@ impl ParkHost {
         self.calls.retain(|id, _| self.path.contains_id(*id));
         Ok(())
     }
+}
+/// Pin a single locally confirmed mobile identity. A successful push submission
+/// does not disclose the gateway's device choice or authorize another device.
+fn offline_candidate(
+    retained: &BTreeMap<u64, DeviceEvent>,
+    ctx: &mut Context<'_>,
+    tenant: &str,
+    aor: &str,
+    now: u64,
+) -> Option<(DeviceEvent, u64)> {
+    if retained
+        .values()
+        .any(|e| e.active && e.tenant == tenant && e.aor == aor)
+    {
+        return None;
+    }
+    let event = ctx.devices.latest_inactive(now, tenant, aor)?;
+    if retained.get(&event.device.get().get()) != Some(&event) {
+        return None;
+    }
+    let snapshot = ctx.registrar.snapshot(now, aor, None).ok()?;
+    if !snapshot.bindings.is_empty() || snapshot.revision < event.registration_revision {
+        return None;
+    }
+    Some((event, snapshot.revision))
 }
 /// Select only the exact offline identity after a verified, newer ordinary
 /// registration. The registrar and device proof are rechecked under the owner.
