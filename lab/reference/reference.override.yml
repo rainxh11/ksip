@@ -1,0 +1,6 @@
+services:
+  ksip:
+    image: ksip:kamailio-reference
+    build: {context: ../.., dockerfile: lab/reference/Dockerfile}
+    command: !reset []
+    volumes: !reset []
