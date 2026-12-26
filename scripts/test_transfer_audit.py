@@ -51,6 +51,16 @@ def complete_log():
     return phase("unattended transfer") + phase("attended transfer")
 
 
+def mixed_log():
+    """Observed attended variant: remote BYE/200 before local BYE/200."""
+    attended = phase("attended transfer").replace(
+        "LAB SIP out req 17 BYE\nLAB SIP out req 105 BYE\n"
+        "LAB SIP in 200 17 BYE\nLAB SIP in 200 105 BYE\n",
+        "LAB SIP in req 29 BYE\nLAB SIP out 200 29 BYE\n"
+        "LAB SIP out req 17 BYE\nLAB SIP in 200 17 BYE\n")
+    return phase("unattended transfer") + attended
+
+
 class TransferAuditTests(unittest.TestCase):
     def check_log(self, text, expected):
         counts, clean = audit.audit(io.StringIO(text))
@@ -72,6 +82,90 @@ class TransferAuditTests(unittest.TestCase):
         self.assertEqual(counts["refer_transactions"], 2)
         self.assertEqual(counts["notify_transactions"], 4)
         self.assertEqual(counts["local_bye_transactions"], 3)
+        self.assertEqual(counts["remote_bye_transactions"], 0)
+
+    def test_mixed_remote_then_local_teardown(self):
+        text = mixed_log().replace("LAB SIP in 200 900 INVITE",
+                                   "LAB SIP in req 77 UPDATE\nLAB SIP out 403 77 UPDATE\n"
+                                   "LAB SIP in 200 900 INVITE")
+        counts = self.check_log(text, True)
+        self.assertEqual(counts["transfer_phases_passed"], 2)
+        self.assertEqual(counts["local_bye_transactions"], 2)
+        self.assertEqual(counts["remote_bye_transactions"], 1)
+        self.assertEqual(counts["crossed_bye_403"], 0)
+        self.assertEqual(counts["update_403"], 1)
+
+    def test_mixed_teardown_requires_both_complete_transactions(self):
+        text = mixed_log()
+        for event in ("LAB SIP in req 29 BYE", "LAB SIP out 200 29 BYE",
+                      "LAB SIP out req 17 BYE", "LAB SIP in 200 17 BYE"):
+            # Restrict mutations to the attended block; the local number also
+            # appears in unattended transfer and conveys no dialog identity.
+            attended = text[len(phase("unattended transfer")):]
+            with self.subTest(event=event):
+                self.check_log(phase("unattended transfer") + attended.replace(event + "\n", "", 1), False)
+
+    def test_mixed_teardown_rejects_mismatches_and_rejected_byes(self):
+        text = mixed_log()
+        for old, new in (("out 200 29 BYE", "out 200 30 BYE"),
+                         ("out 200 29 BYE", "out 403 29 BYE"),
+                         ("out 200 29 BYE", "in 200 29 BYE"),
+                         ("in req 29 BYE", "out req 29 BYE")):
+            with self.subTest(old=old, new=new):
+                self.check_log(text.replace(old, new), False)
+
+    def test_mixed_teardown_cannot_be_reordered_or_precede_notify(self):
+        text = mixed_log()
+        remote = "LAB SIP in req 29 BYE\nLAB SIP out 200 29 BYE\n"
+        local = "LAB SIP out req 17 BYE\nLAB SIP in 200 17 BYE\n"
+        self.check_log(text.replace(remote + local, local + remote), False)
+        self.check_log(text.replace(remote + local,
+                                    "LAB SIP in req 29 BYE\nLAB SIP out req 17 BYE\n"
+                                    "LAB SIP out 200 29 BYE\nLAB SIP in 200 17 BYE\n"), False)
+        without_remote = text.replace(remote, "")
+        for marker in ("LAB SIP in req 701 NOTIFY", "LAB SIP out 200 702 NOTIFY"):
+            with self.subTest(marker=marker):
+                # Only the attended notification is changed.
+                prefix = phase("unattended transfer")
+                attended = without_remote[len(prefix):].replace(marker, remote + marker, 1)
+                self.check_log(prefix + attended, False)
+
+    def test_mixed_teardown_does_not_infer_dialog_identity_from_cseq(self):
+        self.check_log(mixed_log().replace("29 BYE", "17 BYE"), True)
+
+    def test_mixed_teardown_retransmissions_and_crossed_403(self):
+        text = mixed_log()
+        doubled = "\n".join(line + ("\n" + line if "LAB SIP " in line else "")
+                             for line in text.splitlines()) + "\n"
+        counts = self.check_log(doubled, True)
+        self.assertEqual(counts["remote_bye_transactions"], 1)
+        self.assertEqual(counts["local_bye_transactions"], 2)
+        text = text.replace("E2E PASS attended transfer",
+                            "LAB SIP in req 31 BYE\nLAB SIP out 403 31 BYE\n"
+                            "E2E PASS attended transfer")
+        counts = self.check_log(text, True)
+        self.assertEqual(counts["crossed_bye_403"], 1)
+        self.assertEqual(counts["remote_bye_transactions"], 1)
+
+    def test_mixed_path_never_accepts_two_remote_byes_or_extra_local_bye(self):
+        text = mixed_log()
+        local = "LAB SIP out req 17 BYE\nLAB SIP in 200 17 BYE\n"
+        for replacement in ("LAB SIP in req 30 BYE\nLAB SIP out 200 30 BYE\n",
+                            local + "LAB SIP out req 30 BYE\nLAB SIP in 200 30 BYE\n"):
+            attended = text[len(phase("unattended transfer")):].replace(local, replacement)
+            self.check_log(phase("unattended transfer") + attended, False)
+        # Unattended retains its single completed local BYE requirement.
+        unattended = phase("unattended transfer").replace(
+            local, "LAB SIP in req 30 BYE\nLAB SIP out 200 30 BYE\n")
+        self.check_log(unattended + phase("attended transfer"), False)
+
+    def test_passing_mixed_transfer_still_rejects_later_suite_failure(self):
+        text = (mixed_log() + "E2E START push reject\n"
+                "E2E FAIL push reject\nSome tests failed\n")
+        counts = self.check_log(text, False)
+        self.assertEqual(counts["transfer_phases_passed"], 2)
+        self.assertEqual(counts["remote_bye_transactions"], 1)
+        self.assertEqual(counts["explicit_failures"], 2)
 
     def test_either_phase_order(self):
         self.check_log(phase("attended transfer") + phase("unattended transfer"), True)

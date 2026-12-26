@@ -58,6 +58,8 @@ class Transfer:
         self.seen = set()
         self.notifications = {}
         self.byes = {}
+        self.remote_byes = {}
+        self.remote_bye_count = 0
         self.diagnostics = {}
         self.failed = False
         self.events = 0
@@ -79,23 +81,23 @@ class Transfer:
             self.counts["retransmissions"] += 1
             return
         direction, code, number, method = event
-        # These observed rejections never fulfill a successful transaction.
-        if method == "UPDATE" or (method == "BYE" and direction == "in" and code == "req") or (
-                method == "BYE" and direction == "out" and code != "req"):
-            if method == "BYE" and code == "200":
-                self.failed = True
-                return
+        # An observed UPDATE rejection never fulfills a successful transaction.
+        if method == "UPDATE":
             key = (method, number)
             if direction == "in" and code == "req":
-                if self.position < 6 or (method == "BYE" and not self.byes):
+                if self.position < 6:
                     self.failed = True
                     return
                 self.diagnostics[key] = False
             elif direction == "out" and code == "403" and key in self.diagnostics:
                 self.diagnostics[key] = True
-                self.counts["update_403"] += method == "UPDATE"
-                self.counts["crossed_bye_403"] += method == "BYE"
+                self.counts["update_403"] += 1
             else:
+                self.failed = True
+                return
+        elif method == "BYE" and ((direction == "in" and code == "req")
+                                  or (direction == "out" and code != "req")):
+            if not self.remote_bye(direction, code, number):
                 self.failed = True
                 return
         elif self.position < len(self.expected):
@@ -123,7 +125,9 @@ class Transfer:
             self.notifications[number] = True
             self.counts["notify_transactions"] += 1
         elif method == "BYE" and direction == "out" and code == "req":
-            if not any(self.notifications.values()) or len(self.byes) >= self.bye_count:
+            if (not any(self.notifications.values())
+                    or len(self.byes) >= self.bye_count - self.remote_bye_count
+                    or "mixed_pending" in self.remote_byes.values()):
                 self.failed = True
                 return
             self.byes[number] = False
@@ -135,10 +139,42 @@ class Transfer:
             return
         self.seen.add(event)
 
+    def remote_bye(self, direction, code, number):
+        """Accept only the observed remote-first mixed or crossed-403 paths.
+
+        CSeq matches request/response within a direction, never a dialog or a
+        particular outgoing INVITE. A successful remote BYE cannot replace the
+        required local BYE, and a rejected crossed BYE counts only diagnostically.
+        """
+        if (self.position != len(self.expected) or not self.notifications
+                or not all(self.notifications.values())):
+            return False
+        if direction == "in" and code == "req":
+            if self.byes:
+                self.remote_byes[number] = "crossed_pending"
+            elif (self.bye_count == 2 and not self.remote_bye_count
+                  and "mixed_pending" not in self.remote_byes.values()):
+                self.remote_byes[number] = "mixed_pending"
+            else:
+                return False
+        elif (code == "200" and self.remote_byes.get(number) == "mixed_pending"
+              and not self.byes):
+            self.remote_byes[number] = "200"
+            self.remote_bye_count += 1
+            self.counts["remote_bye_transactions"] += 1
+        elif code == "403" and self.remote_byes.get(number) == "crossed_pending":
+            self.remote_byes[number] = "403"
+            self.counts["crossed_bye_403"] += 1
+        else:
+            return False
+        return True
+
     def complete(self):
         return (not self.failed and self.position == len(self.expected)
                 and bool(self.notifications) and all(self.notifications.values())
-                and len(self.byes) == self.bye_count and all(self.byes.values())
+                and len(self.byes) == self.bye_count - self.remote_bye_count
+                and all(self.byes.values())
+                and all(value in {"200", "403"} for value in self.remote_byes.values())
                 and all(self.diagnostics.values()))
 
 
@@ -146,7 +182,8 @@ def audit(stream):
     counts = {"transfer_phases_started": 0, "transfer_phases_passed": 0,
               "incoming_sequences": 0, "outgoing_invite_sequences": 0,
               "refer_transactions": 0, "notify_transactions": 0,
-              "local_bye_transactions": 0, "audio_mute_checks": 0,
+              "local_bye_transactions": 0, "remote_bye_transactions": 0,
+              "audio_mute_checks": 0,
               "retransmissions": 0, "update_403": 0, "crossed_bye_403": 0,
               "explicit_failures": 0, "invalid_input": 0, "invalid_evidence": 0}
     active = None
