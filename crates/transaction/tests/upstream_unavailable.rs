@@ -248,3 +248,24 @@ fn non_invite_503_becomes_500_but_local_503_stays_503() {
         StartLine::Response { status: 503, .. }
     ));
 }
+
+#[test]
+fn reliable_caller_does_not_receive_retransmitted_synthetic_500() {
+    let mut e = engine(false);
+    let invite = msg(&String::from_utf8(request("INVITE").serialize())
+        .unwrap()
+        .replace("SIP/2.0/UDP client.invalid", "SIP/2.0/TCP client.invalid"));
+    let initial = e.receive_stream(invite, caller(), 0, false);
+    let (id, revision) = initial.actions.iter().find_map(|action| match action {
+        Action::Route { id, revision, .. } => Some((*id, *revision)),
+        _ => None,
+    }).unwrap();
+    let forwarded = requests(&e.complete_route(id, revision, relay(), 1), "INVITE").remove(0).1;
+    let result = e.receive(reply(&forwarded, 503, "reliable-tag"), primary(), 10);
+    let finals = responses(&result.actions);
+    assert_eq!(finals.len(), 1);
+    assert_clean_500(&finals[0], "reliable-tag");
+    assert_eq!(requests(&result.actions, "ACK").len(), 1);
+    assert!(responses(&e.tick(510)).is_empty());
+    assert!(responses(&e.tick(1510)).is_empty());
+}
