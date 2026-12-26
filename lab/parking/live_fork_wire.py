@@ -63,13 +63,17 @@ def scenario(mode):
         a = fork.new_ws(ws_port, clients)
         gate.register(a, pbx, 2, full=True)
         b = fork.new_ws(ws_port, clients)
-        fork.register_other(b, pbx, 3)
+        preferences = {"q-limit": ";q=0.2", "method-limit": ';methods="OPTIONS,MESSAGE"'}
+        fork.register_other(b, pbx, 3, preferences=preferences.get(mode, ""))
         phones = [(a, CONTACT_A, "device-a"), (b, fork.CONTACT_B, "device-b")]
-        if mode == "branch-limit":
+        excluded = None
+        if mode in ("branch-limit", "q-limit", "method-limit"):
             c = fork.new_ws(ws_port, clients)
-            fork.register_other(c, pbx, 4, device="synthetic-device-3", contact=CONTACT_C)
-            # All registrations have the default q; registrar breaks ties by URI.
-            phones = [(b, fork.CONTACT_B, "device-b"), (c, CONTACT_C, "device-c")]
+            fork.register_other(c, pbx, 4, device="synthetic-device-3", contact=CONTACT_C,
+                                preferences=';q=0.7;methods="INVITE,BYE"' if mode == "q-limit" else "")
+            # URI tie-break picks B and C. Lower q or no INVITE excludes B.
+            excluded = a if mode == "branch-limit" else b
+            phones = [phones[1 if excluded is a else 0], (c, CONTACT_C, "device-c")]
         if mode == "downgrade":
             shared.sign(root, key, 1, 2, "typed-fork-allow.wasm")
             os.kill(process.pid, signal.SIGHUP)
@@ -97,8 +101,8 @@ def scenario(mode):
                 branches.append((ws, contact, tag, branch))
             assert base.fields(branches[0][3], "Via")[0] != base.fields(branches[1][3], "Via")[0]
             no_parking_response(pbx, call_id)
-            if mode == "branch-limit":
-                gate.ws_expect_no_invite(a)
+            if excluded is not None:
+                gate.ws_expect_no_invite(excluded)
             for ws, _, tag, branch in branches:
                 ws.send(base.pbx_reply(branch, 180).decode().replace(";tag=pbx", ";tag=" + tag))
                 gate.recv_pbx(pbx, gate.status_for(180, "INVITE", call_id))
@@ -131,8 +135,8 @@ def scenario(mode):
                     fork.ack_and_bye(ws, branch, ok, pbx, udp, call_id)
             for ws, _, _ in phones:
                 gate.ws_expect_no_invite(ws)
-            if mode == "branch-limit":
-                gate.ws_expect_no_invite(a)
+            if excluded is not None:
+                gate.ws_expect_no_invite(excluded)
         time.sleep(.2)
         assert not gate.events(), "live call emitted a push event"
         assert process.poll() is None
@@ -151,7 +155,8 @@ def main():
         for mode, initial in (("winner-a", names[0]), ("winner-b", names[0]),
                               ("crossed", names[0]), ("cancel", names[0]),
                               ("deny", names[1]), ("trap", names[2]),
-                              ("downgrade", names[0]), ("branch-limit", names[0])):
+                              ("downgrade", names[0]), ("branch-limit", names[0]),
+                              ("q-limit", names[0]), ("method-limit", names[0])):
             with gate.Gateway.lock:
                 gate.Gateway.requests.clear()
                 gate.Gateway.error = None

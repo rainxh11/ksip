@@ -28,12 +28,12 @@ def scenario(mode):
         a = fork.new_ws(ws_port, clients)
         gate.register(a, pbx, 2, full=True)
         b = fork.new_ws(ws_port, clients)
-        fork.register_other(b, pbx, 3)
+        fork.register_other(b, pbx, 3, preferences=';methods="OPTIONS,MESSAGE"' if mode == "noninvite-b" else "")
         if mode == "refresh-a":
             gate.register(a, pbx, 4)  # tokenless refresh makes A newest
             close(a, clients)
             close(b, clients)
-        else:
+        elif mode != "noninvite-b":
             close(b, clients)
             if mode != "live-a":
                 close(a, clients)
@@ -42,7 +42,7 @@ def scenario(mode):
         invite = gate.pbx_invite(udp, call_id, "z9hG4bK-" + secrets.token_hex(8))
         target = (gate.HOST, udp)
         pbx.sendto(invite.encode(), target)
-        if mode == "live-a":
+        if mode in ("live-a", "noninvite-b"):
             # A is still reachable even though B has a newer push binding.
             branch = fork.branch_on(a, call_id)
             contact = "m-alice@browser.invalid"
@@ -59,7 +59,9 @@ def scenario(mode):
             gate.ws_expect_no_invite(a)
             assert not gate.events("invite", call_id) and not gate.events("cancel", call_id)
             assert process.poll() is None
-            print("PASS live device ahead of offline sibling", flush=True)
+            if mode == "noninvite-b":
+                gate.ws_expect_no_invite(b)
+            print("PASS live device " + mode, flush=True)
             return
         gate.recv_pbx(pbx, gate.status_for(180, "INVITE", call_id))
         gate.wait_event("invite", call_id)
@@ -114,7 +116,7 @@ def scenario(mode):
 
 
 if __name__ == "__main__":
-    modes = ("live-a", "wake-b", "stale-a", "refresh-a", "stale-decline", "decline-b")
+    modes = ("live-a", "noninvite-b", "wake-b", "stale-a", "refresh-a", "stale-decline", "decline-b")
     if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] not in modes):
         raise SystemExit("usage: offline_devices_wire.py KSIP_BINARY typed-fork-allow.wasm [" + "|".join(modes) + "]")
     selected = (sys.argv.pop(),) if len(sys.argv) == 4 else modes
