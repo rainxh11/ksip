@@ -120,7 +120,7 @@ def legacy_scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
     print("PASS 6 isolated access reload scenarios", flush=True)
 
 
-def main(scenario=legacy_scenario, components=("allow.wasm", "deny.wasm")):
+def main(scenario=legacy_scenario, components=("allow.wasm", "deny.wasm"), *, after_crash=None):
     if not Path("/.dockerenv").is_file() or set(os.listdir("/sys/class/net")) != {"lo"}:
         raise SystemExit("run only inside Docker --network none")
     if len(sys.argv) != len(components) + 2:
@@ -199,9 +199,10 @@ fallback_on_trap=false
                "NO_COLOR":"1", "CONSOLE_LOG_SHOW_EXTRA_FIELDS":"true"}
         clients = []
         with logpath.open("w+b") as output:
-            process = subprocess.Popen([sys.argv[1], "--config", str(cfg)], env=env, stdout=output, stderr=output)
-            try:
-                wait_log(logpath, "Routing generation activated", 1, process)
+            command = [sys.argv[1], "--config", str(cfg)]
+
+            def seed(start_number):
+                wait_log(logpath, "Routing generation activated", start_number, process)
                 until = time.monotonic() + 20
                 while True:
                     try:
@@ -209,9 +210,24 @@ fallback_on_trap=false
                     except (OSError, ConnectionError):
                         assert time.monotonic() < until
                         time.sleep(.05)
-                gate.register(client, pbx, 1, full=True); gate.wait_binding()
+                gate.register(client, pbx, start_number, full=True); gate.wait_binding()
                 client.close(); clients.remove(client); time.sleep(.5)
+
+            process = subprocess.Popen(command, env=env, stdout=output, stderr=output)
+            try:
+                seed(1)
                 scenario(root, key, process, logpath, udp, ws_port, pbx, clients)
+                if after_crash is not None:
+                    assert not clients and process.poll() is None
+                    process.kill()
+                    assert process.wait(timeout=5) == -signal.SIGKILL
+                    # Preserve the journal and gateway call history across process loss.
+                    with gate.Gateway.lock:
+                        gate.Gateway.requests[:] = [entry for entry in gate.Gateway.requests
+                                                    if entry[1] == "/internal/v1/call-events"]
+                    process = subprocess.Popen(command, env=env, stdout=output, stderr=output)
+                    seed(2)
+                    after_crash(root, key, process, logpath, udp, ws_port, pbx, clients)
             finally:
                 for client in clients: client.close()
                 process.terminate()

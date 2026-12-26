@@ -120,6 +120,18 @@ The runner invokes the following checks with networking disabled.
    Cancellation, expiry, a tokenless refresh, a disconnect and registration
    of a third phone must all prevent delivery to either selected flow.
 
+10. The [gateway outcome gate](push_outcome_wire.py) exercises an accepted
+    wake with no targets, a lost HTTP reply and two delayed replies after
+    CANCEL or a completed branch. It checks SIP final replay and the exact
+    wake and cancellation IDs in the journal. A fifth scenario gives only
+    the disposable child a Linux file-size limit. Its first binding fits,
+    the next journal write fails, and both that call and a subsequent one
+    must receive 503 without any wake or cancellation reaching the gateway.
+    The sixth kills the isolated KSIP process after a lost gateway reply,
+    restarts with the same journal and registers the device again. Repeating
+    the old INVITE must return a repeatable 503 with no second push. A new
+    Call-ID must reach the gateway.
+
 The test components exercise policy boundaries using synthetic identities.
 For the separate access policy used with a private PBX, see the
 [WS policy build](../ws-upstream-policy/README.md) and

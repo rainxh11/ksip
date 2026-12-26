@@ -31,7 +31,7 @@ def receive(pbx, predicate, call_id, final):
     return gate.recv_pbx(pbx, checked)
 
 
-def scenario(mode):
+def scenario(mode, *, announce=True):
     def run(root, key, process, logpath, udp, ws_port, pbx, clients):
         entered = threading.Event()
         release = threading.Event()
@@ -132,7 +132,8 @@ def scenario(mode):
             assert ids.count("wake:" + fingerprint) == 1
             assert ids.count("cancel:" + fingerprint) == 1
             assert process.poll() is None
-            print("PASS push outcome " + mode, flush=True)
+            if announce:
+                print("PASS push outcome " + mode, flush=True)
         finally:
             release.set()
             gate.Gateway.call_reply = None
@@ -161,6 +162,41 @@ def journal_failure(root, key, process, logpath, udp, ws_port, pbx, clients):
     assert not gate.events() and journal.read_bytes() == original
     assert process.poll() is None
     print("PASS journal write failure and subsequent admission fail closed without dispatch", flush=True)
+
+
+def run_crash_recovery():
+    call_id = "restart-" + secrets.token_hex(8) + "@parking.invalid"
+    branch = "z9hG4bK-" + secrets.token_hex(8)
+    reservation = "wake:" + hashlib.sha256(call_id.encode()).hexdigest()
+
+    def before(root, key, process, logpath, udp, ws_port, pbx, clients):
+        gate.Gateway.call_reply = staticmethod(lambda payload: None)
+        invite = gate.pbx_invite(udp, call_id, branch)
+        pbx.sendto(invite.encode(), (gate.HOST, udp))
+        gate.recv_pbx(pbx, gate.status_for(180, "INVITE", call_id))
+        gate.wait_event("invite", call_id)
+        assert (root / "push.journal").read_text().splitlines().count(reservation) == 1
+
+    def after(root, key, process, logpath, udp, ws_port, pbx, clients):
+        gate.Gateway.call_reply = None
+        invite = gate.pbx_invite(udp, call_id, branch)
+        address = (gate.HOST, udp)
+        pbx.sendto(invite.encode(), address)
+        final, peer = receive(pbx, gate.status_for(503, "INVITE", call_id), call_id, 503)
+        pbx.sendto(invite.encode(), address)
+        replay, source = receive(pbx, gate.status_for(503, "INVITE", call_id), call_id, 503)
+        assert replay == final and source == peer
+        pbx.sendto(gate.pbx_non2xx_ack(invite, final).encode(), peer)
+        # A separate call must still reach the gateway on the new process.
+        scenario("zero", announce=False)(root, key, process, logpath, udp, ws_port, pbx, clients)
+        assert len(gate.events("invite", call_id)) == 1 and not gate.events("cancel", call_id)
+        assert (root / "push.journal").read_text().splitlines().count(reservation) == 1
+        print("PASS restart after lost reply suppresses replay and allows a fresh wake", flush=True)
+
+    with gate.Gateway.lock:
+        gate.Gateway.requests.clear()
+        gate.Gateway.error = None
+    shared.main(before, ("allow.wasm",), after_crash=after)
 
 
 def run_failed_writer():
@@ -205,6 +241,7 @@ def main():
                 gate.Gateway.error = None
             shared.main(scenario(mode), ("allow.wasm",))
         run_failed_writer()
+        run_crash_recovery()
     finally:
         gate.Gateway.call_reply = None
 
