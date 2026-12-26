@@ -31,7 +31,7 @@ This is synthetic signaling evidence. It does not test an actual browser, Asteri
 
 ## Signed reload during parked calls
 
-`sh lab/parking/run-reload.sh` builds the current server and four legacy and eleven typed policy components using the same offline Docker images and configurable target and guest volumes. The reload suite uses the allow and deny pair. It starts a separate synthetic access fixture with a temporary signing key, then exercises signed generation changes while native INVITEs wait for registration. The fixture checks a deny generation, rejection of a stale candidate, a subsequent allow generation, retransmission, cancellation, reconnect and successful late branch teardown. It also waits for the old generation retirement records after native state drains. The test uses loopback only and deletes its temporary credentials and key on exit.
+`sh lab/parking/run-reload.sh` builds the current server and four legacy and fourteen typed policy components using the same offline Docker images and configurable target and guest volumes. The reload suite uses the allow and deny pair. It starts a separate synthetic access fixture with a temporary signing key, then exercises signed generation changes while native INVITEs wait for registration. The fixture checks a deny generation, rejection of a stale candidate, a subsequent allow generation, retransmission, cancellation, reconnect and successful late branch teardown. It also waits for the old generation retirement records after native state drains. The test uses loopback only and deletes its temporary credentials and key on exit.
 
 The current host makes a second legacy `on-request` call on resume. The [access decision](../../docs/adr/upstream-access.md#authorization-after-a-mobile-wake) describes the required grants. The separate resume gate distinguishes that check from simply remembering the initial offline decision.
 
@@ -40,7 +40,7 @@ An isolated run on the shared working tree after access generation commits `1092
 ## Typed admission and resume
 
 Run `sh lab/parking/run-reload.sh typed` from the repository root.
-The SDK container builds four earlier routers and eleven components that
+The SDK container builds four earlier routers and fourteen components that
 also export [deferred policy](../../wit/deferred/policy.wit). Each typed
 component grants both ordinary INVITE routing checks. Their additional
 admission and resume decisions differ.
@@ -98,6 +98,15 @@ The runner invokes the following checks with networking disabled.
    of all three replaced generations. The test uses real transaction
    timers and can take more than two minutes. It observes quota reuse and
    logged generation retirement. It does not count all internal resources.
+8. The [live fork gate](live_fork_wire.py) starts with two or three live
+   phones. It requires two distinct branches, no parking response or push,
+   either winner, crossed successes with two ACKs and two BYEs, upstream
+   cancellation, exact denial and trap replay, and signed downgrade refusal.
+   The branch limit case checks equal preferences with a URI tie-break.
+   Wasmtime conformance distinguishes the denial and trap outcomes.
+9. `KSIP_RACE_LIVE_COMPONENT` holds the live policy grant before commit.
+   Cancellation, expiry, a tokenless refresh, a disconnect and registration
+   of a third phone must all prevent delivery to either selected flow.
 
 The test components exercise policy boundaries using synthetic identities.
 For the separate access policy used with a private PBX, see the
@@ -130,6 +139,6 @@ other wire gates separately against the intended release executable.
 
 The runner first executes `failure_conformance --parking` in Wasmtime. Each of the three resume components must grant offline admission, return the expected inbound outcome (relay, drop or guest trap) and accept a subsequent offline request. The network test alone cannot distinguish a trap from an explicit denial because both produce 503.
 
-`sh lab/parking/run-resume.sh` builds the real server and the fifteen test policy components in the same isolated Docker images and volumes as the reload gate. It checks a parked allow generation while the active generation denies inbound routing, then waits pinned to denying and trapping generations after activation of an allowing generation. The latter cases require a native 503, no WebSocket INVITE, one push and one cancellation even after a duplicate INVITE, followed by a complete successful call. Temporary signing keys and synthetic credentials are removed on exit.
+`sh lab/parking/run-resume.sh` builds the real server and the eighteen test policy components in the same isolated Docker images and volumes as the reload gate. It checks a parked allow generation while the active generation denies inbound routing, then waits pinned to denying and trapping generations after activation of an allowing generation. The latter cases require a native 503, no WebSocket INVITE, one push and one cancellation even after a duplicate INVITE, followed by a complete successful call. Temporary signing keys and synthetic credentials are removed on exit.
 
 The legacy artifacts are `/cache/guest/parking-generations/{allow,deny,deny-inbound,trap-inbound}.wasm` in the configured guest volume and `/cache/forge-target/debug/ksip` in the configured target volume. This is synthetic process-level signaling coverage, not browser, media, Asterisk or production acceptance.

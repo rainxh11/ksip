@@ -49,3 +49,11 @@ For `pbx-offline`, the native park owner must first match the fixed PBX peer
 and trusted PBX authorization, and prove an unambiguous configured mobile alias
 and tenant have no live registered WS flow. The guest cannot establish this
 proof; the owner must recheck it when applying the result.
+
+To authorize direct delivery to two already registered mobile devices
+in the access lab, build with `KSIP_WS_DEFERRED=1`,
+`KSIP_WS_LATE_FORK=1` and `KSIP_WS_LIVE_FORK=1` in the Rust SDK
+container. The third flag requires both other flags. The guest verifies
+the initialized generation, revisions and qualified mobile namespace.
+The host owns device selection and enforces the tenant and live-flow
+checks described in the [access ADR](../../docs/adr/upstream-access.md#two-phones-already-registered).

@@ -13,7 +13,15 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
-- The Saylo lab runs `ksip:offline-baf136b` with the unchanged access
+- The Saylo lab runs `ksip:live-45b7cf4` with live and late two-phone
+  authorization enabled. Preserve `ksip:offline-baf136b` and its matching
+  guest for rollback. The orchestrator passed 674 ordinary Docker Forge
+  tests and 15 separate fixtures. Both guest builds passed eight live
+  fork cases, including crossed answers and a three-phone limit. The
+  first private run passed browser audio and five of six Android cases.
+  Push rejection timed out. Asterisk drained to zero calls. The strict
+  SIPp comparator still matches three of four traces.
+- The previous Saylo lab ran `ksip:offline-baf136b` with the unchanged access
   component. The device owner and orchestrator pinned one offline phone
   by the latest confirmed registration, independent of disconnect order.
   Docker Forge checks passed 669 regular and 14 fixture tests. The

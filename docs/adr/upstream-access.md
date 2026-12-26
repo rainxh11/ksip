@@ -142,6 +142,38 @@ For process replacement, verify the image and component together. An
 older host can ignore an extra component export. The access deployment
 must retain a matching host and guest for rollback.
 
+## Two phones already registered
+
+An access policy with the optional
+[`ksip:deferred/live-fork@0.1.0`](../../wit/deferred/policy.wit)
+export can admit a pair of WS or WSS phones for the configured PBX
+parking address. The component must also export the deferred and
+late-fork interfaces. Existing components keep their single-live-target
+requirement. One live phone still uses the ordinary inbound call path.
+The new path does not apply to arbitrary SIP targets or dispatcher calls.
+
+For two or more eligible contacts, the owner selects the first two
+distinct mobile devices and flows in the registrar's INVITE order.
+Each must have a current upstream authorization and an ordinary
+registration. Wake and decline markers cannot nominate a branch.
+The guest sees the qualified Request-URI, generation, transaction
+revision and address registration revision. The ordinary `pbx-inbound`
+grant and a separate `authorize` returning `append` must both succeed
+within two seconds under the pinned generation. No push, wait, saved
+continuation or locally generated 180 is involved.
+
+The owner checks both proofs, credentials, current addresses, flow
+identities and revision again. A changed snapshot gets 480. Denial or
+trap gets 403. Expiry or an unavailable queue gets 503. CANCEL wins
+against a pending decision. On success native staging must complete
+for both INVITEs before sending either. Network delivery remains
+independent. Both branches use the existing fork timers, sibling
+cancellation and per-dialog routing. The two-device limit is fixed.
+
+Live removal of the export is rejected. An upgrade to a denying policy
+must retain all three exports. For rollback drain the calls, refresh
+the credentials and restore the previous host and guest together.
+
 ## A second registered mobile device
 
 A strict component may additionally export
