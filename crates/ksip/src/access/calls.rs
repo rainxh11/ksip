@@ -158,6 +158,7 @@ pub struct Owner {
     transfer_tenant: Option<String>,
     transfers: transfer::Guard,
     last_ms: u64,
+    active_generation: u64,
 }
 fn valid_domain(s: &str) -> bool {
     !s.is_empty()
@@ -206,6 +207,45 @@ fn device_user(event: &DeviceEvent, direction: Direction) -> Option<String> {
     }
 }
 impl Owner {
+    /// Whether this exact flow incarnation still owns the native transaction.
+    /// A disconnected flow can retain transactions until native timers expire.
+    pub fn transaction_live(&self, flow: &Flow, direction: Direction, id: TransactionId) -> bool {
+        self.legs.get(&(flow.id, direction)).is_some_and(|leg| {
+            leg.flow.peer == flow.peer
+                && leg.flow.secure == flow.secure
+                && Arc::ptr_eq(&leg.flow.alive, &flow.alive)
+                && leg.engine.transaction_generation(id).is_some()
+        })
+    }
+    /// Query a transaction or its originating dialog in the exact flow leg.
+    /// The caller must advance native timers before using this to release state.
+    pub fn transaction_or_dialog_live(
+        &self,
+        flow: &Flow,
+        direction: Direction,
+        id: TransactionId,
+        generation: u64,
+        now: u64,
+    ) -> bool {
+        self.legs.get(&(flow.id, direction)).is_some_and(|leg| {
+            leg.flow.peer == flow.peer
+                && leg.flow.secure == flow.secure
+                && Arc::ptr_eq(&leg.flow.alive, &flow.alive)
+                && leg.engine.transaction_or_dialog_live(id, generation, now)
+        })
+    }
+    /// Change only the generation used by future transactions. Existing native
+    /// transactions and dialogs keep their already-pinned generation.
+    pub fn set_generation(&mut self, generation: u64) -> Result<(), Error> {
+        if generation == 0 {
+            return Err(Error::Invalid);
+        }
+        self.active_generation = generation;
+        for leg in self.legs.values_mut() {
+            leg.engine.set_active_generation(generation);
+        }
+        Ok(())
+    }
     pub fn new(config: Settings) -> Result<Self, Error> {
         if config.advertised.port() == 0
             || config.pbx.port() == 0
@@ -234,6 +274,7 @@ impl Owner {
             transfer_tenant: None,
             transfers: transfer::Guard::default(),
             last_ms: 0,
+            active_generation: 1,
         })
     }
     /// Transfers are disabled until the host grants one exact tenant scope.
@@ -502,6 +543,7 @@ impl Owner {
             target_domain: target_domain.clone(),
             max_transactions: self.config.max_transactions_per_flow,
         });
+        engine.set_active_generation(self.active_generation);
         if self.transfer_tenant.is_some() {
             engine.enable_dialog_transfer();
         }
@@ -1277,6 +1319,64 @@ mod tests {
             },
             &mut Bindings { devices, registrar },
         )
+    }
+    #[test]
+    fn generation_updates_future_work_and_preserves_existing_transaction() {
+        let (mut owner, flow, event, mut devices, mut registrar) = setup();
+        assert!(owner.set_generation(0).is_err());
+        owner.set_generation(7).unwrap();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            Some(&event),
+            ws_invite(),
+            &mut devices,
+            &mut registrar,
+            1,
+        )
+        .unwrap();
+        let (id, _) = route(&actions);
+        assert_eq!(
+            owner.legs[&(flow.id, Direction::WsToPbx)]
+                .engine
+                .transaction_generation(id),
+            Some(7)
+        );
+        owner.set_generation(8).unwrap();
+        assert_eq!(
+            owner.legs[&(flow.id, Direction::WsToPbx)]
+                .engine
+                .transaction_generation(id),
+            Some(7)
+        );
+    }
+    #[test]
+    fn transaction_lifetime_is_scoped_to_exact_flow_incarnation() {
+        let (mut owner, flow, event, mut devices, mut registrar) = setup();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            Some(&event),
+            ws_invite(),
+            &mut devices,
+            &mut registrar,
+            1,
+        )
+        .unwrap();
+        let (id, _) = route(&actions);
+        assert!(owner.transaction_live(&flow, Direction::WsToPbx, id));
+        assert!(owner.transaction_or_dialog_live(&flow, Direction::WsToPbx, id, 1, 1));
+        assert!(!owner.transaction_or_dialog_live(&flow, Direction::WsToPbx, id, 2, 1));
+        assert!(!owner.transaction_live(&flow, Direction::PbxToWs, id));
+        let mut replacement = flow.clone();
+        replacement.alive = Arc::new(AtomicBool::new(true));
+        assert!(!owner.transaction_live(&replacement, Direction::WsToPbx, id));
+        assert!(!owner.transaction_or_dialog_live(&replacement, Direction::WsToPbx, id, 1, 1));
+        let mut other_peer = flow.clone();
+        other_peer.peer = "127.0.0.1:5099".parse().unwrap();
+        assert!(!owner.transaction_live(&other_peer, Direction::WsToPbx, id));
+        owner.disconnect(flow.id);
+        assert!(!owner.transaction_live(&flow, Direction::WsToPbx, id));
     }
     fn complete(
         owner: &mut Owner,
