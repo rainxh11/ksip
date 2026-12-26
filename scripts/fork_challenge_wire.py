@@ -35,7 +35,8 @@ parallel_domain = "parallel.invalid"
 
 
 def headers(packet, name):
-    return [line.split(b":", 1)[1].strip() for line in packet.split(b"\r\n")[1:]
+    head = packet.partition(b"\r\n\r\n")[0]
+    return [line.split(b":", 1)[1].strip() for line in head.split(b"\r\n")[1:]
             if b":" in line and line.split(b":", 1)[0].lower() == name.lower().encode()]
 
 
@@ -96,6 +97,20 @@ def no_packets(sock, duration):
     raise AssertionError(f"unexpected packet from {peer}: {packet[:300]!r}")
 
 
+def ready(client, server):
+    health = request("OPTIONS", "health").replace(b"sip:111@sip.lab.invalid", b"sip:health@localhost")
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        assert server.poll() is None, "server exited during startup"
+        client.sendto(health, PROXY)
+        try:
+            receive(client, b"SIP/2.0 200 ", "health", timeout=.5)
+            return
+        except socket.timeout:
+            pass
+    raise AssertionError("no response to local OPTIONS")
+
+
 def scenario(client, peers, case, responses, selected, expected, expected_tag, body=b""):
     invite = request("INVITE", case)
     client.sendto(invite, PROXY)
@@ -139,6 +154,16 @@ def run(client, peers):
         (0, "401 Unauthorized", "www", [b"WWW-Authenticate: " + www[0]], b""),
         (1, "302 Moved Temporarily", "redirect", [b"Contact: <sip:other@lab.invalid>"], b"")],
         302, {}, "redirect")
+    scenario(client, peers, "global-refusal", [
+        (1, "407 Proxy Authentication Required", "proxy", [b"Proxy-Authenticate: " + proxy[0]], b""),
+        (0, "603 Decline", "decline", [], b"")],
+        603, {}, "decline")
+    # Separate fields with identical values are still separate challenges.
+    scenario(client, peers, "same-code", [
+        (0, "407 Proxy Authentication Required", "same", [b"Proxy-Authenticate: " + proxy[0]], b""),
+        (1, "407 Proxy Authentication Required", "other", [b"Proxy-Authenticate: " + proxy[0],
+                                                            b"WWW-Authenticate: " + www[0]], b"")],
+        407, {"proxy-authenticate": proxy * 2, "www-authenticate": www[:1]}, "same")
     large1 = b'Digest realm="' + b'a' * 9000 + b'", nonce="one"'
     large2 = b'Digest realm="' + b'b' * 9000 + b'", nonce="two"'
     # The proxy generates the 502 tag, so this case checks its ACK separately.
@@ -154,13 +179,18 @@ def run(client, peers):
         branch_ack(peers[index], forwarded[index], case, tag)
     final = receive(client, b"SIP/2.0 502 ", case)
     assert not headers(final, "www-authenticate") and not headers(final, "proxy-authenticate")
-    assert one(final, "to") and int(one(final, "content-length")) == 0
+    assert b";tag=" in one(final, "to") and int(one(final, "content-length")) == 0
+    client.sendto(invite, PROXY)
+    assert receive(client, b"SIP/2.0 502 ", case) == final
+    assert receive(client, b"SIP/2.0 502 ", case, timeout=2) == final
     client.sendto(request("ACK", case, one(final, "to")), PROXY)
     no_packets(client, 1.3)
     print("PASS combined-overflow: local 502, no leaked challenges, caller ACK", flush=True)
 
 
 def main():
+    if not Path("/.dockerenv").is_file() or {p.name for p in Path("/sys/class/net").iterdir()} != {"lo"}:
+        raise SystemExit("run inside Docker --network none")
     if len(sys.argv) != 3:
         raise SystemExit(__doc__)
     with tempfile.TemporaryDirectory() as tmp, socket.socket(type=socket.SOCK_DGRAM) as client, \
@@ -173,8 +203,7 @@ def main():
         shutil.copyfile(sys.argv[2], path.with_name("router.wasm"))
         with subprocess.Popen([sys.argv[1], "--config", str(path)]) as server:
             try:
-                time.sleep(1)
-                assert server.poll() is None, "server exited during startup"
+                ready(client, server)
                 run(client, (primary, alternate))
             finally:
                 server.terminate()
@@ -184,6 +213,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-
-
