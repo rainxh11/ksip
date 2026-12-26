@@ -1,0 +1,788 @@
+//! Serialized host coordination for a restricted upstream-confirmed WS REGISTER.
+use crate::{
+    access::{
+        client, device,
+        registration::{self, Owner, PushBinding, Start},
+        secrets,
+    },
+    introspection,
+};
+use ksip_registrar::Registrar;
+use ksip_sip::{Message, ParseLimits, StartLine};
+use ring::rand::{SecureRandom, SystemRandom};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, SocketAddr, UdpSocket},
+    num::NonZeroU64,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+const LIMIT: usize = 4096;
+
+/// Host-authorized mapping. Passwords must be loaded from a protected source.
+pub struct Account {
+    pub sip_user: String,
+    pub identity_user: String,
+    pub tenant: String,
+}
+/// Fixed target and fixed identity mappings; never derived from a SIP destination.
+pub struct Settings {
+    pub domain: String,
+    pub advertised: SocketAddr,
+    pub upstream: SocketAddr,
+    pub upstream_realm: String,
+    pub accounts: Vec<Account>,
+    pub capacity: usize,
+    pub registration_timeout_ms: u64,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Invalid,
+    Busy,
+    Stale,
+    Unavailable,
+    Denied,
+}
+
+/// All events are consumed on the same native owner loop.
+pub enum Event {
+    /// The pinned guest policy must approve before the request is sent.
+    Authorize {
+        id: u64,
+        revision: u64,
+        deadline_ms: u64,
+        request: Message,
+    },
+    Response {
+        flow: NonZeroU64,
+        bytes: Vec<u8>,
+    },
+    Committed {
+        id: u64,
+        revision: u64,
+        flow: NonZeroU64,
+        tenant: String,
+        registration: Option<ksip_registrar::CommittedRegistration>,
+        device: Option<device::DeviceEvent>,
+        publication: Option<registration::Publication>,
+    },
+    Disconnected {
+        registrations: Vec<ksip_registrar::CommittedRegistration>,
+        devices: Vec<device::DeviceEvent>,
+    },
+}
+pub enum Begin {
+    Pending(u64),
+    Duplicate,
+    Cached(Vec<u8>),
+}
+pub struct Ingress {
+    pub flow: NonZeroU64,
+    pub peer: SocketAddr,
+    pub secure: bool,
+    pub alive: Arc<AtomicBool>,
+    pub message: Message,
+    pub push: Option<PushBinding>,
+}
+struct Cached {
+    digest: [u8; 32],
+    response: Vec<u8>,
+    expires_ms: u64,
+}
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct TxKey {
+    flow: NonZeroU64,
+    branch: String,
+    sent_by: String,
+    cseq: u32,
+    call_id: String,
+}
+struct Pending {
+    flow: NonZeroU64,
+    alive: Arc<AtomicBool>,
+    original: Message,
+    digest: [u8; 32],
+    key: TxKey,
+    account: usize,
+    revision: u64,
+    deadline_ms: u64,
+    authorized: Option<Message>,
+    identity: Option<introspection::Identity>,
+}
+pub struct Coordinator {
+    settings: Settings,
+    socket: UdpSocket,
+    adapter: introspection::Adapter,
+    credentials: secrets::Snapshot,
+    owner: Owner,
+    transactions: client::ClientTransactions,
+    tx_owner: BTreeMap<client::Id, u64>,
+    completed: BTreeMap<TxKey, Cached>,
+    pending: BTreeMap<u64, Pending>,
+    last_ms: u64,
+    last_wall: u64,
+}
+fn private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => v.is_private() || v.is_loopback(),
+        IpAddr::V6(v) => v.is_loopback() || v.is_unique_local(),
+    }
+}
+fn atom(value: &str, max: usize) -> bool {
+    !value.is_empty()
+        && value.len() <= max
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+impl Coordinator {
+    /// The socket must already be bound to the configured private listener.
+    pub fn new(
+        settings: Settings,
+        socket: UdpSocket,
+        adapter: introspection::Adapter,
+        credentials: secrets::Snapshot,
+    ) -> Result<Self, Error> {
+        let local = socket.local_addr().map_err(|_| Error::Invalid)?;
+        if !private(settings.upstream.ip())
+            || settings.upstream.port() == 0
+            || !private(settings.advertised.ip())
+            || settings.advertised.port() == 0
+            || local.port() != settings.advertised.port()
+            || (!local.ip().is_unspecified() && local.ip() != settings.advertised.ip())
+            || settings.advertised == settings.upstream
+            || !atom(&settings.domain, 253)
+            || !atom(&settings.upstream_realm, 128)
+            || settings.accounts.is_empty()
+            || settings.accounts.len() > LIMIT
+            || settings.capacity == 0
+            || settings.capacity > LIMIT
+            || !(1_000..=120_000).contains(&settings.registration_timeout_ms)
+        {
+            return Err(Error::Invalid);
+        }
+        for (i, account) in settings.accounts.iter().enumerate() {
+            if !atom(&account.sip_user, 128)
+                || !atom(&account.identity_user, 128)
+                || (account.sip_user != account.identity_user
+                    && account.sip_user != format!("m-{}", account.identity_user)
+                    && account.sip_user != format!("d-{}", account.identity_user))
+                || !atom(&account.tenant, 128)
+                || settings.accounts[..i]
+                    .iter()
+                    .any(|a| a.sip_user == account.sip_user)
+            {
+                return Err(Error::Invalid);
+            }
+        }
+        socket
+            .set_nonblocking(true)
+            .map_err(|_| Error::Unavailable)?;
+        let capacity = settings.capacity;
+        Ok(Self {
+            settings,
+            socket,
+            adapter,
+            credentials,
+            owner: Owner::new(capacity).map_err(|_| Error::Invalid)?,
+            transactions: client::ClientTransactions::new(capacity).map_err(|_| Error::Invalid)?,
+            tx_owner: BTreeMap::new(),
+            completed: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            last_ms: 0,
+            last_wall: 0,
+        })
+    }
+    fn advance_clock(&mut self, now_ms: u64) -> Result<(), Error> {
+        if now_ms < self.last_ms {
+            return Err(Error::Stale);
+        }
+        self.last_ms = now_ms;
+        Ok(())
+    }
+    fn advance_wall(&mut self, wall: u64) -> Result<(), Error> {
+        if wall < self.last_wall {
+            return Err(Error::Stale);
+        }
+        self.last_wall = wall;
+        Ok(())
+    }
+
+    /// Submit a parsed REGISTER. Push metadata must be independently host-authorized.
+    /// Exact same-flow retransmissions never submit another introspection.
+    pub fn begin(&mut self, input: Ingress, now_ms: u64) -> Result<Begin, Error> {
+        let Ingress {
+            flow,
+            peer,
+            secure,
+            alive,
+            message,
+            push,
+        } = input;
+        self.advance_clock(now_ms)?;
+        if !alive.load(Ordering::Acquire) || self.pending.len() >= self.settings.capacity {
+            return Err(Error::Busy);
+        }
+        let digest: [u8; 32] = Sha256::digest(message.serialize()).into();
+        let tx = message.transaction_fields().map_err(|_| Error::Invalid)?;
+        let key = TxKey {
+            flow,
+            branch: tx.via.branch.to_owned(),
+            sent_by: tx.via.sent_by.to_ascii_lowercase(),
+            cseq: tx.cseq_number,
+            call_id: tx.call_id.to_owned(),
+        };
+        self.completed.retain(|_, value| value.expires_ms > now_ms);
+        if let Some(cached) = self.completed.get(&key) {
+            return if cached.digest == digest {
+                Ok(Begin::Cached(cached.response.clone()))
+            } else {
+                Err(Error::Invalid)
+            };
+        }
+        if let Some(existing) = self.pending.values().find(|p| p.flow == flow) {
+            return if existing.key == key && existing.digest == digest {
+                Ok(Begin::Duplicate)
+            } else {
+                Err(Error::Busy)
+            };
+        }
+        if self.pending.len() + self.completed.len() >= self.settings.capacity {
+            return Err(Error::Busy);
+        }
+        if !matches!(message.start_line(), StartLine::Request { method, .. } if method == "REGISTER")
+        {
+            return Err(Error::Invalid);
+        }
+        let fields = message
+            .register_fields_websocket(&self.settings.domain, secure)
+            .map_err(|_| Error::Denied)?;
+        let account = self
+            .settings
+            .accounts
+            .iter()
+            .position(|a| a.sip_user == fields.user)
+            .ok_or(Error::Denied)?;
+        let account_settings = &self.settings.accounts[account];
+        let mut tokens = message.header_values("x-authorization-jwt");
+        let token = tokens.next().ok_or(Error::Denied)?;
+        if tokens.next().is_some()
+            || token.is_empty()
+            || token.len() > 8192
+            || !token.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(Error::Denied);
+        }
+        let token = token.to_owned();
+        drop(tokens);
+        let revision = 1;
+        let deadline_ms = now_ms
+            .checked_add(self.settings.registration_timeout_ms)
+            .ok_or(Error::Invalid)?;
+        let start = Start {
+            flow,
+            alive: alive.clone(),
+            peer,
+            request: message.clone(),
+            sip_user: account_settings.sip_user.clone(),
+            expected_user: account_settings.identity_user.clone(),
+            expected_tenant: account_settings.tenant.clone(),
+            principal: format!(
+                "sip:{}.{}@{}",
+                account_settings.sip_user, account_settings.tenant, self.settings.domain
+            ),
+            advertised_host: self.settings.advertised.to_string(),
+            upstream: self.settings.upstream,
+            revision,
+            deadline: deadline_ms / 1000,
+            push,
+        };
+        let id = self
+            .owner
+            .begin_with_adapter(now_ms / 1000, start, token, &self.adapter)
+            .map_err(|_| Error::Busy)?;
+        self.pending.insert(
+            id,
+            Pending {
+                flow,
+                alive,
+                original: message,
+                digest,
+                key,
+                account,
+                revision,
+                deadline_ms,
+                authorized: None,
+                identity: None,
+            },
+        );
+        Ok(Begin::Pending(id))
+    }
+
+    /// Poll only already-completed authentication work. Call regularly from the owner loop.
+    pub fn poll_auth(&mut self, now_ms: u64, wall_seconds: u64) -> Result<Vec<Event>, Error> {
+        self.advance_clock(now_ms)?;
+        self.advance_wall(wall_seconds)?;
+        let mut events = Vec::new();
+        let mut denied = Vec::new();
+        for _ in 0..LIMIT {
+            let Some(output) = self.adapter.try_recv() else {
+                break;
+            };
+            let Some(pending) = self.pending.get_mut(&output.id) else {
+                continue;
+            };
+            let id = output.id;
+            if now_ms >= pending.deadline_ms || !pending.alive.load(Ordering::Acquire) {
+                continue;
+            }
+            let identity = output.result.as_ref().ok().cloned();
+            let allowed = identity.as_ref().is_some_and(|identity| {
+                self.credentials
+                    .authorize(
+                        identity,
+                        &self.settings.accounts[pending.account].sip_user,
+                        wall_seconds,
+                    )
+                    .is_ok()
+            });
+            if !allowed {
+                if let Ok(bytes) = pending.original.local_response(403, "Forbidden") {
+                    events.push(Event::Response {
+                        flow: pending.flow,
+                        bytes,
+                    });
+                }
+                denied.push(id);
+                continue;
+            }
+            match self
+                .owner
+                .authenticated(now_ms / 1000, wall_seconds, pending.revision, output)
+            {
+                Ok(request) => {
+                    pending.authorized = Some(request.clone());
+                    pending.identity = identity;
+                    events.push(Event::Authorize {
+                        id,
+                        revision: pending.revision,
+                        deadline_ms: pending.deadline_ms,
+                        request,
+                    });
+                }
+                Err(_) => {
+                    if let Ok(bytes) = pending.original.local_response(403, "Forbidden") {
+                        events.push(Event::Response {
+                            flow: pending.flow,
+                            bytes,
+                        });
+                    }
+                    denied.push(id);
+                }
+            }
+        }
+        for id in denied {
+            self.owner.cancel(id);
+            self.pending.remove(&id);
+        }
+        Ok(events)
+    }
+
+    /// Commit the approved native transaction before the first nonblocking send.
+    pub fn approve(
+        &mut self,
+        id: u64,
+        revision: u64,
+        now_ms: u64,
+        wall_seconds: u64,
+    ) -> Result<(), Error> {
+        self.advance_clock(now_ms)?;
+        self.advance_wall(wall_seconds)?;
+        let pending = self.pending.get_mut(&id).ok_or(Error::Stale)?;
+        if pending.revision != revision
+            || now_ms >= pending.deadline_ms
+            || !pending.alive.load(Ordering::Acquire)
+        {
+            return Err(Error::Stale);
+        }
+        self.credentials
+            .authorize(
+                pending.identity.as_ref().ok_or(Error::Denied)?,
+                &self.settings.accounts[pending.account].sip_user,
+                wall_seconds,
+            )
+            .map_err(|_| Error::Denied)?;
+        let request = pending.authorized.take().ok_or(Error::Stale)?;
+        let mut random = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut random)
+            .map_err(|_| Error::Unavailable)?;
+        let branch = format!(
+            "z9hG4bK-ksip-{}",
+            random
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        let started = self
+            .transactions
+            .start(
+                now_ms,
+                self.settings.upstream,
+                &request,
+                &self.settings.advertised.to_string(),
+                &branch,
+            )
+            .map_err(|_| Error::Busy)?;
+        if !started.fresh {
+            return Err(Error::Stale);
+        }
+        if self
+            .owner
+            .stage(id, now_ms / 1000, revision, started.forwarded)
+            .is_err()
+        {
+            let _ = self.transactions.abandon(started.id);
+            self.owner.cancel(id);
+            self.pending.remove(&id);
+            return Err(Error::Denied);
+        }
+        let (target, bytes) = self
+            .transactions
+            .publish(now_ms, started.id)
+            .map_err(|_| Error::Unavailable)?;
+        self.tx_owner.insert(started.id, id);
+        if self.socket.send_to(&bytes, target).ok() != Some(bytes.len()) {
+            let _ = self.transactions.stop(started.id);
+            self.owner.cancel(id);
+            self.pending.remove(&id);
+            return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+
+    /// Fail a policy decision without committing any network effect.
+    pub fn deny(&mut self, id: u64, revision: u64) -> Option<Event> {
+        let pending = self.pending.get(&id)?;
+        if pending.revision != revision {
+            return None;
+        }
+        let pending = self.pending.remove(&id)?;
+        self.owner.cancel(id);
+        let bytes = pending.original.local_response(403, "Forbidden").ok()?;
+        Some(Event::Response {
+            flow: pending.flow,
+            bytes,
+        })
+    }
+
+    fn failure(&mut self, id: u64, code: u16, reason: &str, now_ms: u64) -> Option<Event> {
+        let pending = self.pending.remove(&id)?;
+        self.owner.cancel(id);
+        for (tx, owner) in &self.tx_owner {
+            if *owner == id {
+                let _ = self.transactions.stop(*tx);
+            }
+        }
+        if !pending.alive.load(Ordering::Acquire) {
+            return None;
+        }
+        let bytes = pending.original.local_response(code, reason).ok()?;
+        self.completed.insert(
+            pending.key,
+            Cached {
+                digest: pending.digest,
+                response: bytes.clone(),
+                expires_ms: now_ms.saturating_add(32_000),
+            },
+        );
+        Some(Event::Response {
+            flow: pending.flow,
+            bytes,
+        })
+    }
+
+    /// Drive the fixed upstream socket and native timers without blocking.
+    pub fn poll_network(
+        &mut self,
+        now_ms: u64,
+        wall_seconds: u64,
+        registrar: &mut Registrar,
+        devices: &mut device::Store,
+    ) -> Result<Vec<Event>, Error> {
+        self.advance_clock(now_ms)?;
+        self.advance_wall(wall_seconds)?;
+        let mut events = Vec::new();
+        let mut buf = [0u8; 16_385];
+        for _ in 0..64 {
+            let (length, peer) = match self.socket.recv_from(&mut buf) {
+                Ok(value) => value,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => return Err(Error::Unavailable),
+            };
+            if peer != self.settings.upstream || length > 16_384 {
+                continue;
+            }
+            let Ok(response) = Message::parse_datagram(&buf[..length], &ParseLimits::default())
+            else {
+                continue;
+            };
+            let Ok(client::Response::Final(tx)) =
+                self.transactions.response(now_ms, peer, &response)
+            else {
+                continue;
+            };
+            let Some(id) = self.tx_owner.get(&tx).copied() else {
+                continue;
+            };
+            let Some(pending) = self.pending.get(&id) else {
+                continue;
+            };
+            if now_ms >= pending.deadline_ms || !pending.alive.load(Ordering::Acquire) {
+                if let Some(event) = self.failure(id, 504, "Server Time-out", now_ms) {
+                    events.push(event);
+                }
+                continue;
+            }
+            let revision = pending.revision;
+            let account = pending.account;
+            let status = match response.start_line() {
+                StartLine::Response { status, .. } => *status,
+                _ => continue,
+            };
+            let context = registration::Context {
+                id,
+                now: now_ms / 1000,
+                wall: wall_seconds,
+                revision,
+                peer,
+            };
+            if matches!(status, 401 | 407) {
+                let identity = pending.identity.as_ref().ok_or(Error::Denied)?;
+                let credentials = match self.credentials.authorize(
+                    identity,
+                    &self.settings.accounts[account].sip_user,
+                    wall_seconds,
+                ) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        if let Some(event) = self.failure(id, 502, "Bad Gateway", now_ms) {
+                            events.push(event);
+                        }
+                        continue;
+                    }
+                };
+                let retry = self.owner.retry(
+                    context,
+                    &response,
+                    registration::Credentials {
+                        username: credentials.username,
+                        password: credentials.password,
+                        realm: &self.settings.upstream_realm,
+                    },
+                );
+                let success = retry
+                    .ok()
+                    .and_then(|retry| {
+                        if retry.ack.is_some() {
+                            return None;
+                        }
+                        let started = self
+                            .transactions
+                            .start_forwarded(
+                                now_ms,
+                                self.settings.upstream,
+                                retry.request,
+                                &self.settings.advertised.to_string(),
+                            )
+                            .ok()?;
+                        if !started.fresh {
+                            return None;
+                        }
+                        let (target, bytes) = match self.transactions.publish(now_ms, started.id) {
+                            Ok(value) => value,
+                            Err(_) => {
+                                let _ = self.transactions.abandon(started.id);
+                                return None;
+                            }
+                        };
+                        self.tx_owner.insert(started.id, id);
+                        if self.socket.send_to(&bytes, target).ok() != Some(bytes.len()) {
+                            let _ = self.transactions.stop(started.id);
+                            return None;
+                        }
+                        Some(())
+                    })
+                    .is_some();
+                if !success && let Some(event) = self.failure(id, 502, "Bad Gateway", now_ms) {
+                    events.push(event);
+                }
+            } else if (200..300).contains(&status) {
+                if pending.identity.as_ref().is_none_or(|identity| {
+                    self.credentials
+                        .authorize(
+                            identity,
+                            &self.settings.accounts[account].sip_user,
+                            wall_seconds,
+                        )
+                        .is_err()
+                }) {
+                    if let Some(event) = self.failure(id, 502, "Bad Gateway", now_ms) {
+                        events.push(event);
+                    }
+                    continue;
+                }
+                match self.owner.complete(context, &response, registrar, devices) {
+                    Ok(committed) => {
+                        let Some(pending) = self.pending.remove(&id) else {
+                            continue;
+                        };
+                        if !pending.alive.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let bytes = committed.response.serialize();
+                        self.completed.insert(
+                            pending.key,
+                            Cached {
+                                digest: pending.digest,
+                                response: bytes.clone(),
+                                expires_ms: now_ms.saturating_add(32_000),
+                            },
+                        );
+                        events.push(Event::Response {
+                            flow: pending.flow,
+                            bytes,
+                        });
+                        events.push(Event::Committed {
+                            id,
+                            revision,
+                            flow: pending.flow,
+                            tenant: self.settings.accounts[pending.account].tenant.clone(),
+                            registration: committed.event,
+                            device: committed.device_event,
+                            publication: committed.publication,
+                        });
+                    }
+                    Err(_) => {
+                        if let Some(event) = self.failure(id, 502, "Bad Gateway", now_ms) {
+                            events.push(event);
+                        }
+                    }
+                }
+            } else if let Ok(restored) = self.owner.reject(context, &response) {
+                if let Some(pending) = self.pending.remove(&id)
+                    && pending.alive.load(Ordering::Acquire)
+                {
+                    let bytes = restored.serialize();
+                    self.completed.insert(
+                        pending.key,
+                        Cached {
+                            digest: pending.digest,
+                            response: bytes.clone(),
+                            expires_ms: now_ms.saturating_add(32_000),
+                        },
+                    );
+                    events.push(Event::Response {
+                        flow: pending.flow,
+                        bytes,
+                    });
+                }
+            } else if let Some(event) = self.failure(id, 502, "Bad Gateway", now_ms) {
+                events.push(event);
+            }
+        }
+        let actions = self
+            .transactions
+            .advance(now_ms)
+            .map_err(|_| Error::Unavailable)?;
+        for action in actions {
+            match action {
+                client::Action::Retransmit {
+                    id: tx,
+                    target,
+                    bytes,
+                } => {
+                    let Some(id) = self.tx_owner.get(&tx).copied() else {
+                        continue;
+                    };
+                    let valid = self.pending.get(&id).is_some_and(|p| {
+                        p.alive.load(Ordering::Acquire)
+                            && p.deadline_ms > now_ms
+                            && p.identity.as_ref().is_some_and(|identity| {
+                                self.credentials
+                                    .authorize(
+                                        identity,
+                                        &self.settings.accounts[p.account].sip_user,
+                                        wall_seconds,
+                                    )
+                                    .is_ok()
+                            })
+                    });
+                    if (!valid
+                        || target != self.settings.upstream
+                        || self.socket.send_to(&bytes, target).ok() != Some(bytes.len()))
+                        && let Some(event) = self.failure(id, 502, "Bad Gateway", now_ms)
+                    {
+                        events.push(event);
+                    }
+                }
+                client::Action::Timeout { id: tx } => {
+                    if let Some(id) = self.tx_owner.remove(&tx)
+                        && let Some(event) = self.failure(id, 504, "Server Time-out", now_ms)
+                    {
+                        events.push(event);
+                    }
+                }
+                client::Action::Reaped { id: tx } => {
+                    self.tx_owner.remove(&tx);
+                }
+            }
+        }
+        let expired: Vec<_> = self
+            .pending
+            .iter()
+            .filter_map(|(id, p)| {
+                (p.deadline_ms <= now_ms || !p.alive.load(Ordering::Acquire)).then_some(*id)
+            })
+            .collect();
+        for id in expired {
+            if let Some(event) = self.failure(id, 504, "Server Time-out", now_ms) {
+                events.push(event);
+            }
+        }
+        self.completed.retain(|_, value| value.expires_ms > now_ms);
+        Ok(events)
+    }
+
+    /// Invalidate contacts and device references together after transport loss.
+    pub fn disconnect(
+        &mut self,
+        flow: NonZeroU64,
+        now_ms: u64,
+        registrar: &mut Registrar,
+        devices: &mut device::Store,
+    ) -> Result<Event, Error> {
+        self.advance_clock(now_ms)?;
+        let ids: Vec<_> = self
+            .pending
+            .iter()
+            .filter_map(|(id, p)| (p.flow == flow).then_some(*id))
+            .collect();
+        for id in ids {
+            let _ = self.failure(id, 503, "Service Unavailable", now_ms);
+        }
+        self.completed.retain(|key, _| key.flow != flow);
+        let result = self
+            .owner
+            .disconnect(now_ms / 1000, flow, registrar, devices)
+            .map_err(|_| Error::Unavailable)?;
+        Ok(Event::Disconnected {
+            registrations: result.registrations,
+            devices: result.devices,
+        })
+    }
+}

@@ -16,6 +16,8 @@ pub mod stream;
 pub mod upstream_auth;
 #[cfg(feature = "browser-edge")]
 pub mod ws_access;
+#[cfg(feature = "browser-edge")]
+pub mod ws_upstream;
 use ksip_sip::{Message, ParseLimits, StartLine};
 use std::net::SocketAddr;
 use std::time::Duration;
