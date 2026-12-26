@@ -95,6 +95,93 @@ fn admitted_parallel_fork_reserves_group_before_staging_offers() {
 }
 
 #[test]
+fn cancel_fences_both_unsent_offers_before_sealed_cleanup() {
+    let ingress = addr("127.0.0.1:5061");
+    let mut engine = Engine::new(Config {
+        advertised: addr("127.0.0.1:5060"),
+        trusted_ingress: ingress,
+        upstream: addr("127.0.0.1:5070"),
+        alternate: Some(addr("127.0.0.1:5071")),
+        domain: "sip.lab.invalid".into(),
+        target_domain: "asterisk-a.invalid".into(),
+        max_transactions: 8,
+    });
+    let invite = parse(
+        "INVITE sip:111@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-cancel\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:111@sip.lab.invalid>\r\nCall-ID: media-cancel\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:a@client.invalid>\r\nContent-Length: 0\r\n\r\n",
+    );
+    let invite = with_body(invite, &body("10.2.0.4"));
+    let incoming = engine.receive(invite.clone(), ingress, 0);
+    let (id, revision) = incoming
+        .actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Route { id, revision, .. } => Some((*id, *revision)),
+            _ => None,
+        })
+        .unwrap();
+    engine.media_enabled = true;
+    let staged =
+        engine.fork_start_admitted(id, revision, "sip:111@asterisk-a.invalid".into(), true, 1);
+    let offers: Vec<_> = staged
+        .iter()
+        .filter_map(|action| match action {
+            Action::Media(work) => Some(work.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(offers.len(), 2);
+    let outcome = engine.receive(invite.derive_cancel().unwrap(), ingress, 2);
+    let cleanups: Vec<_> = outcome
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Media(work) if work.phase == MediaPhase::Delete => Some(work),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cleanups.len(), 2);
+    assert_ne!(cleanups[0].relay_branch, cleanups[1].relay_branch);
+    for cleanup in cleanups {
+        assert!(cleanup.seal_branch);
+        assert!(engine.media_unsent_fork_cleanup_current(cleanup));
+        let mut forged = cleanup.clone();
+        forged.relay_branch.push('x');
+        assert!(!engine.media_unsent_fork_cleanup_current(&forged));
+    }
+    let statuses: Vec<_> = outcome
+        .actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Send { bytes, .. } => {
+                Message::parse_datagram(bytes, &ksip_sip::ParseLimits::default())
+                    .ok()
+                    .and_then(|message| match message.start_line() {
+                        StartLine::Response { status, .. } => Some(*status),
+                        _ => None,
+                    })
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(statuses, vec![200, 487]);
+    for offer in offers {
+        assert!(!engine.media_work_current(&offer, 2));
+        assert!(
+            engine
+                .complete_media(
+                    offer.id,
+                    offer.revision,
+                    offer.generation,
+                    offer.phase,
+                    Ok(body("10.2.0.12")),
+                    3
+                )
+                .is_empty()
+        );
+    }
+}
+
+#[test]
 fn distinct_branches_complete_answers_without_staling_each_other() {
     let ingress = addr("127.0.0.1:5061");
     let mut engine = Engine::new(Config {

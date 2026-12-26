@@ -31,6 +31,36 @@ impl ForkGroup {
         })
     }
 }
+
+fn fence_unsent_offer(tx: &mut Transaction, now: u64, actions: &mut Vec<Action>) -> Option<Action> {
+    if !tx
+        .media_pending
+        .as_ref()
+        .is_some_and(|pending| pending.phase == MediaPhase::Offer)
+    {
+        return None;
+    }
+    tx.revision = tx.revision.saturating_add(1);
+    tx.media_pending = None;
+    tx.forwarded = None;
+    if !tx.media_deleted
+        && let Some(Action::Media(mut cleanup)) =
+            media_work(tx, MediaPhase::Delete, &tx.original, tx.source)
+    {
+        tx.media_deleted = true;
+        cleanup.seal_branch = true;
+        actions.push(Action::Media(cleanup));
+    }
+    let Action::Send { peer, bytes } = local(&tx.original, tx.source, 487, "Request Terminated")?
+    else {
+        return None;
+    };
+    tx.cached = Some(bytes.clone());
+    tx.last_status = Some(487);
+    tx.deadline = now.saturating_add(LIFETIME);
+    tx.retransmit = None;
+    Some(Action::Send { peer, bytes })
+}
 impl Engine {
     pub(super) fn fork_start(
         &mut self,
@@ -283,7 +313,39 @@ impl Engine {
             return;
         };
         self.forks[index].cancelled = true;
+        if self.media_enabled {
+            for action in actions.iter_mut() {
+                if let Action::Media(work) = action
+                    && work.id == id
+                    && work.phase == MediaPhase::Delete
+                {
+                    work.seal_branch = true;
+                }
+            }
+            // request() has prepared a local 487 for an unsent primary. Hold
+            // it until all fork branches have reached their terminal state.
+            if let Some(position) = actions.iter().position(|action| match action {
+                Action::Send { bytes, .. } => {
+                    Message::parse_datagram(bytes, &ksip_sip::ParseLimits::default())
+                        .ok()
+                        .is_some_and(|message| {
+                            matches!(
+                                message.start_line(),
+                                StartLine::Response { status: 487, .. }
+                            )
+                        })
+                }
+                _ => false,
+            }) {
+                let response = actions.remove(position);
+                actions.extend(
+                    self.fork_response(id, 487, handled(vec![response]), now)
+                        .actions,
+                );
+            }
+        }
         let sibling = self.forks[index].alternate;
+        let mut sibling_final = None;
         if self.forks[index].alternate_started
             && let Some(tx) = self
                 .transactions
@@ -291,9 +353,22 @@ impl Engine {
                 .find(|t| t.id == sibling && t.last_status.is_none_or(|s| s < 200))
         {
             tx.cancel_pending = true;
-            if tx.last_status.is_some_and(|s| (100..200).contains(&s)) {
+            if self.media_enabled
+                && tx
+                    .media_pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.phase == MediaPhase::Offer)
+            {
+                sibling_final = fence_unsent_offer(tx, now, actions);
+            } else if tx.last_status.is_some_and(|s| (100..200).contains(&s)) {
                 start_cancel(tx, now, actions);
             }
+        }
+        if let Some(response) = sibling_final {
+            actions.extend(
+                self.fork_response(sibling, 487, handled(vec![response]), now)
+                    .actions,
+            );
         }
     }
     fn cancel_other(
@@ -312,15 +387,29 @@ impl Engine {
         if other == group.alternate && !group.alternate_started {
             return;
         }
+        let mut other_final = None;
         if let Some(tx) = self
             .transactions
             .iter_mut()
             .find(|t| t.id == other && t.last_status.is_none_or(|s| s < 200))
         {
             tx.cancel_pending = true;
-            if tx.last_status.is_some_and(|s| (100..200).contains(&s)) {
+            if self.media_enabled
+                && tx
+                    .media_pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.phase == MediaPhase::Offer)
+            {
+                other_final = fence_unsent_offer(tx, now, actions);
+            } else if tx.last_status.is_some_and(|s| (100..200).contains(&s)) {
                 start_cancel(tx, now, actions);
             }
+        }
+        if let Some(response) = other_final {
+            actions.extend(
+                self.fork_response(other, 487, handled(vec![response]), now)
+                    .actions,
+            );
         }
     }
     pub(super) fn fork_response(

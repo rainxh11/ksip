@@ -160,6 +160,9 @@ pub struct MediaWork {
     /// Native generated Via branch identifying the relay reservation. The
     /// host chooses whether to use branch-scoped or ordinary media handling.
     pub relay_branch: String,
+    /// A fork branch whose INVITE was never emitted can be sealed before its
+    /// cleanup; the host must recheck native ownership before honoring this.
+    pub seal_branch: bool,
     pub to_tag: Option<String>,
     pub sdp: Vec<u8>,
     pub source_ip: std::net::IpAddr,
@@ -519,6 +522,7 @@ fn media_work(
         call_id: tx.key.call_id.clone(),
         from_tag: tx.key.from_tag.clone()?,
         relay_branch: tx.branch.clone(),
+        seal_branch: false,
         to_tag: fields.to_tag.map(str::to_owned),
         sdp: if phase == MediaPhase::Delete {
             Vec::new()
@@ -537,6 +541,7 @@ fn dialog_delete(d: &Dialog) -> Action {
         call_id: d.call_id.clone(),
         from_tag: d.caller_tag.clone(),
         relay_branch: d.media_branch.clone(),
+        seal_branch: false,
         to_tag: Some(d.callee_tag.clone()),
         sdp: Vec::new(),
         source_ip: d.caller.ip(),
@@ -1176,8 +1181,27 @@ impl Engine {
                     && expected.generation == work.generation && expected.phase == work.phase
                     && expected.call_id == work.call_id && expected.from_tag == work.from_tag
                     && expected.relay_branch == work.relay_branch && expected.to_tag == work.to_tag
+                    && expected.seal_branch == work.seal_branch
                     && expected.sdp == work.sdp && expected.source_ip == work.source_ip)
         })
+    }
+
+    /// Recheck the narrowly scoped seal marker before host-side cleanup.
+    pub fn media_unsent_fork_cleanup_current(&self, work: &MediaWork) -> bool {
+        if work.phase != MediaPhase::Delete || !work.seal_branch {
+            return false;
+        }
+        self.forks.iter().any(|group| group.contains(work.id))
+            && self.transactions.iter().any(|tx| {
+                tx.id == work.id && tx.revision == work.revision && tx.generation == work.generation
+                    && tx.forwarded.is_none() && tx.media_pending.is_none() && tx.media_deleted
+                    && matches!(media_work(tx, MediaPhase::Delete, &tx.original, tx.source), Some(Action::Media(expected))
+                        if expected.id == work.id && expected.revision == work.revision
+                            && expected.generation == work.generation && expected.call_id == work.call_id
+                            && expected.from_tag == work.from_tag && expected.to_tag == work.to_tag
+                            && expected.relay_branch == work.relay_branch && expected.sdp == work.sdp
+                            && expected.source_ip == work.source_ip)
+            })
     }
     /// Reserve the sole recovery dispatch after the host classifies an eligible
     /// runtime failure and confirms an equivalent security policy. This method
