@@ -30,6 +30,14 @@ class FixtureTests(unittest.TestCase):
         self.assertTrue(lab.operation('delete', 'b'))
         self.assertFalse(lab.operation('answer', 'b'))
 
+    def test_dialog_reply_requires_exact_tag_and_invite_cseq(self):
+        lab = object.__new__(probe.Lab)
+        lab.responses = ['SIP/2.0 200 OK\r\nTo: <sip:b@example.invalid>;tag=fork-b\r\nCSeq: 1 INVITE\r\n\r\n']
+        self.assertIsNotNone(lab.dialog_reply('b'))
+        self.assertIsNone(lab.dialog_reply('a'))
+        lab.responses[0] = lab.responses[0].replace('1 INVITE', '2 BYE')
+        self.assertIsNone(lab.dialog_reply('b'))
+
     def test_response_preserves_all_vias_and_tags(self):
         packet = ('INVITE sip:111@parallel.invalid SIP/2.0\r\nVia: first\r\nVia: second\r\n'
                   'From: <sip:a@example.invalid>;tag=x\r\nTo: <sip:b@example.invalid>\r\n'

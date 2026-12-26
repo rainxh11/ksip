@@ -68,6 +68,7 @@ def main():
         branch = None
         offered = None
         events = []
+        timeline = []
         packets = 0
         sequence = 0
         sending = False
@@ -99,12 +100,14 @@ def main():
                         branch = match.group(1)
                         invite, call_id = text, current
                         events.append('INVITE')
+                        timeline.append({'event': 'INVITE', 'at': time.monotonic()})
                     elif current == call_id and method in ('ACK', 'CANCEL', 'BYE'):
                         current_via = fields(text, 'Via')[0]
                         matched = re.search(r'(?i)\bbranch=([^;\s,]+)', current_via)
                         if method == 'CANCEL' and (not matched or matched.group(1) != branch):
                             events.append('BAD_CANCEL_BRANCH')
                         events.append(method)
+                        timeline.append({'event': method, 'at': time.monotonic(), 'to': field(text, 'To')})
                         if method in ('CANCEL', 'BYE'):
                             sip.sendto(response(text, 200), KSIP)
                 except (ValueError, UnicodeError, IndexError):
@@ -123,7 +126,7 @@ def main():
                         command = json.loads(conn.makefile('rb').readline(1024))
                         action = command.get('action')
                         if action == 'status':
-                            result = {'ok': True, 'events': events, 'branch': branch, 'port': offered, 'received': packets, 'sent': sequence}
+                            result = {'ok': True, 'events': events, 'timeline': timeline, 'branch': branch, 'port': offered, 'received': packets, 'sent': sequence}
                         elif action == 'start-rtp' and invite:
                             sending = True
                             result = {'ok': True}
@@ -136,6 +139,7 @@ def main():
                                        'm=audio 12000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n')
                                 sending = True
                             sip.sendto(response(invite, int(action), sdp), KSIP)
+                            timeline.append({'event': 'sent-' + action, 'at': time.monotonic()})
                             result = {'ok': True}
                         else:
                             raise ValueError('invalid action')

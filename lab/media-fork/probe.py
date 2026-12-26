@@ -1,5 +1,6 @@
 """One real forked SIP call and observable RTPengine branch teardown."""
 import json
+import os
 import re
 import secrets
 import select
@@ -113,6 +114,12 @@ class Lab:
                 return
         raise AssertionError(error)
 
+    def dialog_reply(self, name):
+        matches = [text for text in self.responses if text.startswith('SIP/2.0 200 ')
+                   and field(text, 'CSeq') == '1 INVITE'
+                   and ';tag=fork-' + name in field(text, 'To')]
+        return matches[0] if matches else None
+
     def reply(self, code, method):
         for text in self.responses:
             if text.startswith(f'SIP/2.0 {code} ') and field(text, 'CSeq').endswith(' ' + method):
@@ -152,6 +159,8 @@ def main():
     lab.wait(lambda: lab.operation('offer', a['branch']) and lab.operation('offer', b['branch']), 'successful branch-specific NG offers not observed')
     control('a', '180'); control('b', '180')
     lab.wait(lambda: lab.reply(180, 'INVITE'), 'no provisional response')
+    scenario = os.environ.get('KSIP_MEDIA_FORK_SCENARIO', 'baseline')
+    assert scenario in ('baseline', 'late-200'), 'unknown scenario'
     control('a', '200')
     lab.wait(lambda: lab.reply(200, 'INVITE'), 'winner 200 SDP not received')
     final = lab.reply(200, 'INVITE')
@@ -168,6 +177,67 @@ def main():
     assert 'CANCEL' not in control('a')['events'] and 'BAD_CANCEL_BRANCH' not in control('b')['events'], 'CANCEL used the wrong branch'
     lab.wait(lambda: lab.operation('answer', a['branch']), 'winner NG answer not observed')
     lab.wait(lambda: lab.winner >= 10 and control('a')['received'] >= 10, 'winner bidirectional RTP missing')
+    if scenario == 'late-200':
+        # A genuinely late 2xx: the losing UAS first receives the real CANCEL.
+        delay = time.monotonic() + .5
+        while time.monotonic() < delay:
+            lab.step()
+        control('b', '200')
+        lab.wait(lambda: lab.dialog_reply('b'), 'late second dialog 200 missing')
+        second = lab.dialog_reply('b')
+        assert field(second, 'Call-ID') == call[0] and field(final, 'Call-ID') == call[0], 'dialog Call-ID mismatch'
+        second_to = field(second, 'To')
+        assert second_to != dialog_to and ';tag=fork-b' in second_to, 'second dialog tag invalid'
+        second_target = re.search(r'<(sip:[^>]+)>', field(second, 'Contact'))
+        assert second_target and second_target.group(1) == 'sip:111@172.29.98.12:5060', 'second dialog contact invalid'
+        second_route = field(second, 'Record-Route')
+        assert second_route == '<sip:172.29.98.10:5060;lr>', 'second dialog route invalid'
+        second_port = media_port(second)
+        lab.sip.sendto(request('ACK', call, f'z9hG4bK-ack-b-{nonce}', second_to,
+                               second_target.group(1), f'Route: {second_route}\r\n'), KSIP)
+        lab.wait(lambda: 'ACK' in control('b')['events'], 'second dialog ACK missing')
+        lab.wait(lambda: lab.operation('answer', b['branch']), 'second branch answer missing')
+        bstate = control('b')
+        cancel_at = next(e['at'] for e in bstate['timeline'] if e['event'] == 'CANCEL')
+        sent_at = next(e['at'] for e in bstate['timeline'] if e['event'] == 'sent-200')
+        assert sent_at - cancel_at >= .4, 'second 200 was not delayed after CANCEL'
+        for name in ('a', 'b'):
+            state = control(name)
+            assert 'BYE' not in state['events'], 'proxy generated unsolicited BYE'
+            assert any(e['event'] == 'ACK' and ';tag=fork-' + name in e['to']
+                       for e in state['timeline']), 'dialog ACK identity mismatch'
+        assert not lab.operation('delete', a['branch']) and not lab.operation('delete', b['branch']), 'answered branch deleted before BYE'
+        assert ng_query(call[0]).get('result') == 'ok', 'relay session missing after both answers'
+        lab.port = second_port
+        lab.wait(lambda: lab.loser >= 10 and control('b')['received'] >= 10, 'second bidirectional media missing')
+        lab.sip.sendto(request('BYE', call, f'z9hG4bK-bye-b-{nonce}', second_to,
+                               second_target.group(1), f'Route: {second_route}\r\n', cseq=2), KSIP)
+        lab.wait(lambda: 'BYE' in control('b')['events'] and any(
+            text.startswith('SIP/2.0 200 ') and field(text, 'CSeq') == '2 BYE'
+            and field(text, 'To') == second_to and field(text, 'Call-ID') == call[0]
+            for text in lab.responses), 'second dialog BYE/200 missing')
+        lab.wait(lambda: lab.operation('delete', b['branch']), 'second branch delete missing', 38)
+        assert not lab.operation('delete', a['branch']), 'remaining branch deleted prematurely'
+        assert ng_query(call[0]).get('result') == 'ok', 'remaining relay session lost'
+        lab.port = media_port(final)
+        before = (lab.winner, control('a')['received'])
+        lab.wait(lambda: lab.winner > before[0] + 10 and control('a')['received'] > before[1] + 10,
+                 'remaining dialog media stopped after sibling BYE')
+        lab.sip.sendto(request('BYE', call, f'z9hG4bK-bye-a-{nonce}', dialog_to,
+                               target.group(1), route, cseq=3), KSIP)
+        lab.wait(lambda: 'BYE' in control('a')['events'] and any(
+            text.startswith('SIP/2.0 200 ') and field(text, 'CSeq') == '3 BYE'
+            and field(text, 'To') == dialog_to and field(text, 'Call-ID') == call[0] for text in lab.responses),
+            'remaining dialog BYE/200 missing')
+        lab.wait(lambda: lab.operation('delete', a['branch']), 'remaining branch delete missing', 38)
+        lab.wait(lambda: 'unknown call-id' in ng_query(call[0]).get('error-reason', '').lower(), 'relay call remains after both BYEs')
+        for name in ('a', 'b'):
+            state = control(name)
+            assert sum(e['event'] == 'BYE' for e in state['timeline']) == 1, 'unexpected BYE count'
+            assert any(e['event'] == 'BYE' and ';tag=fork-' + name in e['to']
+                       for e in state['timeline']), 'BYE dialog identity mismatch'
+        print('PASS delayed second 200, two ACK/BYE dialogs, sibling cleanup and surviving PCMU', flush=True)
+        return
     before = (lab.winner, control('a')['received'])
     # Deliberately delay the real loser final after the actual CANCEL.
     delay = time.monotonic() + .5

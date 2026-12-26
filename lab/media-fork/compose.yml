@@ -53,6 +53,7 @@ services:
     image: ksip-dev:0.2.2
     user: "10001:10001"
     entrypoint: ["python3", "/lab/probe.py"]
+    environment: {KSIP_MEDIA_FORK_SCENARIO: "${KSIP_MEDIA_FORK_SCENARIO:-baseline}"}
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
