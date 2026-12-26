@@ -63,6 +63,233 @@ fn fence_unsent_offer(tx: &mut Transaction, now: u64, actions: &mut Vec<Action>)
     Some(Action::Send { peer, bytes })
 }
 impl Engine {
+    /// Whether a claimed parked branch can still accept one additional branch.
+    /// The owner must also check its own deferred deadline and registrar proof.
+    pub fn parked_append_pending(&self, id: TransactionId, now: u64) -> bool {
+        !self.media_enabled
+            && self.config.alternate.is_none()
+            && !self.forks.iter().any(|group| group.contains(id))
+            && self.transactions.iter().any(|tx| {
+                tx.id == id
+                    && tx.key.method == "INVITE"
+                    && tx.operation_attempted
+                    && tx.relay_attempted
+                    && tx.operation_deadline.is_none()
+                    && tx.forwarded.is_some()
+                    && tx.last_status.is_none_or(|status| status < 200)
+                    && !tx.cancel_pending
+                    && !tx.cancel_sent
+                    && !tx.timed_out
+                    && !tx.timer_c_cancelled
+                    && !tx.reserved
+                    && now < tx.deadline
+                    && tx.destination_endpoint.is_some_and(|endpoint| {
+                        matches!(
+                            endpoint,
+                            flow::Endpoint::Reliable {
+                                transport: flow::ReliableTransport::Ws
+                                    | flow::ReliableTransport::Wss,
+                                ..
+                            }
+                        ) && self.reliable_endpoints.contains(&endpoint)
+                            && !self.disconnected_endpoints.contains(&endpoint)
+                    })
+            })
+    }
+
+    /// Atomically append one host-authorized registered WS contact. The owner
+    /// must synchronously recheck the binding, flow and deferred wait deadline.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_parked_branch(
+        &mut self,
+        id: TransactionId,
+        endpoint: flow::Endpoint,
+        contact: &str,
+        qualified_user: &str,
+        mobile_user: &str,
+        ws_advertised: SocketAddr,
+        now: u64,
+    ) -> Vec<Action> {
+        if !self.parked_append_pending(id, now)
+            || self.transactions.len() >= self.config.max_transactions
+            || !ksip_sip::valid_uri(contact, "INVITE")
+            || self.disconnected_endpoints.contains(&endpoint)
+        {
+            return vec![];
+        }
+        let flow::Endpoint::Reliable {
+            peer,
+            transport: flow::ReliableTransport::Ws | flow::ReliableTransport::Wss,
+            id: flow_id,
+        } = endpoint
+        else {
+            return vec![];
+        };
+        if peer.port() == 0
+            || peer == self.config.advertised
+            || Some(peer) == self.config.trusted_ingress
+            || self
+                .reliable_endpoints
+                .iter()
+                .any(|e| (e.peer() == peer || e.flow() == Some(flow_id)) && *e != endpoint)
+            || (!self.reliable_endpoints.contains(&endpoint)
+                && (self.reliable_endpoints.len() >= 128 || self.references_peer(peer)))
+        {
+            return vec![];
+        }
+        let Some(next_id) = self.next_id.checked_add(1) else {
+            return vec![];
+        };
+        let Some(primary) = self.transactions.iter().find(|tx| tx.id == id) else {
+            return vec![];
+        };
+        let Some(primary_endpoint) = primary.destination_endpoint else {
+            return vec![];
+        };
+        if primary_endpoint.peer() == peer || primary_endpoint.flow() == Some(flow_id) {
+            return vec![];
+        }
+        let Some(forwarded) = primary.forwarded.as_ref() else {
+            return vec![];
+        };
+        let StartLine::Request {
+            uri: first_contact, ..
+        } = forwarded.start_line()
+        else {
+            return vec![];
+        };
+        if first_contact == contact {
+            return vec![];
+        }
+        // Verify that the first branch was transformed with these exact host
+        // parameters, rather than accepting a merely claimed branch.
+        let route = self.proxy_uri();
+        let Ok(first_wire) = primary.original.forward_request_on(
+            &self.config.advertised.to_string(),
+            &primary.branch,
+            Some(first_contact),
+            Some(&route),
+            primary_endpoint.via_transport(),
+        ) else {
+            return vec![];
+        };
+        if parked_native::mapped_parked_message(
+            &first_wire,
+            primary_endpoint,
+            qualified_user,
+            mobile_user,
+            ws_advertised,
+            self.config.advertised,
+        )
+        .as_ref()
+            != Some(forwarded)
+        {
+            return vec![];
+        }
+        let Some(revision) = primary.revision.checked_add(1) else {
+            return vec![];
+        };
+        let sibling_id = TransactionId(self.next_id);
+        let branch = self.branch(sibling_id);
+        let Ok(wire) = primary.original.forward_request_on(
+            &self.config.advertised.to_string(),
+            &branch,
+            Some(contact),
+            Some(&route),
+            endpoint.via_transport(),
+        ) else {
+            return vec![];
+        };
+        let Some(message) = parked_native::mapped_parked_message(
+            &wire,
+            endpoint,
+            qualified_user,
+            mobile_user,
+            ws_advertised,
+            self.config.advertised,
+        ) else {
+            return vec![];
+        };
+        let sibling = Transaction {
+            id: sibling_id,
+            generation: primary.generation,
+            revision: 1,
+            key: primary.key.clone(),
+            original: primary.original.clone(),
+            source: primary.source,
+            source_endpoint: primary.source_endpoint,
+            source_reliable: primary.source_reliable,
+            destination: Some(peer),
+            destination_endpoint: Some(endpoint),
+            admission: None,
+            received_proof: None,
+            branch,
+            forwarded: Some(message.clone()),
+            digest: None,
+            cached: None,
+            last_status: None,
+            deadline: primary.deadline,
+            retransmit: None,
+            interval: T1,
+            cancel_pending: false,
+            cancel_sent: false,
+            cancel_message: None,
+            cancel_retransmit: None,
+            cancel_deadline: None,
+            cancel_invite_deadline: None,
+            cancel_interval: T1,
+            server_retransmit: None,
+            server_interval: T1,
+            timed_out: false,
+            timer_c_cancelled: false,
+            reserved: false,
+            refresh: None,
+            access_update: None,
+            early_access_update_cseq: 0,
+            early_access_tag: None,
+            early_access_ambiguous: false,
+            recovery_attempted: false,
+            relay_attempted: true,
+            operation_attempted: false,
+            operation_deadline: None,
+            media_pending: None,
+            media_offered: false,
+            media_failed: false,
+            media_cleanup_at: None,
+            media_deleted: false,
+            media_to_tag: None,
+            delayed: None,
+            fork_answers: Vec::new(),
+        };
+        let group = ForkGroup {
+            primary: id,
+            alternate: sibling_id,
+            parallel: true,
+            alternate_started: true,
+            cancelled: false,
+            accepted: false,
+            complete: false,
+            cached: primary.cached.clone(),
+            provisional_owner: primary.last_status.map(|_| id),
+            uri: contact.to_owned(),
+            candidates: Vec::new(),
+            expires: now.saturating_add(2 * TIMER_C + 3 * LIFETIME),
+        };
+        // All fallible staging precedes this serialized state transition.
+        self.next_id = next_id;
+        if !self.reliable_endpoints.contains(&endpoint) {
+            self.reliable_endpoints.push(endpoint);
+        }
+        self.transactions
+            .iter_mut()
+            .find(|tx| tx.id == id)
+            .expect("staged primary")
+            .revision = revision;
+        self.transactions.push(sibling);
+        self.forks.push(group);
+        vec![send(peer, &message)]
+    }
+
     pub(super) fn fork_start(
         &mut self,
         id: TransactionId,

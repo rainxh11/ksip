@@ -9,6 +9,106 @@ pub struct ParkedInvite {
     pub actions: Vec<Action>,
 }
 
+pub(super) fn mapped_parked_message(
+    original: &Message,
+    endpoint: flow::Endpoint,
+    qualified_user: &str,
+    mobile_user: &str,
+    ws_advertised: SocketAddr,
+    advertised: SocketAddr,
+) -> Option<Message> {
+    let flow::Endpoint::Reliable { transport, .. } = endpoint else {
+        return None;
+    };
+    let transport_name = match transport {
+        flow::ReliableTransport::Ws => "ws",
+        flow::ReliableTransport::Wss => "wss",
+        _ => return None,
+    };
+    if ws_advertised.port() == 0
+        || mobile_user.is_empty()
+        || mobile_user.len() > 128
+        || !mobile_user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+        || !qualified_user
+            .strip_prefix(mobile_user)
+            .is_some_and(|suffix| suffix.starts_with('.') && suffix.len() > 1)
+    {
+        return None;
+    }
+    let StartLine::Request { method, uri } = original.start_line() else {
+        return None;
+    };
+    if method != "INVITE" || !original.via_chain().is_ok_and(|v| v.len() == 2) {
+        return None;
+    }
+    let mut wire = format!("{method} {uri} SIP/2.0\r\n").into_bytes();
+    let mut to_count = 0;
+    let mut contact_count = 0;
+    let mut route_count = 0;
+    for (name, value) in original.headers() {
+        let replacement = if name.eq_ignore_ascii_case("to") || name.eq_ignore_ascii_case("t") {
+            to_count += 1;
+            let Some(open) = value.find('<') else {
+                return None;
+            };
+            let Some(close) = value.find('>') else {
+                return None;
+            };
+            if open >= close || value[close + 1..].contains(['<', '>']) {
+                return None;
+            }
+            let old = &value[open + 1..close];
+            let Ok(parsed) = ksip_sip::SipUri::parse(old) else {
+                return None;
+            };
+            if parsed.scheme != "sip"
+                || parsed.user != Some(qualified_user)
+                || parsed.query.is_some()
+                || parsed.parameters().next().is_some()
+            {
+                return None;
+            }
+            let Some((_, authority)) = old.split_once('@') else {
+                return None;
+            };
+            format!(
+                "{}<sip:{mobile_user}@{authority}>{}",
+                &value[..open],
+                &value[close + 1..]
+            )
+        } else if name.eq_ignore_ascii_case("contact") || name.eq_ignore_ascii_case("m") {
+            contact_count += 1;
+            format!("<sip:{mobile_user}@{ws_advertised};transport={transport_name}>")
+        } else if name.eq_ignore_ascii_case("record-route") {
+            route_count += 1;
+            if value.trim() != format!("<sip:{};lr>", advertised) {
+                return None;
+            }
+            format!("<sip:{ws_advertised};transport={transport_name};lr>")
+        } else {
+            value.to_owned()
+        };
+        wire.extend_from_slice(name.as_bytes());
+        wire.extend_from_slice(b": ");
+        wire.extend_from_slice(replacement.as_bytes());
+        wire.extend_from_slice(b"\r\n");
+    }
+    if to_count != 1 || contact_count != 1 || route_count != 1 {
+        return None;
+    }
+    wire.extend_from_slice(b"\r\n");
+    wire.extend_from_slice(original.body());
+    let Ok(transformed) = Message::parse_datagram(&wire, &ParseLimits::default()) else {
+        return None;
+    };
+    if transformed.via_chain().ok() != original.via_chain().ok() {
+        return None;
+    }
+    Some(transformed)
+}
+
 impl Engine {
     /// Commit a tagged 180 and wait at most 30 seconds. The host must authorize
     /// the PBX and stage the corresponding wait/effect journal before sending.
@@ -159,29 +259,7 @@ impl Engine {
         mobile_user: &str,
         ws_advertised: SocketAddr,
     ) -> Vec<Action> {
-        let flow::Endpoint::Reliable {
-            peer, transport, ..
-        } = endpoint
-        else {
-            return vec![];
-        };
-        let transport_name = match transport {
-            flow::ReliableTransport::Ws => "ws",
-            flow::ReliableTransport::Wss => "wss",
-            _ => return vec![],
-        };
-        if ws_advertised.port() == 0
-            || mobile_user.is_empty()
-            || mobile_user.len() > 128
-            || !mobile_user
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
-            || !qualified_user
-                .strip_prefix(mobile_user)
-                .is_some_and(|suffix| suffix.starts_with('.') && suffix.len() > 1)
-        {
-            return vec![];
-        }
+        let peer = endpoint.peer();
         let Some(next_revision) = parked_revision.checked_add(1) else {
             return vec![];
         };
@@ -203,75 +281,16 @@ impl Engine {
         let Some(original) = tx.forwarded.as_ref() else {
             return vec![];
         };
-        let StartLine::Request { method, uri } = original.start_line() else {
+        let Some(transformed) = mapped_parked_message(
+            original,
+            endpoint,
+            qualified_user,
+            mobile_user,
+            ws_advertised,
+            self.config.advertised,
+        ) else {
             return vec![];
         };
-        if method != "INVITE" || !original.via_chain().is_ok_and(|v| v.len() == 2) {
-            return vec![];
-        }
-        let mut wire = format!("{method} {uri} SIP/2.0\r\n").into_bytes();
-        let mut to_count = 0;
-        let mut contact_count = 0;
-        let mut route_count = 0;
-        for (name, value) in original.headers() {
-            let replacement = if name.eq_ignore_ascii_case("to") || name.eq_ignore_ascii_case("t") {
-                to_count += 1;
-                let Some(open) = value.find('<') else {
-                    return vec![];
-                };
-                let Some(close) = value.find('>') else {
-                    return vec![];
-                };
-                if open >= close || value[close + 1..].contains(['<', '>']) {
-                    return vec![];
-                }
-                let old = &value[open + 1..close];
-                let Ok(parsed) = ksip_sip::SipUri::parse(old) else {
-                    return vec![];
-                };
-                if parsed.scheme != "sip"
-                    || parsed.user != Some(qualified_user)
-                    || parsed.query.is_some()
-                    || parsed.parameters().next().is_some()
-                {
-                    return vec![];
-                }
-                let Some((_, authority)) = old.split_once('@') else {
-                    return vec![];
-                };
-                format!(
-                    "{}<sip:{mobile_user}@{authority}>{}",
-                    &value[..open],
-                    &value[close + 1..]
-                )
-            } else if name.eq_ignore_ascii_case("contact") || name.eq_ignore_ascii_case("m") {
-                contact_count += 1;
-                format!("<sip:{mobile_user}@{ws_advertised};transport={transport_name}>")
-            } else if name.eq_ignore_ascii_case("record-route") {
-                route_count += 1;
-                if value.trim() != format!("<sip:{};lr>", self.config.advertised) {
-                    return vec![];
-                }
-                format!("<sip:{ws_advertised};transport={transport_name};lr>")
-            } else {
-                value.to_owned()
-            };
-            wire.extend_from_slice(name.as_bytes());
-            wire.extend_from_slice(b": ");
-            wire.extend_from_slice(replacement.as_bytes());
-            wire.extend_from_slice(b"\r\n");
-        }
-        if to_count != 1 || contact_count != 1 || route_count != 1 {
-            return vec![];
-        }
-        wire.extend_from_slice(b"\r\n");
-        wire.extend_from_slice(original.body());
-        let Ok(transformed) = Message::parse_datagram(&wire, &ParseLimits::default()) else {
-            return vec![];
-        };
-        if transformed.via_chain().ok() != original.via_chain().ok() {
-            return vec![];
-        }
         tx.forwarded = Some(transformed.clone());
         tx.revision = transformed_revision;
         vec![send(peer, &transformed)]
@@ -442,6 +461,145 @@ mod tests {
             ringing
         );
         (id, parked.revision)
+    }
+    fn transformed_parked(e: &mut Engine) -> TransactionId {
+        let raw = String::from_utf8(invite().serialize())
+            .unwrap()
+            .replace("sip:100@sip.lab.invalid", "sip:m-test.t@sip.lab.invalid");
+        let invite = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        assert!(e.authorize_uri_user("m-test.t"));
+        let outcome = e.receive(invite, addr("127.0.0.1:5061"), 0);
+        let (id, revision) = outcome
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Route { id, revision, .. } => Some((*id, *revision)),
+                _ => None,
+            })
+            .unwrap();
+        let parked = e.park_invite(id, revision, 1).unwrap();
+        assert_eq!(
+            e.claim_parked_invite(
+                id,
+                parked.revision,
+                endpoint(),
+                "sip:m-test@first.invalid;transport=ws",
+                2
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            e.transform_parked_branch(
+                id,
+                parked.revision,
+                endpoint(),
+                "m-test.t",
+                "m-test",
+                addr("127.0.0.1:8080")
+            )
+            .len(),
+            1
+        );
+        id
+    }
+    fn second_endpoint() -> flow::Endpoint {
+        flow::Endpoint::Reliable {
+            peer: addr("127.0.0.1:50001"),
+            transport: flow::ReliableTransport::Wss,
+            id: flow::FlowId::new(8).unwrap(),
+        }
+    }
+    fn append(
+        e: &mut Engine,
+        id: TransactionId,
+        endpoint: flow::Endpoint,
+        contact: &str,
+        qualified: &str,
+        now: u64,
+    ) -> Vec<Action> {
+        e.append_parked_branch(
+            id,
+            endpoint,
+            contact,
+            qualified,
+            "m-test",
+            addr("127.0.0.1:8080"),
+            now,
+        )
+    }
+    #[test]
+    fn append_stages_distinct_mapped_branch_and_preserves_primary() {
+        let mut e = engine();
+        let id = transformed_parked(&mut e);
+        let primary = e.transactions.iter().find(|tx| tx.id == id).unwrap();
+        let old_wire = primary.forwarded.clone().unwrap();
+        let old_cache = primary.cached.clone();
+        let old_deadline = primary.deadline;
+        let actions = append(
+            &mut e,
+            id,
+            second_endpoint(),
+            "sip:m-test@second.invalid;transport=wss",
+            "m-test.t",
+            3,
+        );
+        assert_eq!(actions.len(), 1);
+        let second = sent(&actions[0]);
+        assert_ne!(
+            second.via_chain().unwrap()[0],
+            old_wire.via_chain().unwrap()[0]
+        );
+        assert_eq!(e.transactions.len(), 2);
+        assert_eq!(e.transactions[0].forwarded.as_ref(), Some(&old_wire));
+        assert_eq!(e.transactions[0].cached, old_cache);
+        assert_eq!(e.transactions[0].deadline, old_deadline);
+        assert_eq!(e.transactions[1].generation, e.transactions[0].generation);
+        assert!(!e.parked_append_pending(id, 4));
+    }
+    #[test]
+    fn append_rejects_invalid_admission_without_mutation() {
+        let mut e = engine();
+        let id = transformed_parked(&mut e);
+        let revision = e.transactions[0].revision;
+        let next_id = e.next_id;
+        for (target, contact, qualified, now) in [
+            (endpoint(), "sip:m-test@second.invalid", "m-test.t", 3),
+            (
+                second_endpoint(),
+                "sip:m-test@first.invalid;transport=ws",
+                "m-test.t",
+                3,
+            ),
+            (second_endpoint(), "sip:m-test@second.invalid", "wrong.t", 3),
+            (second_endpoint(), "bad\r\nvalue", "m-test.t", 3),
+            (
+                second_endpoint(),
+                "sip:m-test@second.invalid",
+                "m-test.t",
+                e.transactions[0].deadline,
+            ),
+        ] {
+            assert!(append(&mut e, id, target, contact, qualified, now).is_empty());
+            assert_eq!(e.transactions.len(), 1);
+            assert_eq!(e.forks.len(), 0);
+            assert_eq!(e.next_id, next_id);
+            assert_eq!(e.transactions[0].revision, revision);
+            assert!(!e.reliable_endpoints.contains(&second_endpoint()));
+        }
+        e.transactions[0].cancel_pending = true;
+        assert!(
+            append(
+                &mut e,
+                id,
+                second_endpoint(),
+                "sip:m-test@second.invalid",
+                "m-test.t",
+                3
+            )
+            .is_empty()
+        );
+        assert_eq!(e.transactions[0].revision, revision);
     }
     #[test]
     fn one_branch_and_cancel_waits_for_remote_provisional() {
