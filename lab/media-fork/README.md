@@ -66,6 +66,16 @@ The caller receives one aggregate 487, sends the non-2xx ACK, and waits
 through retention. Neither leg may stage an answer. Both relay sessions
 must disappear after one final delete per branch.
 
+Run `KSIP_MEDIA_FORK_SCENARIO=cancel-timeout sh lab/media-fork/run.sh`
+to exercise two peers that return 200 to CANCEL but never finish their
+INVITEs. Both send another 180 after cancellation. The caller must receive
+both provisional responses followed by one aggregate 408 near 32 seconds.
+The caller acknowledges it and the test waits through final-response
+retention. Neither branch may receive a duplicate CANCEL or an ACK to
+a nonexistent final. Each relay must have exactly one offer and one
+untagged delete, and both call IDs must be absent from RTPengine.
+Allow about 70 seconds for this scenario.
+
 ## Early media
 
 Run `KSIP_MEDIA_FORK_SCENARIO=early sh lab/media-fork/run.sh` with the same

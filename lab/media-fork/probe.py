@@ -192,14 +192,40 @@ def main():
     control('a', '180'); control('b', '180')
     lab.wait(lambda: lab.reply(180, 'INVITE'), 'no provisional response')
     scenario = os.environ.get('KSIP_MEDIA_FORK_SCENARIO', 'baseline')
-    assert scenario in ('baseline', 'late-200', 'overlap', 'caller-cancel', 'early', 'early-loser'), 'unknown scenario'
-    if scenario == 'caller-cancel':
+    assert scenario in ('baseline', 'late-200', 'overlap', 'caller-cancel', 'cancel-timeout',
+                        'early', 'early-loser'), 'unknown scenario'
+    if scenario in ('caller-cancel', 'cancel-timeout'):
+        started = time.monotonic()
         lab.sip.sendto(request('CANCEL', call, branch, to, uri), KSIP)
         lab.wait(lambda: lab.reply(200, 'CANCEL'), 'caller CANCEL not acknowledged')
         assert field(lab.reply(200, 'CANCEL'), 'Call-ID') == call[0]
         for leg in ('a', 'b'):
             lab.wait(lambda: 'CANCEL' in control(leg)['events'], 'branch CANCEL missing')
             assert 'BAD_CANCEL_BRANCH' not in control(leg)['events']
+        if scenario == 'cancel-timeout':
+            # Both peers acknowledge CANCEL but omit the INVITE final. Neither
+            # late ringing response can start a fresh Timer C window.
+            lab.wait(lambda: time.monotonic() >= started + 2, 'late ringing delay')
+            ringing = sum(r.startswith('SIP/2.0 180 ') for r in lab.responses)
+            for leg in ('a', 'b'):
+                control(leg, '180')
+            lab.wait(lambda: sum(r.startswith('SIP/2.0 180 ') for r in lab.responses) == ringing + 2,
+                     'late provisional missing')
+            lab.wait(lambda: lab.reply(408, 'INVITE'), 'cancelled branches never timed out', 33)
+            elapsed = time.monotonic() - started
+            assert 31.8 <= elapsed <= 34, elapsed
+            final = lab.reply(408, 'INVITE')
+            assert field(final, 'Call-ID') == call[0] and field(final, 'CSeq') == '1 INVITE'
+            lab.sip.sendto(request('ACK', call, branch, field(final, 'To'), uri), KSIP)
+            lab.teardown(a['branch'], b['branch'], set())
+            finals = [r for r in lab.responses if not r.startswith('SIP/2.0 1')
+                      and field(r, 'CSeq') == '1 INVITE']
+            assert finals == [final], 'unexpected or repeated INVITE final'
+            for leg in ('a', 'b'):
+                events = control(leg)['events']
+                assert events.count('CANCEL') == 1 and 'ACK' not in events, events
+            print(f'PASS both CANCELs acknowledged, one 408 at {elapsed:.3f}s, both relays gone', flush=True)
+            return
         control('a', '487')
         lab.wait(lambda: 'ACK' in control('a')['events'], 'first 487 not ACKed')
         assert not lab.reply(487, 'INVITE'), 'final forwarded before second termination'
