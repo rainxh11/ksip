@@ -35,6 +35,10 @@ A second SIPp UAC calls user 110. Both serial peers reply 503 with a
 Retry-After and a branch-specific marker. Each must see one logical
 attempt and a matching ACK. The caller must receive a single 500 with
 the first branch's tag and neither downstream field.
+A third SIPp UAC calls user 112 with the optional redirect group enabled.
+The primary issues a 302 with one authorized Contact. The alternate must see
+the new target on a distinct branch, without the primary's marker. Each peer
+must see its own ACK. Only the alternate's 486 reaches the caller.
 Client traces, peer message histories, results and JUnit files are saved
 under `artifacts/faults-fork/`. These controlled UDP destinations do not
 exercise PBX credential validation.
@@ -57,12 +61,21 @@ docker run --rm --network none --read-only --tmpfs /tmp \
     /binary/ksip /workspace/artifacts/proxy.wasm
 docker run --rm --network none --read-only --tmpfs /tmp \
   -v "$work:/binary:ro" -v "$PWD/scripts:/workspace/scripts:ro" \
+  -v "$PWD/artifacts:/workspace/artifacts:ro" -w /workspace \
+  ksip-dev:0.2.2 timeout 90 python3 -Bu scripts/redirect_wire.py \
+    /binary/ksip /workspace/artifacts/proxy.wasm
+docker run --rm --network none --read-only --tmpfs /tmp \
+  -v "$work:/binary:ro" -v "$PWD/scripts:/workspace/scripts:ro" \
   -v "$PWD/artifacts/proxy.wasm:/workspace/artifacts/proxy.wasm:ro" -w /workspace \
   ksip-dev:0.2.2 timeout 100 python3 -Bu scripts/upstream_unavailable_wire.py \
     /binary/ksip /workspace/artifacts/proxy.wasm
 ```
 
-The seven cases check both response orders, 407 versus 404, redirect
+The redirect driver requires a current proxy guest. For C# replace
+`proxy.wasm` with `csharp-proxy.wasm`, append `--csharp` and allow 210 seconds.
+Both profiles must reject the same guest target if the domain is absent.
+
+The seven challenge cases check both response orders, 407 versus 404, redirect
 and 6xx priority, repeated fields on two 407s and a combined header
 overflow. The caller verifies duplicate and timed final replay and
 stops retransmission with ACK. Both downstream ACKs are checked.

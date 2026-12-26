@@ -20,6 +20,30 @@ finals after branches finish, prefers a 6xx, forwards 2xx responses and cancels
 pending siblings. It preserves each accepted dialog's peer and Contact. Dormant
 and completed branches are bounded; groups expire if their peers never finish.
 
+## One authorized redirect
+
+An operator can add `redirect_domain = "redirect.invalid"` to
+`[proxy.group]`. The compiled policy must select that exact domain for the
+original numeric user. Both lab policies demonstrate this for user 112.
+The proxy reserves the alternate before sending the primary INVITE. The
+access profile cannot grant this route.
+
+Only a matched primary 302 with one bare or bracketed
+`sip:<original-user>@<configured-alternate-IP>:<port>` can launch a second
+branch. The proxy constructs the new target from trusted state. It rejects
+extra contacts, SIPS, expiration fields, URI parameters, headers and changes
+to the user, host or port. It never resolves a supplied hostname. The consumed
+302 cannot win final selection or appear in a retransmission to the caller.
+This follows the recursion rule in
+[RFC 3261 section 16.7](https://www.rfc-editor.org/rfc/rfc3261.html#section-16.7).
+
+Other redirects in this mode yield a local 502. Cancellation before launch
+suppresses recursion and produces 487 when the primary redirects. A 503
+does not grant another attempt. Alternate media remains staged until its
+own offer completes. Existing serial and parallel policies keep their own
+response handling. Multi-hop recursion, arbitrary destination discovery and
+Contact preference lists remain outside this profile.
+
 The native selection and challenge rules are described below. Forks have at most two
 configured peers; no dynamic discovery or alternate after ambiguous delivery.
 TCP/TLS, general route-set grammar, durable transactions and arbitrary topology
