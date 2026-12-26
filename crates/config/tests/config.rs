@@ -403,3 +403,26 @@ fn stream_settings_require_bounded_local_material_and_distinct_listeners() {
     fs::write(lab.0.join("server.key"), vec![b'x'; 65_537]).unwrap();
     assert!(lab.load(&(VALID.to_owned() + section)).is_err());
 }
+
+#[test]
+fn dispatcher_requires_two_distinct_private_pinned_members() {
+    let lab = Lab::new();
+    let config = format!(
+        "{VALID}[proxy]\nadvertised='172.29.93.10:5060'\ntrusted_ingress='172.29.93.20:5060'\nupstream='172.29.93.11:5060'\ntarget_domain='asterisk-a.invalid'\n[dispatcher]\ninterval_ms=1000\ntimeout_ms=200\nfailures=2\nsuccesses=2\n[[dispatcher.members]]\nid='a'\nnameserver='172.29.93.53:5353'\nowner='a.lab.invalid'\ntarget='a-node.lab.invalid'\nexpected='172.29.93.11:5060'\n[[dispatcher.members]]\nid='b'\nnameserver='172.29.93.53:5353'\nowner='b.lab.invalid'\ntarget='b-node.lab.invalid'\nexpected='172.29.93.12:5060'\n"
+    );
+    assert_eq!(
+        lab.load(&config).unwrap().dispatcher.unwrap().members.len(),
+        2
+    );
+    for bad in [
+        config.replace("172.29.93.12:5060", "8.8.8.8:5060"),
+        config.replace("id='b'", "id='a'"),
+        config.replace("timeout_ms=200", "timeout_ms=2000"),
+        config.replace(
+            "expected='172.29.93.11:5060'",
+            "expected='172.29.93.13:5060'",
+        ),
+    ] {
+        assert!(lab.load(&bad).is_err());
+    }
+}

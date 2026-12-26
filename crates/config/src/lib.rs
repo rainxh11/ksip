@@ -33,12 +33,36 @@ pub struct Config {
     pub registrar: Option<RegistrarConfig>,
     /// Optional stream listeners; TLS identity remains host-only.
     pub stream: Option<StreamConfig>,
+    /// Optional native SIP WebSocket listeners and explicit browser origins.
+    pub websocket: Option<WebSocketConfig>,
     /// Pinned local signed reload policy, limited to the single-proxy profile.
     pub reload: Option<ReloadConfig>,
     /// Opt-in fixed named service adapters, never exposed to guests as sockets.
     pub services: Option<Services>,
     /// Fixed RTPengine endpoint and approved relay address, unavailable to guests.
     pub media: Option<MediaConfig>,
+    /// Optional strictly pinned two-member UDP dispatcher.
+    pub dispatcher: Option<DispatcherConfig>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatcherConfig {
+    pub interval_ms: u64,
+    pub timeout_ms: u64,
+    pub failures: u16,
+    pub successes: u16,
+    pub members: Vec<DispatcherMember>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DispatcherMember {
+    pub id: String,
+    pub nameserver: SocketAddr,
+    pub owner: String,
+    pub target: String,
+    pub expected: SocketAddr,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -81,6 +105,18 @@ pub struct StreamTls {
     pub certificate: Vec<u8>,
     pub private_key: Zeroizing<Vec<u8>>,
     pub client_ca: Vec<u8>,
+}
+
+pub struct WebSocketConfig {
+    pub ws_listen: Option<SocketAddr>,
+    pub wss: Option<WebSocketTls>,
+    pub allowed_origins: Vec<String>,
+}
+
+pub struct WebSocketTls {
+    pub listen: SocketAddr,
+    pub certificate: Vec<u8>,
+    pub private_key: Zeroizing<Vec<u8>>,
 }
 
 /// Host-only registrar settings; deliberately has no Debug implementation.
@@ -136,9 +172,60 @@ struct RawConfig {
     proxy: Option<Proxy>,
     registrar: Option<RawRegistrar>,
     stream: Option<RawStream>,
+    websocket: Option<RawWebSocket>,
     reload: Option<reload::RawReload>,
     services: Option<Services>,
     media: Option<MediaConfig>,
+    dispatcher: Option<DispatcherConfig>,
+}
+
+fn private_endpoint(addr: SocketAddr) -> bool {
+    matches!(addr.ip(), IpAddr::V4(ip) if ip.is_private() && !matches!(ip.octets()[3], 0 | 255))
+        && addr.port() != 0
+}
+
+fn validate_dispatcher(
+    config: &DispatcherConfig,
+    proxy: &Proxy,
+    listen: SocketAddr,
+) -> Result<(), ConfigError> {
+    if config.members.len() != 2
+        || !(100..=60_000).contains(&config.interval_ms)
+        || !(10..=5_000).contains(&config.timeout_ms)
+        || config.timeout_ms > config.interval_ms
+        || !(1..=10).contains(&config.failures)
+        || !(1..=10).contains(&config.successes)
+        || proxy.group.is_some()
+        || config.members[0].expected != proxy.upstream
+    {
+        return Err(ConfigError("invalid dispatcher configuration"));
+    }
+    for member in &config.members {
+        if member.id.is_empty()
+            || member.id.len() > 64
+            || !member
+                .id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
+            || !private_endpoint(member.nameserver)
+            || !private_endpoint(member.expected)
+            || member.nameserver == member.expected
+            || !valid_domain(&member.owner)
+            || !valid_domain(&member.target)
+            || member.owner == member.target
+            || member.expected == proxy.trusted_ingress
+            || member.expected == proxy.advertised
+            || (!listen.ip().is_unspecified() && member.expected == listen)
+        {
+            return Err(ConfigError("invalid dispatcher member"));
+        }
+    }
+    if config.members[0].id == config.members[1].id
+        || config.members[0].expected == config.members[1].expected
+    {
+        return Err(ConfigError("duplicate dispatcher member"));
+    }
+    Ok(())
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -148,6 +235,16 @@ struct RawStream {
     certificate: Option<String>,
     private_key: Option<String>,
     client_ca: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWebSocket {
+    ws_listen: Option<SocketAddr>,
+    wss_listen: Option<SocketAddr>,
+    certificate: Option<String>,
+    private_key: Option<String>,
+    #[serde(default)]
+    allowed_origins: Vec<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -482,6 +579,65 @@ fn load_stream(path: &Path, raw: RawStream) -> Result<StreamConfig, ConfigError>
     })
 }
 
+fn load_websocket(
+    path: &Path,
+    raw: RawWebSocket,
+    stream: Option<&StreamConfig>,
+) -> Result<WebSocketConfig, ConfigError> {
+    let endpoints = [raw.ws_listen, raw.wss_listen];
+    if endpoints.iter().all(Option::is_none) || endpoints.iter().flatten().any(|a| a.port() == 0) {
+        return Err(ConfigError("websocket requires a nonzero listener"));
+    }
+    let overlaps = |a: SocketAddr, b: SocketAddr| {
+        a.port() == b.port()
+            && (a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified())
+    };
+    if let (Some(a), Some(b)) = (raw.ws_listen, raw.wss_listen)
+        && overlaps(a, b)
+    {
+        return Err(ConfigError("websocket listeners overlap"));
+    }
+    if let Some(stream) = stream {
+        for a in endpoints.into_iter().flatten() {
+            if stream.tcp_listen.is_some_and(|b| overlaps(a, b))
+                || stream.tls.as_ref().is_some_and(|b| overlaps(a, b.listen))
+            {
+                return Err(ConfigError("websocket and stream listeners overlap"));
+            }
+        }
+    }
+    if raw.allowed_origins.len() > 16
+        || raw.allowed_origins.iter().any(|origin| {
+            let authority = origin
+                .strip_prefix("https://")
+                .or_else(|| origin.strip_prefix("http://"));
+            origin.len() > 512
+                || authority.is_none_or(|a| {
+                    a.is_empty()
+                        || !a
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b".-:[]".contains(&c))
+                })
+        })
+    {
+        return Err(ConfigError("invalid websocket origins"));
+    }
+    let wss = match (raw.wss_listen, raw.certificate, raw.private_key) {
+        (None, None, None) => None,
+        (Some(listen), Some(certificate), Some(private_key)) => Some(WebSocketTls {
+            listen,
+            certificate: stream_file(path, &certificate, ".pem")?,
+            private_key: Zeroizing::new(stream_file(path, &private_key, ".key")?),
+        }),
+        _ => return Err(ConfigError("WSS requires listener, certificate and key")),
+    };
+    Ok(WebSocketConfig {
+        ws_listen: raw.ws_listen,
+        wss,
+        allowed_origins: raw.allowed_origins,
+    })
+}
+
 fn valid_domain(domain: &str) -> bool {
     !domain.is_empty()
         && domain.len() <= 253
@@ -556,6 +712,29 @@ impl Config {
         if raw.registrar.is_some() && (raw.proxy.is_some() || csharp_clock) {
             return Err(ConfigError("incompatible registrar configuration"));
         }
+        if raw.websocket.is_some()
+            && (csharp_clock
+                || raw.registrar.is_none()
+                || raw.proxy.is_some()
+                || raw.dispatcher.is_some()
+                || raw.reload.is_some()
+                || raw.services.is_some()
+                || raw.media.is_some())
+        {
+            return Err(ConfigError("incompatible websocket configuration"));
+        }
+        if raw.dispatcher.is_some()
+            && (raw.registrar.is_some()
+                || raw.stream.is_some()
+                || raw.reload.is_some()
+                || raw.services.is_some()
+                || raw.media.is_some()
+                || raw.routing.allow_edits
+                || csharp_clock
+                || raw.proxy.is_none())
+        {
+            return Err(ConfigError("incompatible dispatcher configuration"));
+        }
         if raw.reload.is_some()
             && (raw.registrar.is_some()
                 || csharp_clock
@@ -594,9 +773,22 @@ impl Config {
             .proxy
             .map(|proxy| validate_proxy(proxy, raw.server.listen, &raw.application.domain))
             .transpose()?;
+        if let Some(dispatcher) = &raw.dispatcher {
+            validate_dispatcher(
+                dispatcher,
+                proxy
+                    .as_ref()
+                    .ok_or(ConfigError("dispatcher requires proxy"))?,
+                raw.server.listen,
+            )?;
+        }
         let stream = raw
             .stream
             .map(|setting| load_stream(path, setting))
+            .transpose()?;
+        let websocket = raw
+            .websocket
+            .map(|setting| load_websocket(path, setting, stream.as_ref()))
             .transpose()?;
         let services = match raw.services {
             Some(services) => Some(validate_services(
@@ -680,9 +872,11 @@ impl Config {
                 proxy,
                 registrar,
                 stream,
+                websocket,
                 reload,
                 services,
                 media,
+                dispatcher: raw.dispatcher,
             })
         }
     }
