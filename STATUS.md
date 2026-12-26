@@ -18,7 +18,14 @@ owners, commands, exit codes and previous failures.
   timeout when every mobile Contact excluded INVITE, the orchestrator
   added a transaction-bound 480. The new Docker release passed 677
   ordinary tests, ten device cases each with two guests, ten live
-  and ten late fork cases and sixteen typed checks.
+  and ten late fork cases and sixteen typed checks. Eleven access and
+  WS fixtures plus five RTPengine tests passed, for 693 Rust tests.
+  The current Wasmtime host passed the Rust, Go and C# guest checks.
+  Access, topology and parking passed 60/60. Services passed 12/12.
+  Browser audio, all six Android calls and five bidirectional audio and
+  mute checks passed with the original private test harness. Asterisk
+  ended idle. SignalR errors, phone 403s and a strict SIPp difference
+  remain. See [release evidence](docs/replacement-progress.md#no-eligible-mobile-destination).
 - The orchestrator verified `ksip:prefs-2fe4bee` locally in Linux
   Docker. The registration owner and orchestrator preserved q values
   and method restrictions from WS ingress through branch commit.

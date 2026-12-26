@@ -136,6 +136,29 @@ runs as 10001. Rollback uses `ksip:live-45b7cf4` and the unchanged
 component. The multi-phone cases use synthetic WS clients. The Android
 suite uses one phone.
 
+The orchestrator reran the integration gates with `ecb7735` in Docker.
+
+| Gate | Outcome |
+|---|---|
+| Ignored access and WS command above, with the live fixture | Exit 0. All 11 tests passed, including the 18 held decisions and the 12-call drain with all nine counters zero. |
+| Isolated RTPengine commands above | Both exited 0 with five tests passed. Together with the workspace and ignored checks this accounts for 693 Rust test executions. |
+| Extracted release in the access, topology and parking scripts | Exit 0 with 23, 24 and 13 passes. |
+| `KSIP_SERVICES_IMAGE=ksip:eligible-ecb7735 sh lab/services/run.sh` | Exit 0. Both SQL adapters denied writes and returned 503 on outage. REST and database checks passed and all 12 assertions passed. |
+| Reference Compose lab with unchanged SIPp fixtures and fresh captures | Fixture tests 23/23, both probes 5/5, both CANCEL reconstructions and provisional timing exited 0. Maximum delay 0.279 ms. Strict comparator exited 1 with 3/4 matches. The same provisional difference remains. |
+| `forge run --locked --offline -p ksip-runtime --bin` with `conformance -- --phase2`, `production_conformance`, `conformance -- --csharp` and `proxy_conformance -- --csharp` | All four exited 0. The current Wasmtime host loaded the previously built Rust, Go and C# components. Rust and Go production fixtures denied test methods. The C# clock guest recovered from a trap and its proxy profile passed five targets and six replies. No new Go or C# SDK build or production approval is implied. |
+
+The private `Invoke-KsipCalls.ps1 -Scenario all` run used the restored
+peer script and headless emulator. It exited 0. Browser audio, six
+Android cases and five bidirectional decoded audio and mute checks
+passed. Push and foreground rejection sent 486. Both REFERs got 202.
+The consultation INVITE followed the hold 200 and ACK. The phone
+returned 403 to an early UPDATE and a crossed BYE. Its two outgoing
+BYEs received 200. SignalR errors persisted. Asterisk reported zero
+active calls and channels, 19 lab containers were running, and the
+edge had no restart or logged panic. The image and guest digests matched.
+These checks do not establish repeatable cold-start push delivery or
+production readiness.
+
 ### Choosing one offline phone
 
 The device owner added the confirmation sequence in `7bdbd65`. The
