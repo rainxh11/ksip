@@ -1,0 +1,22 @@
+# WS upstream REGISTER policy fixture
+
+This test-only 0.1 router accepts only sanitized `REGISTER sip:local.sip` metadata
+and proposes one fixed UDP PBX socket. It is not an SDK and does not send traffic.
+The builder validates that `KSIP_WS_POLICY_TARGET` is a private or loopback IP
+socket with a nonzero port; the default is `127.0.0.1:5090`. Set it explicitly
+to the isolated lab's PBX address. The policy worker must be configured with the
+same domain and socket, and requires an explicit grant.
+
+From the repository root, in a Linux shell:
+
+```sh
+docker run --rm -v "$PWD:/work" -v ksip-registry:/cache/cargo -v ksip-scoped-guest-target:/cache/target -w /work -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/cache/target -e CARGO_BUILD_JOBS=2 -e KSIP_WS_POLICY_TARGET=172.29.44.10:5060 ksip-rust-sdk:0.1.0 sh lab/ws-upstream-policy/build.sh
+docker run --rm -v "$PWD:/work" -v ksip-registry:/cache/cargo -v ksip-admit-target:/cache/forge-target -w /work -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/cache/forge-target -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_BUILD_JOBS=2 -e KSIP_WS_POLICY_COMPONENT=/work/artifacts/ws-upstream-policy.wasm -e KSIP_WS_POLICY_EXPECT_TARGET=172.29.44.10:5060 ksip-dev:0.2.2 forge test --offline --locked -p ksip --lib access::policy::tests::real_component_policy_is_scoped_and_bounded -- --ignored --exact
+```
+
+Use the same address for both variables. The fixture contains no credentials;
+the test supplies synthetic private headers and confirms they are not exposed.
+This unit-level conformance test does not establish a live registration, a SIP
+send, durable recovery, or end-to-end WebSocket acceptance. The native
+coordinator must recheck revision, liveness and deadline before applying the
+result and must deny immediately on worker submission failure.

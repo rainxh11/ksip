@@ -1,0 +1,370 @@
+//! Bounded, fail-closed prior-ABI policy evaluation for WS registrations.
+//! No SIP, network, or registrar effect is performed by this worker.
+use ksip_runtime::{Decision, Initialization, Metadata, Request, Runtime, Transport};
+use ksip_sip::{Message, StartLine};
+use std::{
+    collections::HashSet,
+    net::{IpAddr, SocketAddr},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender, TrySendError},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+pub struct Config {
+    pub runtime: Arc<Runtime>,
+    pub initialization: Arc<Initialization>,
+    pub workers: usize,
+    /// Maximum queued, executing, and completed-but-unconsumed jobs combined.
+    pub capacity: usize,
+    pub domain: String,
+    pub upstream: SocketAddr,
+    /// Explicit host grant for this one registration route.
+    pub grant: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmitError {
+    Invalid,
+    Busy,
+    Duplicate,
+    Expired,
+    Unavailable,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Completion {
+    pub id: u64,
+    pub revision: u64,
+    pub allow: bool,
+}
+struct Job {
+    id: u64,
+    revision: u64,
+    deadline: Instant,
+}
+struct ResultItem {
+    completion: Completion,
+    deadline: Instant,
+}
+struct Policy {
+    runtime: Arc<Runtime>,
+    initialization: Arc<Initialization>,
+    domain: String,
+    target: String,
+    grant: bool,
+}
+
+pub struct PolicyWorker {
+    sender: Option<SyncSender<Job>>,
+    receiver: Receiver<ResultItem>,
+    pending: Mutex<HashSet<u64>>,
+    capacity: usize,
+    domain: String,
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+fn private(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v) => v.is_private() || v.is_loopback(),
+        IpAddr::V6(v) => {
+            v.is_loopback()
+                || v.is_unique_local()
+                || v.to_ipv4_mapped()
+                    .is_some_and(|v| v.is_private() || v.is_loopback())
+        }
+    }
+}
+fn valid_domain(domain: &str) -> bool {
+    !domain.is_empty()
+        && domain.len() <= 253
+        && domain.is_ascii()
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+}
+impl PolicyWorker {
+    pub fn new(config: Config) -> Result<Self, SubmitError> {
+        if !(1..=8).contains(&config.workers)
+            || !(1..=1024).contains(&config.capacity)
+            || !valid_domain(&config.domain)
+            || !private(config.upstream.ip())
+            || config.upstream.port() == 0
+        {
+            return Err(SubmitError::Invalid);
+        }
+        let domain = config.domain.to_ascii_lowercase();
+        let policy = Arc::new(Policy {
+            runtime: config.runtime,
+            initialization: config.initialization,
+            domain: domain.clone(),
+            target: format!("sip:{}", config.upstream),
+            grant: config.grant,
+        });
+        let (sender, jobs) = mpsc::sync_channel::<Job>(config.capacity);
+        let jobs = Arc::new(Mutex::new(jobs));
+        let (output, receiver) = mpsc::sync_channel::<ResultItem>(config.capacity);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut threads = Vec::with_capacity(config.workers);
+        for _ in 0..config.workers {
+            let (jobs, output, thread_stop, policy) = (
+                Arc::clone(&jobs),
+                output.clone(),
+                Arc::clone(&stop),
+                Arc::clone(&policy),
+            );
+            let handle = thread::Builder::new()
+                .name("ksip-register-policy".into())
+                .spawn(move || {
+                    loop {
+                        let job = match jobs.lock() {
+                            Ok(receiver) => receiver.recv(),
+                            Err(_) => return,
+                        };
+                        let Ok(job) = job else { return };
+                        if thread_stop.load(Ordering::Acquire) {
+                            return;
+                        }
+                        let allow = Instant::now() < job.deadline
+                            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                evaluate(&policy, job.revision)
+                            }))
+                            .unwrap_or(false)
+                            && Instant::now() < job.deadline;
+                        if output
+                            .try_send(ResultItem {
+                                completion: Completion {
+                                    id: job.id,
+                                    revision: job.revision,
+                                    allow,
+                                },
+                                deadline: job.deadline,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            match handle {
+                Ok(handle) => threads.push(handle),
+                Err(_) => {
+                    stop.store(true, Ordering::Release);
+                    drop(sender);
+                    for handle in threads {
+                        let _ = handle.join();
+                    }
+                    return Err(SubmitError::Unavailable);
+                }
+            }
+        }
+        Ok(Self {
+            sender: Some(sender),
+            receiver,
+            pending: Mutex::new(HashSet::new()),
+            capacity: config.capacity,
+            domain,
+            stop,
+            threads,
+        })
+    }
+    /// Submit an authenticated coordinator event. A failure must be denied by its owner.
+    /// The deadline is monotonic and may be stricter than the coordinator deadline.
+    pub fn submit(
+        &self,
+        id: u64,
+        revision: u64,
+        request: &Message,
+        deadline: Instant,
+    ) -> Result<(), SubmitError> {
+        let now = Instant::now();
+        if deadline <= now {
+            return Err(SubmitError::Expired);
+        }
+        if deadline.saturating_duration_since(now) > Duration::from_secs(32)
+            || id == 0
+            || revision == 0
+        {
+            return Err(SubmitError::Invalid);
+        }
+        let StartLine::Request { method, uri } = request.start_line() else {
+            return Err(SubmitError::Invalid);
+        };
+        if method != "REGISTER" || !uri.eq_ignore_ascii_case(&format!("sip:{}", self.domain)) {
+            return Err(SubmitError::Invalid);
+        }
+        let mut pending = self.pending.try_lock().map_err(|_| SubmitError::Busy)?;
+        if pending.contains(&id) {
+            return Err(SubmitError::Duplicate);
+        }
+        if pending.len() >= self.capacity {
+            return Err(SubmitError::Busy);
+        }
+        pending.insert(id);
+        let job = Job {
+            id,
+            revision,
+            deadline,
+        };
+        match self
+            .sender
+            .as_ref()
+            .ok_or(SubmitError::Unavailable)?
+            .try_send(job)
+        {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                pending.remove(&id);
+                Err(SubmitError::Busy)
+            }
+        }
+    }
+    /// Owner must still validate revision and deadline when applying the result.
+    pub fn try_recv(&self) -> Option<Completion> {
+        let item = self.receiver.try_recv().ok()?;
+        let mut pending = self.pending.lock().ok()?;
+        pending.remove(&item.completion.id);
+        Some(Completion {
+            allow: item.completion.allow && Instant::now() < item.deadline,
+            ..item.completion
+        })
+    }
+}
+impl Drop for PolicyWorker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.sender.take();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+fn evaluate(policy: &Policy, revision: u64) -> bool {
+    if !policy.grant {
+        return false;
+    }
+    let request = Request {
+        metadata: Metadata {
+            method: "REGISTER".into(),
+            request_uri: format!("sip:{}", policy.domain),
+            source_address: String::new(),
+            listener: String::new(),
+            protocol: Transport::Ws,
+            transaction_id: None,
+            revision,
+        },
+        headers: vec![],
+        body: vec![],
+    };
+    matches!(policy.runtime.invoke_for_proxy(&policy.initialization, request), Ok(Ok(Decision::Relay(target))) if target.uri == policy.target && target.listener.is_none())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ksip_sip::ParseLimits;
+
+    fn message(method: &str, uri: &str) -> Message {
+        Message::parse_datagram(format!("{method} {uri} SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK-test\r\nFrom: <sip:a@local.sip>;tag=1\r\nTo: <sip:a@local.sip>\r\nCall-ID: synthetic\r\nCSeq: 1 REGISTER\r\nContact: <sip:a@client.invalid;pn-token=synthetic>\r\nX-Authorization-JWT: synthetic-secret\r\nContent-Length: 4\r\n\r\nbody").as_bytes(), &ParseLimits::default()).unwrap()
+    }
+    fn output(worker: &PolicyWorker) -> Completion {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(result) = worker.try_recv() {
+                return result;
+            }
+            assert!(Instant::now() < deadline, "policy worker timed out");
+            std::thread::yield_now();
+        }
+    }
+    #[test]
+    #[ignore = "requires the test component built by lab/ws-upstream-policy/run.sh"]
+    fn real_component_policy_is_scoped_and_bounded() {
+        let path = std::env::var_os("KSIP_WS_POLICY_COMPONENT").expect("component path required");
+        let bytes = std::fs::read(path).unwrap();
+        let runtime = Arc::new(Runtime::compile(&bytes).unwrap());
+        let init = Arc::new(Initialization {
+            generation: 1,
+            config_json: b"{}".to_vec(),
+            config_digest: "fixture".into(),
+            state_schema: 1,
+        });
+        let target: SocketAddr = std::env::var("KSIP_WS_POLICY_EXPECT_TARGET")
+            .unwrap_or_else(|_| "127.0.0.1:5090".into())
+            .parse()
+            .unwrap();
+        let make = |upstream, grant| {
+            PolicyWorker::new(Config {
+                runtime: Arc::clone(&runtime),
+                initialization: Arc::clone(&init),
+                workers: 1,
+                capacity: 1,
+                domain: "local.sip".into(),
+                upstream,
+                grant,
+            })
+            .unwrap()
+        };
+        let worker = make(target, true);
+        let input = message("REGISTER", "sip:local.sip");
+        let deadline = || Instant::now() + Duration::from_secs(2);
+        worker.submit(1, 7, &input, deadline()).unwrap();
+        assert_eq!(
+            worker.submit(1, 7, &input, deadline()),
+            Err(SubmitError::Duplicate)
+        );
+        assert_eq!(
+            worker.submit(2, 7, &input, deadline()),
+            Err(SubmitError::Busy)
+        );
+        assert_eq!(
+            output(&worker),
+            Completion {
+                id: 1,
+                revision: 7,
+                allow: true
+            }
+        );
+        assert_eq!(
+            worker.submit(2, 8, &message("INVITE", "sip:local.sip"), deadline()),
+            Err(SubmitError::Invalid)
+        );
+        assert_eq!(
+            worker.submit(2, 8, &message("REGISTER", "sip:other.invalid"), deadline()),
+            Err(SubmitError::Invalid)
+        );
+        assert_eq!(
+            worker.submit(
+                2,
+                8,
+                &message("REGISTER", "sip:local.sip;transport=udp"),
+                deadline()
+            ),
+            Err(SubmitError::Invalid)
+        );
+        assert_eq!(
+            worker.submit(2, 8, &input, Instant::now()),
+            Err(SubmitError::Expired)
+        );
+        worker
+            .submit(3, 8, &input, Instant::now() + Duration::from_millis(10))
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(!output(&worker).allow);
+        let wrong_target =
+            SocketAddr::new(target.ip(), if target.port() == 5091 { 5092 } else { 5091 });
+        let denied = make(wrong_target, true);
+        denied.submit(4, 9, &input, deadline()).unwrap();
+        assert!(!output(&denied).allow);
+        let denied = make(target, false);
+        denied.submit(5, 10, &input, deadline()).unwrap();
+        assert!(!output(&denied).allow);
+    }
+}
