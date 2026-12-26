@@ -120,13 +120,21 @@ def legacy_scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
     print("PASS 6 isolated access reload scenarios", flush=True)
 
 
-def main(scenario=legacy_scenario, components=("allow.wasm", "deny.wasm"), *, after_crash=None):
+def main(scenario=legacy_scenario, components=("allow.wasm", "deny.wasm"), *,
+         after_crash=None, initial_records=0):
     if not Path("/.dockerenv").is_file() or set(os.listdir("/sys/class/net")) != {"lo"}:
         raise SystemExit("run only inside Docker --network none")
     if len(sys.argv) != len(components) + 2:
         raise SystemExit("usage: " + sys.argv[0] + " KSIP_BINARY " + " ".join(components))
     with tempfile.TemporaryDirectory(prefix="ksip-park-reload-") as temporary:
         root = Path(temporary); root.chmod(0o700)
+        if initial_records:
+            assert 0 < initial_records <= 4096
+            journal = root / "push.journal"
+            with journal.open("xb") as stream:
+                journal.chmod(0o600)
+                for i in range(initial_records):
+                    stream.write(f"seed-{i:04d}\n".encode())
         (root / "router.wasm").write_bytes(Path(sys.argv[2]).read_bytes())
         for name, path in zip(components, sys.argv[2:]):
             (root / name).write_bytes(Path(path).read_bytes())
