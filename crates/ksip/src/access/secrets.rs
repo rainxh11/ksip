@@ -7,7 +7,13 @@ use std::{
     collections::{HashMap, HashSet},
     fs::OpenOptions,
     io::Read,
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+    },
+    thread::{self, JoinHandle},
 };
 use zeroize::Zeroizing;
 
@@ -20,6 +26,7 @@ pub enum Error {
     Unavailable,
     Stale,
     Denied,
+    Busy,
 }
 
 /// Resolves only the explicit environment references from the validated profile.
@@ -120,6 +127,7 @@ pub struct Snapshot {
     created: u64,
     max_age: u64,
     entries: Vec<Entry>,
+    observed_wall: AtomicU64,
 }
 /// Borrowed credentials; never serialize, format or pass to a guest.
 pub struct Credentials<'a> {
@@ -269,7 +277,56 @@ impl Snapshot {
             created: raw.created_at_unix,
             max_age: config.credential_max_age_seconds,
             entries,
+            observed_wall: AtomicU64::new(now),
         })
+    }
+    fn check_time(&self, now: u64) -> Result<(), Error> {
+        if self.observed_wall.fetch_max(now, Ordering::AcqRel) > now {
+            return Err(Error::Stale);
+        }
+        Ok(())
+    }
+    /// Replace only with a fresh, strictly newer snapshot for exactly the same
+    /// configured identities and age policy. Rejection leaves this snapshot intact.
+    pub fn replace(&mut self, candidate: Snapshot, now: u64) -> Result<(), Error> {
+        self.check_time(now)?;
+        candidate.check_time(now)?;
+        if candidate.created <= self.created
+            || candidate.max_age != self.max_age
+            || candidate.entries.len() != self.entries.len()
+        {
+            return Err(Error::Invalid);
+        }
+        let mappings: HashSet<_> = self
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.sip_user.as_str(),
+                    entry.identity_name.as_str(),
+                    entry.tenant.as_str(),
+                    entry.username.as_str(),
+                )
+            })
+            .collect();
+        if candidate.entries.iter().any(|entry| {
+            !mappings.contains(&(
+                entry.sip_user.as_str(),
+                entry.identity_name.as_str(),
+                entry.tenant.as_str(),
+                entry.username.as_str(),
+            ))
+        }) {
+            return Err(Error::Invalid);
+        }
+        if now
+            .checked_sub(candidate.created)
+            .is_none_or(|age| age > candidate.max_age)
+        {
+            return Err(Error::Stale);
+        }
+        *self = candidate;
+        Ok(())
     }
     /// Identity must be the result of trusted active introspection. This check
     /// binds that identity and tenant to the exact configured SIP alias.
@@ -279,6 +336,7 @@ impl Snapshot {
         sip_user: &str,
         now: u64,
     ) -> Result<Credentials<'_>, Error> {
+        self.check_time(now)?;
         if now
             .checked_sub(self.created)
             .is_none_or(|age| age > self.max_age)
@@ -301,6 +359,94 @@ impl Snapshot {
             username: &account.username,
             password: &account.password.0,
         })
+    }
+}
+
+/// A single background snapshot reader. Call request and try_recv from the
+/// serialized owner; they never access the filesystem. Only one refresh can
+/// be outstanding, including a completed result that has not been consumed.
+pub struct RefreshWorker {
+    sender: Option<SyncSender<u64>>,
+    receiver: Receiver<Result<Snapshot, Error>>,
+    thread: Option<JoinHandle<()>>,
+    pending: bool,
+    last_wall: u64,
+}
+impl RefreshWorker {
+    pub fn new(config_path: PathBuf, config: Arc<AccessConfig>, now: u64) -> Result<Self, Error> {
+        if !valid_filename(&config.credential_snapshot)
+            || !(1..=300).contains(&config.credential_max_age_seconds)
+        {
+            return Err(Error::Invalid);
+        }
+        let (sender, requests) = mpsc::sync_channel::<u64>(1);
+        let (results, receiver) = mpsc::sync_channel::<Result<Snapshot, Error>>(1);
+        let thread = thread::Builder::new()
+            .name("ksip-credential-refresh".into())
+            .spawn(move || {
+                while let Ok(now) = requests.recv() {
+                    let result = Snapshot::load(&config_path, &config, now);
+                    if results.try_send(result).is_err() {
+                        return;
+                    }
+                }
+            })
+            .map_err(|_| Error::Unavailable)?;
+        Ok(Self {
+            sender: Some(sender),
+            receiver,
+            thread: Some(thread),
+            pending: false,
+            last_wall: now,
+        })
+    }
+    fn observe(&mut self, now: u64) -> Result<(), Error> {
+        if now < self.last_wall {
+            return Err(Error::Stale);
+        }
+        self.last_wall = now;
+        Ok(())
+    }
+    /// Schedule one asynchronous read. Busy means do not start another read.
+    pub fn request(&mut self, now: u64) -> Result<(), Error> {
+        self.observe(now)?;
+        if self.pending {
+            return Err(Error::Busy);
+        }
+        match self
+            .sender
+            .as_ref()
+            .ok_or(Error::Unavailable)?
+            .try_send(now)
+        {
+            Ok(()) => {
+                self.pending = true;
+                Ok(())
+            }
+            Err(TrySendError::Full(_)) => Err(Error::Busy),
+            Err(TrySendError::Disconnected(_)) => Err(Error::Unavailable),
+        }
+    }
+    /// Fetch an already-completed read without blocking. Apply a candidate only
+    /// via Snapshot::replace using the current trusted wall time.
+    pub fn try_recv(&mut self, now: u64) -> Result<Option<Result<Snapshot, Error>>, Error> {
+        self.observe(now)?;
+        match self.receiver.try_recv() {
+            Ok(value) => {
+                self.pending = false;
+                Ok(Some(value))
+            }
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err(Error::Unavailable),
+        }
+    }
+}
+impl Drop for RefreshWorker {
+    fn drop(&mut self) {
+        self.sender.take();
+        // Never wait on a filesystem read from the owner thread. Closing the
+        // request channel makes the detached worker exit after any read returns.
+        drop(self.thread.take());
     }
 }
 
@@ -474,6 +620,111 @@ mod tests {
             Snapshot::load(&config_path, &cfg(), 1000),
             Err(Error::Invalid)
         ));
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn replacement_rejects_rollback_foreign_mapping_expiry_and_backward_clock() {
+        let mut current = Snapshot::parse(BODY.as_bytes(), &cfg(), 1000).unwrap();
+        let old = Snapshot::parse(BODY.as_bytes(), &cfg(), 1000).unwrap();
+        assert!(matches!(current.replace(old, 1000), Err(Error::Invalid)));
+        let newer_body = BODY.replace("created_at_unix\":1000", "created_at_unix\":1010");
+        let mut changed = cfg();
+        changed.credential_max_age_seconds = 61;
+        let foreign = Snapshot::parse(newer_body.as_bytes(), &changed, 1010).unwrap();
+        assert!(matches!(
+            current.replace(foreign, 1010),
+            Err(Error::Invalid)
+        ));
+        let mut foreign_config = cfg();
+        foreign_config.accounts[0].tenant_code = "t2".into();
+        foreign_config.accounts[0].upstream_username = "alice.t2".into();
+        let foreign_body =
+            newer_body.replace("\"username\":\"alice.t1\"", "\"username\":\"alice.t2\"");
+        let foreign = Snapshot::parse(foreign_body.as_bytes(), &foreign_config, 1010).unwrap();
+        assert!(matches!(
+            current.replace(foreign, 1010),
+            Err(Error::Invalid)
+        ));
+        let fresh = Snapshot::parse(newer_body.as_bytes(), &cfg(), 1010).unwrap();
+        assert!(matches!(current.replace(fresh, 1009), Err(Error::Stale)));
+        let fresh = Snapshot::parse(newer_body.as_bytes(), &cfg(), 1010).unwrap();
+        current.replace(fresh, 1011).unwrap();
+        assert!(matches!(
+            current.authorize(&identity(), "alice", 1010),
+            Err(Error::Stale)
+        ));
+        let mut long_identity = identity();
+        long_identity.expires_at = 2000;
+        assert!(current.authorize(&long_identity, "alice", 1070).is_ok());
+        assert!(matches!(
+            current.authorize(&long_identity, "alice", 1071),
+            Err(Error::Stale)
+        ));
+        let delayed_body = BODY.replace("created_at_unix\":1000", "created_at_unix\":1011");
+        let delayed = Snapshot::parse(delayed_body.as_bytes(), &cfg(), 1011).unwrap();
+        assert!(matches!(current.replace(delayed, 1072), Err(Error::Stale)));
+        assert!(matches!(
+            current.authorize(&long_identity, "alice", 1072),
+            Err(Error::Stale)
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn background_refresh_is_bounded_and_failed_reads_do_not_extend_expiry() {
+        use std::{
+            os::unix::fs::PermissionsExt,
+            time::{Duration, Instant},
+        };
+        let root = std::env::temp_dir().join(format!(
+            "ksip-refresh-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("snapshot.json");
+        let config_path = root.join("server.toml");
+        fs::write(&file, BODY).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let config = Arc::new(cfg());
+        let mut current = Snapshot::load(&config_path, &config, 1000).unwrap();
+        let mut worker = RefreshWorker::new(config_path, config, 1000).unwrap();
+        worker.request(1000).unwrap();
+        assert!(matches!(worker.request(1000), Err(Error::Busy)));
+        let receive = |worker: &mut RefreshWorker, now| {
+            let limit = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(result) = worker.try_recv(now).unwrap() {
+                    break result;
+                }
+                assert!(Instant::now() < limit);
+                std::thread::yield_now();
+            }
+        };
+        let same = receive(&mut worker, 1000).unwrap();
+        assert!(matches!(current.replace(same, 1000), Err(Error::Invalid)));
+        assert!(matches!(worker.request(999), Err(Error::Stale)));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        worker.request(1010).unwrap();
+        assert!(matches!(receive(&mut worker, 1010), Err(Error::Invalid)));
+        let mut identity = identity();
+        identity.expires_at = 2000;
+        assert!(current.authorize(&identity, "alice", 1060).is_ok());
+        assert!(matches!(
+            current.authorize(&identity, "alice", 1061),
+            Err(Error::Stale)
+        ));
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(
+            &file,
+            BODY.replace("created_at_unix\":1000", "created_at_unix\":1061"),
+        )
+        .unwrap();
+        worker.request(1061).unwrap();
+        let new = receive(&mut worker, 1061).unwrap();
+        current.replace(new, 1061).unwrap();
+        assert!(current.authorize(&identity, "alice", 1061).is_ok());
+        drop(worker);
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
