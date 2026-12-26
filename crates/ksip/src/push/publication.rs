@@ -298,6 +298,22 @@ impl<A: Authenticator + 'static> Owner<A> {
     /// Journal failure and expiration both suppress the network attempt.
     pub fn poll(
         &mut self,
+        still_authorized: impl FnMut(&str) -> bool,
+    ) -> Result<Option<(String, Outcome)>, Error> {
+        let result = self.poll_once(still_authorized)?;
+        // Only a definitive non-send rules out a later gateway cancellation.
+        // An uncertain response must keep the same protection as an accepted wake.
+        if let Some((
+            id,
+            Outcome::NotQueued | Outcome::Suppressed | Outcome::Expired | Outcome::JournalFailed,
+        )) = &result
+        {
+            self.journal.release_cancel_slot(id);
+        }
+        Ok(result)
+    }
+    fn poll_once(
+        &mut self,
         mut still_authorized: impl FnMut(&str) -> bool,
     ) -> Result<Option<(String, Outcome)>, Error> {
         if let Some(reservation) = self.journal.try_recv() {
@@ -634,6 +650,55 @@ mod tests {
         assert_eq!(event(&mut owner).1, Outcome::Queued);
         assert_eq!(event(&mut owner).1, Outcome::Completed);
         server.join().unwrap();
+        drop(owner);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn suppressed_wake_keeps_its_id_but_frees_the_last_cancellation_slot() {
+        let dir = directory();
+        let path = dir.join("effects");
+        let records: String = (0..4094).map(|n| format!("seed-{n}\n")).collect();
+        fs::write(&path, records).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let worker = Worker::new(
+            PushClient::new(
+                listener.local_addr().unwrap(),
+                "example.test",
+                GatewayAuth::new(&[1; 32]).unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut owner = Owner::new(worker, FileJournal::open(&path).unwrap());
+        let id = format!("wake:{}", "a".repeat(64));
+        let call = CallEvent::Wake {
+            call_id: "call-1".into(),
+            callee: "sip:m-a@example.test".into(),
+            caller: "sip:a@example.test".into(),
+            display: String::new(),
+        };
+        owner
+            .submit_call("example.test", &id, call, Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            owner.journal.reserve("new-reg"),
+            Err(super::super::journal::Error::Full)
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(result) = owner.poll(|_| false).unwrap() {
+                assert_eq!(result, (id.clone(), Outcome::Suppressed));
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(
+            owner.journal.reserve(&id),
+            Err(super::super::journal::Error::Duplicate)
+        );
+        owner.journal.reserve("new-reg").unwrap();
         drop(owner);
         fs::remove_dir_all(dir).unwrap();
     }
