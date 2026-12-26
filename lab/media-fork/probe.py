@@ -192,7 +192,7 @@ def main():
     control('a', '180'); control('b', '180')
     lab.wait(lambda: lab.reply(180, 'INVITE'), 'no provisional response')
     scenario = os.environ.get('KSIP_MEDIA_FORK_SCENARIO', 'baseline')
-    assert scenario in ('baseline', 'late-200', 'overlap', 'caller-cancel', 'early'), 'unknown scenario'
+    assert scenario in ('baseline', 'late-200', 'overlap', 'caller-cancel', 'early', 'early-loser'), 'unknown scenario'
     if scenario == 'caller-cancel':
         lab.sip.sendto(request('CANCEL', call, branch, to, uri), KSIP)
         lab.wait(lambda: lab.reply(200, 'CANCEL'), 'caller CANCEL not acknowledged')
@@ -215,6 +215,17 @@ def main():
         print('PASS caller CANCEL, two branch 487 ACKs, one aggregate 487 and independent relay cleanup', flush=True)
         return
     early = None
+    if scenario == 'early-loser':
+        control('b', '183')
+        lab.wait(lambda: lab.early_reply('b'), 'losing 183 missing')
+        provisional = lab.early_reply('b')
+        assert field(provisional, 'Call-ID') == call[0]
+        lab.port = media_port(provisional)
+        lab.wait(lambda: lab.operation('answer', b['branch']), 'loser NG answer missing')
+        lab.wait(lambda: lab.loser >= 10 and control('b')['received'] >= 10,
+                 'no bidirectional PCMU through provisional loser')
+        assert not lab.reply(200, 'INVITE')
+        print(f"PASS provisional B before A answered, caller-rx={lab.loser} peer-rx={control('b')['received']}", flush=True)
     if scenario == 'early':
         control('a', '183')
         lab.wait(lambda: lab.early_reply('a'), 'tagged early SDP missing')
@@ -244,6 +255,8 @@ def main():
         lab.wait(lambda: lab.dialog_reply('a'), 'winner 200 SDP not received')
     final = lab.dialog_reply('a')
     assert ';tag=fork-a' in field(final, 'To'), 'wrong winner dialog'
+    if scenario == 'early-loser':
+        assert media_port(final) != lab.port, 'winner inherited losing port'
     if early is not None:
         assert field(final, 'To') == field(early, 'To'), 'final dialog tag differs from early dialog'
         assert final.split('\r\n\r\n', 1)[1] == early.split('\r\n\r\n', 1)[1], 'final relay SDP differs from early SDP'
@@ -327,7 +340,6 @@ def main():
                        for e in state['timeline']), 'BYE dialog identity mismatch'
         print(f'PASS {scenario}, two ACK/BYE dialogs, sibling cleanup and surviving PCMU', flush=True)
         return
-    before = (lab.winner, control('a')['received'])
     # Deliberately delay the real loser final after the actual CANCEL.
     delay = time.monotonic() + .5
     while time.monotonic() < delay:
@@ -336,16 +348,28 @@ def main():
     lab.wait(lambda: 'ACK' in control('b')['events'], 'loser 487 transaction ACK missing')
     lab.wait(lambda: lab.operation('delete', b['branch']), 'successful loser branch NG delete not observed', 38)
     control('b', 'start-rtp')
-    lab.wait(lambda: control('b')['sent'] >= 20, 'loser did not probe deleted relay port')
+    # Let packets sent before the successful delete clear both queues.
+    end = time.monotonic() + .15
+    while time.monotonic() < end:
+        lab.step()
+    losing_rx = lab.loser
+    losing_peer = control('b')
+    before = (lab.winner, control('a')['received'])
+    lab.wait(lambda: control('b')['sent'] >= losing_peer['sent'] + 20, 'loser did not probe deleted relay port')
     lab.wait(lambda: lab.winner > before[0] + 10 and control('a')['received'] > before[1] + 10, 'winner media stopped after loser cleanup')
-    assert lab.loser == 0 and control('b')['received'] == 0, 'unanswered loser unexpectedly carried RTP'
+    if scenario == 'early-loser':
+        assert lab.loser == losing_rx and control('b')['received'] == losing_peer['received'], 'losing media still active after delete'
+        print('PASS cancelled early media stopped despite 20 more packets from B, winner still active', flush=True)
+    else:
+        assert lab.loser == 0 and control('b')['received'] == 0, 'unanswered loser unexpectedly carried RTP'
     assert ng_query(relay_id(a['branch'])).get('result') == 'ok', 'winner relay session lost'
     assert absent(b['branch']), 'loser relay session survived branch delete'
     print(f'PASS two offers, loser CANCEL/487/delete, ongoing winner PCMU caller-rx={lab.winner} peer-rx={control("a")["received"]}', flush=True)
     lab.sip.sendto(request('BYE', call, f'z9hG4bK-bye-{nonce}', dialog_to, target.group(1), route, cseq=2), KSIP)
     lab.wait(lambda: lab.reply(200, 'BYE') and 'BYE' in control('a')['events'], 'winner BYE/200 missing')
     lab.wait(lambda: lab.operation('delete', a['branch']), 'successful winner branch NG delete not observed', 38)
-    lab.teardown(a['branch'], b['branch'], {a['branch']})
+    answered = {a['branch'], b['branch']} if scenario == 'early-loser' else {a['branch']}
+    lab.teardown(a['branch'], b['branch'], answered)
     print('PASS winner BYE/200, branch delete and relay call absence', flush=True)
 
 

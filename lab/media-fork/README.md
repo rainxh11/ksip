@@ -4,7 +4,7 @@ This opt-in Docker lab uses one real KSIP proxy, the existing `proxy-lab` routin
 
 The gate requires two distinct actual downstream INVITE branches and relay offers; bodyless 180 responses; a winner 200 with relay SDP; an ACK to that dialog; and two-way PCMU packets through RTPengine. It then requires a CANCEL matching the losing Via branch, a deliberately delayed real 487, the transaction ACK, and a successful NG delete specifically for that branch. The losing endpoint sends packets to its deleted relay port while the winner continues transmitting and receiving. Finally the winner sends BYE, gets 200, and the test requires a successful winner branch NG delete and an unknown-call-id relay query. Neither the fixture nor the probe sends delete requests to RTPengine.
 
-The losing endpoint has no SDP answer in this scenario, so this gate cannot show previously established losing-branch media stopping. Serial routing, PCMA, WebRTC, NAT, Asterisk interoperability and production readiness require separate tests. No such result is claimed here. Gate failure, an unexecuted gate, and fixture unit tests alone are not acceptance.
+The default losing endpoint has no SDP answer. Use the early-loser scenario below to verify that previously established losing-branch media stops. Serial routing, PCMA, WebRTC, NAT, Asterisk interoperability and production readiness require separate tests.
 
 On a Linux Docker host, provide a separately built server image containing the fork/media runtime and the validated `proxy-lab` WebAssembly component. The server profile uses the opt-in `[proxy.group] media_single_dialog = true` assertion and fixes the only permitted endpoints in `server.toml`; use the same committed source for the server and component. The runner does not build images or pull missing ones. It needs the existing `ksip-dev:0.2.2` and `ksip-p1-sip-relay:mr26.1.1.9` images, and a free `172.29.98.0/24` subnet.
 
@@ -76,3 +76,15 @@ rewritten SDP, including the relay port. The normal ACK, sibling CANCEL/487,
 winner BYE and independent cleanup checks then apply. The complete observed
 relay operation sequence requires exactly one successful answer for A.
 This scenario requires a live run to establish acceptance.
+
+## Cancellation after early media
+
+Run `KSIP_MEDIA_FORK_SCENARIO=early-loser sh lab/media-fork/run.sh`.
+Peer B sends a tagged 183 and carries two-way PCMU before peer A sends
+its final 200. The caller moves to A's distinct relay port. B receives
+CANCEL, responds with 487 and receives a transaction ACK. After the
+tagged delete and a 150 ms interval to drain queued packets, B must send
+at least 20 further packets without increasing the caller's B counter.
+The caller and A must continue receiving each other's media. Both NG
+journals must contain an offer, answer, tagged delete and a final
+branch-wide delete in order. The probe checks both sessions are absent.
