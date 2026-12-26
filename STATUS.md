@@ -13,6 +13,14 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- Sol 6.1 and the orchestrator verified [two-backend PRACK](docs/replacement-progress.md#two-backend-reliable-provisional-responses)
+  on Alpine `ksip:prack-fork-856433c`. All 883 Rust tests passed.
+  The fork probe passed 35 checks across ten flows. Both Asterisk
+  winner directions passed with independent captures and zero active
+  channels. Strict comparison remains 3/4, exit 1. The early-CANCEL
+  difference still needs migration approval. These results concern
+  plain UDP signaling, with no changes on the Saylo VPS.
+
 - Sol 6.1 and the orchestrator verified [reliable UDP provisional
   responses](docs/replacement-progress.md#reliable-provisional-responses-and-prack)
   on Alpine `ksip:prack-b2bc844`. Forge and isolated profiles passed

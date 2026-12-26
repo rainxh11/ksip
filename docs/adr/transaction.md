@@ -22,11 +22,11 @@ and completed branches are bounded; groups expire if their peers never finish.
 
 ## Reliable provisional responses on the fixed UDP route
 
-In the plain single-backend UDP profile a trusted caller can acknowledge
+In the fixed UDP profile a trusted caller can acknowledge
 a reliable provisional response before the INVITE completes. The
 [header views](../../crates/sip/src/reliable.rs) parse repeated option
 lists, compact Supported, RSeq and RAck. The [transaction owner](../../crates/transaction/src/prack.rs)
-tracks one early dialog per initial INVITE, bounded by the native
+tracks one early dialog per emitted INVITE branch, bounded by the native
 transaction limit. The latest reliable response is retained for exact
 duplicate checking until the INVITE leaves the transaction table.
 
@@ -56,12 +56,39 @@ endpoint. See [RFC 3262 sections 3–4](https://www.rfc-editor.org/rfc/rfc3262.h
 
 This is a restricted relay policy. Unknown RAcks and ambiguous early
 dialogs are dropped locally. A general-purpose proxy would relay more
-cases to the UAS for matching. The profile excludes forked early
-dialogs, authenticated CSeq translation, registered access flows,
+cases to the UAS for matching. The profile excludes multiple early tags
+on a single downstream branch, authenticated CSeq translation, registered access flows,
 streams and media relay negotiation. No WASM or configuration change
 is required. The [Asterisk](../../lab/prack/README.md) and
 [SIPp](../../lab/prack-sipp/README.md) labs cover signaling only.
 Drain these dialogs before rollback to a release without PRACK.
+
+### Reliable responses from multiple backends
+
+The configured group allows parallel branches, serial failover after
+503 and one authorized 302 redirect. A configured alternate only earns
+a route after the native owner launches that branch. A guest selecting
+the primary alone leaves the alternate outside the transaction.
+
+Each branch can independently use the same RSeq and caller PRACK CSeq
+as its sibling. The native owner checks the dialog tag before selecting
+an INVITE transaction, then verifies the branch's socket, Contact,
+generation and acknowledgment fields. PRACK retransmissions on a reused
+Via must match the original request exactly. A fork winner prevents
+learning from later suppressed provisional responses on either branch.
+
+If two peers claim the same tag, neither can receive a fresh PRACK
+for it. When a peer switches tags, the host records the ambiguity with
+one bit. It cannot establish uniqueness for a new sibling tag after
+such a switch. An already established distinct sibling remains usable
+unless the observed tag actually collides. These rules preserve existing
+PRACK transactions and their cached replies.
+
+The [two-PBX lab](../../lab/prack-fork/README.md) checks both winner
+directions. The [UDP wire probe](../../scripts/prack_fork_wire.py)
+also covers two successful dialogs, serial launch and redirection.
+Drain calls using reliable provisional responses before rolling back
+to a release that only handles single-backend PRACK.
 
 ## Dialog ACKs and refused media changes
 

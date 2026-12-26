@@ -23,6 +23,44 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Two-backend reliable provisional responses
+
+Sol 6.1 and the orchestrator extended [native PRACK routing](adr/transaction.md#reliable-responses-from-multiple-backends)
+and added nine deterministic tests in `856433c`. The orchestrator added
+the unused alternate regression in `570f892`. Sol implemented the
+[ten-flow UDP probe](../scripts/prack_fork_wire.py) in `5f3c229` and
+the [two-PBX lab](../lab/prack-fork/README.md) in `cddab10`. The
+orchestrator reviewed and integrated the code, fixed tag ambiguity,
+separated retransmission wakeups from overall timeouts, corrected the
+capture target and required a completed audit before lab success.
+
+On `ksip:prack-b2bc844`, merely configuring a group caused a valid
+single-route PRACK to time out. The two-PBX controls both received
+two reliable 180 responses. Neither PBX observed a PRACK. The first
+control exposed an early wakeup assertion in the probe. The corrected
+control with B selected failed on a real 603. The first implementation
+passed seven engine cases but failed an additional test when A changed
+tags before B reused the new tag. Both orderings now fail closed, with
+a separate test for an already distinct sibling. The initial A-winner
+candidate call succeeded but its audit exited 1. It expected the
+policy's group selector as the outgoing URI. The corrected check
+requires the exact configured target emitted by `proxy::translate` on
+both sockets. No routing or capture data was changed for this correction.
+
+| Orchestrator check in Linux Docker | Evidence |
+|---|---|
+| Forge v0.2.2 `fmt --all -- --check`, `clippy --locked --offline --workspace --all-features --all-targets -- -D warnings`, `test --offline --locked --workspace --all-features --quiet`, `build --offline --locked -p ksip --bin ksip --features browser-edge` | Exit 0. 865 regular Rust tests, including all 20 PRACK tests in the transaction crate. The [isolated profiles](#lost-confirmation-of-a-successful-relay-delete) passed 12 host and WebSocket tests and six real relay tests, exit 0. 883 Rust tests in total. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:prack-fork-856433c .` | Exit 0. Alpine 10001:10001, 40,771,972 bytes, image ID `sha256:e8b207a13efc700fb917c5927ee8532027f11f358898fc95241a7b6650ea3f74`. |
+| `python3 -Bu scripts/prack_fork_wire.py KSIP_BINARY artifacts/proxy.wasm OUTPUT_DIR` using the extracted release in network-disabled `ksip-dev:0.2.2` | Exit 0. 35 checks across 10 flows. 18 logical INVITE branches, 13 PRACK transactions and eight confirmed dialogs closed. Covered equal sequence numbers, crossed replies, ambiguous tags, CANCEL, late second 2xx, serial failover and redirect. |
+| Same executable and guest with `scripts/prack_wire.py`, `scripts/fork_challenge_wire.py` and `scripts/redirect_wire.py` | Exit 0. Original single-target probe passed 46 checks. With `--configured-alternate` it passed 47 checks, including silence on the alternate. All seven challenge cases and 15 redirect cases passed. |
+| `KSIP_PRACK_FORK_SERVER_IMAGE=ksip:prack-fork-856433c KSIP_PRACK_FORK_WINNER=A sh lab/prack-fork/run.sh` and repeat with B | Both exit 0. Three caller checks and the independent capture audit passed per run. Both reliable 180 responses received matching PRACKs before answer. Sibling CANCEL/200/487/ACK and winner ACK/BYE/200 completed with both PBXs idle. Each audit rejected swapped files, opposite winner, truncation and a modified RAck INVITE CSeq on disposable copies, exit 1 each. |
+| [Release replay](../lab/reference/README.md) with the same release and proxy component | 61 validators, both probes, both reconstructions and after-ringing comparison passed. The strict comparison and runner exited 1 with the known early-CANCEL 180 difference only, 0.241 ms on KSIP. Cleanup exited 0. |
+
+The stock policy, guest ABI and deployed Saylo edge are unchanged.
+This extends plain UDP signaling. It does not establish reliable
+provisional support on access flows, streams, or the RTPengine profile.
+The migration gate still needs a decision on the early-CANCEL difference.
+
 ### Reliable provisional responses and PRACK
 
 Sol 6.1 implemented [bounded SIP headers](../crates/sip/src/reliable.rs)
