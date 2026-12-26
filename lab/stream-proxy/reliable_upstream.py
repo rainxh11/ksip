@@ -68,7 +68,7 @@ while True:
     if both:
         assert conn.getpeercert(), 'missing verified outbound TLS client certificate'
         assert peer[0] == '172.29.87.19', peer
-        events.sendto(f'TLS_VERIFIED {peer[0]}:{peer[1]} {address[0]}:{address[1]}'.encode(), ('172.29.87.20', 9090))
+    verified_pending = both
     pending, dialogs, buf = {}, {}, b''
     with conn:
         while True:
@@ -85,6 +85,11 @@ while True:
             head, buf = buf.split(b'\r\n\r\n', 1)
             packet = head + b'\r\n\r\n'
             text = packet.decode('ascii')
+            if verified_pending:
+                # The outbound connection may be established before the probe
+                # binds its UDP socket; its first request is the ready barrier.
+                events.sendto(f'TLS_VERIFIED {peer[0]}:{peer[1]} {address[0]}:{address[1]}'.encode(), ('172.29.87.20', 9090))
+                verified_pending = False
             events.sendto(packet, ('172.29.87.20', 9090))
             call = next((line.split(':', 1)[1].strip() for line in text.split('\r\n') if line.lower().startswith('call-id:')), '')
             if text.startswith('INVITE '):

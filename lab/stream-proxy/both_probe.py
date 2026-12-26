@@ -31,13 +31,15 @@ def request(call):
             'Max-Forwards: 70\r\nContent-Length: 0\r\n\r\n').encode()
 
 buf = b''
+MAX_RESPONSE_BYTES = 65535
 def read(deadline):
     global buf
     while b'\r\n\r\n' not in buf:
         remaining = deadline - time.monotonic()
         assert remaining > 0, 'response deadline exceeded'
+        assert len(buf) < MAX_RESPONSE_BYTES, 'oversized reliable response'
         client.settimeout(remaining)
-        part = client.recv(65535)
+        part = client.recv(MAX_RESPONSE_BYTES - len(buf))
         assert part, 'reliable ingress closed'
         buf += part
     result, buf = buf.split(b'\r\n\r\n', 1)
@@ -70,7 +72,7 @@ def upstream(method, call):
 
 def branch(packet):
     via = next(line for line in packet.split(b'\r\n') if line.lower().startswith(b'via:'))
-    return via.split(b';branch=', 1)[1].split(b';', 1)[0]
+    return via.split(b',', 1)[0].split(b';branch=', 1)[1].split(b';', 1)[0].strip()
 
 def quiet(seconds, trying_call=None):
     deadline = time.monotonic() + seconds
