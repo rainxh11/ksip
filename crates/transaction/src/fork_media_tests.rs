@@ -24,6 +24,77 @@ fn with_body(message: Message, body: &[u8]) -> Message {
 }
 
 #[test]
+fn admitted_parallel_fork_reserves_group_before_staging_offers() {
+    let ingress = addr("127.0.0.1:5061");
+    let mut engine = Engine::new(Config {
+        advertised: addr("127.0.0.1:5060"),
+        trusted_ingress: ingress,
+        upstream: addr("127.0.0.1:5070"),
+        alternate: Some(addr("127.0.0.1:5071")),
+        domain: "sip.lab.invalid".into(),
+        target_domain: "asterisk-a.invalid".into(),
+        max_transactions: 8,
+    });
+    let invite = parse(
+        "INVITE sip:111@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-offer\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:111@sip.lab.invalid>\r\nCall-ID: media-offer\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:a@client.invalid>\r\nContent-Length: 0\r\n\r\n",
+    );
+    let incoming = engine.receive(with_body(invite, &body("10.2.0.4")), ingress, 0);
+    let (id, revision) = incoming
+        .actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Route { id, revision, .. } => Some((*id, *revision)),
+            _ => None,
+        })
+        .unwrap();
+    // Exercise only the private admitted implementation; public admission
+    // continues to deny this unsupported combination.
+    engine.media_enabled = true;
+    let staged =
+        engine.fork_start_admitted(id, revision, "sip:111@asterisk-a.invalid".into(), true, 1);
+    assert_eq!(engine.forks.len(), 1);
+    assert!(
+        staged
+            .iter()
+            .all(|action| matches!(action, Action::Media(work) if work.phase == MediaPhase::Offer))
+    );
+    let offers: Vec<_> = staged
+        .iter()
+        .filter_map(|action| match action {
+            Action::Media(work) => Some(work.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(offers.len(), 2);
+    assert_ne!(offers[0].id, offers[1].id);
+    assert_ne!(offers[0].relay_branch, offers[1].relay_branch);
+    for offer in offers {
+        assert!(engine.media_work_current(&offer, 1));
+        let actions = engine.complete_media(
+            offer.id,
+            offer.revision,
+            offer.generation,
+            offer.phase,
+            Ok(body("10.2.0.12")),
+            2,
+        );
+        assert!(matches!(&actions[..], [Action::Send { .. }]));
+        assert!(
+            engine
+                .complete_media(
+                    offer.id,
+                    offer.revision,
+                    offer.generation,
+                    offer.phase,
+                    Ok(body("10.2.0.12")),
+                    2
+                )
+                .is_empty()
+        );
+    }
+}
+
+#[test]
 fn distinct_branches_complete_answers_without_staling_each_other() {
     let ingress = addr("127.0.0.1:5061");
     let mut engine = Engine::new(Config {

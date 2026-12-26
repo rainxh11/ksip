@@ -51,6 +51,19 @@ impl Engine {
                 now,
             );
         }
+        self.fork_start_admitted(id, revision, uri, parallel, now)
+    }
+
+    // Production admission currently excludes media. This implementation can
+    // stage branch offers without exposing a partially reserved fork group.
+    pub(super) fn fork_start_admitted(
+        &mut self,
+        id: TransactionId,
+        revision: u64,
+        uri: String,
+        parallel: bool,
+        now: u64,
+    ) -> Vec<Action> {
         let Some(alternate) = self.config.alternate.filter(|p| {
             Some(*p) != self.config.upstream
                 && Some(*p) != self.config.trusted_ingress
@@ -88,6 +101,9 @@ impl Engine {
         }) else {
             return vec![];
         };
+        if self.media_enabled && primary.key.from_tag.is_none() {
+            return self.complete_route(id, revision, RouteDecision::Failed, now);
+        }
         let initial_user = match primary.original.start_line() {
             StartLine::Request { uri, .. } => {
                 user_for(uri, &self.config.domain, &self.trusted_uri_users)
@@ -135,12 +151,13 @@ impl Engine {
             self.complete_route(id, revision, RouteDecision::Relay { uri: uri.clone() }, now);
         if actions
             .iter()
-            .all(|a| !matches!(a, Action::Send { peer, .. } if Some(*peer) == self.config.upstream))
+            .all(|a| !matches!(a, Action::Send { peer, .. } if Some(*peer) == self.config.upstream)
+                && !matches!(a, Action::Media(work) if self.media_enabled && work.phase == MediaPhase::Offer))
         {
             return actions;
         }
         self.next_id += 1;
-        self.transactions.push(Transaction {
+        let sibling = Transaction {
             id: sibling_id,
             generation,
             revision: 1,
@@ -159,7 +176,7 @@ impl Engine {
             cached: None,
             last_status: None,
             deadline: now.saturating_add(LIFETIME),
-            retransmit: parallel.then_some(now.saturating_add(T1)),
+            retransmit: (parallel && !self.media_enabled).then_some(now.saturating_add(T1)),
             interval: T1,
             cancel_pending: false,
             cancel_sent: false,
@@ -180,15 +197,35 @@ impl Engine {
             relay_attempted: true,
             operation_attempted: false,
             operation_deadline: None,
-            media_pending: None,
+            media_pending: (parallel && self.media_enabled).then_some(PendingMedia {
+                phase: MediaPhase::Offer,
+                message: alternate_message.clone(),
+                peer: alternate,
+                deadline: now.saturating_add(2000).min(now.saturating_add(LIFETIME)),
+            }),
             media_offered: false,
             media_failed: false,
             media_cleanup_at: None,
             media_deleted: false,
             media_to_tag: None,
-        });
+        };
+        let alternate_offer = if parallel && self.media_enabled {
+            media_work(
+                &sibling,
+                MediaPhase::Offer,
+                &sibling.original,
+                sibling.source,
+            )
+        } else {
+            None
+        };
+        self.transactions.push(sibling);
         if parallel {
-            actions.push(send(alternate, &alternate_message));
+            if self.media_enabled {
+                actions.push(alternate_offer.expect("validated fork offer identity"));
+            } else {
+                actions.push(send(alternate, &alternate_message));
+            }
         }
         self.forks.push(ForkGroup {
             primary: id,
@@ -220,9 +257,23 @@ impl Engine {
             tx.forwarded = Some(message.clone());
             tx.reserved = false;
             tx.deadline = now.saturating_add(LIFETIME);
-            tx.retransmit = Some(now.saturating_add(T1));
             self.forks[index].alternate_started = true;
-            if let Some(destination) = tx.destination {
+            if self.media_enabled {
+                tx.revision = tx.revision.saturating_add(1);
+                tx.media_pending = tx.destination.map(|peer| PendingMedia {
+                    phase: MediaPhase::Offer,
+                    message,
+                    peer,
+                    deadline: now.saturating_add(2000).min(tx.deadline),
+                });
+                if tx.media_pending.is_some() {
+                    actions.push(
+                        media_work(tx, MediaPhase::Offer, &tx.original, tx.source)
+                            .expect("validated fork offer identity"),
+                    );
+                }
+            } else if let Some(destination) = tx.destination {
+                tx.retransmit = Some(now.saturating_add(T1));
                 actions.push(send(destination, &message));
             }
         }
