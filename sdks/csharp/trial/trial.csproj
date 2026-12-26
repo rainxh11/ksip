@@ -7,6 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <DefineConstants Condition="'$(KsipTestTrap)' == 'true'">$(DefineConstants);KSIP_TEST_TRAP</DefineConstants>
+    <DefineConstants Condition="'$(KsipProxyLab)' == 'true'">$(DefineConstants);KSIP_PROXY_LAB</DefineConstants>
     <WitBindgenAddtionalArgs>--with-wit-results</WitBindgenAddtionalArgs>
     <RuntimeIdentifier>wasi-wasm</RuntimeIdentifier>
     <UseAppHost>false</UseAppHost>

@@ -20,8 +20,18 @@ public sealed class RouterWorldExportsImpl : IRouterWorldExports
 #if KSIP_TEST_TRAP
         if (method == "TRAP") throw new InvalidOperationException("test trap");
 #endif
-        var reply = Router.Route(new HostRequest(method));
-        return Result<Types.Decision, Types.HostError>.Ok(Types.Decision.Respond(new Types.Reply(reply.Status, reply.Reason)));
+#if KSIP_PROXY_LAB
+        Decision decision = Router.RouteProxyLab(method, metadata.AsOk.requestUri);
+#else
+        Decision decision = new Respond(Router.Route(new HostRequest(method)));
+#endif
+        var result = decision switch
+        {
+            Respond respond => Types.Decision.Respond(new Types.Reply(respond.Reply.Status, respond.Reply.Reason)),
+            Relay relay => Types.Decision.Relay(new Types.Target(relay.Uri, relay.Listener)),
+            _ => throw new InvalidOperationException("unsupported decision")
+        };
+        return Result<Types.Decision, Types.HostError>.Ok(result);
     }
 
     public static Result<Types.Decision, Types.HostError> OnEvent(Host.Context ctx, Types.Event ev) =>
