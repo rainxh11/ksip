@@ -821,9 +821,19 @@ impl ParkHost {
                     return None;
                 }
                 let (done, saved) = self.policy.try_recv_parking()?;
-                if self.late_jobs.contains_key(&done.id) && done.allow && saved.is_none() {
+                let live = self
+                    .pending
+                    .get(&done.id)
+                    .is_some_and(|p| matches!(p.target, Target::Live(_)));
+                if (live || self.late_jobs.contains_key(&done.id)) && done.allow && saved.is_none()
+                {
                     self.held_late = Some(done);
-                    std::fs::write(root.with_file_name("late-approved"), b"").unwrap();
+                    let marker = if live {
+                        "live-approved"
+                    } else {
+                        "late-approved"
+                    };
+                    std::fs::write(root.with_file_name(marker), b"").unwrap();
                     return None;
                 }
                 return Some((done, saved));

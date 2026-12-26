@@ -205,6 +205,69 @@ def resume_races(root, key, process, logpath, udp, ws_port, pbx, clients):
         print(f"PASS held resume {action} returned {status} with one wake and cancellation", flush=True)
 
 
+def held_live_pair(action):
+    """Pause only after both Wasm grants, before either live INVITE commits."""
+    import late_fork_wire as fork
+
+    def run(root, key, process, logpath, udp, ws_port, pbx, clients):
+        a = fork.new_ws(ws_port, clients)
+        gate.register(a, pbx, 2, full=True)
+        b = fork.new_ws(ws_port, clients)
+        fork.register_other(b, pbx, 3)
+        live = [a, b]
+        hold = root / "hold-late"
+        hold.touch(exist_ok=False)
+        address = (gate.HOST, udp)
+        call_id = action + "-" + secrets.token_hex(6) + "@parking.invalid"
+        invite = gate.pbx_invite(udp, call_id, "z9hG4bK-" + secrets.token_hex(8))
+        began = time.monotonic()
+        pbx.sendto(invite.encode(), address)
+        gate.recv_pbx(pbx, gate.status_for(100, "INVITE", call_id))
+        while not (root / "live-approved").exists():
+            assert process.poll() is None and time.monotonic() - began < 1.8
+            time.sleep(.01)
+        status = 480
+        if action == "cancel":
+            pbx.sendto(gate.pbx_cancel(invite).encode(), address)
+            gate.recv_pbx(pbx, gate.status_for(200, "CANCEL", call_id))
+            status = 487
+        elif action == "refresh":
+            fork.register_other(b, pbx, 4, refresh=True)
+        elif action == "disconnect":
+            b.close()
+            clients.remove(b)
+            live.remove(b)
+            time.sleep(.25)
+        elif action == "third":
+            c = fork.new_ws(ws_port, clients)
+            fork.register_other(c, pbx, 4, device="device-three", contact="m-alice@third.invalid")
+            live.append(c)
+        elif action == "expire":
+            status = 503
+        else:
+            raise AssertionError("unknown live race")
+        if action != "expire":
+            assert time.monotonic() - began < 2
+            hold.unlink()
+        result = gate.status_for(status, "INVITE", call_id)
+        final, peer = gate.recv_pbx(pbx, result)
+        if action == "expire":
+            assert 1.9 <= time.monotonic() - began < 3.5
+            hold.unlink()
+        ack = gate.pbx_non2xx_ack(invite, final).encode()
+        pbx.sendto(ack, peer)
+        pbx.sendto(invite.encode(), address)
+        replay, source = gate.recv_pbx(pbx, result)
+        assert replay == final and source == peer
+        pbx.sendto(ack, source)
+        for phone in live:
+            gate.ws_expect_no_invite(phone)
+        assert not gate.events() and process.poll() is None
+        print(f"PASS live approval {action} final {status} without push or INVITE", flush=True)
+
+    return run
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="ksip-race-") as tmp:
         adapter = Path(tmp) / "server"
@@ -232,3 +295,10 @@ exec "$KSIP_RACE_TEST_BINARY" --exact access_server::registration_admission_race
                     gate.Gateway.requests.clear()
                     gate.Gateway.error = None
                 shared.main(late_fork_wire.scenario(action), ("fork.wasm",))
+        if "KSIP_RACE_LIVE_COMPONENT" in os.environ:
+            sys.argv[2] = os.environ["KSIP_RACE_LIVE_COMPONENT"]
+            for action in ("cancel", "refresh", "disconnect", "third", "expire"):
+                with gate.Gateway.lock:
+                    gate.Gateway.requests.clear()
+                    gate.Gateway.error = None
+                shared.main(held_live_pair(action), ("live.wasm",))
