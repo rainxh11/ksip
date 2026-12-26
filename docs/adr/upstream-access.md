@@ -50,6 +50,23 @@ binding. This can leave a PBX contact until its own expiry.
 
 ## Authorization after a mobile wake
 
+When several phones are offline for one tenant and address, KSIP pins
+the most recently confirmed retained mobile registration. A tokenless
+refresh of an existing mobile identity updates that order. Disconnecting
+changes the device proof without increasing its priority. A separate
+snapshot of the empty address supplies the registrar revision for the
+policy request and the wait. Immediately before creating the wait the
+owner repeats selection and checks both revisions. A lost observation
+cannot silently redirect the call to a different phone.
+
+This is a local approximation of the gateway's most recently updated
+binding. The gateway selects independently and returns no device identity
+to KSIP. Failed or reordered publications, different retention periods
+or a restart can leave the two selections different. In that case a wake
+or decline from a different phone cannot claim the wait. The call may
+time out. KSIP does not retry the push or broadcast it. A registration
+with a marker also cannot be used as an ordinary second branch.
+
 An ordinary registration can commit while the initial `pbx-offline`
 decision is pending. The owner checks for that transition before sending
 any push. It requires the same authenticated device, tenant and address,
