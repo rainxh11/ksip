@@ -135,8 +135,7 @@ impl ParkHost {
                 device: Some(device),
                 ..
             } => {
-                if (self.devices.contains_key(&device.device.get().get())
-                    || self.devices.len() < self.max)
+                if accepts_event(&self.devices, device, self.max)
                     && self.accounts.iter().any(|a| {
                         a.sip_user == *sip_user
                             && a.tenant == *tenant
@@ -660,6 +659,17 @@ fn target_account<'a>(
     accounts.iter().find(|account| account.alias == user)
 }
 
+fn accepts_event(
+    retained: &BTreeMap<u64, DeviceEvent>,
+    event: &DeviceEvent,
+    capacity: usize,
+) -> bool {
+    retained
+        .get(&event.device.get().get())
+        .map_or(retained.len() < capacity, |current| {
+            event.revision > current.revision
+        })
+}
 fn record_disconnected(
     retained: &mut BTreeMap<u64, DeviceEvent>,
     accounts: &[Account],
@@ -669,7 +679,7 @@ fn record_disconnected(
 ) {
     for event in events {
         // The active event may have been pruned before disconnect was drained.
-        if (retained.contains_key(&event.device.get().get()) || retained.len() < capacity)
+        if accepts_event(retained, event, capacity)
             && accounts.iter().any(|a| {
                 a.tenant == event.tenant && event.aor == format!("sip:{}@{}", a.alias, domain)
             })
@@ -820,6 +830,11 @@ mod tests {
         let found = retained.get(&active.device.get().get()).unwrap();
         assert!(!found.active);
         assert!(devices.recheck_inactive(2, found));
+        let mut newer_active = active.clone();
+        newer_active.revision = found.revision + 1;
+        retained.insert(active.device.get().get(), newer_active);
+        record_disconnected(&mut retained, &accounts, "example.test", 1, &offline);
+        assert!(retained.get(&active.device.get().get()).unwrap().active);
         let mut mismatched = offline[0].clone();
         mismatched.tenant = "other".into();
         let mut rejected = BTreeMap::new();
