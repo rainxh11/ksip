@@ -324,6 +324,45 @@ fn distinct_success_tags_on_one_fork_branch_keep_both_ack_targets() {
 }
 
 #[test]
+fn late_success_after_cancel_and_negative_final_keeps_ack_route() {
+    let mut e = engine();
+    let legs = begin(&mut e, "111", true);
+    let (peer, request) = &legs[0];
+    e.receive(
+        response(request, 180, "Ringing", "early", "sip:111@a.invalid"),
+        *peer,
+        2,
+    );
+    let cancelled = e.receive(invite("111").derive_cancel().unwrap(), ingress(), 3);
+    assert_eq!(requests(&cancelled.actions, "CANCEL").len(), 1);
+    let negative = e.receive(
+        response(
+            request,
+            487,
+            "Request Terminated",
+            "early",
+            "sip:111@a.invalid",
+        ),
+        *peer,
+        4,
+    );
+    assert_eq!(requests(&negative.actions, "ACK").len(), 1);
+    let late = e.receive(
+        response(request, 200, "OK", "late", "sip:111@late.invalid"),
+        *peer,
+        5,
+    );
+    assert_eq!(statuses(&late.actions), vec![(ingress(), 200)]);
+    let ack = e.receive(dialog_ack("late", "sip:111@late.invalid"), ingress(), 6);
+    let sent = requests(&ack.actions, "ACK");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].0, *peer);
+    assert!(
+        matches!(sent[0].1.start_line(), StartLine::Request { uri, .. } if uri == "sip:111@late.invalid")
+    );
+}
+
+#[test]
 fn parallel_cancel_waits_for_each_branch_provisional() {
     let mut e = engine();
     let legs = begin(&mut e, "111", true);
