@@ -6,6 +6,9 @@ use wasmtime::component::{Component, Linker, Resource, ResourceType};
 use wasmtime::{Config, Engine, ResourceLimiter, Store};
 use wasmtime::{Result, bail};
 
+mod scoped;
+pub use scoped::ScopedRuntime;
+
 mod bindings {
     wasmtime::component::bindgen!({
         path: "../../wit",
