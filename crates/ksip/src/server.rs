@@ -69,6 +69,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if dns_pin.is_some() && config.as_ref().is_some_and(|c| c.dispatcher.is_some()) {
         return Err("dispatcher cannot be combined with --dns-pin".into());
     }
+    #[cfg(feature = "dns-pin")]
+    if dns_pin.is_some() && config.as_ref().is_some_and(|c| c.access.is_some()) {
+        return Err("access cannot be combined with --dns-pin".into());
+    }
     let address = listen
         .or_else(|| config.as_ref().map(|c| c.listen))
         .unwrap_or("0.0.0.0:5060".parse()?);
@@ -106,6 +110,24 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let stopping = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stopping))?;
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stopping))?;
+    #[cfg(feature = "browser-edge")]
+    if let (Some(config), Some(path), Some((runtime, initialization))) = (
+        config.as_ref().filter(|c| c.access.is_some()),
+        config_path.as_deref(),
+        prepared.as_ref(),
+    ) {
+        if listen.is_some() {
+            return Err("access listener overrides are forbidden".into());
+        }
+        return crate::access_server::run(
+            config,
+            path,
+            runtime.clone(),
+            initialization.clone(),
+            stopping,
+            &logger,
+        );
+    }
     let socket = UdpSocket::bind(address)?;
     if let Some(media) = config.as_ref().and_then(|c| c.media) {
         let bound = socket.local_addr()?;

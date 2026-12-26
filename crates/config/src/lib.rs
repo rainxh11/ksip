@@ -19,7 +19,7 @@ const COMPONENT_LIMIT: u64 = 8 * 1024 * 1024;
 
 /// A validated configuration and guest-only snapshot.
 pub struct Config {
-    /// Host-only upstream-confirmed access profile; not yet enabled at startup.
+    /// Host-only upstream-confirmed access profile, isolated from guest configuration.
     pub access: Option<AccessConfig>,
     pub listen: SocketAddr,
     pub workers: usize,
@@ -744,7 +744,9 @@ impl Config {
         let raw: RawConfig = toml::from_str(text)
             .map_err(|_| ConfigError("invalid configuration format or fields"))?;
         if let Some(access) = &raw.access {
-            if raw.registrar.is_none()
+            if raw.registrar.is_some()
+                || raw.server.workers > 8
+                || raw.server.queue_capacity > 1024
                 || raw.websocket.is_none()
                 || raw.proxy.is_some()
                 || raw.stream.is_some()
@@ -768,7 +770,6 @@ impl Config {
                 websocket.ws_listen,
                 websocket.wss_listen,
             )?;
-            return Err(ConfigError("access profile is not yet enabled"));
         }
         if raw.server.listen.port() == 0 {
             return Err(ConfigError("listener port must be nonzero"));
@@ -806,7 +807,7 @@ impl Config {
         }
         if raw.websocket.is_some()
             && (csharp_clock
-                || raw.registrar.is_none()
+                || (raw.registrar.is_none() && raw.access.is_none())
                 || raw.proxy.is_some()
                 || raw.dispatcher.is_some()
                 || raw.reload.is_some()

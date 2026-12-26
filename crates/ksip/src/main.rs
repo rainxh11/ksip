@@ -1,3 +1,5 @@
+#[cfg(feature = "browser-edge")]
+mod access_server;
 mod continuations;
 mod reload;
 mod server;

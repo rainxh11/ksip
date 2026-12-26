@@ -8,7 +8,7 @@ use std::{
     path::{Component, Path},
 };
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessConfig {
     pub advertised: SocketAddr,
@@ -24,7 +24,7 @@ pub struct AccessConfig {
     pub introspection: IntrospectionConfig,
     pub push: Option<PushConfig>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessAccount {
     pub sip_user: String,
@@ -32,7 +32,7 @@ pub struct AccessAccount {
     pub tenant_code: String,
     pub upstream_username: String,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IntrospectionConfig {
     pub endpoint: SocketAddr,
@@ -45,7 +45,7 @@ pub struct IntrospectionConfig {
     /// Cleartext service traffic is permitted only on an explicitly isolated network.
     pub trusted_isolated_network: bool,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PushConfig {
     pub endpoint: SocketAddr,
@@ -136,8 +136,9 @@ impl AccessConfig {
             || overlaps(udp, self.upstream)
             || ws.is_none() && wss.is_none()
             || wss.is_some_and(|a| a.port() == 0)
-            || !(1..=4096).contains(&self.pending_capacity)
-            || !(100..=120_000).contains(&self.registration_timeout_ms)
+            || self.advertised != udp
+            || !(1..=256).contains(&self.pending_capacity)
+            || !(1_000..=32_000).contains(&self.registration_timeout_ms)
             || !(1..=300).contains(&self.credential_max_age_seconds)
             || !sibling_file(&self.credential_snapshot)
         {
@@ -185,7 +186,7 @@ impl AccessConfig {
                 return Err(ConfigError("access endpoints overlap"));
             }
         }
-        if self.accounts.is_empty() || self.accounts.len() > 1024 {
+        if self.accounts.is_empty() || self.accounts.len() > 256 {
             return Err(ConfigError("invalid access accounts"));
         }
         let mut sip = HashSet::new();
@@ -345,7 +346,7 @@ trusted_isolated_network = true
         assert!(check(&with_mobile.replace("sip_user='m-alice'", "sip_user='mallory'")).is_err());
     }
     #[test]
-    fn startup_explicitly_rejects_valid_unwired_profile() {
+    fn startup_separates_local_and_upstream_registration_and_keeps_secrets_out_of_guest() {
         let path = std::env::temp_dir().join(format!("ksip-access-{}.toml", std::process::id()));
         let nested = GOOD
             .replace("[[accounts]]", "[[access.accounts]]")
@@ -354,9 +355,34 @@ trusted_isolated_network = true
         let text = format!(
             "[server]\nlisten='127.0.0.1:5060'\nworkers=1\nqueue_capacity=8\n[routing]\ncomponent='none.wasm'\n[application]\ndomain='sip.lab.invalid'\n[registrar]\ncredentials='none.ha1'\nnonce_ttl_seconds=30\nadvertised='127.0.0.1:5060'\n[websocket]\nws_listen='127.0.0.1:8080'\n[access]\n{nested}"
         );
-        std::fs::write(&path, text).unwrap();
+        std::fs::write(&path, &text).unwrap();
         let err = super::super::Config::load(&path).unwrap_err();
+        assert_eq!(err.to_string(), "incompatible access configuration");
+        let component = path.with_extension("wasm");
+        let (before, rest) = text.split_once("[registrar]").unwrap();
+        let (_, after) = rest.split_once("[websocket]").unwrap();
+        let profile = format!("{before}[websocket]{after}").replace(
+            "none.wasm",
+            component.file_name().unwrap().to_str().unwrap(),
+        );
+        std::fs::write(&component, b"component contents checked by runtime").unwrap();
+        std::fs::write(&path, &profile).unwrap();
+        let loaded = super::super::Config::load(&path).unwrap();
+        assert!(loaded.access.is_some() && loaded.registrar.is_none());
+        assert_eq!(loaded.config_json, br#"{"domain":"sip.lab.invalid"}"#);
+        for invalid in [
+            profile.replace("workers=1", "workers=9"),
+            profile.replace("pending_capacity = 64", "pending_capacity = 257"),
+            profile.replace(
+                "registration_timeout_ms = 3000",
+                "registration_timeout_ms = 999",
+            ),
+            profile.replace("listen='127.0.0.1:5060'", "listen='0.0.0.0:5060'"),
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(super::super::Config::load(&path).is_err());
+        }
         std::fs::remove_file(path).unwrap();
-        assert_eq!(err.to_string(), "access profile is not yet enabled");
+        std::fs::remove_file(component).unwrap();
     }
 }
