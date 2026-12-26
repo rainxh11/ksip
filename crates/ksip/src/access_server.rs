@@ -85,6 +85,7 @@ impl Owner {
                                 original_digest: upstream::request_digest(&message),
                                 message: message.clone(),
                                 push: None,
+                                mobile_device: None,
                             },
                             now,
                         )
@@ -180,7 +181,10 @@ impl Owner {
                 self.deny(done.id, done.revision);
                 continue;
             }
-            match self.upstream.approve(done.id, done.revision, now, wall) {
+            match self
+                .upstream
+                .approve(done.id, done.revision, now, wall, &self.devices)
+            {
                 Ok(Some(event)) => self.apply(event, start),
                 Ok(None) => {}
                 Err(_) => self.deny(done.id, done.revision),
