@@ -686,13 +686,10 @@ impl ParkHost {
         let endpoint = flow_endpoint(ctx, job.flow);
         let live = |flow| flow == job.flow && ctx.flows.is_live(flow);
         let now = now_ms / 1000;
-        let current = if job.allow_siblings {
-            ctx.devices
-                .recheck_route(now, &job.device, ctx.registrar, live)
-        } else {
-            ctx.devices.recheck(now, &job.device, ctx.registrar, live)
-        }
-        .is_ok();
+        let current = ctx
+            .devices
+            .recheck_invite(now, &job.device, ctx.registrar, live, job.allow_siblings)
+            .is_ok();
         let unique = job.baseline.as_ref().is_none_or(|baseline| {
             registration_race_candidate(&self.devices, &self.ordinary, baseline, ctx, now_ms)
                 .is_some_and(|(event, flow)| event == job.device && flow == job.flow)
@@ -1157,9 +1154,13 @@ fn registration_race_candidate(
     let event = registration_race_event(retained, ordinary, baseline)?;
     let proof = ctx
         .devices
-        .recheck(now_ms / 1000, event, ctx.registrar, |flow| {
-            ctx.flows.is_live(flow)
-        })
+        .recheck_invite(
+            now_ms / 1000,
+            event,
+            ctx.registrar,
+            |flow| ctx.flows.is_live(flow),
+            false,
+        )
         .ok()?;
     let snapshot = ctx
         .registrar

@@ -133,7 +133,7 @@ impl<G> Owner<G> {
                 // The event revision, binding, expiry and flow must still
                 // match this precise device, independent of other contacts.
                 let proof = devices
-                    .recheck_route(now_ms / 1000, event, registrar, flow_live)
+                    .recheck_invite(now_ms / 1000, event, registrar, flow_live, true)
                     .ok()?;
                 let Endpoint::Reliable {
                     transport: ReliableTransport::Ws | ReliableTransport::Wss,

@@ -881,16 +881,26 @@ impl CallPath {
                 && Self::authenticated(proof, ctx.flows, ctx.upstream, ctx.wall)
         })
     }
-    fn proof_current(proof: &Proof, ctx: &mut Context<'_>, now_ms: u64, wall: u64) -> bool {
+    fn proof_current(
+        proof: &Proof,
+        ctx: &mut Context<'_>,
+        now_ms: u64,
+        wall: u64,
+        inbound: bool,
+    ) -> bool {
         if !Self::authenticated(proof, ctx.flows, ctx.upstream, wall) {
             return false;
         }
         let live = ctx.flows.is_live(proof.flow.id);
-        ctx.devices
-            .recheck_route(now_ms / 1000, &proof.event, ctx.registrar, |id| {
-                id == proof.flow.id && live
-            })
-            .is_ok_and(|current| current.flow == proof.flow.id)
+        let matches = |id| id == proof.flow.id && live;
+        let current = if inbound {
+            ctx.devices
+                .recheck_invite(now_ms / 1000, &proof.event, ctx.registrar, matches, true)
+        } else {
+            ctx.devices
+                .recheck_route(now_ms / 1000, &proof.event, ctx.registrar, matches)
+        };
+        current.is_ok_and(|current| current.flow == proof.flow.id)
     }
     fn current_proof<'a>(
         &'a self,
@@ -900,7 +910,7 @@ impl CallPath {
         wall: u64,
     ) -> Result<&'a Proof, &'static str> {
         let proof = self.proofs.get(&flow).ok_or("unregistered flow")?;
-        if !Self::proof_current(proof, ctx, now_ms, wall) {
+        if !Self::proof_current(proof, ctx, now_ms, wall, false) {
             return Err("stale call proof");
         }
         Ok(proof)
@@ -916,7 +926,7 @@ impl CallPath {
         wall: u64,
     ) -> Result<Proof, &'static str> {
         select_expected_proof(&self.proofs, sip_user, tenant, flow, |proof| {
-            Self::proof_current(proof, ctx, now_ms, wall)
+            Self::proof_current(proof, ctx, now_ms, wall, true)
         })
     }
     fn capture_refresh(
@@ -1205,7 +1215,7 @@ impl CallPath {
                 })
                 .ok_or("unknown PBX target")?;
             let proof = select_proof(&self.proofs, &account.0, &account.1, |proof| {
-                Self::proof_current(proof, ctx, now_ms, wall)
+                Self::proof_current(proof, ctx, now_ms, wall, true)
             })?;
             let qualified_user = account.2.clone();
             let canonical = canonicalize_pbx_target(

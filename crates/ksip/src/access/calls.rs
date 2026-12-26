@@ -503,14 +503,26 @@ impl Owner {
         devices: &mut Store,
         registrar: &mut Registrar,
     ) -> Result<(), Error> {
+        Self::recheck_for(now_seconds, flow, event, devices, registrar, false)
+    }
+    fn recheck_for(
+        now_seconds: u64,
+        flow: &Flow,
+        event: &DeviceEvent,
+        devices: &mut Store,
+        registrar: &mut Registrar,
+        inbound_invite: bool,
+    ) -> Result<(), Error> {
         if !flow.alive.load(Ordering::Acquire) || flow.peer.port() == 0 {
             return Err(Error::Stale);
         }
-        let proof = devices
-            .recheck_route(now_seconds, event, registrar, |id| {
-                id == flow.id && flow.alive.load(Ordering::Acquire)
-            })
-            .map_err(|_| Error::Unauthorized)?;
+        let live = |id| id == flow.id && flow.alive.load(Ordering::Acquire);
+        let proof = if inbound_invite {
+            devices.recheck_invite(now_seconds, event, registrar, live, true)
+        } else {
+            devices.recheck_route(now_seconds, event, registrar, live)
+        }
+        .map_err(|_| Error::Unauthorized)?;
         if proof.flow != flow.id {
             return Err(Error::Unauthorized);
         }
@@ -866,7 +878,7 @@ impl Owner {
             {
                 return Err(Error::Unauthorized);
             }
-            Self::recheck(now_seconds, &flow, event, devices, registrar)?;
+            Self::recheck_for(now_seconds, &flow, event, devices, registrar, true)?;
             let key = (flow.id, Direction::PbxToWs);
             if !self.legs.contains_key(&key) {
                 if !self.legs.keys().any(|(id, _)| *id == flow.id)
@@ -1022,7 +1034,14 @@ impl Owner {
         if now_ms >= proof.deadline_ms {
             return Err(Error::Stale);
         }
-        Self::recheck(now_seconds, &leg.flow, &proof.event, devices, registrar)?;
+        Self::recheck_for(
+            now_seconds,
+            &leg.flow,
+            &proof.event,
+            devices,
+            registrar,
+            direction == Direction::PbxToWs,
+        )?;
         if proof
             .auth
             .as_ref()

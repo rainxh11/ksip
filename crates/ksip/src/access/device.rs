@@ -492,7 +492,7 @@ impl Store {
         registrar: &mut Registrar,
         flow_live: impl FnOnce(NonZeroU64) -> bool,
     ) -> Result<DeviceProof, Error> {
-        self.recheck_inner(now, event, registrar, flow_live, true)
+        self.recheck_inner(now, event, registrar, flow_live, true, None)
     }
     /// Recheck a route against the current exact binding. An unrelated Contact
     /// may advance the AoR revision without invalidating this device or flow.
@@ -503,7 +503,27 @@ impl Store {
         registrar: &mut Registrar,
         flow_live: impl FnOnce(NonZeroU64) -> bool,
     ) -> Result<DeviceProof, Error> {
-        self.recheck_inner(now, event, registrar, flow_live, false)
+        self.recheck_inner(now, event, registrar, flow_live, false, None)
+    }
+    /// A usable registration is not necessarily an INVITE destination.
+    /// A wake can require an exact AoR revision, while direct routing permits
+    /// unrelated siblings to refresh without invalidating this Contact.
+    pub fn recheck_invite(
+        &mut self,
+        now: u64,
+        event: &DeviceEvent,
+        registrar: &mut Registrar,
+        flow_live: impl FnOnce(NonZeroU64) -> bool,
+        allow_siblings: bool,
+    ) -> Result<DeviceProof, Error> {
+        self.recheck_inner(
+            now,
+            event,
+            registrar,
+            flow_live,
+            !allow_siblings,
+            Some("INVITE"),
+        )
     }
     fn recheck_inner(
         &mut self,
@@ -512,6 +532,7 @@ impl Store {
         registrar: &mut Registrar,
         flow_live: impl FnOnce(NonZeroU64) -> bool,
         exact_aor_revision: bool,
+        method: Option<&str>,
     ) -> Result<DeviceProof, Error> {
         if now < self.last_now || !event.active {
             return Err(Error::Stale);
@@ -529,9 +550,9 @@ impl Store {
             return Err(Error::Stale);
         }
         let snapshot = if exact_aor_revision {
-            registrar.recheck(now, &entry.aor, entry.registration_revision, None)
+            registrar.recheck(now, &entry.aor, entry.registration_revision, method)
         } else {
-            registrar.snapshot(now, &entry.aor, None)
+            registrar.snapshot(now, &entry.aor, method)
         }
         .map_err(|_| Error::Stale)?;
         if !snapshot.bindings.iter().any(|b| {

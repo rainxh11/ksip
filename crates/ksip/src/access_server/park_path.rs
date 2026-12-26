@@ -387,7 +387,7 @@ impl<G> Path<G> {
             return Err(Error::Rejected);
         };
         let proof = devices
-            .recheck(now_ms / 1000, event, registrar, flow_live)
+            .recheck_invite(now_ms / 1000, event, registrar, flow_live, false)
             .map_err(|_| Error::Rejected)?;
         if flow.get() != proof.flow.get() {
             return Err(Error::Rejected);
