@@ -1,9 +1,33 @@
 # Reference signaling lab
 
+## Migration and strict comparison
+
+Run on a Linux Docker host from the repository root. Both modes preserve
+the unchanged `compare.py` output in `compare.log` and record both verdicts
+in `outcome.txt`. The project owner [approved one early-CANCEL
+difference](../../docs/adr/early-cancel.md) on 2026-12-26.
+
+| Command | Expected result for that exact difference |
+|---|---|
+| `sh lab/reference/run.sh` | Exit 0, 4/4 migration cases accepted including one approved exception |
+| `sh lab/reference/run.sh --strict` | Exit 1, 3/4 strict matches, early CANCEL differs |
+
+In both modes the strict result remains `strict_comparison=FAIL` and
+`comparison=1` when KSIP forwards the extra 180. Only a validated
+`migration_decision=approved-early-cancel` can accept that mismatch.
+The independent [migration gate](migration_gate.py) checks the package
+and embedded configuration from the actual reference image, reviewed
+fixture hashes, probe results, logs and captures. It requires 200 CANCEL,
+exactly one additional KSIP 180 INVITE, then 487 INVITE. All unaffected
+cases and cancellation after observed ringing must match. Missing or
+altered evidence fails the run. An updated reference or scenario needs
+review before changing the baseline hashes. Preserve the entire output
+directory, including `migration-input.json` and `migration-gate.log`.
+
 ## Reusing a local release and component
 
 The default `sh lab/reference/run.sh` still builds the KSIP release, Rust
-SDK toolchain and proxy component from the checkout. To repeat the strict
+SDK toolchain and proxy component from the checkout. To repeat the
 comparison against an existing local release and component, set both inputs:
 
 ```sh
@@ -52,8 +76,7 @@ was not reached. The bounded diagnosis remains separate and cannot turn a
 strict mismatch into success. The cleanup trap runs on failures and signals,
 removes the unique project's containers/network and per-run image tags, and
 preserves supplied releases, shared toolchains and evidence. Cleanup failure
-also prevents success. This runner update has no new execution evidence
-until the parent runs its Linux Docker checks.
+also prevents success.
 
 ## Reproducing the early cancellation difference
 
@@ -69,8 +92,8 @@ On a strict mismatch the wrapper now also runs
 `early_cancel_difference.py`. It checks probe results, client logs and
 both packet captures for each system. Only the exact expected sequence
 with a single extra 180 in KSIP and three matching unaffected cases yields
-diagnostic exit 0. The wrapper still returns failure on a strict mismatch.
-Preserve the original traces and this separate result for migration review.
+diagnostic exit 0. Strict mode still returns failure on that mismatch.
+The migration decision requires independent verification of the evidence.
 
 ## Additional cancellation after observed ringing
 
@@ -108,8 +131,8 @@ early-provisional gate. The captures must share a host clock.
 `run.sh` builds the reference probe with this extra driver, executes it
 after the unchanged four-scenario suite on each system, runs its focused
 positive and negative regression tests in Docker, and reports
-`observed_cancel` separately. The runner still exits nonzero if the
-original strict comparison fails. The new artifacts per side are
+`observed_cancel` separately. Both modes require this check to pass.
+The new artifacts per side are
 `cancel-observed-client.log`, `cancel-observed-result.json`,
 `uas-cancel-observed.log` and `uas-cancel-observed-messages.log`; both cases
 share the independently captured `client.pcap` and `upstream.pcap`.
@@ -138,8 +161,8 @@ intervening 180. The independent transaction checks passed for both
 captures and the KSIP provisional check passed with 0.563 ms maximum
 observed forwarding delay. The timeout case produced one logical branch
 on each server, with seven KSIP and eleven reference INVITE datagrams.
-The strict difference remains open. The comparison does not grant
-general protocol equivalence.
+This strict mismatch remains visible after migration approval. The
+comparison does not establish general protocol equivalence.
 
 ## Method and previous observations
 
@@ -180,4 +203,4 @@ The fixture sends the caller CANCEL 200 ms after the INVITE, before the controll
 
 [RFC 3261 section 16.7 step 5](https://www.rfc-editor.org/rfc/rfc3261.html#section-16.7) requires a proxy to forward a non-100 provisional immediately until an INVITE server transaction has sent its final response. A 200 response to CANCEL is a separate transaction and does not itself finalize the INVITE. `provisional_gate.py` independently checks the KSIP early-CANCEL case in both packet captures: the caller CANCEL and its 200 precede the forwarded 180; the controlled peer's matching 180 arrives before it is forwarded; the forwarded response retains the Call-ID, CSeq, branch correlation, From, To tag, Contact and body; and the caller receives it before the INVITE final. It pairs repeated eligible 180s rather than deduplicating them. The gate rejects initial or repeated provisional responses forwarded after the caller-side INVITE final and rejects forwarding a late provisional received after the downstream INVITE final. The 500 ms maximum cross-capture delay is a local regression threshold, not an RFC deadline. Both captures must use the same host clock. This one synthetic trace cannot establish general SIP conformance or timing under load.
 
-Replay of the frozen `5457664` captures in the existing Linux Docker probe image passed the KSIP-specific gate (exit 0, measured maximum 0.324 ms). The retained Kamailio capture failed the same assertion as an intentional negative control (exit 1: no caller-side 180). The original ordered `cancel_gate.py` still passed both captures (exit 0); `compare.py` was unchanged and still exited 1 for the strict cancellation mismatch. Docker fixture tests passed 23/23, including missing, delayed, mismatched and repeated provisionals, late arrivals around final responses, and PCAP byte order and timestamp resolution. `run.sh` now reports the KSIP assertion separately and requires it as well as the original strict comparison. The differential remains an open divergence: the reference is useful evidence, but matching its suppression of this provisional is not a substitute for the independent RFC assertion.
+Replay of the frozen `5457664` captures in the existing Linux Docker probe image passed the KSIP-specific gate (exit 0, measured maximum 0.324 ms). The retained Kamailio capture failed the same assertion as an intentional negative control (exit 1: no caller-side 180). The original ordered `cancel_gate.py` still passed both captures (exit 0); `compare.py` was unchanged and still exited 1 for the strict cancellation mismatch. Docker fixture tests passed 23/23, including missing, delayed, mismatched and repeated provisionals, late arrivals around final responses, and PCAP byte order and timestamp resolution. `run.sh` now reports the KSIP assertion separately and requires it as well as the original strict comparison. This historical run predates the approved exception. The independent KSIP provisional assertion remains mandatory.

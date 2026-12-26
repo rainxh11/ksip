@@ -19,6 +19,11 @@ cancel_exit=125
 provisional_exit=125
 observed_exit=125
 diagnosis_exit=not-run
+strict_exit=125
+migration_exit=125
+migration_decision=not-run
+approval_id=KSIP-MIGRATION-EARLY-CANCEL-180-2026-12-26
+mode=migration
 phase=preparing
 REFERENCE_OUTPUT="$out/ksip"
 export REFERENCE_OUTPUT
@@ -38,8 +43,14 @@ cleanup() {
     fi
   done
   if [ "$runner_exit" -eq 0 ] && [ "$cleanup_exit" -ne 0 ]; then runner_exit=1; fi
-  printf 'phase=%s\nvalidators=%s\nreference=%s\ncandidate=%s\ncomparison=%s\ncancel_gate=%s\nksip_provisional=%s\nobserved_cancel=%s\nearly_cancel_diagnosis=%s\ncleanup=%s\nrunner_exit=%s\n' \
-    "$phase" "$validators_exit" "$reference_exit" "$candidate_exit" "$compare_exit" "$cancel_exit" "$provisional_exit" "$observed_exit" "$diagnosis_exit" "$cleanup_exit" "$runner_exit" > "$out/outcome.txt"
+  strict_status=FAIL
+  [ "$compare_exit" -ne 0 ] || strict_status=PASS
+  [ "$compare_exit" -ne 125 ] || strict_status=NOT-RUN
+  migration_status=FAIL
+  [ "$migration_exit" -ne 0 ] || migration_status=PASS
+  [ "$migration_exit" -ne 125 ] || migration_status=NOT-RUN
+  printf 'phase=%s\nmode=%s\napproval_id=%s\nvalidators=%s\nreference=%s\ncandidate=%s\nstrict_comparison=%s\ncomparison=%s\nstrict_exit=%s\ncancel_gate=%s\nksip_provisional=%s\nobserved_cancel=%s\nearly_cancel_diagnosis=%s\nmigration_acceptance=%s\nmigration_exit=%s\nmigration_decision=%s\ncleanup=%s\nrunner_exit=%s\n' \
+    "$phase" "$mode" "$approval_id" "$validators_exit" "$reference_exit" "$candidate_exit" "$strict_status" "$compare_exit" "$strict_exit" "$cancel_exit" "$provisional_exit" "$observed_exit" "$diagnosis_exit" "$migration_status" "$migration_exit" "$migration_decision" "$cleanup_exit" "$runner_exit" > "$out/outcome.txt"
   cat "$out/outcome.txt"
   printf 'artifacts=%s\n' "$out"
   exit "$runner_exit"
@@ -47,6 +58,11 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+case "$#:${1-}" in
+  0:) ;;
+  1:--strict) mode=strict ;;
+  *) echo 'usage: sh lab/reference/run.sh [--strict]' >&2; exit 2 ;;
+esac
 mkdir -p "$out/kamailio" "$out/ksip" "$out/lab"
 # Freeze both suites' fixtures, configuration and gates before any build or run.
 cp -R "$root/lab/reference" "$out/lab/reference"
@@ -109,6 +125,12 @@ find "$out/lab" -type f -exec sha256sum {} + > "$out/source-sha256.txt"
 phase=reference-build
 docker build --pull=false -t "$reference_tag" -f "$out/lab/reference/Dockerfile" "$out"
 reference_id=$(docker image inspect --format '{{.Id}}' "$reference_tag")
+# Capture the package and embedded configuration from the image actually used.
+phase=reference-baseline
+docker run --rm --pull=never --network none --entrypoint dpkg-query "$reference_id" \
+  -W '-f=${Version}\n' kamailio > "$out/reference-package.txt"
+docker run --rm --pull=never --network none --entrypoint cat "$reference_id" \
+  /etc/kamailio/ksip-reference.cfg > "$out/reference-config.cfg"
 # Build the pinned probe exactly once for every role on both sides and all gates.
 phase=probe-build
 docker build --pull=false -t "$probe_tag" -f "$out/lab/reference/probe.Dockerfile" "$out"
@@ -123,8 +145,8 @@ cat "$out/inputs.txt"
 
 phase=validators
 set +e
-docker run --rm --pull=never --network none -v "$out/lab/reference:/lab-reference:ro" -w /lab-reference --entrypoint python3 "$probe_id" \
-  -B -m unittest -v test_cancel_gate test_provisional_gate test_observed_cancel_gate test_early_cancel_difference > "$out/validators.log" 2>&1
+docker run --rm --pull=never --network none -v "$out:/artifacts:ro" -w /artifacts/lab/reference --entrypoint python3 "$probe_id" \
+  -B -m unittest -v test_cancel_gate test_provisional_gate test_observed_cancel_gate test_early_cancel_difference test_migration_gate > "$out/validators.log" 2>&1
 validators_exit=$?
 cat "$out/validators.log"
 set -e
@@ -166,11 +188,29 @@ gate observed_cancel_gate.py > "$out/observed-cancel-gate.log" 2>&1
 observed_exit=$?
 cat "$out/observed-cancel-gate.log"
 if [ "$compare_exit" -eq 1 ]; then
-  # This diagnosis cannot substitute for the strict comparison below.
+  # Retain the unchanged diagnosis independently from the migration decision.
   gate early_cancel_difference.py /artifacts > "$out/early-cancel-diagnosis.log" 2>&1
   diagnosis_exit=$?
   cat "$out/early-cancel-diagnosis.log"
 fi
+strict_exit=1
+if [ "$reference_exit" -eq 0 ] && [ "$candidate_exit" -eq 0 ] && [ "$compare_exit" -eq 0 ] && [ "$cancel_exit" -eq 0 ] && [ "$provisional_exit" -eq 0 ] && [ "$observed_exit" -eq 0 ]; then
+  strict_exit=0
+fi
+diagnosis_json=null
+[ "$diagnosis_exit" = not-run ] || diagnosis_json="$diagnosis_exit"
+printf '{"approval_id":"%s","validators":%s,"reference":%s,"candidate":%s,"comparison":%s,"cancel_gate":%s,"ksip_provisional":%s,"observed_cancel":%s,"early_cancel_diagnosis":%s}\n' \
+  "$approval_id" "$validators_exit" "$reference_exit" "$candidate_exit" "$compare_exit" "$cancel_exit" "$provisional_exit" "$observed_exit" "$diagnosis_json" > "$out/migration-input.json"
+phase=migration-decision
+gate migration_gate.py /artifacts > "$out/migration-gate.log" 2>&1
+migration_exit=$?
+cat "$out/migration-gate.log"
+migration_decision=rejected
+if [ "$migration_exit" -eq 0 ]; then
+  migration_decision=strict-match
+  [ "$compare_exit" -eq 0 ] || migration_decision=approved-early-cancel
+fi
 set -e
 phase=complete
-[ "$reference_exit" -eq 0 ] && [ "$candidate_exit" -eq 0 ] && [ "$compare_exit" -eq 0 ] && [ "$cancel_exit" -eq 0 ] && [ "$provisional_exit" -eq 0 ] && [ "$observed_exit" -eq 0 ]
+if [ "$mode" = strict ] && [ "$strict_exit" -ne 0 ]; then exit "$strict_exit"; fi
+exit "$migration_exit"
