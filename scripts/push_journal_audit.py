@@ -75,7 +75,7 @@ def audit(path, max_ids=MAX_IDS):
             return {"records": len(ids), "remaining": max_ids - len(ids),
                     "wake": wakes, "cancel": cancels, "paired": paired,
                     "wake_only": wakes - paired, "cancel_only": cancels - paired,
-                    "other": other}
+                    "other": other}, max_file - total_bytes
         finally:
             os.close(fd)
     finally:
@@ -95,12 +95,13 @@ def main():
         print("Usage: python3 -B scripts/push_journal_audit.py [--max-ids N] JOURNAL", file=sys.stderr)
         return 1
     try:
-        result = audit(args[0], max_ids)
+        result, bytes_available = audit(args[0], max_ids)
     except (OSError, ValueError):
         print("Journal unavailable or invalid", file=sys.stderr)
         return 1
     print(json.dumps(result, separators=(",", ":")))
-    return 0 if result["remaining"] >= 2 else 2
+    # One native wake and its matching cancellation require 70 + 72 bytes.
+    return 0 if result["remaining"] >= 2 and bytes_available >= 142 else 2
 
 
 if __name__ == "__main__":

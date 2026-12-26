@@ -73,6 +73,13 @@ class JournalAudit(unittest.TestCase):
             journal.write(lines[0])
         self.audit(1, "--max-ids", "8192")
 
+    def test_crlf_byte_budget_can_bind_before_the_id_count(self):
+        for crs, code in ((116, 0), (117, 2)):
+            self.path.write_bytes(b"".join(
+                f"{i:0128d}".encode() + (b"\r\n" if i < crs else b"\n")
+                for i in range(4094)))
+            self.assertEqual(self.audit(code)["remaining"], 2)
+
     def test_invalid_capacity(self):
         for value in ("0", "4095", "1048577", "-1", "1.0", "secret", "9" * 100):
             with self.subTest(value=value):
