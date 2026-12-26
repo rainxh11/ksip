@@ -244,6 +244,33 @@ impl Owner {
         self.transfer_tenant = Some(tenant.to_owned());
         Ok(())
     }
+    /// Advance existing legs only for the same committed device and flow incarnation.
+    /// Sensitive operations still recheck the event against the live stores.
+    pub fn refresh_flow_proof(&mut self, flow: &Flow, event: &DeviceEvent) -> Result<(), Error> {
+        if !event.active || !flow.alive.load(Ordering::Acquire) {
+            return Err(Error::Stale);
+        }
+        for ((id, _), leg) in self.legs.iter().filter(|((id, _), _)| *id == flow.id) {
+            if *id != flow.id
+                || leg.flow.peer != flow.peer
+                || leg.flow.secure != flow.secure
+                || !Arc::ptr_eq(&leg.flow.alive, &flow.alive)
+                || leg.proof.tenant != event.tenant
+                || leg.proof.aor != event.aor
+                || leg.proof.device != event.device
+                || event.revision < leg.proof.revision
+                || event.registration_revision < leg.proof.registration_revision
+            {
+                return Err(Error::Stale);
+            }
+        }
+        for ((id, _), leg) in &mut self.legs {
+            if *id == flow.id {
+                leg.proof = event.clone();
+            }
+        }
+        Ok(())
+    }
     #[allow(clippy::too_many_arguments)] // Explicitly recheck the owner-bound flow and stores.
     fn check_transfer(
         &mut self,
@@ -2291,6 +2318,25 @@ mod tests {
             })
             .unwrap();
         assert_eq!(target, "sip:alice2@client.invalid;transport=ws");
+        let ack_wire = String::from_utf8(ack.serialize())
+            .unwrap()
+            .replace(alias, &target);
+        let ack = Message::parse_datagram(ack_wire.as_bytes(), &ParseLimits::default()).unwrap();
+        let actions = owner
+            .receive_pbx(
+                PbxIngress {
+                    times: times(7),
+                    peer,
+                    message: ack,
+                    target: None,
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        assert!(actions.iter().any(|a| matches!(a, Event::SendWs { bytes, .. } if bytes.starts_with(b"ACK sip:alice2@client.invalid;transport=ws "))));
         let wrong = Endpoint::Reliable {
             peer: flow.peer,
             transport: ReliableTransport::Ws,
@@ -2596,6 +2642,245 @@ mod tests {
             actions
                 .iter()
                 .any(|a| matches!(a, Event::SendPbx { bytes, .. } if bytes.starts_with(b"REFER ")))
+        );
+    }
+    #[test]
+    fn inbound_dialog_mobile_hold_after_registration_refresh() {
+        let (mut owner, flow, event, mut devices, mut registrar) = setup();
+        owner.config.authorized_users.push("123".into());
+        owner.enable_transfer("blue").unwrap();
+        let peer = "127.0.0.1:5060".parse().unwrap();
+        let invite = Message::parse_datagram(b"INVITE sip:alice@pbx.invalid SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-pbx\r\nFrom: <sip:bob@pbx.invalid>;tag=pbx\r\nTo: <sip:alice@ws.invalid>\r\nCall-ID: inbound-hold\r\nCSeq: 1 INVITE\r\nContact: <sip:bob@pbx.invalid>\r\nContent-Length: 0\r\n\r\n", &ParseLimits::default()).unwrap();
+        let actions = owner
+            .receive_pbx(
+                PbxIngress {
+                    times: times(1),
+                    peer,
+                    message: invite,
+                    target: Some((flow.clone(), &event)),
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        let (tx, revision) = route(&actions);
+        let actions = owner
+            .complete_route(
+                RouteCompletion {
+                    times: times(2),
+                    flow: flow.id,
+                    direction: Direction::PbxToWs,
+                    transaction: tx,
+                    revision,
+                    decision: RouteDecision::Relay {
+                        uri: "sip:alice@ws.invalid".into(),
+                    },
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        let bytes = actions
+            .iter()
+            .find_map(|a| match a {
+                Event::SendWs { bytes, .. } if bytes.starts_with(b"INVITE ") => Some(bytes),
+                _ => None,
+            })
+            .unwrap();
+        let forwarded = Message::parse_datagram(bytes, &ParseLimits::default()).unwrap();
+        let raw = String::from_utf8(forwarded.local_response(200, "OK").unwrap())
+            .unwrap()
+            .replace(
+                "Content-Length:",
+                "Contact: <sip:alice@client.invalid;transport=ws>\r\nContent-Length:",
+            );
+        let answer = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        let tag = answer
+            .transaction_fields()
+            .unwrap()
+            .to_tag
+            .unwrap()
+            .to_owned();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            None,
+            answer,
+            &mut devices,
+            &mut registrar,
+            3,
+        )
+        .unwrap();
+        assert!(actions.iter().any(
+            |a| matches!(a, Event::SendPbx { bytes, .. } if bytes.starts_with(b"SIP/2.0 200"))
+        ));
+        let ack = format!(
+            "ACK sip:alice@client.invalid;transport=ws SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-pbx-ack\r\nFrom: <sip:bob@pbx.invalid>;tag=pbx\r\nTo: <sip:alice@ws.invalid>;tag={tag}\r\nCall-ID: inbound-hold\r\nCSeq: 1 ACK\r\nRoute: <sip:127.0.0.1:5062;lr>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+        );
+        let ack = Message::parse_datagram(ack.as_bytes(), &ParseLimits::default()).unwrap();
+        owner
+            .receive_pbx(
+                PbxIngress {
+                    times: times(4),
+                    peer,
+                    message: ack,
+                    target: None,
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        let aor = "sip:alice.blue@lab.invalid";
+        let contact = "sip:alice@client.invalid;transport=ws";
+        let metadata = BTreeMap::from([(
+            contact.into(),
+            ContactMetadata {
+                flow_id: Some(flow.id),
+                ..Default::default()
+            },
+        )]);
+        let (_, registration) = registrar
+            .register_with_metadata(
+                0,
+                aor,
+                Registration {
+                    aor: aor.into(),
+                    call_id: "registration".into(),
+                    cseq: 2,
+                    updates: Changes::Contacts(vec![ContactUpdate {
+                        uri: contact.into(),
+                        expires: 300,
+                        q: 1000,
+                        flow: Some("77".into()),
+                    }]),
+                },
+                metadata,
+                |_| Ok::<_, ()>(()),
+            )
+            .unwrap();
+        let renewed = devices
+            .confirm(
+                0,
+                Claim {
+                    tenant: "blue",
+                    aor,
+                    device_key: "test-device",
+                    contact,
+                    flow: flow.id,
+                },
+                registration.unwrap().revision,
+                &mut registrar,
+            )
+            .unwrap();
+        assert_ne!(renewed.revision, event.revision);
+        let old = owner
+            .legs
+            .get(&(flow.id, Direction::PbxToWs))
+            .unwrap()
+            .proof
+            .clone();
+        assert!(Owner::recheck(0, &flow, &old, &mut devices, &mut registrar).is_err());
+        let mut wrong_tenant = renewed.clone();
+        wrong_tenant.tenant = "other".into();
+        assert!(owner.refresh_flow_proof(&flow, &wrong_tenant).is_err());
+        let other_flow = Flow {
+            alive: Arc::new(AtomicBool::new(true)),
+            ..flow.clone()
+        };
+        assert!(owner.refresh_flow_proof(&other_flow, &renewed).is_err());
+        owner.refresh_flow_proof(&flow, &renewed).unwrap();
+        assert!(owner.refresh_flow_proof(&flow, &event).is_err());
+        let current = owner
+            .legs
+            .get(&(flow.id, Direction::PbxToWs))
+            .unwrap()
+            .proof
+            .clone();
+        Owner::recheck(0, &flow, &current, &mut devices, &mut registrar).unwrap();
+        let refer = format!(
+            "REFER sip:bob@pbx.invalid SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK-transfer\r\nFrom: <sip:alice@ws.invalid>;tag={tag}\r\nTo: <sip:bob@pbx.invalid>;tag=pbx\r\nCall-ID: inbound-hold\r\nCSeq: 2 REFER\r\nRefer-To: <sip:123@ws.invalid>\r\nRoute: <sip:127.0.0.1:5062;lr>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+        );
+        let refer = Message::parse_datagram(refer.as_bytes(), &ParseLimits::default()).unwrap();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            Some(&renewed),
+            refer,
+            &mut devices,
+            &mut registrar,
+            5,
+        )
+        .unwrap();
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Event::SendPbx { bytes, .. } if bytes.starts_with(b"REFER ")))
+        );
+        let body = "v=0\r\na=sendonly\r\n";
+        let hold = format!(
+            "INVITE sip:bob@pbx.invalid SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK-hold\r\nFrom: <sip:alice@ws.invalid>;tag={tag}\r\nTo: <sip:bob@pbx.invalid>;tag=pbx\r\nCall-ID: inbound-hold\r\nCSeq: 3 INVITE\r\nContact: <sip:alice@client.invalid;transport=ws>\r\nRoute: <sip:127.0.0.1:5062;lr>\r\nMax-Forwards: 70\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let hold = Message::parse_datagram(hold.as_bytes(), &ParseLimits::default()).unwrap();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            Some(&renewed),
+            hold,
+            &mut devices,
+            &mut registrar,
+            5,
+        )
+        .unwrap();
+        let sent = send_pbx(&actions);
+        assert_eq!(sent.body(), body.as_bytes());
+        let raw = String::from_utf8(sent.local_response(200, "OK").unwrap())
+            .unwrap()
+            .replace(
+                "Content-Length:",
+                "Contact: <sip:bob@pbx.invalid>\r\nContent-Length:",
+            );
+        let answer = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        let actions = owner
+            .receive_pbx(
+                PbxIngress {
+                    times: times(6),
+                    peer,
+                    message: answer,
+                    target: None,
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        assert!(actions.iter().any(
+            |a| matches!(a, Event::SendWs { bytes, .. } if bytes.starts_with(b"SIP/2.0 200"))
+        ));
+        let ack = format!(
+            "ACK sip:bob@pbx.invalid SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK-hold-ack\r\nFrom: <sip:alice@ws.invalid>;tag={tag}\r\nTo: <sip:bob@pbx.invalid>;tag=pbx\r\nCall-ID: inbound-hold\r\nCSeq: 3 ACK\r\nRoute: <sip:127.0.0.1:5062;lr>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+        );
+        let ack = Message::parse_datagram(ack.as_bytes(), &ParseLimits::default()).unwrap();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            None,
+            ack,
+            &mut devices,
+            &mut registrar,
+            7,
+        )
+        .unwrap();
+        let forwarded = send_pbx(&actions);
+        assert!(
+            matches!(forwarded.start_line(), StartLine::Request { method, uri } if method == "ACK" && uri == "sip:bob@pbx.invalid")
         );
     }
 }

@@ -238,7 +238,10 @@ fn dialog_key(flow: NonZeroU64, direction: Direction, message: &Message) -> Opti
     })
 }
 fn contact_uri(message: &Message) -> Option<String> {
-    let mut values = message.header_values("contact");
+    let mut values = message
+        .headers()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("contact") || name.eq_ignore_ascii_case("m"))
+        .map(|(_, value)| value);
     let value = values.next()?;
     if values.next().is_some() || value.contains(',') {
         return None;
@@ -314,13 +317,7 @@ fn rewrite_contact(message: &Message, uri: &str) -> Result<Message, &'static str
     else {
         return Err("invalid refresh request");
     };
-    if method != "INVITE"
-        || message
-            .transaction_fields()
-            .map_err(|_| "invalid refresh request")?
-            .to_tag
-            .is_none()
-    {
+    if method != "INVITE" {
         return Err("invalid refresh request");
     }
     let mut bytes = format!("{method} {target} SIP/2.0\r\n").into_bytes();
@@ -471,6 +468,9 @@ impl CallPath {
         if !self.proofs.contains_key(flow) && self.proofs.len() >= MAX_PROOFS {
             return Err("call proof capacity");
         }
+        self.owner
+            .refresh_flow_proof(&native_flow, device)
+            .map_err(|_| "conflicting committed call proof")?;
         self.proofs.insert(
             *flow,
             Proof {
@@ -561,6 +561,45 @@ impl CallPath {
             key,
             DialogAlias {
                 uri,
+                expires_ms: now_ms.saturating_add(DIALOG_TTL_MS),
+            },
+        );
+        Ok(())
+    }
+    fn remember_initial_caller_alias(
+        &mut self,
+        flow: NonZeroU64,
+        direction: Direction,
+        response: &Message,
+        now_ms: u64,
+    ) -> Result<(), &'static str> {
+        if !matches!(
+            response.start_line(),
+            StartLine::Response {
+                status: 200..=299,
+                ..
+            }
+        ) {
+            return Ok(());
+        }
+        let fields = response
+            .transaction_fields()
+            .map_err(|_| "invalid dialog response")?;
+        let key = DialogKey {
+            flow,
+            direction,
+            call_id: fields.call_id.to_owned(),
+            from_tag: fields.to_tag.ok_or("invalid dialog response")?.to_owned(),
+            to_tag: fields.from_tag.ok_or("invalid dialog response")?.to_owned(),
+        };
+        if !self.dialog_aliases.contains_key(&key) && self.dialog_aliases.len() >= MAX_ORIGINALS {
+            return Err("dialog capacity");
+        }
+        let user = &self.proofs.get(&flow).ok_or("missing flow")?.sip_user;
+        self.dialog_aliases.insert(
+            key,
+            DialogAlias {
+                uri: format!("sip:{user}@{}", self.advertised),
                 expires_ms: now_ms.saturating_add(DIALOG_TTL_MS),
             },
         );
@@ -785,7 +824,8 @@ impl CallPath {
             )
             .map_err(|_| "invalid call")?;
             self.track(flow.id, Direction::WsToPbx, &message, now_ms)?;
-            result
+            let contact = contact_uri(&message).ok_or("invalid initial contact")?;
+            rewrite_contact(&result, &contact)?
         } else if message.header_values("route").next().is_some()
             && matches!(message.start_line(), StartLine::Request { .. })
         {
@@ -937,7 +977,8 @@ impl CallPath {
             )
             .map_err(|_| "invalid PBX invite")?;
             self.track(proof.flow.id, Direction::PbxToWs, &message, now_ms)?;
-            (mapped, Some(proof))
+            let contact = contact_uri(&message).ok_or("invalid initial contact")?;
+            (rewrite_contact(&mapped, &contact)?, Some(proof))
         } else {
             (message, None)
         };
@@ -1004,6 +1045,13 @@ impl CallPath {
                             direction,
                             transaction: id.0,
                         });
+                        if initial(&message) {
+                            let user = &self.proofs.get(&flow).ok_or("missing flow")?.sip_user;
+                            message = rewrite_contact(
+                                &message,
+                                &format!("sip:{user}@{}", self.advertised),
+                            )?;
+                        }
                         if matches!(message.start_line(), StartLine::Request { method, .. } if method == "INVITE")
                             && message
                                 .transaction_fields()
@@ -1073,6 +1121,14 @@ impl CallPath {
                             )
                         {
                             self.remember_alias(flow, direction, &message, now_ms)?;
+                            if refresh_key
+                                .as_ref()
+                                .is_none_or(|key| !self.refreshes.contains_key(key))
+                            {
+                                self.remember_initial_caller_alias(
+                                    flow, direction, &message, now_ms,
+                                )?;
+                            }
                             if let Some(key) = &refresh_key {
                                 self.activate_refresh_alias(key, &message, now_ms)?;
                             }
@@ -1097,6 +1153,13 @@ impl CallPath {
                             direction,
                             transaction: id.0,
                         });
+                        if initial(&message) {
+                            let user = &self.proofs.get(&flow).ok_or("missing flow")?.sip_user;
+                            message = rewrite_contact(
+                                &message,
+                                &format!("sip:{user}@{}", self.advertised),
+                            )?;
+                        }
                         if matches!(message.start_line(), StartLine::Request { method, .. } if method == "INVITE")
                             && message
                                 .transaction_fields()
@@ -1174,6 +1237,14 @@ impl CallPath {
                                     }
                                 ) {
                                     self.remember_alias(flow, direction, &message, now_ms)?;
+                                    if refresh_key
+                                        .as_ref()
+                                        .is_none_or(|key| !self.refreshes.contains_key(key))
+                                    {
+                                        self.remember_initial_caller_alias(
+                                            flow, direction, &message, now_ms,
+                                        )?;
+                                    }
                                     if let Some(key) = &refresh_key {
                                         self.activate_refresh_alias(key, &message, now_ms)?;
                                     }
@@ -1573,6 +1644,42 @@ mod tests {
             forwarded.header_values("contact").next(),
             Some("<sip:m-alice@127.0.0.1:5060>")
         );
+    }
+
+    #[test]
+    fn native_initial_contacts_remain_private_and_outbound_invites_use_aliases() {
+        for (original, native) in [
+            {
+                let original = invite("sip:123@local.sip", "alice", "123", "WS");
+                let transformed =
+                    call_wire::initial_ws(&original, "alice", "blue", "127.0.0.1:5060").unwrap();
+                (original, transformed)
+            },
+            {
+                let original = invite("sip:m-alice@local.sip", "caller", "m-alice.blue", "UDP");
+                let transformed =
+                    call_wire::initial_pbx(&original, "m-alice", "blue", "127.0.0.1:5060").unwrap();
+                (original, transformed)
+            },
+        ] {
+            let private = contact_uri(&original).unwrap();
+            let native = rewrite_contact(&native, &private).unwrap();
+            assert_eq!(contact_uri(&native).as_deref(), Some(private.as_str()));
+            let forwarded = native
+                .forward_request("127.0.0.1:5060", "z9hG4bK-host", None, None)
+                .unwrap();
+            let wire = rewrite_contact(&forwarded, "sip:alice@127.0.0.1:5060").unwrap();
+            assert_eq!(
+                contact_uri(&wire).as_deref(),
+                Some("sip:alice@127.0.0.1:5060")
+            );
+            assert!(
+                !wire
+                    .serialize()
+                    .windows(private.len())
+                    .any(|part| part == private.as_bytes())
+            );
+        }
     }
     #[test]
     fn refresh_contact_is_host_fixed_and_preserves_sdp_and_transaction() {
