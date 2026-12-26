@@ -13,6 +13,13 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- The [full call run and its independent audit](docs/replacement-progress.md#mobile-call-evidence-and-signalr-recovery)
+  now both exit 0. The orchestrator corrected a stale Firebase credential
+  mount in the private chat service. The same six Android cases passed
+  with zero SignalR error lines, down from 69. The two transfers had
+  matching REFER and 202 pairs. The repeat had no UPDATE or BYE 403.
+  Five synthetic audit tests passed in Linux Docker. The original chat
+  image is healthy and the temporary diagnostic image was removed.
 - The Saylo lab runs `ksip:history-6e86f04` with a 65,536-ID push journal.
   Keep this release and `ksip:challenge-98ca22e` with its configuration and
   policy for rollback. Preserve the current journal. The orchestrator

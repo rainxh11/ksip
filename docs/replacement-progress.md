@@ -23,6 +23,68 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Mobile call evidence and SignalR recovery
+
+The call runner can exit 0 even when the Android client repeatedly
+loses its real-time chat connection. The [aggregate audit](../scripts/call_suite_audit.py)
+checks the captured UTF-8 output of a full private run. It requires
+browser audio, six distinct start and pass pairs, five role-specific
+audio and mute checks, two matching REFER and 202 sequences, the final
+success marker and no explicit failures or lines mentioning both
+SignalR and an error. UPDATE and BYE 403 counts are reported separately
+because crossed requests require inspection of both directions.
+The audit cannot establish provider delivery or inspect media itself.
+
+Run the private launcher with `-Scenario all` and preserve its exit code.
+Keep the log outside version control. From a Linux Docker host set
+`CALL_LOG` to the absolute log path and run the following from the repo.
+
+```sh
+docker run --rm --network none --read-only --cap-drop ALL \
+  -v "$PWD/scripts:/scripts:ro" -v "$CALL_LOG:/calls.log:ro" \
+  ksip-dev:0.2.2 python3 -B /scripts/call_suite_audit.py /calls.log
+```
+
+Require both exits to be 0. Audit exit 1 indicates bad invocation or
+unreadable input. Exit 2 indicates a failed or incomplete check. The
+audit prints aggregate counts only. Each line is limited to 65,536
+characters. It tracks one pending REFER sequence per transfer.
+
+The orchestrator traced the repeated duplicate dictionary key to the
+chat server's nested exception logger. A temporary diagnostic image
+recorded exception types and status categories during a separate
+foreground decline case. That case passed while Firebase topic
+subscription raised an OAuth `TokenResponseException`. The lab's chat
+and call push services used different keys for the same project and
+service account. The chat service now mounts the working lab credential
+read-only. The orchestrator saved its previous configuration, restored
+the original chat image, removed the diagnostic image and updated only
+the ignored private preparation files. No call assertions changed.
+The application logger can still mask other exceptions.
+
+The audit owner implemented `3a5eaa8`. Real captures exposed a color
+escape immediately before the SIP marker, which the initial parser
+missed. The orchestrator added colored input coverage and correlated
+counts in `47fe808`. In Linux Docker, `python3 -B scripts/test_call_suite_audit.py -v`
+passed 5/5. The two private full runs used `ksip:history-6e86f04`
+and the same policy, emulator and `Invoke-KsipCalls.ps1 -Scenario all`.
+
+| Evidence | Before chat mount change | After chat mount change |
+|---|---:|---:|
+| Runner exit / separate audit exit | 0 / 2 | 0 / 0 |
+| Browser audio / Android cases | 1/1 and 6/6 | 1/1 and 6/6 |
+| Bidirectional audio and mute / matching REFER and 202 | 5/5 and 2/2 | 5/5 and 2/2 |
+| SignalR error lines | 69 | 0 |
+| Outbound 403 to UPDATE / BYE | 1 / 1 | 0 / 0 |
+
+The restored chat image logged a completed topic subscription and a
+successful connection with no duplicate key errors. Both services had
+zero restarts. All 19 lab containers were running. Asterisk was idle
+with zero calls and channels. The journal contained 363 records. One
+run without crossed-request errors does not establish that the earlier
+phone behavior is fixed. This corrects the lab configuration without
+changing the replacement scores.
+
 ### Bounded push journal recovery
 
 The previous image rejected the new setting at startup (exit 1).
