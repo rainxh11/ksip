@@ -3,6 +3,7 @@ import ssl
 import time
 import uuid
 import errno
+import json
 
 SOURCE = ('172.29.87.20', 5061)
 events = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -30,14 +31,171 @@ def request(transport, call):
             'Contact: <sip:caller@172.29.87.20:5061>\r\n'
             'Max-Forwards: 70\r\nContent-Length: 0\r\n\r\n').encode()
 
-def read_message(sock, buf):
-    while b'\r\n\r\n' not in buf:
-        part = sock.recv(65535)
-        assert part, 'connection closed before response'
-        buf += part
+def read_message(sock, buf, deadline=None):
+    deadline = time.monotonic() + 5 if deadline is None else deadline
+    previous_timeout = sock.gettimeout()
+    try:
+        while b'\r\n\r\n' not in buf:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, 'stream message deadline expired'
+            sock.settimeout(remaining)
+            part = sock.recv(65535)
+            assert part, 'connection closed before response'
+            buf += part
+            assert len(buf) <= 65535, 'unbounded stream message'
+    finally:
+        sock.settimeout(previous_timeout)
     head, buf = buf.split(b'\r\n\r\n', 1)
     assert b'Content-Length: 0' in head
     return head, buf
+
+def header(message, name):
+    prefix = name.lower().encode() + b':'
+    values = [line.split(b':', 1)[1].strip() for line in message.split(b'\r\n')[1:]
+              if line.lower().startswith(prefix)]
+    assert len(values) == 1, (name, values)
+    return values[0]
+
+def correlated(message, call, cseq):
+    assert header(message, 'call-id') == call.encode(), message
+    assert header(message, 'cseq') == cseq.encode(), message
+
+def top_via_branch(message):
+    line = next(line for line in message.split(b'\r\n')[1:] if line.lower().startswith(b'via:'))
+    via = line.split(b':', 1)[1].split(b',', 1)[0].strip()
+    assert via.startswith(b'SIP/2.0/UDP '), via
+    branches = [part.split(b'=', 1)[1] for part in via.split(b';')[1:]
+                if part.lower().startswith(b'branch=')]
+    assert len(branches) == 1, via
+    return branches[0]
+
+def event_for(call, cseq, start):
+    packet, peer = events.recvfrom(65535)
+    assert peer == ('172.29.87.11', 5060), peer
+    assert packet.startswith(start), packet
+    correlated(packet, call, cseq)
+    return packet
+
+def marker_for(call, kind):
+    packet, peer = events.recvfrom(4096)
+    assert peer == ('172.29.87.11', 5060), peer
+    prefix = b'KSIP-STREAM-EVENT '
+    assert packet.startswith(prefix), packet
+    value = json.loads(packet[len(prefix):])
+    assert value['call_id'] == call and value['kind'] == kind, value
+    return value
+
+def invite_final(client, buf, call, status):
+    deadline = time.monotonic() + 5
+    for _ in range(8):
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, 'INVITE response deadline expired'
+        client.settimeout(remaining)
+        msg, buf = read_message(client, buf, deadline)
+        correlated(msg, call, '1 INVITE')
+        if msg.startswith(status):
+            client.settimeout(5)
+            return msg, buf
+        assert msg.startswith(b'SIP/2.0 100 '), msg
+    raise AssertionError('too many INVITE responses')
+
+def quiet_connection(client, buf, seconds=5.25):
+    assert not buf, ('unexpected buffered data before quiet interval', buf)
+    started = time.monotonic()
+    client.settimeout(seconds)
+    try:
+        unexpected = client.recv(65535)
+    except socket.timeout:
+        elapsed = time.monotonic() - started
+        assert elapsed >= seconds and elapsed > 5, elapsed
+        return elapsed
+    else:
+        raise AssertionError(f'unexpected data or closed connection during quiet interval: {unexpected!r}')
+    finally:
+        client.settimeout(5)
+
+def idle_dialog(client, buf, target, tls):
+    transport = 'TLS' if tls else 'TCP'
+    call = 'dialog-idle-' + uuid.uuid4().hex
+    flow = (client.getsockname(), client.getpeername())
+    client.sendall(request(transport, call))
+    final, buf = invite_final(client, buf, call, b'SIP/2.0 200 ')
+    assert header(final, 'to') == b'<sip:100@sip.lab.invalid>;tag=uas', final
+    forwarded = event_for(call, '1 INVITE', b'INVITE sip:100@asterisk-a.invalid ')
+    assert b'Via: SIP/2.0/UDP ' in forwarded, forwarded
+    ack = (f'ACK sip:100@asterisk-a.invalid SIP/2.0\r\n'
+           f'Via: SIP/2.0/{transport} 172.29.87.20:5061;branch=z9hG4bK-ack-{call}\r\n'
+           'From: <sip:caller@sip.lab.invalid>;tag=caller\r\n'
+           'To: <sip:100@sip.lab.invalid>;tag=uas\r\n'
+           f'Call-ID: {call}\r\nCSeq: 1 ACK\r\nRoute: <sip:{target[0]}:5060;lr>\r\n'
+           'Max-Forwards: 70\r\nContent-Length: 0\r\n\r\n').encode()
+    client.sendall(ack)
+    event_for(call, '1 ACK', b'ACK ')
+    acknowledged = marker_for(call, 'idle_ack_received')
+    assert acknowledged['bye_delay_seconds'] == 6.0, acknowledged
+    quiet_seconds = quiet_connection(client, buf)
+    bye, buf = read_message(client, buf)
+    assert bye.startswith(b'BYE sip:caller@172.29.87.20:5061 '), bye
+    correlated(bye, call, '2 BYE')
+    assert b'Via: SIP/2.0/' + transport.encode() in bye, bye
+    assert f'branch=z9hG4bK-reverse-{call}'.encode() in bye, bye
+    assert header(bye, 'from') == b'<sip:100@sip.lab.invalid>;tag=uas', bye
+    assert header(bye, 'to') == b'<sip:caller@sip.lab.invalid>;tag=caller', bye
+    assert (client.getsockname(), client.getpeername()) == flow, 'dialog changed connection'
+    sent = marker_for(call, 'idle_bye_sent')
+    assert 5 < sent['ack_to_bye_seconds'] < 15, sent
+    assert sent['branch'] == f'z9hG4bK-reverse-{call}', sent
+    fields = [line for line in bye.split(b'\r\n')[1:]
+              if line.lower().startswith((b'via:', b'from:', b'to:', b'call-id:', b'cseq:'))]
+    client.sendall(b'SIP/2.0 200 OK\r\n' + b'\r\n'.join(fields) + b'\r\nContent-Length: 0\r\n\r\n')
+    response = event_for(call, '2 BYE', b'SIP/2.0 200 ')
+    assert f'branch=z9hG4bK-reverse-{call}'.encode() in response, response
+    assert header(response, 'from') == header(bye, 'from'), response
+    assert header(response, 'to') == header(bye, 'to'), response
+    print('PASS', 'mutual TLS' if tls else 'TCP', 'idle dialog reverse BYE/200',
+          json.dumps(dict(call_id=call, quiet_seconds=round(quiet_seconds, 6),
+                          ack_to_bye_seconds=round(sent['ack_to_bye_seconds'], 6),
+                          source=flow[0], destination=flow[1], same_connection=True), sort_keys=True), flush=True)
+    return buf
+
+def idle_ringing(client, buf, tls):
+    transport = 'TLS' if tls else 'TCP'
+    call = 'cancel-idle-' + uuid.uuid4().hex
+    invite = request(transport, call)
+    client.sendall(invite)
+    ringing, buf = invite_final(client, buf, call, b'SIP/2.0 180 ')
+    assert header(ringing, 'to') == b'<sip:100@sip.lab.invalid>;tag=uas', ringing
+    forwarded = event_for(call, '1 INVITE', b'INVITE sip:100@asterisk-a.invalid ')
+    quiet_seconds = quiet_connection(client, buf)
+    cancel = invite.replace(b'INVITE sip:', b'CANCEL sip:', 1).replace(b'CSeq: 1 INVITE', b'CSeq: 1 CANCEL')
+    client.sendall(cancel)
+    received = set()
+    deadline = time.monotonic() + 5
+    for _ in range(4):
+        remaining = deadline - time.monotonic()
+        assert remaining > 0, 'CANCEL response deadline expired'
+        client.settimeout(remaining)
+        msg, buf = read_message(client, buf, deadline)
+        assert header(msg, 'call-id') == call.encode(), msg
+        if msg.startswith(b'SIP/2.0 200 '):
+            correlated(msg, call, '1 CANCEL')
+            received.add('cancel')
+        else:
+            assert msg.startswith(b'SIP/2.0 487 '), msg
+            correlated(msg, call, '1 INVITE')
+            received.add('invite')
+        if received == {'cancel', 'invite'}:
+            break
+    assert received == {'cancel', 'invite'}, received
+    client.settimeout(5)
+    downstream_cancel = event_for(call, '1 CANCEL', b'CANCEL ')
+    downstream_ack = event_for(call, '1 ACK', b'ACK ')
+    branch = top_via_branch(forwarded)
+    assert top_via_branch(downstream_cancel) == branch, downstream_cancel
+    assert top_via_branch(downstream_ack) == branch, downstream_ack
+    print('PASS', 'mutual TLS' if tls else 'TCP', 'idle ringing CANCEL/200/487 and native ACK',
+          json.dumps(dict(call_id=call, quiet_seconds=round(quiet_seconds, 6)), sort_keys=True), flush=True)
+    return buf
 
 def exercise(target, tls):
     call = uuid.uuid4().hex
@@ -141,6 +299,8 @@ def exercise(target, tls):
         response, _ = events.recvfrom(65535)
         assert response.startswith(b'SIP/2.0 200 '), response
         print('PASS', 'mutual TLS' if tls else 'TCP', '200/ACK and reverse BYE/200', flush=True)
+        buf = idle_dialog(client, buf, target, tls)
+        buf = idle_ringing(client, buf, tls)
     # A replacement connection with the same tuple cannot inherit the closed flow.
     try:
         replacement = connect(target, tls)
