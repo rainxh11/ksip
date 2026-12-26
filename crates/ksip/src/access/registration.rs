@@ -131,6 +131,90 @@ fn unique<'a>(message: &'a Message, name: &'a str) -> Result<Option<&'a str>, Er
     }
     Ok(value)
 }
+/// Keep push/device data only in the dedicated host binding, never in the
+/// request handed to policy, the registrar, the PBX or a client response.
+fn sanitize_register(request: &Message) -> Result<Message, Error> {
+    if !request.body().is_empty() {
+        return Err(Error::Invalid);
+    }
+    let parsed = push::contact::parse(request).map_err(|_| Error::Invalid)?;
+    let StartLine::Request { method, uri } = request.start_line() else {
+        return Err(Error::Invalid);
+    };
+    let contact = parsed
+        .sanitized_contact
+        .strip_prefix('<')
+        .ok_or(Error::Invalid)?;
+    let (contact_uri, parameters) = contact.split_once('>').ok_or(Error::Invalid)?;
+    let mut parts = contact_uri.split(';');
+    let base = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or(Error::Invalid)?;
+    let mut safe_uri = base.to_owned();
+    for part in parts {
+        let name = part.split_once('=').map_or(part, |(n, _)| n);
+        let name = name.to_ascii_lowercase();
+        if name == "+sip.instance" || name == "reg-id" || name.starts_with("pn-") {
+            continue;
+        }
+        safe_uri.push(';');
+        safe_uri.push_str(part);
+    }
+    let mut expiry = None;
+    for parameter in parameters.split(';').filter(|p| !p.is_empty()) {
+        let (name, value) = parameter
+            .trim()
+            .split_once('=')
+            .unwrap_or((parameter.trim(), ""));
+        if name.eq_ignore_ascii_case("expires") {
+            if expiry.is_some() {
+                return Err(Error::Invalid);
+            }
+            expiry = Some(value.parse::<u32>().map_err(|_| Error::Invalid)?);
+        }
+    }
+    let global = unique(request, "expires")?
+        .map(|s| s.trim().parse::<u32>().map_err(|_| Error::Invalid))
+        .transpose()?;
+    let expires = expiry.or(global).ok_or(Error::Invalid)?;
+    if parsed.unregister != (expires == 0) {
+        return Err(Error::Invalid);
+    }
+    let safe_contact = format!("<{safe_uri}>;expires={expires}");
+    let mut out = format!("{method} {uri} SIP/2.0\r\n");
+    let mut wrote_contact = false;
+    for (name, value) in request.headers() {
+        if name.eq_ignore_ascii_case("contact") || name.eq_ignore_ascii_case("m") {
+            if wrote_contact {
+                return Err(Error::Invalid);
+            }
+            out.push_str("Contact: ");
+            out.push_str(&safe_contact);
+            out.push_str("\r\n");
+            wrote_contact = true;
+        } else if name.eq_ignore_ascii_case("x-authorization-jwt")
+            || name.eq_ignore_ascii_case("x-environment")
+            || name.eq_ignore_ascii_case("authorization")
+            || name.eq_ignore_ascii_case("proxy-authorization")
+            || name.to_ascii_lowercase().starts_with("x-saylo-")
+        {
+            continue;
+        } else {
+            out.push_str(name);
+            out.push_str(": ");
+            out.push_str(value);
+            out.push_str("\r\n");
+        }
+    }
+    if !wrote_contact {
+        return Err(Error::Invalid);
+    }
+    let mut bytes = out.into_bytes();
+    bytes.extend_from_slice(b"\r\n");
+    bytes.extend_from_slice(request.body());
+    Message::parse_datagram(&bytes, &ParseLimits::default()).map_err(|_| Error::Invalid)
+}
 fn parse_contact(request: &Message, flow: NonZeroU64) -> Result<(ContactUpdate, String), Error> {
     let contact = unique(request, "contact")?.ok_or(Error::Invalid)?;
     if contact.len() > 2048 || contact.contains(',') {
@@ -203,6 +287,26 @@ fn response_for_client(response: &Message, original: &Message) -> Result<Message
     }
     wire::restore_register_addresses(&base, original).map_err(|_| Error::Invalid)
 }
+fn safe_provisional(response: &Message) -> Result<Message, Error> {
+    let StartLine::Response { status, .. } = response.start_line() else {
+        return Err(Error::Invalid);
+    };
+    let reason = if *status == 100 { "Trying" } else { "Progress" };
+    let mut out = format!("SIP/2.0 {status} {reason}\r\n");
+    for (name, value) in response.headers() {
+        if ["via", "v", "from", "f", "to", "t", "call-id", "i", "cseq"]
+            .iter()
+            .any(|allowed| name.eq_ignore_ascii_case(allowed))
+        {
+            out.push_str(name);
+            out.push_str(": ");
+            out.push_str(value);
+            out.push_str("\r\n");
+        }
+    }
+    out.push_str("Content-Length: 0\r\n\r\n");
+    Message::parse_datagram(out.as_bytes(), &ParseLimits::default()).map_err(|_| Error::Invalid)
+}
 impl Owner {
     pub fn new(capacity: usize) -> Result<Self, Error> {
         if capacity == 0 || capacity > 4096 {
@@ -219,7 +323,7 @@ impl Owner {
     pub fn begin(
         &mut self,
         now: u64,
-        start: Start,
+        mut start: Start,
         token: String,
         submit: impl FnOnce(u64, String, String, String, Duration) -> Result<(), introspection::Error>,
     ) -> Result<u64, Error> {
@@ -251,6 +355,7 @@ impl Owner {
         {
             return Err(Error::Invalid);
         }
+        start.request = sanitize_register(&start.request)?;
         let tx = start
             .request
             .transaction_fields()
@@ -626,6 +731,47 @@ impl Owner {
             publication,
         })
     }
+    /// Restore a correlated provisional response without committing or consuming
+    /// the pending registration. The caller owns transaction deduplication.
+    pub fn provisional(&self, context: Context, response: &Message) -> Result<Message, Error> {
+        let entry = self.entries.get(&context.id).ok_or(Error::Stale)?;
+        if !Self::live(entry, context.now, context.revision) || context.peer != entry.start.upstream
+        {
+            return Err(Error::Stale);
+        }
+        if entry
+            .auth_expires_at
+            .is_none_or(|expiry| context.wall >= expiry)
+        {
+            return Err(Error::Denied);
+        }
+        if !matches!(
+            response.start_line(),
+            StartLine::Response {
+                status: 100..=199,
+                ..
+            }
+        ) {
+            return Err(Error::Invalid);
+        }
+        let expected = entry
+            .forwarded
+            .as_ref()
+            .ok_or(Error::Invalid)?
+            .transaction_fields()
+            .map_err(|_| Error::Invalid)?;
+        let actual = response.transaction_fields().map_err(|_| Error::Invalid)?;
+        if !expected.via.same_transaction_hop(&actual.via)
+            || expected.call_id != actual.call_id
+            || expected.cseq_number != actual.cseq_number
+            || expected.cseq_method != actual.cseq_method
+            || expected.from_tag != actual.from_tag
+            || (expected.to_tag.is_some() && expected.to_tag != actual.to_tag)
+        {
+            return Err(Error::Invalid);
+        }
+        safe_provisional(&response_for_client(response, &entry.start.request)?)
+    }
     /// Consume a matched terminal upstream failure without committing a binding.
     /// Upstream authentication challenges are never forwarded to the client.
     pub fn reject(&mut self, context: Context, response: &Message) -> Result<Message, Error> {
@@ -853,6 +999,143 @@ mod tests {
                 &mut devices,
             )
             .is_err()
+        );
+    }
+    #[test]
+    fn mobile_contact_is_sanitized_before_policy_and_commit() {
+        let mut owner = Owner::new(2).unwrap();
+        let mut initial = start(flow());
+        let contact = "<sip:alice@client.invalid;transport=ws;pn-provider=fcm;pn-prid=private-token;pn-param=private-project>;+sip.instance=\"<urn:uuid:private-device>\";reg-id=1;expires=60";
+        let raw = String::from_utf8(initial.request.serialize()).unwrap()
+            .replace("<sip:alice@client.invalid;transport=ws>;expires=60", contact)
+            .replace("Content-Length: 0", "X-authorization-jwt: private-jwt\r\nX-Saylo-Push-Wake: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nContent-Length: 0");
+        initial.request = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        let id = owner
+            .begin(1, initial, "private-jwt".into(), |_, _, _, _, _| Ok(()))
+            .unwrap();
+        let saved = String::from_utf8(owner.entries[&id].start.request.serialize()).unwrap();
+        for secret in [
+            "private-token",
+            "private-project",
+            "private-device",
+            "private-jwt",
+            "X-Saylo-Push-Wake",
+            "+sip.instance",
+            "reg-id",
+        ] {
+            assert!(!saved.contains(secret));
+        }
+        let transformed = owner.authenticated(2, 10, 7, output(id)).unwrap();
+        let sent = forwarded(&transformed);
+        let upstream = String::from_utf8(sent.serialize()).unwrap();
+        for secret in [
+            "private-token",
+            "private-project",
+            "private-device",
+            "private-jwt",
+            "pn-prid",
+            "+sip.instance",
+            "reg-id",
+        ] {
+            assert!(!upstream.contains(secret));
+        }
+        owner.stage(id, 2, 7, sent.clone()).unwrap();
+        let ok = response(
+            &sent,
+            200,
+            "Contact: <sip:alice@proxy.invalid>;expires=40\r\nExpires: 40\r\n",
+        );
+        let mut registrar =
+            Registrar::new(Limits::default(), &["sip:alice.blue@lab.invalid"]).unwrap();
+        let mut devices = device::Store::new(4).unwrap();
+        let done = owner
+            .complete(
+                Context {
+                    id,
+                    now: 3,
+                    wall: 11,
+                    revision: 7,
+                    peer: "127.0.0.1:5060".parse().unwrap(),
+                },
+                &ok,
+                &mut registrar,
+                &mut devices,
+            )
+            .unwrap();
+        let reply = String::from_utf8(done.response.serialize()).unwrap();
+        let snapshot = registrar
+            .snapshot(3, "sip:alice.blue@lab.invalid", None)
+            .unwrap();
+        let stored = &snapshot.bindings[0].binding.uri;
+        for secret in [
+            "private-token",
+            "private-project",
+            "private-device",
+            "private-jwt",
+            "pn-prid",
+            "+sip.instance",
+            "reg-id",
+        ] {
+            assert!(!reply.contains(secret));
+            assert!(!stored.contains(secret));
+        }
+    }
+    #[test]
+    fn correlated_provisional_does_not_consume_or_commit() {
+        let mut owner = Owner::new(1).unwrap();
+        let id = begin(&mut owner, flow());
+        let sent = forwarded(&owner.authenticated(2, 10, 7, output(id)).unwrap());
+        owner.stage(id, 2, 7, sent.clone()).unwrap();
+        let provisional = response(
+            &sent,
+            100,
+            "WWW-Authenticate: Digest realm=\"private-realm\", nonce=\"private-nonce\"\r\nX-Saylo-Secret: private-marker\r\nContact: <sip:other@host;pn-prid=private-token>\r\n",
+        );
+        let peer = "127.0.0.1:5060".parse().unwrap();
+        let ctx = Context {
+            id,
+            now: 3,
+            wall: 11,
+            revision: 7,
+            peer,
+        };
+        assert!(
+            owner
+                .provisional(
+                    Context {
+                        peer: "127.0.0.1:5061".parse().unwrap(),
+                        ..ctx
+                    },
+                    &provisional
+                )
+                .is_err()
+        );
+        let client = owner.provisional(ctx, &provisional).unwrap();
+        let serialized = String::from_utf8(client.serialize()).unwrap();
+        for secret in [
+            "private-realm",
+            "private-nonce",
+            "private-marker",
+            "private-token",
+            "pn-prid",
+        ] {
+            assert!(!serialized.contains(secret));
+        }
+        assert_eq!(client.transaction_fields().unwrap().cseq_number, 3);
+        assert_eq!(client.header_values("via").count(), 1);
+        assert!(owner.entries.contains_key(&id));
+        let ok = response(
+            &sent,
+            200,
+            "Contact: <sip:alice@proxy.invalid>;expires=40\r\nExpires: 40\r\n",
+        );
+        let mut registrar =
+            Registrar::new(Limits::default(), &["sip:alice.blue@lab.invalid"]).unwrap();
+        let mut devices = device::Store::new(4).unwrap();
+        assert!(
+            owner
+                .complete(ctx, &ok, &mut registrar, &mut devices)
+                .is_ok()
         );
     }
     #[test]
