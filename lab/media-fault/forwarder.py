@@ -50,7 +50,7 @@ def main():
                         if request.get('action') == 'configure':
                             callid, mode = request.get('call_id'), request.get('mode')
                             assert isinstance(callid, str) and callid.startswith('fault-') and len(callid) <= 128
-                            assert mode in ('lost-offer-reply', 'unavailable', 'pass')
+                            assert mode in ('lost-offer-reply', 'lost-delete-reply', 'unavailable', 'pass')
                             assert callid not in modes and len(modes) < 8, 'bounded immutable call modes'
                             modes[callid] = mode
                         elif request.get('action') != 'status':
@@ -62,7 +62,9 @@ def main():
                     cookie, body = packet.split(b' ', 1)
                     request = json.loads(body)
                     command, callid = request.get('command'), request.get('call-id')
-                    assert command in ('offer', 'answer', 'delete') and callid in modes
+                    assert command in ('offer', 'answer', 'delete', 'query') and callid in modes
+                    if command == 'query':
+                        assert request == {'command': 'query', 'call-id': callid}, 'native query must be read-only and call-scoped'
                     assert len(cookie) <= 128 and len(events) < 32, 'forwarder event bound exceeded'
                     mode = modes[callid]
                     target = (RELAY[0], 2224) if mode == 'unavailable' else RELAY
@@ -75,11 +77,16 @@ def main():
                         assert prefix == cookie and len(reply) <= MAX_PACKET, 'upstream reply invalid'
                         result = json.loads(value)
                         event['result'] = result.get('result')
+                        event['error_reason'] = result.get('error-reason')
                         if mode == 'lost-offer-reply' and command == 'offer':
                             assert result.get('result') == 'ok' and result.get('sdp'), 'offer did not allocate'
                             event['allocation_confirmed'] = query(callid)
                             assert event['allocation_confirmed'], 'real relay query did not witness allocation'
                             # The real successful reply is intentionally never sent to KSIP.
+                        elif mode == 'lost-delete-reply' and command == 'delete':
+                            assert result.get('result') == 'ok' and not result.get('sdp'), 'delete did not succeed at real relay'
+                            # Suppress only the real successful deletion reply. A native
+                            # read-only reconciliation query must pass without help.
                         else:
                             ng.sendto(reply, sender)
                             event['reply_forwarded'] = True
