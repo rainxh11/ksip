@@ -49,12 +49,28 @@ def read_message(sock, buf, deadline=None):
     assert b'Content-Length: 0' in head
     return head, buf
 
-def header(message, name):
+def headers(message, name):
     prefix = name.lower().encode() + b':'
-    values = [line.split(b':', 1)[1].strip() for line in message.split(b'\r\n')[1:]
-              if line.lower().startswith(prefix)]
+    return [line.split(b':', 1)[1].strip() for line in message.split(b'\r\n')[1:]
+            if line.lower().startswith(prefix)]
+
+def header(message, name):
+    values = headers(message, name)
     assert len(values) == 1, (name, values)
     return values[0]
+
+def learned_routes(forwarded, final, target, tls):
+    expected = [f'<sip:{target[0]}:5060;transport=udp;lr>'.encode(),
+                (f'<sips:{target[0]}:5061;transport=tcp;lr>' if tls else
+                 f'<sip:{target[0]}:5060;transport=tcp;lr>').encode()]
+    received = [value.strip() for line in headers(forwarded, 'record-route')
+                for value in line.split(b',')]
+    assert received == expected, ('forwarded INVITE Record-Route', received, expected)
+    echoed = [value.strip() for line in headers(final, 'record-route')
+              for value in line.split(b',')]
+    assert echoed == received, ('200 Record-Route changed', echoed, received)
+    assert not headers(forwarded, 'route'), forwarded
+    return b''.join(b'Route: ' + value + b'\r\n' for value in reversed(echoed)).decode('ascii')
 
 def correlated(message, call, cseq):
     assert header(message, 'call-id') == call.encode(), message
@@ -123,14 +139,16 @@ def idle_dialog(client, buf, target, tls):
     assert header(final, 'to') == b'<sip:100@sip.lab.invalid>;tag=uas', final
     forwarded = event_for(call, '1 INVITE', b'INVITE sip:100@asterisk-a.invalid ')
     assert b'Via: SIP/2.0/UDP ' in forwarded, forwarded
+    routes = learned_routes(forwarded, final, target, tls)
     ack = (f'ACK sip:100@asterisk-a.invalid SIP/2.0\r\n'
            f'Via: SIP/2.0/{transport} 172.29.87.20:5061;branch=z9hG4bK-ack-{call}\r\n'
            'From: <sip:caller@sip.lab.invalid>;tag=caller\r\n'
            'To: <sip:100@sip.lab.invalid>;tag=uas\r\n'
-           f'Call-ID: {call}\r\nCSeq: 1 ACK\r\nRoute: <sip:{target[0]}:5060;lr>\r\n'
+           f'Call-ID: {call}\r\nCSeq: 1 ACK\r\n{routes}'
            'Max-Forwards: 70\r\nContent-Length: 0\r\n\r\n').encode()
     client.sendall(ack)
-    event_for(call, '1 ACK', b'ACK ')
+    downstream_ack = event_for(call, '1 ACK', b'ACK sip:100@asterisk-a.invalid ')
+    assert not headers(downstream_ack, 'route'), downstream_ack
     acknowledged = marker_for(call, 'idle_ack_received')
     assert acknowledged['bye_delay_seconds'] == 6.0, acknowledged
     quiet_seconds = quiet_connection(client, buf)
@@ -141,6 +159,7 @@ def idle_dialog(client, buf, target, tls):
     assert f'branch=z9hG4bK-reverse-{call}'.encode() in bye, bye
     assert header(bye, 'from') == b'<sip:100@sip.lab.invalid>;tag=uas', bye
     assert header(bye, 'to') == b'<sip:caller@sip.lab.invalid>;tag=caller', bye
+    assert not headers(bye, 'route'), bye
     assert (client.getsockname(), client.getpeername()) == flow, 'dialog changed connection'
     sent = marker_for(call, 'idle_bye_sent')
     assert 5 < sent['ack_to_bye_seconds'] < 15, sent
@@ -152,6 +171,7 @@ def idle_dialog(client, buf, target, tls):
     assert f'branch=z9hG4bK-reverse-{call}'.encode() in response, response
     assert header(response, 'from') == header(bye, 'from'), response
     assert header(response, 'to') == header(bye, 'to'), response
+    assert not headers(response, 'route'), response
     print('PASS', 'mutual TLS' if tls else 'TCP', 'idle dialog reverse BYE/200',
           json.dumps(dict(call_id=call, quiet_seconds=round(quiet_seconds, 6),
                           ack_to_bye_seconds=round(sent['ack_to_bye_seconds'], 6),
@@ -276,28 +296,40 @@ def exercise(target, tls):
         print('PASS', 'mutual TLS' if tls else 'TCP', 'CANCEL and native ACK', flush=True)
 
         call = 'dialog-' + uuid.uuid4().hex
+        flow = (client.getsockname(), client.getpeername())
         client.sendall(request('TLS' if tls else 'TCP', call))
         while True:
             msg, buf = read_message(client, buf)
             if msg.startswith(b'SIP/2.0 200 '):
                 break
-        assert events.recvfrom(65535)[0].startswith(b'INVITE ')
+        forwarded = event_for(call, '1 INVITE', b'INVITE sip:100@asterisk-a.invalid ')
+        routes = learned_routes(forwarded, msg, target, tls)
         transport = 'TLS' if tls else 'TCP'
         ack = (f'ACK sip:100@asterisk-a.invalid SIP/2.0\r\n'
                f'Via: SIP/2.0/{transport} 172.29.87.20:5061;branch=z9hG4bK-ack-{call}\r\n'
                'From: <sip:caller@sip.lab.invalid>;tag=caller\r\n'
                'To: <sip:100@sip.lab.invalid>;tag=uas\r\n'
-               f'Call-ID: {call}\r\nCSeq: 1 ACK\r\nRoute: <sip:{target[0]}:5060;lr>\r\n'
+               f'Call-ID: {call}\r\nCSeq: 1 ACK\r\n{routes}'
                'Max-Forwards: 70\r\nContent-Length: 0\r\n\r\n').encode()
         client.sendall(ack)
-        assert events.recvfrom(65535)[0].startswith(b'ACK ')
+        downstream_ack = event_for(call, '1 ACK', b'ACK sip:100@asterisk-a.invalid ')
+        assert not headers(downstream_ack, 'route'), downstream_ack
         bye, buf = read_message(client, buf)
-        assert bye.startswith(b'BYE '), bye
+        assert bye.startswith(b'BYE sip:caller@172.29.87.20:5061 '), bye
+        correlated(bye, call, '2 BYE')
         assert b'Via: SIP/2.0/' + transport.encode() in bye, bye
+        assert f'branch=z9hG4bK-reverse-{call}'.encode() in bye, bye
+        assert header(bye, 'from') == b'<sip:100@sip.lab.invalid>;tag=uas', bye
+        assert header(bye, 'to') == b'<sip:caller@sip.lab.invalid>;tag=caller', bye
+        assert not headers(bye, 'route'), bye
+        assert (client.getsockname(), client.getpeername()) == flow, 'dialog changed connection'
         fields = [line for line in bye.split(b'\r\n')[1:] if line.lower().startswith((b'via:', b'from:', b'to:', b'call-id:', b'cseq:'))]
         client.sendall(b'SIP/2.0 200 OK\r\n' + b'\r\n'.join(fields) + b'\r\nContent-Length: 0\r\n\r\n')
-        response, _ = events.recvfrom(65535)
-        assert response.startswith(b'SIP/2.0 200 '), response
+        response = event_for(call, '2 BYE', b'SIP/2.0 200 ')
+        assert f'branch=z9hG4bK-reverse-{call}'.encode() in response, response
+        assert header(response, 'from') == header(bye, 'from'), response
+        assert header(response, 'to') == header(bye, 'to'), response
+        assert not headers(response, 'route'), response
         print('PASS', 'mutual TLS' if tls else 'TCP', '200/ACK and reverse BYE/200', flush=True)
         buf = idle_dialog(client, buf, target, tls)
         buf = idle_ringing(client, buf, tls)
