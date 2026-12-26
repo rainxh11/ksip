@@ -17,6 +17,7 @@ PBX = '172.29.92.11'
 RELAY = ('172.29.92.12', 2223)
 SOURCE = ('172.29.92.20', 5061)
 CALLS = {}
+MEDIA = {}
 RESULTS = []
 
 
@@ -129,14 +130,21 @@ def media_echo():
         rtp.bind((SOURCE[0], 12000))
         sip.settimeout(10)
         rtp.settimeout(.15)
-        def response(status, method):
+        def response(status, method, cseq=1):
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
-                packet = sip.recv(65535).decode('ascii')
+                sip.settimeout(max(.001, deadline - time.monotonic()))
+                try:
+                    data, sender = sip.recvfrom(65535)
+                except TimeoutError:
+                    break
+                assert sender == KSIP, 'SIP response bypassed KSIP'
+                packet = data.decode('ascii')
                 trace.append(packet)
-                if packet.startswith(f'SIP/2.0 {status} ') and header(packet, 'Call-ID') == callid and header(packet, 'CSeq').endswith(' ' + method):
+                (OUT / 'media-responses.log').write_text('\n---\n'.join(trace), encoding='utf-8')
+                if packet.startswith(f'SIP/2.0 {status} ') and header(packet, 'Call-ID') == callid and header(packet, 'CSeq') == f'{cseq} {method}':
                     return packet
-                if re.match(r'SIP/2.0 [3456]', packet):
+                if re.match(r'SIP/2.0 [23456]', packet) and header(packet, 'Call-ID') == callid and header(packet, 'CSeq') == f'{cseq} {method}':
                     raise AssertionError('unexpected final SIP response')
             raise AssertionError('SIP response deadline')
         sip.sendto(invite, KSIP)
@@ -166,24 +174,71 @@ def media_echo():
         assert dest[0] == RELAY[0] and 30000 <= dest[1] <= 30100, 'answer SDP did not anchor RTP at relay'
         query = ng('query', **{'call-id': callid})
         assert query.get('result') == 'ok' and query.get('tags'), 'live relay session missing'
-        sample = bytes((i % 256 for i in range(160)))
-        echoed = False
-        for i in range(40):
-            frame = struct.pack('!BBHII', 0x80, 0, i, i * 160, 0x12345678) + sample
-            rtp.sendto(frame, dest)
-            try:
-                incoming, sender = rtp.recvfrom(2048)
-                if sender[0] == RELAY[0] and len(incoming) >= 172 and incoming[12:172] == sample:
-                    echoed = True
-                    break
-            except TimeoutError:
-                pass
-        assert echoed, 'no matching PCMU echo from relay'
+        def echo(sample, sequence):
+            for i in range(sequence, sequence + 40):
+                frame = struct.pack('!BBHII', 0x80, 0, i, i * 160, 0x12345678) + sample
+                rtp.sendto(frame, dest)
+                try:
+                    incoming, sender = rtp.recvfrom(2048)
+                    if sender == dest and len(incoming) >= 172 and incoming[0] >> 6 == 2 and incoming[1] & 0x7f == 0 and incoming[12:172] == sample:
+                        return
+                except TimeoutError:
+                    pass
+            raise AssertionError('no matching PCMU echo from original relay endpoint')
+        before = bytes((i % 256 for i in range(160)))
+        echo(before, 0)
+        CALLS['media'] = callid
+        MEDIA.update({'before': before, 'endpoint': dest, 'refresh_attempted': True})
+        # This profile rejects SDP refreshes locally; the established target,
+        # dialog tags and loose route set must still describe a valid request.
+        refresh_branch = 'z9hG4bK-media-refresh-' + secrets.token_hex(12)
+        refresh_via = f'Via: SIP/2.0/UDP {SOURCE[0]}:{SOURCE[1]};branch={refresh_branch};rport\r\n'
+        refresh_sdp = sdp.replace('o=probe 4 4 ', 'o=probe 4 5 ')
+        refresh = (f'INVITE {uri} SIP/2.0\r\n{refresh_via}{dialog}CSeq: 2 INVITE\r\n'
+                   f'Contact: <sip:caller@{SOURCE[0]}:{SOURCE[1]}>\r\nContent-Type: application/sdp\r\n'
+                   f'Content-Length: {len(refresh_sdp.encode())}\r\n\r\n{refresh_sdp}').encode()
+        sip.sendto(refresh, KSIP)
+        rejected = response(488, 'INVITE', 2)
+        assert header(rejected, 'From') == header(final, 'From'), 'rejection changed local dialog tag'
+        assert header(rejected, 'To') == header(final, 'To'), 'rejection changed remote dialog tag'
+        assert re.search(r'(?i)\bbranch=([^;\s,]+)', header(rejected, 'Via')).group(1) == refresh_branch, 'rejection changed transaction branch'
+        rejected_ack = (f'ACK {uri} SIP/2.0\r\n{refresh_via}{dialog}CSeq: 2 ACK\r\n'
+                        'Content-Length: 0\r\n\r\n').encode()
+        sip.sendto(rejected_ack, KSIP)
+        requests_log = OUT / 'media-refresh-requests.log'
+        requests_log.write_text(refresh.decode('ascii') + '\n---\n' + rejected_ack.decode('ascii'), encoding='utf-8')
+        preserved = ng('query', **{'call-id': callid})
+        assert preserved.get('result') == 'ok', 'refresh failure deleted established relay session'
+        assert set(preserved.get('tags', {})) == set(query['tags']), 'refresh failure changed relay dialog tags'
+        after = secrets.token_bytes(160)
+        assert after != before, 'post-failure PCMU payload must be distinct'
+        echo(after, 1000)
+        MEDIA['after'] = after
+        update_branch = 'z9hG4bK-media-update-' + secrets.token_hex(12)
+        update_sdp = sdp.replace('o=probe 4 4 ', 'o=probe 4 6 ')
+        update = (f'UPDATE {uri} SIP/2.0\r\nVia: SIP/2.0/UDP {SOURCE[0]}:{SOURCE[1]};branch={update_branch};rport\r\n'
+                  f'{dialog}CSeq: 3 UPDATE\r\nContact: <sip:caller@{SOURCE[0]}:{SOURCE[1]}>\r\n'
+                  f'Content-Type: application/sdp\r\nContent-Length: {len(update_sdp.encode())}\r\n\r\n{update_sdp}').encode()
+        with requests_log.open('a', encoding='utf-8') as log:
+            log.write('\n---\n' + update.decode('ascii'))
+        MEDIA['update_attempted'] = True
+        sip.sendto(update, KSIP)
+        update_rejected = response(488, 'UPDATE', 3)
+        assert header(update_rejected, 'From') == header(final, 'From'), 'UPDATE rejection changed local dialog tag'
+        assert header(update_rejected, 'To') == header(final, 'To'), 'UPDATE rejection changed remote dialog tag'
+        assert re.search(r'(?i)\bbranch=([^;\s,]+)', header(update_rejected, 'Via')).group(1) == update_branch, 'UPDATE rejection changed transaction branch'
+        preserved = ng('query', **{'call-id': callid})
+        assert preserved.get('result') == 'ok', 'UPDATE failure deleted established relay session'
+        assert set(preserved.get('tags', {})) == set(query['tags']), 'UPDATE failure changed relay dialog tags'
+        after_update = secrets.token_bytes(160)
+        assert after_update not in (before, after), 'post-UPDATE PCMU payload must be distinct'
+        echo(after_update, 2000)
+        MEDIA['after_update'] = after_update
         bye = (f'BYE {uri} SIP/2.0\r\nVia: SIP/2.0/UDP {SOURCE[0]}:{SOURCE[1]};branch=z9hG4bK-media-bye;rport\r\n'
-               f'{dialog}CSeq: 2 BYE\r\nContent-Length: 0\r\n\r\n').encode()
+               f'{dialog}CSeq: 4 BYE\r\nContent-Length: 0\r\n\r\n').encode()
         sip.sendto(bye, KSIP)
-        response(200, 'BYE')
-    CALLS['media'] = callid
+        response(200, 'BYE', 4)
+        MEDIA['completed'] = True
     (OUT / 'media-responses.log').write_text('\n---\n'.join(trace), encoding='utf-8')
     wait_removed(callid)
 
@@ -251,6 +306,32 @@ def packets(path):
         yield src, dst, sport, dport, payload[8:length], timestamp
 
 
+def refresh_isolation_assertions():
+    assert MEDIA.get('refresh_attempted'), 'media call did not reach the refresh attempt'
+    downstream = []
+    upstream = []
+    for src, dst, _, _, packet, _ in packets(OUT / 'asterisk.pcap'):
+        if (src, dst) not in ((KSIP[0], PBX), (PBX, KSIP[0])):
+            continue
+        text = packet.decode('ascii')
+        if header(text, 'Call-ID') != CALLS['media']:
+            continue
+        cseq = header(text, 'CSeq')
+        if src == KSIP[0]:
+            downstream.append((text.split('\r\n', 1)[0], cseq))
+        else:
+            upstream.append((text.split('\r\n', 1)[0], cseq))
+    leaked = [item for item in downstream if item[1] in ('2 INVITE', '2 ACK', '3 UPDATE')]
+    leaked.extend(item for item in upstream if item[1] == '3 UPDATE')
+    assert not leaked, f'locally rejected refresh traffic reached Asterisk: {leaked}'
+    assert any(line.startswith('INVITE ') and cseq == '1 INVITE' for line, cseq in downstream), 'capture missed original downstream INVITE'
+    assert any(line.startswith('ACK ') and cseq == '1 ACK' for line, cseq in downstream), 'capture missed original downstream ACK'
+    assert MEDIA.get('update_attempted'), 'media call did not reach the UPDATE attempt'
+    assert MEDIA.get('completed'), 'refresh/UPDATE media call did not finish'
+    assert any(line.startswith('BYE ') and cseq == '4 BYE' for line, cseq in downstream), 'capture missed post-refresh BYE'
+    assert any(line.startswith('SIP/2.0 200 ') and cseq == '4 BYE' for line, cseq in upstream), 'capture missed post-refresh BYE/200'
+
+
 def capture_assertions():
     assert set(CALLS) == {'answer', 'reject', 'cancel', 'media'}, 'incomplete scenarios'
     relay_packets = list(packets(OUT / 'relay.pcap'))
@@ -307,20 +388,33 @@ def capture_assertions():
             elapsed = operations[-1][2] - min(final_times)
             assert 31 <= elapsed <= 36, f'{name}: delete after {elapsed:.3f}s'
             summary[name]['final_to_delete_seconds'] = round(elapsed, 3)
-    sample = bytes((i % 256 for i in range(160)))
-    rtp = [(s, d, sp, dp) for s, d, sp, dp, data, _ in relay_packets
-           if len(data) >= 172 and data[0] >> 6 == 2 and data[1] & 0x7f == 0 and data[12:172] == sample]
     legs = [(SOURCE[0], RELAY[0]), (RELAY[0], PBX), (PBX, RELAY[0]), (RELAY[0], SOURCE[0])]
-    for src, dst in legs:
-        assert any(s == src and d == dst and (30000 <= sp <= 30100 or 30000 <= dp <= 30100) for s, d, sp, dp in rtp), f'missing RTP relay leg {src}->{dst}'
+    original_ports = {}
+    for phase in ('before', 'after', 'after_update'):
+        assert phase in MEDIA, f'missing {phase} media evidence'
+        rtp = [(s, d, sp, dp) for s, d, sp, dp, data, _ in relay_packets
+               if len(data) >= 172 and data[0] >> 6 == 2 and data[1] & 0x7f == 0 and data[12:172] == MEDIA[phase]]
+        for src, dst in legs:
+            ports = {(sp, dp) for s, d, sp, dp in rtp if s == src and d == dst and (30000 <= sp <= 30100 or 30000 <= dp <= 30100)}
+            assert ports, f'{phase}: missing RTP relay leg {src}->{dst}'
+            if phase == 'before':
+                original_ports[(src, dst)] = ports
+            else:
+                assert ports == original_ports[(src, dst)], f'{phase}: RTP endpoints changed on {src}->{dst}'
+        assert any(s == SOURCE[0] and d == RELAY[0] and dp == MEDIA['endpoint'][1] for s, d, _, dp in rtp), f'{phase}: media did not use original answer port'
+        assert any(s == RELAY[0] and d == SOURCE[0] and sp == MEDIA['endpoint'][1] for s, d, sp, _ in rtp), f'{phase}: echo did not use original answer port'
+    refresh_isolation_assertions()
+    summary['media']['rejected_refreshes'] = ['2 INVITE / 2 ACK', '3 UPDATE']
+    summary['media']['preserved_relay_endpoint'] = list(MEDIA['endpoint'])
+    summary['media']['rtp_payload_phases'] = ['before', 'after', 'after_update']
     (OUT / 'capture-summary.json').write_text(json.dumps({'calls': summary, 'rtp_legs': legs}, indent=2) + '\n', encoding='utf-8')
 
 
-def wait_capture():
+def wait_capture(assertions=capture_assertions):
     deadline = time.monotonic() + 5
     while True:
         try:
-            capture_assertions()
+            assertions()
             return
         except AssertionError:
             if time.monotonic() >= deadline:
@@ -334,6 +428,7 @@ def main():
         for name in ('answer', 'reject', 'cancel'):
             case('sipp-' + name, lambda name=name: run_sipp(name))
         case('bidirectional-rtp-and-retransmit', media_echo)
+        case('rejected-refresh-downstream-isolation', lambda: wait_capture(refresh_isolation_assertions))
         case('capture-and-ng-lifecycle', wait_capture)
     failures = sum(item['error'] is not None for item in RESULTS)
     suite = ET.Element('testsuite', name='ksip-media', tests=str(len(RESULTS)), failures=str(failures))
