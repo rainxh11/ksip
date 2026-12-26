@@ -92,6 +92,7 @@ fn csharp_proxy(bytes: &[u8], init: &Initialization) -> Result<()> {
         ("102", "asterisk-a.invalid"),
         ("110", "serial.invalid"),
         ("111", "parallel.invalid"),
+        ("112", "redirect.invalid"),
     ] {
         let input = request("INVITE", &format!("sip:{user}@sip.lab.invalid"));
         if !matches!(runtime.invoke_for_proxy(init,input)?, Ok(Decision::Relay(ref t)) if t.uri == format!("sip:{user}@{domain}") && t.listener.is_none())
@@ -100,7 +101,7 @@ fn csharp_proxy(bytes: &[u8], init: &Initialization) -> Result<()> {
         }
     }
     println!(
-        "C# UDP proxy passed 5 relay targets, 6 replies, import, initialization and invocation restrictions"
+        "C# UDP proxy passed 6 relay targets, 6 replies, import, initialization and invocation restrictions"
     );
     Ok(())
 }
@@ -166,6 +167,7 @@ fn main() -> Result<()> {
     for (source, expected) in [
         ("sip:110@sip.lab.invalid", "sip:110@serial.invalid"),
         ("sip:111@sip.lab.invalid", "sip:111@parallel.invalid"),
+        ("sip:112@sip.lab.invalid", "sip:112@redirect.invalid"),
     ] {
         if !matches!(runtime.invoke_for_proxy(&init, request("INVITE", source))?, Ok(Decision::Relay(ref target)) if target.uri == expected && target.listener.is_none())
         {

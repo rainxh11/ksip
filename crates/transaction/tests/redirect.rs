@@ -327,15 +327,8 @@ fn alternate_timeout_after_consumed_redirect_is_cached_408() {
     let retransmit = e.tick(32_510);
     assert!(requests(&retransmit, "INVITE").is_empty());
     assert_eq!(responses(&retransmit).len(), 1);
-    assert!(
-        sends(&retransmit)
-            .iter()
-            .all(|(peer, _)| *peer == caller())
-    );
-    assert_eq!(
-        responses(&retransmit)[0].serialize(),
-        finals[0].serialize()
-    );
+    assert!(sends(&retransmit).iter().all(|(peer, _)| *peer == caller()));
+    assert_eq!(responses(&retransmit)[0].serialize(), finals[0].serialize());
 }
 
 #[test]

@@ -1,6 +1,6 @@
 """Real-process redirect policy wire gate, isolated in Docker --network none.
 
-Usage: python3 -Bu scripts/redirect_wire.py KSIP_BINARY PROXY_WASM
+Usage: python3 -Bu scripts/redirect_wire.py KSIP_BINARY PROXY_WASM [--csharp]
 """
 import shutil
 import socket
@@ -13,7 +13,6 @@ from fork_challenge_wire import (CONFIG, PEERS, PROXY, branch_ack, headers,
                                  no_packets, one, ready, receive, request, response)
 
 TARGET = b"sip:112@127.0.0.4:15071"
-CONFIG += 'redirect_domain = "redirect.invalid"\n'
 
 
 def req(method, case, user="112", to=None):
@@ -44,6 +43,7 @@ def redirected(client, primary, alternate, case, contact):
     invite, first = start(client, primary, case)
     # A retransmission while the first branch is pending must not create a branch.
     client.sendto(invite, PROXY)
+    assert one(receive(client, b"SIP/2.0 100 ", case), "cseq") == b"1 INVITE"
     no_packets(primary, .15)
     extra = [b"Contact: " + contact, b"X-Untrusted: never-copy"]
     response(primary, first, "302 Moved Temporarily", "redirect", extra, b"untrusted body")
@@ -152,27 +152,42 @@ def run(client, primary, alternate):
     print("PASS busy, redirect loop, 503, ordinary routing and CANCEL", flush=True)
 
 
+def disabled(client, primary, alternate):
+    case = "disabled"
+    invite = req("INVITE", case)
+    client.sendto(invite, PROXY)
+    receive(client, b"SIP/2.0 100 ", case)
+    final_and_ack(client, invite, case, 500)
+    for sock in (primary, alternate):
+        no_packets(sock, .2)
+    print("PASS absent redirect domain denies the guest target before relay", flush=True)
+
+
 def main():
     if not Path("/.dockerenv").is_file() or {p.name for p in Path("/sys/class/net").iterdir()} != {"lo"}:
         raise SystemExit("run inside Docker --network none")
-    if len(sys.argv) != 3:
+    if len(sys.argv) < 3 or sys.argv[3:] not in ([], ["--csharp"]):
         raise SystemExit(__doc__)
+    config = CONFIG
+    if sys.argv[3:]:
+        config = config.replace("[routing]", '[routing]\nprofile = "csharp-proxy"')
     with tempfile.TemporaryDirectory() as tmp, socket.socket(type=socket.SOCK_DGRAM) as client, \
             socket.socket(type=socket.SOCK_DGRAM) as primary, socket.socket(type=socket.SOCK_DGRAM) as alternate:
         client.bind(("127.0.0.2", 15061))
         for sock, address in zip((primary, alternate), PEERS):
             sock.bind(address)
         path = Path(tmp) / "server.toml"
-        path.write_text(CONFIG)
         shutil.copyfile(sys.argv[2], path.with_name("router.wasm"))
-        with subprocess.Popen([sys.argv[1], "--config", str(path)]) as server:
-            try:
-                ready(client, server)
-                run(client, primary, alternate)
-            finally:
-                server.terminate()
-                server.wait(timeout=10)
-            assert server.returncode == 0
+        for check, extra in ((run, 'redirect_domain = "redirect.invalid"\n'), (disabled, "")):
+            path.write_text(config + extra)
+            with subprocess.Popen([sys.argv[1], "--config", str(path)]) as server:
+                try:
+                    ready(client, server)
+                    check(client, primary, alternate)
+                finally:
+                    server.terminate()
+                    server.wait(timeout=10)
+                assert server.returncode == 0
 
 
 if __name__ == "__main__":
