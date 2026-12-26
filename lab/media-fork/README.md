@@ -1,10 +1,10 @@
 # Two-target SIP fork and RTPengine gate
 
-This opt-in Docker lab is a **pending gate**, not acceptance evidence until it has completed against a fork-enabled server. It uses one real KSIP proxy, the existing `proxy-lab` routing component, real RTPengine, two fixed synthetic single-dialog UDP UAS endpoints and a synthetic PCMU caller. All traffic stays on the internal `172.29.98.0/24` network; no host ports are published. The two UASs are deliberately direct trusted endpoints, not downstream proxies or Asterisk. The test-only raw socket observer shares the relay network namespace, has only `NET_RAW`, and reports only NG command, branch and result to the caller. It does not save packets, SDP, call IDs or media.
+This opt-in Docker lab uses one real KSIP proxy, the existing `proxy-lab` routing component, real RTPengine, two fixed synthetic single-dialog UDP UAS endpoints and a synthetic PCMU caller. All traffic stays on the internal `172.29.98.0/24` network; no host ports are published. The two UASs are deliberately direct trusted endpoints, not downstream proxies or Asterisk. The test-only raw socket observer shares the relay network namespace, has only `NET_RAW`, and reports NG command, branch, isolation and tag flags and result to the caller. It does not save packets, SDP, call IDs or media.
 
 The gate requires two distinct actual downstream INVITE branches and relay offers; bodyless 180 responses; a winner 200 with relay SDP; an ACK to that dialog; and two-way PCMU packets through RTPengine. It then requires a CANCEL matching the losing Via branch, a deliberately delayed real 487, the transaction ACK, and a successful NG delete specifically for that branch. The losing endpoint sends packets to its deleted relay port while the winner continues transmitting and receiving. Finally the winner sends BYE, gets 200, and the test requires a successful winner branch NG delete and an unknown-call-id relay query. Neither the fixture nor the probe sends delete requests to RTPengine.
 
-The losing endpoint has no SDP answer in this scenario, so this gate cannot show previously established losing-branch media stopping. SDP-bearing provisional responses and early media, upstream caller CANCEL, simultaneous 2xx, serial routing, PCMA, WebRTC, NAT, Asterisk interoperability and production readiness require separate tests. No such result is claimed here. Gate failure, an unexecuted gate, and fixture unit tests alone are not acceptance.
+The losing endpoint has no SDP answer in this scenario, so this gate cannot show previously established losing-branch media stopping. SDP-bearing provisional responses and early media, upstream caller CANCEL, serial routing, PCMA, WebRTC, NAT, Asterisk interoperability and production readiness require separate tests. No such result is claimed here. Gate failure, an unexecuted gate, and fixture unit tests alone are not acceptance.
 
 On a Linux Docker host, provide a separately built server image containing the fork/media runtime and the validated `proxy-lab` WebAssembly component. The server profile uses the opt-in `[proxy.group] media_single_dialog = true` assertion and fixes the only permitted endpoints in `server.toml`; use the same committed source for the server and component. The runner does not build images or pull missing ones. It needs the existing `ksip-dev:0.2.2` and `ksip-p1-sip-relay:mr26.1.1.9` images, and a free `172.29.98.0/24` subnet.
 
@@ -22,12 +22,36 @@ docker run --rm --network none -e PYTHONDONTWRITEBYTECODE=1 \
   python3 -m unittest -v test_fixtures
 ```
 
-On 2026-12-26, the fixture tests passed 4/4. Compose configuration and shell syntax passed. An intentionally pre-feature server (`2ae348c`) rejected the opt-in configuration and the Compose gate exited 1; this negative run verifies no acceptance against that older binary. The fork-enabled positive integration gate has not yet been executed.
+On 2026-12-26, the fixture tests passed 5/5. Compose configuration and shell syntax passed. An intentionally pre-feature server (`2ae348c`) rejected the opt-in configuration and the Compose gate exited 1; this negative run verifies no acceptance against that older binary. The fork-enabled candidate passed the three live cases described here. See [replacement progress](../../docs/replacement-progress.md) for release evidence.
 
 ## Late second 2xx scenario
 
-Run a fresh isolated lab with `KSIP_MEDIA_FORK_SCENARIO=late-200` and the same image and component variables above. The default remains `baseline`; run both separately. The second endpoint sends its 200 at least 400 ms after receiving the actual branch-matched CANCEL. The probe requires both distinct tagged 200 dialogs and contacts, ACKs to each, both branch answers and bidirectional PCMU through the relay. It sends BYE to the second dialog, requires its successful branch delete and continued bidirectional media on the first, then BYEs the first and requires its delete and relay call absence. The fixture checks timestamps, dialog identities, absence of proxy-generated BYEs and no successful branch deletes before the test sends BYE. Neither test client issues a relay delete. This scenario is pending until a successful live run; it does not test simultaneous 2xx.
+Run a fresh isolated lab with `KSIP_MEDIA_FORK_SCENARIO=late-200` and the same image and component variables above. The default remains `baseline`; run both separately. The second endpoint sends its 200 at least 400 ms after receiving the actual branch-matched CANCEL. The probe requires both distinct tagged 200 dialogs and contacts, ACKs to each, both branch answers and bidirectional PCMU through the relay. It sends BYE to the second dialog, requires its successful branch delete and continued bidirectional media on the first, then BYEs the first and requires its delete and relay call absence. The fixture checks timestamps, dialog identities, absence of proxy-generated BYEs and no successful branch deletes before the test sends BYE. Neither test client issues a relay delete.
 
 ```sh
 KSIP_MEDIA_FORK_SCENARIO=late-200 sh lab/media-fork/run.sh
 ```
+
+## Overlapping successful responses
+
+Run `KSIP_MEDIA_FORK_SCENARIO=overlap sh lab/media-fork/run.sh`. The two
+synthetic peers schedule their responses against the same Linux monotonic
+clock. Both transmissions must fall within 50 ms of each other. The caller
+receives both 200s before ACKing either. The probe accepts either arrival
+order and checks media and teardown on both dialogs as in the late case.
+
+## Relay isolation
+
+Each native Via branch has an independent RTPengine call ID formed by
+prefixing the KSIP-generated Via branch with `ksip-fork-`. The SIP Call-ID
+and endpoint tags are unchanged. The observer checks that every command
+uses that mapping. The probe queries each session before answering, checks
+the surviving session after sibling teardown and verifies absence on both
+legs at the end. An answered leg must have exactly one offer, answer,
+tagged delete and final branch delete. An unanswered leg has only its offer
+and final delete. The probe waits through the native response retention
+period to observe that last command.
+
+The topology requires two fixed direct endpoints, each with one dialog.
+Extra tags on one Via receive bounded native handling, but the lab does
+not validate shared-branch audio for a downstream forking proxy.

@@ -7,6 +7,7 @@ import select
 import socket
 import struct
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 KSIP = ('172.29.98.10', 5060)
 SOURCE = ('172.29.98.20', 5061)
@@ -14,9 +15,9 @@ RELAY = ('172.29.98.13', 2223)
 PEERS = {'a': '172.29.98.11', 'b': '172.29.98.12'}
 
 
-def control(name, action='status'):
+def control(name, action='status', at=None):
     with socket.create_connection((PEERS[name], 9000), timeout=1) as conn:
-        conn.sendall((json.dumps({'action': action}) + '\n').encode())
+        conn.sendall((json.dumps({'action': action, 'at': at}) + '\n').encode())
         result = json.loads(conn.makefile('rb').readline(4096))
         assert result.get('ok'), 'peer rejected control'
         return result
@@ -185,10 +186,23 @@ def main():
     control('a', '180'); control('b', '180')
     lab.wait(lambda: lab.reply(180, 'INVITE'), 'no provisional response')
     scenario = os.environ.get('KSIP_MEDIA_FORK_SCENARIO', 'baseline')
-    assert scenario in ('baseline', 'late-200'), 'unknown scenario'
-    control('a', '200')
-    lab.wait(lambda: lab.reply(200, 'INVITE'), 'winner 200 SDP not received')
-    final = lab.reply(200, 'INVITE')
+    assert scenario in ('baseline', 'late-200', 'overlap'), 'unknown scenario'
+    if scenario == 'overlap':
+        # Both containers use the host monotonic clock. Release both finals
+        # before the caller ACKs either one, independent of arrival order.
+        at = time.monotonic() + .15
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            sends = [pool.submit(control, name, '200', at) for name in ('a', 'b')]
+            for send in sends:
+                send.result(timeout=2)
+        lab.wait(lambda: lab.dialog_reply('a') and lab.dialog_reply('b'), 'two overlapping finals missing')
+        stamps = [next(e['at'] for e in control(name)['timeline'] if e['event'] == 'sent-200')
+                  for name in ('a', 'b')]
+        assert abs(stamps[0] - stamps[1]) <= .05, 'final responses did not overlap'
+    else:
+        control('a', '200')
+        lab.wait(lambda: lab.dialog_reply('a'), 'winner 200 SDP not received')
+    final = lab.dialog_reply('a')
     assert ';tag=fork-a' in field(final, 'To'), 'wrong winner dialog'
     lab.port = media_port(final)
     target = re.search(r'<(sip:[^>]+)>', field(final, 'Contact'))
@@ -198,17 +212,25 @@ def main():
     route = f'Route: {route}\r\n'
     dialog_to = field(final, 'To')
     lab.sip.sendto(request('ACK', call, f'z9hG4bK-ack-{nonce}', dialog_to, target.group(1), route), KSIP)
-    lab.wait(lambda: 'ACK' in control('a')['events'] and 'CANCEL' in control('b')['events'], 'winner ACK or loser CANCEL missing')
-    assert 'CANCEL' not in control('a')['events'] and 'BAD_CANCEL_BRANCH' not in control('b')['events'], 'CANCEL used the wrong branch'
+    lab.wait(lambda: 'ACK' in control('a')['events'], 'winner ACK missing')
+    if scenario != 'overlap':
+        lab.wait(lambda: 'CANCEL' in control('b')['events'], 'sibling CANCEL missing')
+        assert 'CANCEL' not in control('a')['events'], 'winner cancelled'
+    assert all('BAD_CANCEL_BRANCH' not in control(name)['events'] for name in ('a', 'b')), 'wrong CANCEL branch'
     lab.wait(lambda: lab.operation('answer', a['branch']), 'winner NG answer not observed')
     lab.wait(lambda: lab.winner >= 10 and control('a')['received'] >= 10, 'winner bidirectional RTP missing')
-    if scenario == 'late-200':
-        # A genuinely late 2xx: the losing UAS first receives the real CANCEL.
-        delay = time.monotonic() + .5
-        while time.monotonic() < delay:
-            lab.step()
-        control('b', '200')
-        lab.wait(lambda: lab.dialog_reply('b'), 'late second dialog 200 missing')
+    if scenario in ('late-200', 'overlap'):
+        if scenario == 'late-200':
+            # A genuinely late 2xx: the losing UAS first receives the real CANCEL.
+            delay = time.monotonic() + .5
+            while time.monotonic() < delay:
+                lab.step()
+            control('b', '200')
+            lab.wait(lambda: lab.dialog_reply('b'), 'late second dialog 200 missing')
+            bstate = control('b')
+            cancel_at = next(e['at'] for e in bstate['timeline'] if e['event'] == 'CANCEL')
+            sent_at = next(e['at'] for e in bstate['timeline'] if e['event'] == 'sent-200')
+            assert sent_at - cancel_at >= .4, 'second 200 was not delayed after CANCEL'
         second = lab.dialog_reply('b')
         assert field(second, 'Call-ID') == call[0] and field(final, 'Call-ID') == call[0], 'dialog Call-ID mismatch'
         second_to = field(second, 'To')
@@ -222,10 +244,6 @@ def main():
                                second_target.group(1), f'Route: {second_route}\r\n'), KSIP)
         lab.wait(lambda: 'ACK' in control('b')['events'], 'second dialog ACK missing')
         lab.wait(lambda: lab.operation('answer', b['branch']), 'second branch answer missing')
-        bstate = control('b')
-        cancel_at = next(e['at'] for e in bstate['timeline'] if e['event'] == 'CANCEL')
-        sent_at = next(e['at'] for e in bstate['timeline'] if e['event'] == 'sent-200')
-        assert sent_at - cancel_at >= .4, 'second 200 was not delayed after CANCEL'
         for name in ('a', 'b'):
             state = control(name)
             assert 'BYE' not in state['events'], 'proxy generated unsolicited BYE'
@@ -263,7 +281,7 @@ def main():
             assert sum(e['event'] == 'BYE' for e in state['timeline']) == 1, 'unexpected BYE count'
             assert any(e['event'] == 'BYE' and ';tag=fork-' + name in e['to']
                        for e in state['timeline']), 'BYE dialog identity mismatch'
-        print('PASS delayed second 200, two ACK/BYE dialogs, sibling cleanup and surviving PCMU', flush=True)
+        print(f'PASS {scenario}, two ACK/BYE dialogs, sibling cleanup and surviving PCMU', flush=True)
         return
     before = (lab.winner, control('a')['received'])
     # Deliberately delay the real loser final after the actual CANCEL.

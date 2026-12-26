@@ -138,6 +138,11 @@ def main():
                                 sdp = (f'v=0\r\no=uas 1 1 IN IP4 {IP}\r\ns=lab\r\nc=IN IP4 {IP}\r\nt=0 0\r\n'
                                        'm=audio 12000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n')
                                 sending = True
+                            if command.get('at') is not None:
+                                delay = command['at'] - time.monotonic()
+                                if action != '200' or not 0 < delay < .5:
+                                    raise ValueError('invalid scheduled response')
+                                time.sleep(delay)
                             sip.sendto(response(invite, int(action), sdp), KSIP)
                             timeline.append({'event': 'sent-' + action, 'at': time.monotonic()})
                             result = {'ok': True}
