@@ -587,6 +587,67 @@ impl Engine {
             .find(|t| t.id == id)
             .map(|t| t.generation)
     }
+    /// Select an explicitly configured next hop for an unchanged pending initial
+    /// transaction. The caller owns any reservation and must release it if the
+    /// subsequent completion does not start a branch.
+    pub fn select_dispatch_destination(
+        &mut self,
+        id: TransactionId,
+        revision: u64,
+        destination: SocketAddr,
+        now: u64,
+    ) -> bool {
+        if self.config.upstream != Some(destination) && self.config.alternate != Some(destination) {
+            return false;
+        }
+        let Some(tx) = self.transactions.iter_mut().find(|tx| {
+            tx.id == id
+                && tx.revision == revision
+                && Some(tx.source) == self.config.trusted_ingress
+                && tx.admission.is_none()
+                && tx.forwarded.is_none()
+                && tx.last_status.is_none()
+                && tx.operation_deadline.is_none()
+                && !tx.cancel_pending
+                && !tx.reserved
+                && now < tx.deadline
+        }) else {
+            return false;
+        };
+        tx.destination = Some(destination);
+        true
+    }
+    /// A branch remains charged while its forwarded request has no final reply.
+    pub fn dispatch_branch_active(&self, id: TransactionId) -> bool {
+        self.transactions.iter().any(|tx| {
+            tx.id == id && tx.forwarded.is_some() && tx.last_status.is_none_or(|s| s < 200)
+        })
+    }
+    /// Fail the first locally rejected send. Do not use after any successful
+    /// send: delivery is then uncertain and normal transaction timers apply.
+    pub fn dispatch_first_send_failed(&mut self, id: TransactionId, now: u64) -> Vec<Action> {
+        let Some(tx) = self
+            .transactions
+            .iter_mut()
+            .find(|tx| tx.id == id && tx.forwarded.is_some() && tx.last_status.is_none())
+        else {
+            return Vec::new();
+        };
+        let Some(Action::Send { peer, bytes }) =
+            local(&tx.original, tx.source, 503, "Service Unavailable")
+        else {
+            return Vec::new();
+        };
+        tx.cached = Some(bytes.clone());
+        tx.last_status = Some(503);
+        tx.deadline = now.saturating_add(LIFETIME);
+        tx.retransmit = None;
+        tx.revision = tx.revision.saturating_add(1);
+        if tx.key.method == "INVITE" && !tx.source_reliable {
+            tx.server_retransmit = Some(now.saturating_add(T1));
+        }
+        vec![Action::Send { peer, bytes }]
+    }
     /// Read the immutable original request URI for host-side capability checks.
     pub fn transaction_request_uri(&self, id: TransactionId) -> Option<&str> {
         match self
