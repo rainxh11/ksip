@@ -130,6 +130,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
     .unwrap();
     let settings = Settings {
         domain: "lab.invalid".into(),
+        parking_host: Some("ksip".into()),
         advertised,
         upstream,
         upstream_realm: "pbx.invalid".into(),
@@ -273,8 +274,9 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         &retry,
         200,
         &format!(
-            "Contact: <sip:m-alice@{}>;expires=2\r\nExpires: 2\r\n",
-            advertised
+            "Contact: <sip:m-alice@{}>;expires=2\r\nContact: <sip:m-alice.blue@ksip:{}>\r\nExpires: 3\r\n",
+            advertised,
+            advertised.port()
         ),
     );
     pbx.send_to(&ok, advertised).unwrap();
@@ -290,6 +292,8 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         _ => panic!("response missing"),
     };
     assert_eq!(reply.transaction_fields().unwrap().cseq_number, 3);
+    assert_eq!(reply.header_values("contact").count(), 1);
+    assert_eq!(reply.header_values("expires").next(), Some("2"));
     assert_eq!(
         reply.header_values("contact").next().unwrap(),
         "<sip:alice@client.invalid;transport=ws>;expires=2"

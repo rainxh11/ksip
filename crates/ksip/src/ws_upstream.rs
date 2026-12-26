@@ -34,6 +34,7 @@ pub struct Account {
 /// Fixed target and fixed identity mappings; never derived from a SIP destination.
 pub struct Settings {
     pub domain: String,
+    pub parking_host: Option<String>,
     pub advertised: SocketAddr,
     pub upstream: SocketAddr,
     pub upstream_realm: String,
@@ -810,7 +811,30 @@ impl Coordinator {
                     continue;
                 }
                 let confirmed_identity = pending.identity.clone().ok_or(Error::Stale)?;
-                match self.owner.complete(context, &response, registrar, devices) {
+                let mapping = &self.settings.accounts[account];
+                let parking = self
+                    .settings
+                    .parking_host
+                    .as_ref()
+                    .filter(|_| {
+                        mapping.sip_user.strip_prefix("m-") == Some(mapping.identity_user.as_str())
+                    })
+                    .map(|host| {
+                        format!(
+                            "<sip:{}.{}@{}:{}>",
+                            mapping.sip_user,
+                            mapping.tenant,
+                            host,
+                            self.settings.advertised.port()
+                        )
+                    });
+                match self.owner.complete_with_parking_contact(
+                    context,
+                    &response,
+                    registrar,
+                    devices,
+                    parking.as_deref(),
+                ) {
                     Ok(committed) => {
                         let Some(pending) = self.pending.remove(&id) else {
                             continue;

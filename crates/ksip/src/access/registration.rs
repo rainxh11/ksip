@@ -612,6 +612,18 @@ impl Owner {
         registrar: &mut Registrar,
         devices: &mut device::Store,
     ) -> Result<Committed, Error> {
+        self.complete_with_parking_contact(context, response, registrar, devices, None)
+    }
+    /// Asterisk can return one permanent, host-configured parking address.
+    /// It never supplies a grant, becomes a binding or reaches the client.
+    pub(crate) fn complete_with_parking_contact(
+        &mut self,
+        context: Context,
+        response: &Message,
+        registrar: &mut Registrar,
+        devices: &mut device::Store,
+        mut parking: Option<&str>,
+    ) -> Result<Committed, Error> {
         let Context {
             id,
             now,
@@ -640,7 +652,14 @@ impl Owner {
             }
             _ => return Err(Error::Invalid),
         };
-        let actual_contact = unique(response, "contact")?;
+        let mut actual_contact = None;
+        for value in response.header_values("contact") {
+            if parking == Some(value) {
+                parking = None;
+            } else if actual_contact.replace(value).is_some() {
+                return Err(Error::Invalid);
+            }
+        }
         let mut contact_expiry = None;
         if let Some(actual) = actual_contact {
             let expected = unique(entry.forwarded.as_ref().ok_or(Error::Invalid)?, "contact")?
@@ -1299,6 +1318,63 @@ mod tests {
                     )
                     .is_err()
             );
+            assert!(
+                registrar
+                    .lookup(3, "sip:alice.blue@lab.invalid")
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+    #[test]
+    fn parking_contact_cannot_supply_a_grant_or_hide_unexpected_bindings() {
+        let parking = "<sip:alice.blue@ksip:5062>";
+        let live = "Contact: <sip:alice@proxy.invalid>;expires=30\r\n";
+        for (allowed, fields) in [
+            (None, format!("{live}Contact: {parking}\r\n")),
+            (
+                Some(parking),
+                format!("Contact: {parking}\r\nExpires: 30\r\n"),
+            ),
+            (
+                Some(parking),
+                format!("{live}m: {parking}\r\nContact: {parking}\r\n"),
+            ),
+            (
+                Some(parking),
+                format!("{live}m: <sip:alice.red@ksip:5062>\r\n"),
+            ),
+            (
+                Some(parking),
+                format!("{live}Contact: {parking};expires=12\r\n"),
+            ),
+            (Some(parking), format!("{live}{live}Contact: {parking}\r\n")),
+        ] {
+            let mut owner = Owner::new(1).unwrap();
+            let id = begin(&mut owner, flow());
+            let sent = forwarded(&owner.authenticated(2, 10, 7, output(id)).unwrap());
+            owner.stage(id, 2, 7, sent.clone()).unwrap();
+            let ok = response(&sent, 200, &fields);
+            let mut registrar =
+                Registrar::new(Limits::default(), &["sip:alice.blue@lab.invalid"]).unwrap();
+            let mut devices = device::Store::new(1).unwrap();
+            let context = Context {
+                id,
+                now: 3,
+                wall: 11,
+                revision: 7,
+                peer: "127.0.0.1:5060".parse().unwrap(),
+            };
+            assert!(matches!(
+                owner.complete_with_parking_contact(
+                    context,
+                    &ok,
+                    &mut registrar,
+                    &mut devices,
+                    allowed
+                ),
+                Err(Error::Invalid)
+            ));
             assert!(
                 registrar
                     .lookup(3, "sip:alice.blue@lab.invalid")

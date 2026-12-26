@@ -464,6 +464,7 @@ pub fn run(
     let upstream = Coordinator::new(
         upstream::Settings {
             domain: config.domain.clone(),
+            parking_host: profile.push.as_ref().map(|p| p.parking_host.clone()),
             advertised: profile.advertised,
             upstream: profile.upstream,
             upstream_realm: profile.upstream_realm.clone(),
