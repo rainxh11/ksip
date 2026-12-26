@@ -9,7 +9,10 @@ over to the replacement roadmap. The current checkout no longer includes the
 CI workflow used for the earlier release.
 
 The orchestrator's latest [replacement ledger](docs/replacement-progress.md)
-credits 30 of 32 source groups (93.75%) and 25 integrated groups (78.125%).
+credits 30 of 32 source groups (93.75%) and 26 integrated groups (81.25%).
+On clean `5a77aa2`, a Chromium caller and a synthetic PCMU endpoint
+decoded audio in both directions via KSIP and RTPengine. The relay
+released the session after BYE. Media on forked calls remains disabled.
 The optional typed 0.2 profile passed its real-component and process gates
 for a single trusted UDP proxy. The existing 0.1 profile remains the default.
 The orchestrator's clean Docker Forge gate at `e9084ad` passed formatting,

@@ -14,14 +14,31 @@ P5 specialist services require a deployment-specific review before inclusion.
 | P0 protocol | 100% | 75% | UDP admission, reference replay, inbound TCP and mTLS, outbound streams and dialog affinity |
 | P0 host | 100% | 100% | Staged relay edits, typed event ABI, deployment conformance, sustained overload and fuzzing |
 | P1 dispatch and operations | 75% | 75% | Registry and probes, live selection and drain, topology and dialog events, CDR and admin |
-| P1 media | 75% | 25% | Branch reservations, WebRTC and codecs, early and late negotiation, real fork teardown and media |
+| P1 media | 75% | 50% | Branch reservations, WebRTC and codecs, early and late negotiation, real fork teardown and media |
 | P2 access | 100% | 100% | WS and WSS flow transport, revisioned bindings, authenticated registration and NAT, persistent state and disconnect recovery |
 | P3 deferred calls | 100% | 100% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
 | P4 operations | 100% | 50% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
 | Saylo | 100% | 100% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
-| **Total** | **93.75%** | **78.125%** | **30 source groups, 25 integrated groups** |
+| **Total** | **93.75%** | **81.25%** | **30 source groups, 26 integrated groups** |
 
 ## Evidence and boundaries
+
+- Media owners and orchestrator, [browser media lab](../lab/media-browser/README.md).
+  Clean `2ae348c` passed twice. After the host switched to native media
+  work dispatch, clean `5a77aa2` passed on the multistage non-root Alpine
+  image `sha256:977d18958df941ab72ef2eab1d9f71175f0ae1a11e4801dc79a5143310354982`.
+  The validated proxy guest was unchanged from `62c2642`. The isolated
+  Compose command used `up --no-build --pull never --abort-on-container-exit --exit-code-from browser`,
+  exit 0. Chromium sent and received 61 packets and decoded 9,440 samples.
+  The synthetic PCMU endpoint decoded 60 packets. The probe checked both
+  relay directions, selected ICE endpoint, DTLS, SRTP, rising audio energy,
+  ACK, BYE/200 and removal of the RTPengine call. The initial SIP 500
+  resulted from retained browser metadata in the converted SDP. Only the
+  validated relay output accepts the specific retained fields. A separate
+  headless playback issue required retaining the browser audio element.
+  This path uses a fixed test WS-to-UDP bridge, one caller and a synthetic
+  endpoint. It does not establish Asterisk handling on this WebRTC path,
+  PCMA audio or relay teardown across concurrent SIP forks.
 
 - Maintenance owner and orchestrator, clean `62c2642`. Built KSIP and
   its validated proxy guest with the [CDR build commands](../lab/cdr/README.md).
