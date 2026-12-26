@@ -1189,6 +1189,55 @@ mod tests {
         branches.finish(successful(job)).unwrap();
         assert!(branches.forget("call-1", "caller", "branch"));
     }
+
+    #[test]
+    fn indeterminate_fork_answer_is_never_replayed_and_requires_cleanup() {
+        let (config, _daemon) = config();
+        let source = config.relay_ip;
+        let mut branches = BranchSessions::new_fork(config).unwrap();
+        let Begin::Dispatch(offer) = branches
+            .begin("branch", request(Action::Offer, 1, source))
+            .unwrap()
+        else {
+            panic!()
+        };
+        branches.finish(successful(offer)).unwrap();
+        let mut answer = request(Action::Answer, 2, source);
+        answer.to_tag = Some("uncertain".into());
+        let Begin::Dispatch(job) = branches.begin("branch", answer.clone()).unwrap() else {
+            panic!()
+        };
+        let mut completion = successful(job);
+        completion.result = Err(Error::Indeterminate);
+        branches.finish(completion).unwrap();
+        assert!(
+            matches!(branches.begin("branch", answer.clone()), Ok(Begin::Cached(c)) if c.result == Err(Error::Indeterminate))
+        );
+        answer.id = 3;
+        assert!(matches!(
+            branches.begin("branch", answer),
+            Err(Error::Conflict)
+        ));
+        assert!(branches.seal_branch("call-1", "caller", "branch"));
+        assert!(matches!(
+            branches.begin("branch", request(Action::Delete, 4, source)),
+            Err(Error::Conflict)
+        ));
+        let mut delete = request(Action::Delete, 5, source);
+        delete.to_tag = Some("uncertain".into());
+        let Begin::Dispatch(job) = branches.begin("branch", delete).unwrap() else {
+            panic!()
+        };
+        branches.finish(successful(job)).unwrap();
+        let Begin::Dispatch(job) = branches
+            .begin("branch", request(Action::Delete, 4, source))
+            .unwrap()
+        else {
+            panic!()
+        };
+        branches.finish(successful(job)).unwrap();
+        assert!(branches.forget("call-1", "caller", "branch"));
+    }
     #[test]
     fn strict_sdp_bounds_addresses_and_media() {
         let source: IpAddr = "10.2.0.4".parse().unwrap();
