@@ -168,6 +168,64 @@ fn invalid_offer_rolls_back_unexposed_branch_reservations() {
 }
 
 #[test]
+fn serial_failure_discards_dormant_credit_and_releases_cleaned_branch() {
+    let ingress = addr("127.0.0.1:5061");
+    let mut engine = Engine::new(Config {
+        advertised: addr("127.0.0.1:5060"),
+        trusted_ingress: ingress,
+        upstream: addr("127.0.0.1:5070"),
+        alternate: Some(addr("127.0.0.1:5071")),
+        domain: "sip.lab.invalid".into(),
+        target_domain: "asterisk-a.invalid".into(),
+        max_transactions: 8,
+    });
+    let invite = parse(
+        "INVITE sip:111@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-serial\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:111@sip.lab.invalid>\r\nCall-ID: media-serial\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:a@client.invalid>\r\nContent-Length: 0\r\n\r\n",
+    );
+    let incoming = engine.receive(with_body(invite, &body("10.2.0.4")), ingress, 0);
+    let (id, revision) = incoming
+        .actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Route { id, revision, .. } => Some((*id, *revision)),
+            _ => None,
+        })
+        .unwrap();
+    engine.media_enabled = true;
+    let staged =
+        engine.fork_start_admitted(id, revision, "sip:111@asterisk-a.invalid".into(), false, 1);
+    let [Action::Media(offer)] = &staged[..] else {
+        panic!("expected one serial offer")
+    };
+    let actions = engine.complete_media(
+        offer.id,
+        offer.revision,
+        offer.generation,
+        offer.phase,
+        Err(()),
+        2,
+    );
+    assert_eq!(engine.quiescence_snapshot().fork_media_reservations, 1);
+    let cleanup = actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Media(work) if work.phase == MediaPhase::Delete => Some(work.clone()),
+            _ => None,
+        })
+        .expect("expected cleanup");
+    assert!(engine.media_unsent_fork_cleanup_current(&cleanup));
+    engine.complete_media(
+        cleanup.id,
+        cleanup.revision,
+        cleanup.generation,
+        cleanup.phase,
+        Ok(Vec::new()),
+        3,
+    );
+    assert_eq!(engine.quiescence_snapshot().fork_media_reservations, 0);
+}
+
+#[test]
 fn cancel_fences_both_unsent_offers_before_sealed_cleanup() {
     let ingress = addr("127.0.0.1:5061");
     let mut engine = Engine::new(Config {
@@ -470,12 +528,12 @@ fn accepted_branch_fences_a_sibling_whose_offer_has_not_completed() {
     let cleanup = result
         .iter()
         .find_map(|action| match action {
-            Action::Media(work) if work.phase == MediaPhase::Delete => Some(work),
+            Action::Media(work) if work.phase == MediaPhase::Delete => Some(work.clone()),
             _ => None,
         })
         .unwrap();
     assert_eq!(cleanup.relay_branch, loser.relay_branch);
-    assert!(cleanup.seal_branch && engine.media_unsent_fork_cleanup_current(cleanup));
+    assert!(cleanup.seal_branch && engine.media_unsent_fork_cleanup_current(&cleanup));
     assert!(!engine.media_work_current(loser, 4));
     assert!(
         engine
@@ -489,6 +547,15 @@ fn accepted_branch_fences_a_sibling_whose_offer_has_not_completed() {
             )
             .is_empty()
     );
+    engine.complete_media(
+        cleanup.id,
+        cleanup.revision,
+        cleanup.generation,
+        cleanup.phase,
+        Ok(Vec::new()),
+        5,
+    );
+    assert_eq!(engine.quiescence_snapshot().fork_media_reservations, 1);
     let tag = answer.to_tag.as_ref().unwrap();
     let bye = parse(&format!(
         "BYE sip:111@winner.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-winner-bye\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:111@sip.lab.invalid>;tag={tag}\r\nCall-ID: media-winner\r\nCSeq: 2 BYE\r\nRoute: <sip:127.0.0.1:5060;lr>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
@@ -526,7 +593,28 @@ fn accepted_branch_fences_a_sibling_whose_offer_has_not_completed() {
         8,
     );
     assert!(!engine.fork_media_cleanup_current(&tagged));
-    assert_eq!(engine.quiescence_snapshot().fork_media_reservations, 2);
+    assert_eq!(engine.quiescence_snapshot().fork_media_reservations, 1);
+    let expiry = engine.tick(32_004);
+    let base = expiry
+        .iter()
+        .find_map(|action| match action {
+            Action::Media(work) if work.phase == MediaPhase::Delete && work.to_tag.is_none() => {
+                Some(work.clone())
+            }
+            _ => None,
+        })
+        .expect("expected sealed base cleanup");
+    assert!(base.seal_branch && engine.media_unsent_fork_cleanup_current(&base));
+    assert_eq!(engine.fork_media_cleanup_parent(&base), Some(winner.id));
+    engine.complete_media(
+        base.id,
+        base.revision,
+        base.generation,
+        base.phase,
+        Ok(Vec::new()),
+        32_005,
+    );
+    assert_eq!(engine.quiescence_snapshot().fork_media_reservations, 0);
 }
 
 #[test]

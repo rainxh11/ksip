@@ -1108,8 +1108,12 @@ impl Engine {
                 self.fork_media_ownership
                     .finish(id, revision, generation, result.is_ok())
                 && result.is_ok()
+                && !self.fork_media_ownership.release(parent, generation)
+                && let Some(base) = self
+                    .fork_media_ownership
+                    .issue_base_if_ready(parent, generation)
             {
-                self.fork_media_ownership.release(parent, generation);
+                return vec![Action::Media(base)];
             }
             return Vec::new();
         }
@@ -1270,7 +1274,8 @@ impl Engine {
         })
     }
 
-    /// Recheck the narrowly scoped seal marker before host-side cleanup.
+    /// Recheck a sealed ticket, or the narrowly scoped unsent marker, before
+    /// host-side cleanup. Sent branches seal only after native retention.
     pub fn media_unsent_fork_cleanup_current(&self, work: &MediaWork) -> bool {
         if work.phase != MediaPhase::Delete || !work.seal_branch {
             return false;
@@ -3275,6 +3280,8 @@ impl Engine {
         let mut actions = self.expire_dialogs(now);
         let mut timeouts = Vec::new();
         let mut failed_byes = Vec::new();
+        let mut expired_fork_media = Vec::new();
+        let fork_media_ownership = &self.fork_media_ownership;
         let mut groups = std::collections::HashMap::with_capacity(self.forks.len() * 2);
         for group in &self.forks {
             groups.insert(group.primary, group);
@@ -3296,7 +3303,12 @@ impl Engine {
                 tx.timer_c_cancelled = true;
             }
             if tx.media_cleanup_at.is_some_and(|deadline| now >= deadline) && !tx.media_deleted {
-                if let Some(delete) = media_work(tx, MediaPhase::Delete, &tx.original, tx.source) {
+                if fork_media_ownership.contains(tx.id, tx.generation) {
+                    // A fork branch seals when its native response window ends.
+                    tx.media_deleted = true;
+                } else if let Some(delete) =
+                    media_work(tx, MediaPhase::Delete, &tx.original, tx.source)
+                {
                     tx.media_deleted = true;
                     actions.push(delete);
                 }
@@ -3365,6 +3377,9 @@ impl Engine {
                     actions.push(Action::Send { peer, bytes });
                     return true;
                 }
+                if fork_media_ownership.contains(tx.id, tx.generation) {
+                    expired_fork_media.push((tx.id, tx.generation));
+                }
                 return false;
             }
             if now >= tx.deadline {
@@ -3419,6 +3434,9 @@ impl Engine {
                         return true;
                     }
                 }
+                if fork_media_ownership.contains(tx.id, tx.generation) {
+                    expired_fork_media.push((tx.id, tx.generation));
+                }
                 return false;
             }
             if tx.retransmit.is_some_and(|at| now >= at) {
@@ -3459,6 +3477,15 @@ impl Engine {
             true
         });
         drop(groups);
+        for (id, generation) in expired_fork_media {
+            if self.fork_media_ownership.seal(id, generation)
+                && let Some(base) = self
+                    .fork_media_ownership
+                    .issue_base_if_ready(id, generation)
+            {
+                actions.push(Action::Media(base));
+            }
+        }
         for (call_id, from, to) in failed_byes {
             for dialog in self.dialogs.iter_mut().filter(|d| {
                 d.call_id == call_id

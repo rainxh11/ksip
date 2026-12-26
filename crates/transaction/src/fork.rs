@@ -201,6 +201,7 @@ impl Engine {
                 call_id: key.call_id.clone(),
                 from_tag: from_tag.clone(),
                 relay_branch: primary.branch.clone(),
+                source_ip: source.ip(),
             };
             let second = fork_media_ownership::Branch {
                 parent: sibling_id,
@@ -208,6 +209,7 @@ impl Engine {
                 call_id: key.call_id.clone(),
                 from_tag,
                 relay_branch: branch.clone(),
+                source_ip: source.ip(),
             };
             if !self
                 .fork_media_ownership
@@ -222,6 +224,16 @@ impl Engine {
                     },
                     now,
                 );
+            }
+            if !self.fork_media_ownership.mark_offer_started(id, generation)
+                || (parallel
+                    && !self
+                        .fork_media_ownership
+                        .mark_offer_started(sibling_id, generation))
+            {
+                self.fork_media_ownership
+                    .rollback_pair(id, sibling_id, generation);
+                return self.complete_route(id, revision, RouteDecision::Failed, now);
             }
         }
         let mut actions =
@@ -324,6 +336,24 @@ impl Engine {
     }
     fn fork_launch_alternate(&mut self, index: usize, now: u64, actions: &mut Vec<Action>) {
         let id = self.forks[index].alternate;
+        if self.media_enabled {
+            let Some(generation) = self
+                .transactions
+                .iter()
+                .find(|tx| tx.id == id)
+                .map(|tx| tx.generation)
+            else {
+                return;
+            };
+            if !self.fork_media_ownership.mark_offer_started(id, generation) {
+                actions.push(Action::MediaFailure {
+                    id,
+                    revision: 0,
+                    phase: MediaPhase::Offer,
+                });
+                return;
+            }
+        }
         let uri = self.forks[index].uri.clone();
         let route = self.proxy_uri();
         if let Some(tx) = self.transactions.iter_mut().find(|t| t.id == id)
@@ -584,6 +614,16 @@ impl Engine {
             }
             if !self.forks[index].alternate_started {
                 let dormant = self.forks[index].alternate;
+                if self.media_enabled
+                    && let Some(generation) = self
+                        .transactions
+                        .iter()
+                        .find(|tx| tx.id == dormant)
+                        .map(|tx| tx.generation)
+                {
+                    self.fork_media_ownership
+                        .discard_unstarted(dormant, generation);
+                }
                 self.transactions.retain(|t| t.id != dormant);
             }
         }

@@ -238,8 +238,8 @@ impl Coordinator {
         self.begin_branch_checked(&work.relay_branch, request, true, None)
     }
 
-    /// Seal and delete only an exact native-proven fork branch whose INVITE
-    /// was never sent. A sent or stale INVITE cannot use this early cleanup.
+    /// Seal and delete an exact native-proven fork branch, either unsent or
+    /// past native response retention. Stale work cannot authorize cleanup.
     pub fn begin_sealed_cleanup(
         &mut self,
         engine: &mut ksip_transaction::Engine,

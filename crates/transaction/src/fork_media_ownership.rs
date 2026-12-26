@@ -12,6 +12,7 @@ pub(super) struct Branch {
     pub call_id: String,
     pub from_tag: String,
     pub relay_branch: String,
+    pub source_ip: std::net::IpAddr,
 }
 
 // Ticket transitions remain unreachable until the guarded fork/media path is
@@ -34,6 +35,7 @@ struct Slot {
     branch: Branch,
     operation_start: u64,
     sealed: bool,
+    offer_started: bool,
     tags: Vec<String>,
     cleanups: Vec<Cleanup>,
 }
@@ -82,6 +84,7 @@ impl Book {
             || first.generation != second.generation
             || first.call_id != second.call_id
             || first.from_tag != second.from_tag
+            || first.source_ip != second.source_ip
             || first.parent.0 == 0
             || second.parent.0 == 0
             || !valid_atom(&first.call_id)
@@ -116,6 +119,7 @@ impl Book {
             branch: first,
             operation_start,
             sealed: false,
+            offer_started: false,
             tags: Vec::new(),
             cleanups: Vec::new(),
         });
@@ -123,6 +127,7 @@ impl Book {
             branch: second,
             operation_start: operation_start + IDS_PER_BRANCH,
             sealed: false,
+            offer_started: false,
             tags: Vec::new(),
             cleanups: Vec::new(),
         });
@@ -156,6 +161,37 @@ impl Book {
         true
     }
 
+    pub fn mark_offer_started(&mut self, parent: TransactionId, generation: u64) -> bool {
+        let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.branch.parent == parent && slot.branch.generation == generation)
+        else {
+            return false;
+        };
+        if slot.sealed || slot.offer_started {
+            return false;
+        }
+        slot.offer_started = true;
+        true
+    }
+
+    /// Only a reserved serial branch that never staged an offer is discardable.
+    pub fn discard_unstarted(&mut self, parent: TransactionId, generation: u64) -> bool {
+        let Some(index) = self.slots.iter().position(|slot| {
+            slot.branch.parent == parent
+                && slot.branch.generation == generation
+                && !slot.sealed
+                && !slot.offer_started
+                && slot.tags.is_empty()
+                && slot.cleanups.is_empty()
+        }) else {
+            return false;
+        };
+        self.slots.swap_remove(index);
+        true
+    }
+
     /// Register a correlated accepted tag before exposing its answer.
     pub fn register_tag(&mut self, parent: TransactionId, generation: u64, tag: &str) -> bool {
         let Some(slot) = self
@@ -165,6 +201,9 @@ impl Book {
         else {
             return false;
         };
+        if !slot.offer_started {
+            return false;
+        }
         if slot.tags.iter().any(|existing| existing == tag) {
             return true;
         }
@@ -209,6 +248,41 @@ impl Book {
         ))
     }
 
+    /// Stage base deletion only after sealing and confirmed tagged cleanup.
+    pub fn issue_base_if_ready(
+        &mut self,
+        parent: TransactionId,
+        generation: u64,
+    ) -> Option<MediaWork> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| slot.branch.parent == parent && slot.branch.generation == generation)?;
+        if !slot.sealed
+            || !slot.offer_started
+            || slot
+                .cleanups
+                .iter()
+                .any(|cleanup| cleanup.work.to_tag.is_none())
+        {
+            return None;
+        }
+        let work = MediaWork {
+            id: self.cleanup_id(parent, generation, None)?,
+            revision: 1,
+            generation,
+            phase: MediaPhase::Delete,
+            call_id: slot.branch.call_id.clone(),
+            from_tag: slot.branch.from_tag.clone(),
+            relay_branch: slot.branch.relay_branch.clone(),
+            seal_branch: true,
+            to_tag: None,
+            sdp: Vec::new(),
+            source_ip: slot.branch.source_ip,
+        };
+        self.issue(parent, work.clone()).then_some(work)
+    }
+
     /// Close the native late-response window; tags remain owned until deleted.
     pub fn seal(&mut self, parent: TransactionId, generation: u64) -> bool {
         let Some(slot) = self
@@ -218,6 +292,9 @@ impl Book {
         else {
             return false;
         };
+        if !slot.offer_started {
+            return false;
+        }
         slot.sealed = true;
         true
     }
@@ -244,9 +321,13 @@ impl Book {
                 && slot.branch.call_id == work.call_id
                 && slot.branch.from_tag == work.from_tag
                 && slot.branch.relay_branch == work.relay_branch
+                && slot.branch.source_ip == work.source_ip
         }) else {
             return false;
         };
+        if !slot.offer_started {
+            return false;
+        }
         let index = match &work.to_tag {
             Some(tag) => match slot.tags.iter().position(|existing| existing == tag) {
                 Some(index) => index,
@@ -369,6 +450,7 @@ mod tests {
             call_id: "call".into(),
             from_tag: "from".into(),
             relay_branch: via.into(),
+            source_ip: "10.2.0.4".parse().unwrap(),
         }
     }
     fn work(id: u64, via: &str, tag: Option<&str>) -> MediaWork {
@@ -397,6 +479,7 @@ mod tests {
         assert!(!book.reserve_pair(branch(3, "c"), branch(4, "d"), 200));
         assert_eq!(book.len(), 2);
         assert!(!book.register_tag(TransactionId(2), 2, "x"));
+        assert!(book.mark_offer_started(TransactionId(1), 1));
         assert!(!book.register_tag(TransactionId(1), 1, "bad tag"));
         for i in 0..MAX_TAGS {
             assert!(book.register_tag(TransactionId(1), 1, &format!("t{i}")));
@@ -426,6 +509,7 @@ mod tests {
         assert!(book.rollback_pair(TransactionId(1), TransactionId(2), 1));
         assert_eq!(book.len(), 0);
         assert!(book.reserve_pair(branch(3, "c"), branch(4, "d"), 100));
+        assert!(book.mark_offer_started(TransactionId(3), 1));
         assert!(book.register_tag(TransactionId(3), 1, "tag"));
         assert!(!book.rollback_pair(TransactionId(3), TransactionId(4), 1));
         assert_eq!(book.len(), 2);
@@ -434,6 +518,7 @@ mod tests {
     fn cleanup_requires_exact_work_and_pins_uncertain_effects() {
         let mut book = Book::new(4);
         assert!(book.reserve_pair(branch(1, "a"), branch(2, "b"), 100));
+        assert!(book.mark_offer_started(TransactionId(1), 1));
         assert!(book.register_tag(TransactionId(1), 1, "one"));
         assert!(!book.issue(TransactionId(1), work(116, "a", None)));
         let ticket = work(108, "a", Some("one"));
@@ -456,18 +541,21 @@ mod tests {
     fn branch_releases_only_after_tag_and_base_cleanup() {
         let mut book = Book::new(2);
         assert!(book.reserve_pair(branch(1, "a"), branch(2, "b"), 100));
+        assert!(book.mark_offer_started(TransactionId(1), 1));
         assert!(book.register_tag(TransactionId(1), 1, "one"));
         let tagged = work(108, "a", Some("one"));
         assert!(book.issue(TransactionId(1), tagged.clone()));
         assert!(book.seal(TransactionId(1), 1));
         assert!(!book.register_tag(TransactionId(1), 1, "late"));
+        assert!(book.issue_base_if_ready(TransactionId(1), 1).is_none());
         assert!(!book.issue(TransactionId(1), work(116, "a", None)));
         assert_eq!(
             book.finish(tagged.id, tagged.revision, tagged.generation, true),
             Some(TransactionId(1))
         );
-        let base = work(116, "a", None);
-        assert!(book.issue(TransactionId(1), base.clone()));
+        let base = book.issue_base_if_ready(TransactionId(1), 1).unwrap();
+        assert_eq!(base.id, TransactionId(116));
+        assert!(book.issue_base_if_ready(TransactionId(1), 1).is_none());
         assert_eq!(
             book.finish(base.id, base.revision, base.generation, true),
             Some(TransactionId(1))
