@@ -9,9 +9,10 @@ over to the replacement roadmap. The current checkout no longer includes the
 CI workflow used for the earlier release.
 
 The orchestrator's latest [replacement ledger](docs/replacement-progress.md)
-credits 12 of 32 source groups (37.5%) and four integrated groups (12.5%).
-The private Saylo lab has provisioned three accounts. None of its six call
-scenarios has passed yet.
+credits 15 of 32 source groups (46.875%) and six integrated groups (18.75%).
+Two private Saylo browser peers registered and decoded audio in both
+directions. The test exposed an outstanding re-INVITE issue. None of the
+six Android scenarios has passed yet.
 
 ## Initial lab release (historical)
 
