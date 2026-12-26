@@ -109,6 +109,7 @@ target_domain = "target.invalid"
                     return
                 forwarded = recv(upstream, b"INVITE ")
                 assert forwarded.startswith(b"INVITE sip:100@target.invalid SIP/2.0\r\n")
+                assert b"branch=z9hG4bK-edited" in forwarded, "unexpected untrusted transaction relayed"
                 assert b"X-Policy-Trace: staged\r\n" in forwarded
                 assert b"X-Keep: original\r\n" in forwarded
                 assert b"X-Remove:" not in forwarded
