@@ -493,6 +493,7 @@ pub struct Replica {
     inbox: Inbox,
     owner: Owner,
     failed: bool,
+    live_committed: bool,
     previous: Option<Checkpoint>,
     allowed: Vec<Scope>,
 }
@@ -530,6 +531,7 @@ impl Replica {
             inbox,
             owner: peer,
             failed: false,
+            live_committed: false,
             previous,
             allowed,
         })
@@ -556,6 +558,7 @@ impl Replica {
                     if !self.inbox.alive() {
                         return Err(self.fail());
                     }
+                    self.live_committed = true;
                     return Ok(true);
                 }
                 Ok(None) => return Ok(false),
@@ -571,12 +574,21 @@ impl Replica {
                 {
                     return Err(self.fail());
                 }
-                if self.previous.as_ref().is_some_and(|previous| {
-                    checkpoint.watermark() < previous.watermark()
-                        || (checkpoint.watermark() == previous.watermark()
-                            && checkpoint.records() != previous.records())
-                }) {
-                    return Err(self.fail());
+                if let Some(previous) = &self.previous {
+                    if checkpoint.watermark() < previous.watermark() {
+                        return Err(self.fail());
+                    }
+                    if checkpoint.watermark() == previous.watermark() {
+                        if checkpoint.records() != previous.records() {
+                            return Err(self.fail());
+                        }
+                        // A disk checkpoint alone cannot establish authority.
+                        // After live reconciliation, keep the durable view
+                        // readable throughout an identical peer heartbeat.
+                        if self.live_committed {
+                            return Ok(false);
+                        }
+                    }
                 }
                 let work = match self.coordinator.stage_authoritative(
                     self.owner,

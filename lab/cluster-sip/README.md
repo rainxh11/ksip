@@ -81,9 +81,10 @@ An ambiguous write or leftover staging file fails closed and requires operator
 reconciliation; it is not automatically replayed.
 
 The peer must send an authoritative snapshot at least once every three seconds;
-more than five frames per second is rejected. Every snapshot currently goes
-through durable storage, so this interface is not a throughput benchmark or a
-scalable event stream. The host must call `Replica::poll` regularly; disconnect,
+more than five frames per second is rejected. The first live snapshot and
+every change require durable acknowledgement. An identical heartbeat on
+that same connection keeps the committed view readable without rewriting it.
+The host must call `Replica::poll` regularly. Disconnect,
 idleness, malformed input, queue overflow and storage uncertainty fail the
 partition closed on detection. Peer loss detection is bounded by the socket
 timeout plus the host's polling interval, not instantaneous. A checkpoint from a

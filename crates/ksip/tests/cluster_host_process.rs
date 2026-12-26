@@ -540,6 +540,37 @@ fn offline_proof_requires_live_peer_and_new_durable_empty_snapshot() {
     fs::remove_dir_all(root).unwrap();
 }
 #[test]
+fn unchanged_live_heartbeat_keeps_durable_offline_proof_available() {
+    let empty = explicit_snapshot(2, vec![]);
+    let (root, dir, listener, mut output, mut replica) = local_pair("heartbeat", Some(&empty));
+    let scope = allowed()[0].clone();
+    submit(&mut output, &empty);
+    let until = Instant::now() + Duration::from_secs(3);
+    while !replica.poll().unwrap() {
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(5));
+    }
+    // A boot-time disk snapshot must be reconciled once. A byte-equivalent
+    // heartbeat on the same live connection must not unpublish it again.
+    thread::sleep(Duration::from_millis(250));
+    submit(&mut output, &empty);
+    let until = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < until {
+        assert_eq!(replica.offline(&scope, 1000), Ok(Some((owner(1, 1), 2))));
+        assert!(!replica.pending());
+        thread::sleep(Duration::from_millis(5));
+    }
+    submit(&mut output, &explicit_snapshot(3, vec![]));
+    let until = Instant::now() + Duration::from_secs(3);
+    while replica.offline(&scope, 1000) != Ok(Some((owner(1, 1), 3))) {
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(replica.offline(&scope, 1000), Ok(Some((owner(1, 1), 3))));
+    drop((replica, output, listener, dir));
+    fs::remove_dir_all(root).unwrap();
+}
+#[test]
 fn storage_write_failure_never_publishes_and_stays_failed() {
     let (root, dir, listener, mut output, mut replica) = local_pair("storage-failure", None);
     fs::write(root.join("state/cluster.snapshot.next"), b"blocked").unwrap();
