@@ -7,8 +7,8 @@ pub mod deferred;
 pub mod digest_retry;
 pub mod flow;
 mod fork;
-pub mod parking;
 pub mod parked_native;
+pub mod parking;
 use fork::ForkGroup;
 
 const T1: u64 = 500;
@@ -282,12 +282,16 @@ pub struct Engine {
     active_generation: u64,
     media_enabled: bool,
     reliable_endpoints: Vec<flow::Endpoint>,
+    trusted_uri_users: Vec<String>,
 }
 
-fn user_for<'a>(uri: &'a str, domain: &str) -> Option<&'a str> {
+fn user_for<'a>(uri: &'a str, domain: &str, aliases: &[String]) -> Option<&'a str> {
     let rest = uri.strip_prefix("sip:")?;
     let (user, host) = rest.split_once('@')?;
-    if user.is_empty() || !user.bytes().all(|b| b.is_ascii_digit()) || host != domain {
+    if user.is_empty()
+        || host != domain
+        || (!user.bytes().all(|b| b.is_ascii_digit()) && !aliases.iter().any(|alias| alias == user))
+    {
         return None;
     }
     Some(user)
@@ -463,7 +467,31 @@ impl Engine {
             active_generation: 1,
             media_enabled: false,
             reliable_endpoints: Vec::new(),
+            trusted_uri_users: Vec::new(),
         }
+    }
+    /// Authorize an operator-approved URI user for this engine's fixed domains.
+    /// This is host configuration, not an identity check or a guest capability.
+    pub fn authorize_uri_user(&mut self, user: &str) -> bool {
+        let bytes = user.as_bytes();
+        if bytes.is_empty()
+            || bytes.len() > 64
+            || !bytes[0].is_ascii_alphanumeric()
+            || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            || !bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(b))
+        {
+            return false;
+        }
+        if self.trusted_uri_users.iter().any(|alias| alias == user) {
+            return true;
+        }
+        if self.trusted_uri_users.len() >= 1024 {
+            return false;
+        }
+        self.trusted_uri_users.push(user.to_owned());
+        true
     }
     fn branch(&self, id: TransactionId) -> String {
         format!("z9hG4bK-ksip-{:016x}-{:016x}", self.branch_prefix, id.0)
@@ -1453,7 +1481,8 @@ impl Engine {
         let is_initial = tag.is_none()
             && (Some(peer) == self.config.trusted_ingress || admission.is_some())
             && method == "INVITE"
-            && (admission.is_some() || user_for(uri, &self.config.domain).is_some());
+            && (admission.is_some()
+                || user_for(uri, &self.config.domain, &self.trusted_uri_users).is_some());
         let dialog_destination = self.dialog_destination(&key, tag, peer, uri);
         let in_dialog =
             matches!(method, "BYE" | "INVITE") && dialog_destination.is_some() && !is_initial;
@@ -1850,7 +1879,9 @@ impl Engine {
             RouteDecision::Relay { uri } => {
                 tx.relay_attempted = true;
                 let initial_user = match tx.original.start_line() {
-                    StartLine::Request { uri, .. } => user_for(uri, &self.config.domain),
+                    StartLine::Request { uri, .. } => {
+                        user_for(uri, &self.config.domain, &self.trusted_uri_users)
+                    }
                     _ => None,
                 };
                 if tx.admission.is_some()
@@ -1859,7 +1890,7 @@ impl Engine {
                         .config
                         .target_domain
                         .as_ref()
-                        .and_then(|domain| user_for(&uri, domain))
+                        .and_then(|domain| user_for(&uri, domain, &self.trusted_uri_users))
                         != initial_user
                 {
                     return reply(tx, 403, "Forbidden");

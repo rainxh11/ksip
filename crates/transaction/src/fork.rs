@@ -89,7 +89,9 @@ impl Engine {
             return vec![];
         };
         let initial_user = match primary.original.start_line() {
-            StartLine::Request { uri, .. } => user_for(uri, &self.config.domain),
+            StartLine::Request { uri, .. } => {
+                user_for(uri, &self.config.domain, &self.trusted_uri_users)
+            }
             _ => None,
         };
         if primary.admission.is_some()
@@ -98,7 +100,7 @@ impl Engine {
                 .config
                 .target_domain
                 .as_ref()
-                .and_then(|domain| user_for(&uri, domain))
+                .and_then(|domain| user_for(&uri, domain, &self.trusted_uri_users))
                 != initial_user
         {
             return self.complete_route(
