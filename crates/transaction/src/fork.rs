@@ -107,6 +107,7 @@ impl Engine {
         contact: &str,
         qualified_user: &str,
         mobile_user: &str,
+        primary_advertised: SocketAddr,
         ws_advertised: SocketAddr,
         now: u64,
     ) -> Vec<Action> {
@@ -161,8 +162,8 @@ impl Engine {
         if first_contact == contact {
             return vec![];
         }
-        // Verify that the first branch was transformed with these exact host
-        // parameters, rather than accepting a merely claimed branch.
+        // Verify the stored primary against its own listener. A WSS sibling
+        // can use a different address from an existing WS branch.
         let route = self.proxy_uri();
         let Ok(first_wire) = primary.original.forward_request_on(
             &self.config.advertised.to_string(),
@@ -178,7 +179,7 @@ impl Engine {
             primary_endpoint,
             qualified_user,
             mobile_user,
-            ws_advertised,
+            primary_advertised,
             self.config.advertised,
         )
         .as_ref()

@@ -50,12 +50,8 @@ pub(super) fn mapped_parked_message(
     for (name, value) in original.headers() {
         let replacement = if name.eq_ignore_ascii_case("to") || name.eq_ignore_ascii_case("t") {
             to_count += 1;
-            let Some(open) = value.find('<') else {
-                return None;
-            };
-            let Some(close) = value.find('>') else {
-                return None;
-            };
+            let open = value.find('<')?;
+            let close = value.find('>')?;
             if open >= close || value[close + 1..].contains(['<', '>']) {
                 return None;
             }
@@ -70,9 +66,7 @@ pub(super) fn mapped_parked_message(
             {
                 return None;
             }
-            let Some((_, authority)) = old.split_once('@') else {
-                return None;
-            };
+            let (_, authority) = old.split_once('@')?;
             format!(
                 "{}<sip:{mobile_user}@{authority}>{}",
                 &value[..open],
@@ -524,6 +518,7 @@ mod tests {
             contact,
             qualified,
             "m-test",
+            addr("127.0.0.1:8080"),
             addr("127.0.0.1:8080"),
             now,
         )
