@@ -205,6 +205,7 @@ impl Key {
 #[derive(Clone)]
 struct Dialog {
     call_id: String,
+    initial_uri: String,
     caller_tag: String,
     callee_tag: String,
     caller_target: String,
@@ -215,8 +216,10 @@ struct Dialog {
     peer_endpoint: flow::Endpoint,
     expires: u64,
     caller_cseq: u32,
+    caller_request_cseq: u32,
     caller_cseq_offset: u32,
     callee_cseq: u32,
+    callee_request_cseq: u32,
     terminating: bool,
     generation: u64,
     media: bool,
@@ -298,6 +301,7 @@ pub struct Engine {
     forks: Vec<ForkGroup>,
     active_generation: u64,
     media_enabled: bool,
+    transfer_enabled: bool,
     reliable_endpoints: Vec<flow::Endpoint>,
     trusted_uri_users: Vec<String>,
 }
@@ -496,9 +500,14 @@ impl Engine {
             forks: Vec::new(),
             active_generation: 1,
             media_enabled: false,
+            transfer_enabled: false,
             reliable_endpoints: Vec::new(),
             trusted_uri_users: Vec::new(),
         }
+    }
+    /// Enable host-admitted REFER and refer-event NOTIFY on established dialogs.
+    pub fn enable_dialog_transfer(&mut self) {
+        self.transfer_enabled = true;
     }
     /// Authorize an operator-approved URI user for this engine's fixed domains.
     /// This is host configuration, not an identity check or a guest capability.
@@ -1048,7 +1057,8 @@ impl Engine {
                             || (matches!(method.as_str(), "ACK" | "CANCEL")
                                 && t.key.method == "INVITE"
                                 && key.matches_invite(&t.key)))
-                }) || (matches!(method.as_str(), "ACK" | "BYE" | "INVITE")
+                }) || ((matches!(method.as_str(), "ACK" | "BYE" | "INVITE")
+                    || (self.transfer_enabled && matches!(method.as_str(), "REFER" | "NOTIFY")))
                     && self
                         .dialog_destination(
                             &key,
@@ -1274,7 +1284,10 @@ impl Engine {
         admission: Option<RegisteredAdmission>,
     ) -> Outcome {
         if self.media_enabled
-            && ((method == "UPDATE") || (method != "INVITE" && !message.body().is_empty()))
+            && ((method == "UPDATE")
+                || (method != "INVITE"
+                    && !(self.transfer_enabled && method == "NOTIFY")
+                    && !message.body().is_empty()))
         {
             return handled(vec![]);
         }
@@ -1500,13 +1513,47 @@ impl Engine {
             && (admission.is_some()
                 || user_for(uri, &self.config.domain, &self.trusted_uri_users).is_some());
         let dialog_destination = self.dialog_destination(&key, tag, peer, uri);
-        let in_dialog =
-            matches!(method, "BYE" | "INVITE") && dialog_destination.is_some() && !is_initial;
+        let in_dialog = (matches!(method, "BYE" | "INVITE")
+            || (self.transfer_enabled && matches!(method, "REFER" | "NOTIFY")))
+            && dialog_destination.is_some()
+            && !is_initial;
         if !is_initial && !in_dialog {
             if method == "INVITE" && tag.is_some() {
                 return handled(vec![]);
             }
             return unhandled();
+        }
+        if in_dialog {
+            let Some(dialog) = self.dialogs.iter().find(|d| {
+                d.call_id == key.call_id
+                    && ((d.caller == peer
+                        && key.from_tag.as_deref() == Some(d.caller_tag.as_str())
+                        && tag == Some(d.callee_tag.as_str()))
+                        || (d.peer == peer
+                            && key.from_tag.as_deref() == Some(d.callee_tag.as_str())
+                            && tag == Some(d.caller_tag.as_str())))
+            }) else {
+                return handled(vec![]);
+            };
+            let last = if peer == dialog.caller {
+                dialog.caller_request_cseq
+            } else {
+                dialog.callee_request_cseq
+            };
+            if key.cseq <= last {
+                return handled(
+                    local(&message, peer, 500, "Server Internal Error")
+                        .into_iter()
+                        .collect(),
+                );
+            }
+            if dialog.terminating && matches!(method, "REFER" | "NOTIFY") {
+                return handled(
+                    local(&message, peer, 481, "Call/Transaction Does Not Exist")
+                        .into_iter()
+                        .collect(),
+                );
+            }
         }
         if method == "BYE"
             && self.dialogs.iter().any(|d| {
@@ -1798,6 +1845,23 @@ impl Engine {
                     }
                 });
             if let Some(request) = request {
+                if in_dialog
+                    && let Some(dialog) = self.dialogs.iter_mut().find(|d| {
+                        d.call_id == tx.key.call_id
+                            && ((d.caller == peer
+                                && tx.key.from_tag.as_deref() == Some(d.caller_tag.as_str())
+                                && tag == Some(d.callee_tag.as_str()))
+                                || (d.peer == peer
+                                    && tx.key.from_tag.as_deref() == Some(d.callee_tag.as_str())
+                                    && tag == Some(d.caller_tag.as_str())))
+                    })
+                {
+                    if dialog.caller == peer {
+                        dialog.caller_request_cseq = tx.key.cseq;
+                    } else {
+                        dialog.callee_request_cseq = tx.key.cseq;
+                    }
+                }
                 if let Some(refresh) = &tx.refresh
                     && let Some(dialog) = self.dialogs.iter_mut().find(|d| refresh.matches(d))
                 {
@@ -2222,6 +2286,10 @@ impl Engine {
             {
                 self.dialogs.push(Dialog {
                     call_id: fields.call_id.into(),
+                    initial_uri: match tx.original.start_line() {
+                        StartLine::Request { uri, .. } => uri.clone(),
+                        _ => String::new(),
+                    },
                     caller_tag: from.into(),
                     callee_tag: to_tag.into(),
                     caller_target,
@@ -2232,8 +2300,10 @@ impl Engine {
                     peer_endpoint: tx.destination_endpoint.unwrap_or(flow::Endpoint::Udp(peer)),
                     expires: now.saturating_add(DIALOG_LIFETIME),
                     caller_cseq: tx.key.cseq,
+                    caller_request_cseq: tx.key.cseq,
                     caller_cseq_offset: 0,
                     callee_cseq: 0,
+                    callee_request_cseq: 0,
                     terminating: false,
                     generation: tx.generation,
                     media: true,
@@ -2347,6 +2417,10 @@ impl Engine {
             {
                 self.dialogs.push(Dialog {
                     call_id: fields.call_id.into(),
+                    initial_uri: match tx.original.start_line() {
+                        StartLine::Request { uri, .. } => uri.clone(),
+                        _ => String::new(),
+                    },
                     caller_tag: from.into(),
                     callee_tag: to.into(),
                     caller_target,
@@ -2357,8 +2431,10 @@ impl Engine {
                     peer_endpoint: tx.destination_endpoint.unwrap_or(flow::Endpoint::Udp(peer)),
                     expires: now.saturating_add(DIALOG_LIFETIME),
                     caller_cseq: tx.key.cseq,
+                    caller_request_cseq: tx.key.cseq,
                     caller_cseq_offset: u32::from(tx.digest.is_some()),
                     callee_cseq: 0,
+                    callee_request_cseq: 0,
                     terminating: false,
                     generation: tx.generation,
                     media: tx.media_offered,

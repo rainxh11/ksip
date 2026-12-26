@@ -397,8 +397,20 @@ impl CallPath {
             grant: true,
         })
         .map_err(|_| "call policy unavailable")?;
+        let mut owner = calls::Owner::new(calls).map_err(|_| "invalid call settings")?;
+        if !profile.dial_users.is_empty()
+            && let Some(first) = profile.accounts.first()
+            && profile
+                .accounts
+                .iter()
+                .all(|a| a.tenant_code == first.tenant_code)
+        {
+            owner
+                .enable_transfer(&first.tenant_code)
+                .map_err(|_| "invalid transfer scope")?;
+        }
         Ok(Self {
-            owner: calls::Owner::new(calls).map_err(|_| "invalid call settings")?,
+            owner,
             policy: worker,
             proofs: BTreeMap::new(),
             originals: BTreeMap::new(),
@@ -755,6 +767,10 @@ impl CallPath {
         {
             return Err("flow changed");
         }
+        if matches!(message.start_line(), StartLine::Request { method, .. } if matches!(method.as_str(), "REFER" | "NOTIFY"))
+        {
+            self.current_proof(flow.id, ctx, wall)?;
+        }
         let transformed = if initial(&message) {
             let proof = self.current_proof(flow.id, ctx, wall)?.clone();
             let target = user_uri(&message, &self.domain).ok_or("invalid destination")?;
@@ -777,6 +793,12 @@ impl CallPath {
                 .map_err(|_| "invalid call route")?
         } else {
             message
+        };
+        let transformed = if matches!(transformed.start_line(), StartLine::Request { method, .. } if matches!(method.as_str(), "REFER" | "NOTIFY"))
+        {
+            calls::sanitize_transfer(&transformed).map_err(|_| "invalid transfer")?
+        } else {
+            transformed
         };
         let authentication = proof.as_ref().map(|p| calls::AuthenticatedDevice {
             identity: p.identity.clone(),
@@ -857,6 +879,14 @@ impl CallPath {
         } else {
             self.restore_for_endpoint(None, Endpoint::Udp(self.pbx), message, now_ms)?
         };
+        if matches!(message.start_line(), StartLine::Request { method, .. } if matches!(method.as_str(), "REFER" | "NOTIFY"))
+        {
+            let (flow, _) = self
+                .owner
+                .correlated_leg(now_ms, Endpoint::Udp(self.pbx), &message)
+                .ok_or("transfer correlation denied")?;
+            self.current_proof(flow, ctx, wall)?;
+        }
         let (message, proof) = if initial(&message) {
             let StartLine::Request { uri, .. } = message.start_line() else {
                 return Err("invalid PBX destination");
@@ -910,6 +940,12 @@ impl CallPath {
             (mapped, Some(proof))
         } else {
             (message, None)
+        };
+        let message = if matches!(message.start_line(), StartLine::Request { method, .. } if matches!(method.as_str(), "REFER" | "NOTIFY"))
+        {
+            calls::sanitize_transfer(&message).map_err(|_| "invalid transfer")?
+        } else {
+            message
         };
         let target = proof.as_ref().map(|p| (p.flow.clone(), &p.event));
         let native = if original_refresh.is_some() {

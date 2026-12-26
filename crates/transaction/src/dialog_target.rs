@@ -3,6 +3,32 @@
 use super::{Engine, Key, Message, StartLine, flow};
 
 impl Engine {
+    /// Verify an attended-transfer consultation dialog against native ownership.
+    /// The referenced consultation must have originated on this exact flow.
+    pub fn owns_transfer_replacement(
+        &self,
+        endpoint: flow::Endpoint,
+        call_id: &str,
+        from_tag: &str,
+        to_tag: &str,
+        target_uri: &str,
+        now: u64,
+    ) -> bool {
+        if !self.transfer_enabled || self.endpoint_for_peer(endpoint.peer()) != endpoint {
+            return false;
+        }
+        let mut matches = self.dialogs.iter().filter(|d| {
+            d.caller_endpoint == endpoint
+                && d.call_id == call_id
+                && d.caller_tag == from_tag
+                && d.callee_tag == to_tag
+                && d.initial_uri == target_uri
+                && !d.terminating
+                && now < d.expires
+                && (!d.media || d.media_ready)
+        });
+        matches.next().is_some() && matches.next().is_none()
+    }
     /// Resolve only after the request URI exactly matches a host-saved alias.
     /// `exposed_uri` must come from trusted per-dialog state, not the request.
     pub fn resolve_exposed_dialog_target(
@@ -33,7 +59,8 @@ impl Engine {
         }
         let method = match message.start_line() {
             StartLine::Request { method, .. }
-                if matches!(method.as_str(), "ACK" | "BYE" | "INVITE") =>
+                if matches!(method.as_str(), "ACK" | "BYE" | "INVITE")
+                    || (self.transfer_enabled && matches!(method.as_str(), "REFER" | "NOTIFY")) =>
             {
                 method.as_str()
             }
@@ -55,23 +82,31 @@ impl Engine {
             {
                 return None;
             }
-            let (target, last_cseq) = if dialog.caller_endpoint == endpoint
+            let (target, last_invite, last_request) = if dialog.caller_endpoint == endpoint
                 && key.from_tag.as_deref() == Some(dialog.caller_tag.as_str())
                 && fields.to_tag == Some(dialog.callee_tag.as_str())
             {
-                (&dialog.callee_target, dialog.caller_cseq)
+                (
+                    &dialog.callee_target,
+                    dialog.caller_cseq,
+                    dialog.caller_request_cseq,
+                )
             } else if dialog.peer_endpoint == endpoint
                 && key.from_tag.as_deref() == Some(dialog.callee_tag.as_str())
                 && fields.to_tag == Some(dialog.caller_tag.as_str())
             {
-                (&dialog.caller_target, dialog.callee_cseq)
+                (
+                    &dialog.caller_target,
+                    dialog.callee_cseq,
+                    dialog.callee_request_cseq,
+                )
             } else {
                 return None;
             };
             let valid_sequence = if method == "ACK" {
-                last_cseq > 0 && key.cseq == last_cseq
+                last_invite > 0 && key.cseq == last_invite
             } else {
-                key.cseq > last_cseq || duplicate
+                key.cseq > last_request || duplicate
             };
             valid_sequence.then_some(target)
         });

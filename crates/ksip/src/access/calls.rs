@@ -1,6 +1,12 @@
 //! Bounded WS/PBX native transaction ownership. No network I/O occurs here.
 //! Caller serializes this owner, registrar, device store, routing decisions and
 //! transport liveness; emitted sends are attempts and require a final live check.
+mod transfer;
+
+/// Strip untrusted asserted identity and credentials before retaining transfer bytes.
+pub fn sanitize_transfer(message: &Message) -> Result<Message, Error> {
+    transfer::sanitize(message).ok_or(Error::Invalid)
+}
 use super::{
     device::{DeviceEvent, Store},
     digest, secrets,
@@ -149,6 +155,8 @@ struct Leg {
 pub struct Owner {
     config: Settings,
     legs: BTreeMap<(NonZeroU64, Direction), Leg>,
+    transfer_tenant: Option<String>,
+    transfers: transfer::Guard,
     last_ms: u64,
 }
 fn valid_domain(s: &str) -> bool {
@@ -223,8 +231,185 @@ impl Owner {
         Ok(Self {
             config,
             legs: BTreeMap::new(),
+            transfer_tenant: None,
+            transfers: transfer::Guard::default(),
             last_ms: 0,
         })
+    }
+    /// Transfers are disabled until the host grants one exact tenant scope.
+    pub fn enable_transfer(&mut self, tenant: &str) -> Result<(), Error> {
+        if !valid_user(tenant) || self.transfer_tenant.is_some() || !self.legs.is_empty() {
+            return Err(Error::Invalid);
+        }
+        self.transfer_tenant = Some(tenant.to_owned());
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)] // Explicitly recheck the owner-bound flow and stores.
+    fn check_transfer(
+        &mut self,
+        key: (NonZeroU64, Direction),
+        side: transfer::Side,
+        message: &Message,
+        now_ms: u64,
+        now_seconds: u64,
+        devices: &mut Store,
+        registrar: &mut Registrar,
+    ) -> Result<Option<transfer::Permit>, Error> {
+        let method = match message.start_line() {
+            StartLine::Request { method, .. } => method.as_str(),
+            _ => return Ok(None),
+        };
+        if !matches!(method, "REFER" | "NOTIFY") {
+            return Ok(None);
+        }
+        let leg = self.legs.get(&key).ok_or(Error::Unauthorized)?;
+        if self.transfer_tenant.as_deref() != Some(leg.proof.tenant.as_str()) {
+            return Err(Error::Unauthorized);
+        }
+        Self::recheck(now_seconds, &leg.flow, &leg.proof, devices, registrar)?;
+        if method == "REFER" {
+            let refer = transfer::refer(
+                message,
+                &self.config.ws_domain,
+                &self.config.authorized_users,
+            )
+            .ok_or(Error::Unauthorized)?;
+            if let Some(replaces) = &refer.replaces {
+                let current = message.transaction_fields().map_err(|_| Error::Invalid)?;
+                if replaces.call_id == current.call_id {
+                    return Err(Error::Unauthorized);
+                }
+                let target = format!("sip:{}@{}", refer.target, self.config.ws_domain);
+                let owned = self
+                    .legs
+                    .iter()
+                    .filter(|((flow, _), candidate)| {
+                        *flow == key.0 && candidate.proof.tenant == leg.proof.tenant
+                    })
+                    .filter(|(_, candidate)| {
+                        candidate.engine.owns_transfer_replacement(
+                            endpoint(&candidate.flow),
+                            &replaces.call_id,
+                            &replaces.from_tag,
+                            &replaces.to_tag,
+                            &target,
+                            now_ms,
+                        )
+                    })
+                    .count();
+                if owned != 1 {
+                    return Err(Error::Unauthorized);
+                }
+            }
+            match self.transfers.replay(key.0, side, message, now_ms) {
+                transfer::Replay::Conflict => return Err(Error::Unauthorized),
+                transfer::Replay::Exact => {}
+                transfer::Replay::New if !self.transfers.room(now_ms) => {
+                    return Err(Error::Capacity);
+                }
+                transfer::Replay::New => {}
+            }
+            Ok(None)
+        } else {
+            self.transfers
+                .permit(key.0, side, message, now_ms)
+                .map(Some)
+                .ok_or(Error::Unauthorized)
+        }
+    }
+    fn stage_transfer(
+        &mut self,
+        flow: NonZeroU64,
+        side: transfer::Side,
+        original: &Message,
+        output: &[Event],
+        permit: Option<transfer::Permit>,
+        now_ms: u64,
+    ) -> Result<(), Error> {
+        let method = match original.start_line() {
+            StartLine::Request { method, .. } => method.as_str(),
+            _ => return Ok(()),
+        };
+        if !matches!(method, "REFER" | "NOTIFY") {
+            return Ok(());
+        }
+        let mut forwarded = None;
+        for action in output {
+            let bytes = match (side, action) {
+                (
+                    transfer::Side::Ws,
+                    Event::SendPbx {
+                        flow: target,
+                        bytes,
+                        ..
+                    },
+                ) if *target == flow => Some(bytes),
+                (
+                    transfer::Side::Pbx,
+                    Event::SendWs {
+                        flow: target,
+                        bytes,
+                        ..
+                    },
+                ) if *target == flow => Some(bytes),
+                _ => None,
+            };
+            let Some(bytes) = bytes else { continue };
+            let parsed = Message::parse_datagram(bytes, &ksip_sip::ParseLimits::default())
+                .map_err(|_| Error::Invalid)?;
+            if matches!(parsed.start_line(), StartLine::Request { method: forwarded_method, .. } if forwarded_method == method)
+                && forwarded.replace(parsed).is_some()
+            {
+                return Err(Error::Ambiguous);
+            }
+        }
+        if let Some(forwarded) = forwarded {
+            if method == "REFER" {
+                self.transfers
+                    .record(flow, side, original, &forwarded, now_ms)
+                    .ok_or(Error::Capacity)?;
+            } else {
+                self.transfers
+                    .commit(permit.ok_or(Error::Unauthorized)?)
+                    .ok_or(Error::Stale)?;
+            }
+        }
+        Ok(())
+    }
+    fn reject_transfer(
+        &self,
+        key: (NonZeroU64, Direction),
+        side: transfer::Side,
+        message: &Message,
+    ) -> Result<Vec<Event>, Error> {
+        let leg = self.legs.get(&key).ok_or(Error::Stale)?;
+        if !leg.flow.alive.load(Ordering::Acquire) {
+            return Err(Error::Stale);
+        }
+        let code = if matches!(message.start_line(), StartLine::Request { method, .. } if method == "NOTIFY")
+        {
+            (481, "Call/Transaction Does Not Exist")
+        } else {
+            (403, "Forbidden")
+        };
+        let bytes = message
+            .local_response(code.0, code.1)
+            .map_err(|_| Error::Invalid)?;
+        Ok(vec![match side {
+            transfer::Side::Ws => Event::SendWs {
+                flow: key.0,
+                direction: key.1,
+                transaction: None,
+                bytes,
+            },
+            transfer::Side::Pbx => Event::SendPbx {
+                flow: key.0,
+                direction: key.1,
+                transaction: None,
+                peer: self.config.pbx,
+                bytes,
+            },
+        }])
     }
     fn clock(&mut self, now: u64) -> Result<(), Error> {
         if now < self.last_ms {
@@ -280,6 +465,9 @@ impl Owner {
             target_domain: target_domain.clone(),
             max_transactions: self.config.max_transactions_per_flow,
         });
+        if self.transfer_tenant.is_some() {
+            engine.enable_dialog_transfer();
+        }
         if direction == Direction::WsToPbx
             && self
                 .config
@@ -479,6 +667,41 @@ impl Owner {
             leg.current_auth = Some(auth);
             key
         };
+        let transfer_request = matches!(message.start_line(), StartLine::Request { method, .. } if matches!(method.as_str(), "REFER" | "NOTIFY"));
+        let transfer_original = transfer_request.then(|| message.clone());
+        let refer_rejection = (matches!(
+            message.start_line(),
+            StartLine::Response {
+                status: 300..=699,
+                ..
+            }
+        ) && message
+            .transaction_fields()
+            .is_ok_and(|tx| tx.cseq_method == "REFER"))
+        .then(|| message.clone());
+        let permit = match self.check_transfer(
+            key,
+            transfer::Side::Ws,
+            &message,
+            now_ms,
+            now_seconds,
+            devices,
+            registrar,
+        ) {
+            Ok(permit) => permit,
+            Err(_) if transfer_request => {
+                return self.reject_transfer(key, transfer::Side::Ws, &message);
+            }
+            Err(error) => return Err(error),
+        };
+        let message = if let Some(id) = permit
+            .as_ref()
+            .and_then(transfer::Permit::original_event_id)
+        {
+            transfer::restore_event_id(&message, id).ok_or(Error::Invalid)?
+        } else {
+            message
+        };
         let leg = self.legs.get_mut(&key).ok_or(Error::Stale)?;
         if leg.flow.peer != flow.peer
             || leg.flow.secure != flow.secure
@@ -490,7 +713,21 @@ impl Owner {
         if !outcome.handled {
             return Err(Error::Invalid);
         }
-        Self::output(&self.config, leg, key.1, outcome.actions, now_ms)
+        let output = Self::output(&self.config, leg, key.1, outcome.actions, now_ms)?;
+        if let Some(response) = refer_rejection {
+            self.transfers.reject(key.0, transfer::Side::Ws, &response);
+        }
+        if let Some(original) = transfer_original {
+            self.stage_transfer(
+                key.0,
+                transfer::Side::Ws,
+                &original,
+                &output,
+                permit,
+                now_ms,
+            )?;
+        }
+        Ok(output)
     }
     /// Trusted PBX messages use a fixed peer. A fresh proof is required for a
     /// new initial INVITE; existing native transactions/dialogs need no re-auth.
@@ -587,6 +824,41 @@ impl Owner {
             }
             key
         };
+        let transfer_request = matches!(message.start_line(), StartLine::Request { method, .. } if matches!(method.as_str(), "REFER" | "NOTIFY"));
+        let transfer_original = transfer_request.then(|| message.clone());
+        let refer_rejection = (matches!(
+            message.start_line(),
+            StartLine::Response {
+                status: 300..=699,
+                ..
+            }
+        ) && message
+            .transaction_fields()
+            .is_ok_and(|tx| tx.cseq_method == "REFER"))
+        .then(|| message.clone());
+        let permit = match self.check_transfer(
+            key,
+            transfer::Side::Pbx,
+            &message,
+            now_ms,
+            now_seconds,
+            devices,
+            registrar,
+        ) {
+            Ok(permit) => permit,
+            Err(_) if transfer_request => {
+                return self.reject_transfer(key, transfer::Side::Pbx, &message);
+            }
+            Err(error) => return Err(error),
+        };
+        let message = if let Some(id) = permit
+            .as_ref()
+            .and_then(transfer::Permit::original_event_id)
+        {
+            transfer::restore_event_id(&message, id).ok_or(Error::Invalid)?
+        } else {
+            message
+        };
         let leg = self.legs.get_mut(&key).ok_or(Error::Stale)?;
         if !leg.flow.alive.load(Ordering::Acquire) {
             return Err(Error::Stale);
@@ -626,7 +898,21 @@ impl Owner {
         if !outcome.handled {
             return Err(Error::Invalid);
         }
-        Self::output(&self.config, leg, key.1, outcome.actions, now_ms)
+        let output = Self::output(&self.config, leg, key.1, outcome.actions, now_ms)?;
+        if let Some(response) = refer_rejection {
+            self.transfers.reject(key.0, transfer::Side::Pbx, &response);
+        }
+        if let Some(original) = transfer_original {
+            self.stage_transfer(
+                key.0,
+                transfer::Side::Pbx,
+                &original,
+                &output,
+                permit,
+                now_ms,
+            )?;
+        }
+        Ok(output)
     }
     /// Commit only a still-current native revision after a fresh binding recheck.
     pub fn complete_route(
@@ -662,7 +948,10 @@ impl Owner {
         {
             return Err(Error::Unauthorized);
         }
-        if matches!(decision, RouteDecision::Fork { .. }) {
+        if matches!(
+            decision,
+            RouteDecision::Fork { .. } | RouteDecision::EditedRelay { .. }
+        ) {
             return Err(Error::Unsupported);
         }
         let pin_deadline = now_ms.checked_add(213_000).ok_or(Error::Stale)?;
@@ -813,6 +1102,7 @@ impl Owner {
     /// must treat remote dialog outcome as unknown, not fabricate a BYE.
     pub fn disconnect(&mut self, flow: NonZeroU64) {
         self.legs.retain(|(id, _), _| *id != flow);
+        self.transfers.disconnect(flow);
     }
 }
 
@@ -2007,5 +2297,305 @@ mod tests {
             id: FlowId::new(999).unwrap(),
         };
         assert!(owner.correlated_leg(6, wrong, &sent).is_none());
+    }
+    #[test]
+    fn transfer_refer_and_notify_require_a_live_authorized_dialog() {
+        let (mut owner, flow, event, mut devices, mut registrar) = setup();
+        owner.config.authorized_users.push("123".into());
+        owner.enable_transfer("blue").unwrap();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            Some(&event),
+            ws_invite(),
+            &mut devices,
+            &mut registrar,
+            1,
+        )
+        .unwrap();
+        let (tx, revision) = route(&actions);
+        let sent = send_pbx(
+            &complete(
+                &mut owner,
+                &flow,
+                tx,
+                revision,
+                &mut devices,
+                &mut registrar,
+                2,
+            )
+            .unwrap(),
+        );
+        let raw = String::from_utf8(sent.local_response(200, "OK").unwrap())
+            .unwrap()
+            .replace(
+                "Content-Length:",
+                "Contact: <sip:bob@pbx.invalid>\r\nContent-Length:",
+            );
+        let response = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        let tag = response
+            .transaction_fields()
+            .unwrap()
+            .to_tag
+            .unwrap()
+            .to_owned();
+        let peer = "127.0.0.1:5060".parse().unwrap();
+        owner
+            .receive_pbx(
+                PbxIngress {
+                    times: times(3),
+                    peer,
+                    message: response,
+                    target: None,
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        let refer = format!(
+            "REFER sip:bob@pbx.invalid SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK-ref\r\nFrom: <sip:alice.blue@lab.invalid>;tag=from\r\nTo: <sip:bob@ws.invalid>;tag={tag}\r\nCall-ID: call-1\r\nCSeq: 2 REFER\r\nRoute: <sip:127.0.0.1:5062;lr>\r\nMax-Forwards: 70\r\nRefer-To: <sip:123@ws.invalid>\r\nContent-Length: 0\r\n\r\n"
+        );
+        let request = Message::parse_datagram(refer.as_bytes(), &ParseLimits::default()).unwrap();
+        let sent = send_pbx(
+            &receive_ws(
+                &mut owner,
+                &flow,
+                None,
+                request,
+                &mut devices,
+                &mut registrar,
+                4,
+            )
+            .unwrap(),
+        );
+        assert_eq!(sent.transaction_fields().unwrap().cseq_method, "REFER");
+        let response = Message::parse_datagram(
+            &sent.local_response(202, "Accepted").unwrap(),
+            &ParseLimits::default(),
+        )
+        .unwrap();
+        let actions = owner
+            .receive_pbx(
+                PbxIngress {
+                    times: times(5),
+                    peer,
+                    message: response,
+                    target: None,
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        assert!(actions.iter().any(
+            |a| matches!(a, Event::SendWs { bytes, .. } if bytes.starts_with(b"SIP/2.0 202"))
+        ));
+        let body = "SIP/2.0 200 OK";
+        let notify = format!(
+            "NOTIFY sip:alice@client.invalid;transport=ws SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-notify\r\nFrom: <sip:bob@ws.invalid>;tag={tag}\r\nTo: <sip:alice.blue@lab.invalid>;tag=from\r\nCall-ID: call-1\r\nCSeq: 1 NOTIFY\r\nRoute: <sip:127.0.0.1:5062;lr>\r\nMax-Forwards: 70\r\nEvent: refer;id=2\r\nSubscription-State: terminated;reason=noresource\r\nContent-Type: message/sipfrag;version=2.0\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let message = Message::parse_datagram(notify.as_bytes(), &ParseLimits::default()).unwrap();
+        let actions = owner
+            .receive_pbx(
+                PbxIngress {
+                    times: times(6),
+                    peer,
+                    message,
+                    target: None,
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        let sent_notify = actions
+            .iter()
+            .find_map(|a| match a {
+                Event::SendWs { bytes, .. } if bytes.starts_with(b"NOTIFY ") => Some(bytes),
+                _ => None,
+            })
+            .unwrap();
+        let sent_notify = Message::parse_datagram(sent_notify, &ParseLimits::default()).unwrap();
+        let response = Message::parse_datagram(
+            &sent_notify.local_response(200, "OK").unwrap(),
+            &ParseLimits::default(),
+        )
+        .unwrap();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            None,
+            response,
+            &mut devices,
+            &mut registrar,
+            7,
+        )
+        .unwrap();
+        assert!(actions.iter().any(
+            |a| matches!(a, Event::SendPbx { bytes, .. } if bytes.starts_with(b"SIP/2.0 200"))
+        ));
+        let bad_notify = notify
+            .replace("z9hG4bK-notify", "z9hG4bK-other")
+            .replace("CSeq: 1 NOTIFY", "CSeq: 2 NOTIFY")
+            .replace("refer;id=2", "refer;id=99");
+        let message =
+            Message::parse_datagram(bad_notify.as_bytes(), &ParseLimits::default()).unwrap();
+        let actions = owner
+            .receive_pbx(
+                PbxIngress {
+                    times: times(8),
+                    peer,
+                    message,
+                    target: None,
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        assert!(actions.iter().any(
+            |a| matches!(a, Event::SendPbx { bytes, .. } if bytes.starts_with(b"SIP/2.0 481"))
+        ));
+        let bad = refer
+            .replace("CSeq: 2 REFER", "CSeq: 3 REFER")
+            .replace("z9hG4bK-ref", "z9hG4bK-bad")
+            .replace("sip:123@ws.invalid", "sip:999@evil.invalid");
+        let bad = Message::parse_datagram(bad.as_bytes(), &ParseLimits::default()).unwrap();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            None,
+            bad,
+            &mut devices,
+            &mut registrar,
+            9,
+        )
+        .unwrap();
+        assert!(actions.iter().any(
+            |a| matches!(a, Event::SendWs { bytes, .. } if bytes.starts_with(b"SIP/2.0 403"))
+        ));
+    }
+
+    #[test]
+    fn attended_transfer_replaces_only_owned_live_consultation() {
+        let (mut owner, flow, event, mut devices, mut registrar) = setup();
+        owner.config.authorized_users.push("123".into());
+        owner.enable_transfer("blue").unwrap();
+        let peer = "127.0.0.1:5060".parse().unwrap();
+        let mut tags = Vec::new();
+        for (number, destination) in [(1, "bob"), (2, "123")] {
+            let raw = String::from_utf8(ws_invite().serialize())
+                .unwrap()
+                .replace(
+                    "sip:bob@ws.invalid",
+                    &format!("sip:{destination}@ws.invalid"),
+                )
+                .replace("call-1", &format!("call-{number}"))
+                .replace("z9hG4bK-client", &format!("z9hG4bK-client-{number}"))
+                .replace("tag=from", &format!("tag=from{number}"));
+            let message = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+            let actions = receive_ws(
+                &mut owner,
+                &flow,
+                Some(&event),
+                message,
+                &mut devices,
+                &mut registrar,
+                number * 3 - 2,
+            )
+            .unwrap();
+            let (tx, revision) = route(&actions);
+            let sent = send_pbx(
+                &owner
+                    .complete_route(
+                        RouteCompletion {
+                            times: times(number * 3 - 1),
+                            flow: flow.id,
+                            direction: Direction::WsToPbx,
+                            transaction: tx,
+                            revision,
+                            decision: RouteDecision::Relay {
+                                uri: format!("sip:{destination}@pbx.invalid"),
+                            },
+                        },
+                        &mut Bindings {
+                            devices: &mut devices,
+                            registrar: &mut registrar,
+                        },
+                    )
+                    .unwrap(),
+            );
+            let raw = String::from_utf8(sent.local_response(200, "OK").unwrap())
+                .unwrap()
+                .replace(
+                    "Content-Length:",
+                    "Contact: <sip:bob@pbx.invalid>\r\nContent-Length:",
+                );
+            let response =
+                Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+            tags.push(
+                response
+                    .transaction_fields()
+                    .unwrap()
+                    .to_tag
+                    .unwrap()
+                    .to_owned(),
+            );
+            owner
+                .receive_pbx(
+                    PbxIngress {
+                        times: times(number * 3),
+                        peer,
+                        message: response,
+                        target: None,
+                    },
+                    &mut Bindings {
+                        devices: &mut devices,
+                        registrar: &mut registrar,
+                    },
+                )
+                .unwrap();
+        }
+        let request = format!(
+            "REFER sip:bob@pbx.invalid SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK-attended\r\nFrom: <sip:alice.blue@lab.invalid>;tag=from1\r\nTo: <sip:bob@ws.invalid>;tag={}\r\nCall-ID: call-1\r\nCSeq: 2 REFER\r\nRoute: <sip:127.0.0.1:5062;lr>\r\nMax-Forwards: 70\r\nRefer-To: <sip:123@ws.invalid?Require=replaces&Replaces=call-2%3Bto-tag%3D{}%3Bfrom-tag%3Dfrom2>\r\nContent-Length: 0\r\n\r\n",
+            tags[0], tags[1]
+        );
+        let bad = request.replace("from-tag%3Dfrom2", "from-tag%3Dwrong");
+        let bad = Message::parse_datagram(bad.as_bytes(), &ParseLimits::default()).unwrap();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            None,
+            bad,
+            &mut devices,
+            &mut registrar,
+            7,
+        )
+        .unwrap();
+        assert!(actions.iter().any(
+            |a| matches!(a, Event::SendWs { bytes, .. } if bytes.starts_with(b"SIP/2.0 403"))
+        ));
+        let good = Message::parse_datagram(request.as_bytes(), &ParseLimits::default()).unwrap();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            None,
+            good,
+            &mut devices,
+            &mut registrar,
+            8,
+        )
+        .unwrap();
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, Event::SendPbx { bytes, .. } if bytes.starts_with(b"REFER ")))
+        );
     }
 }
