@@ -1,7 +1,8 @@
 //! Exercise conservative recovery classification against real guest components.
 use anyhow::{Result, bail};
 use ksip_runtime::{
-    Decision, ErrorCode, Initialization, Metadata, ProxyFailure, Request, Runtime, Transport,
+    Admission, Continuation, Decision, ErrorCode, Initialization, Metadata, ProxyFailure,
+    RegistrationEvent, Request, Resolution, Runtime, Transport, Trigger,
 };
 use std::io::Read;
 fn load(path: &std::ffi::OsStr) -> Result<Runtime> {
@@ -64,13 +65,190 @@ fn parking(directory: &std::ffi::OsStr) -> Result<()> {
     }
     Ok(())
 }
+fn deferred(directory: &std::ffi::OsStr) -> Result<()> {
+    let directory = std::path::Path::new(directory);
+    let legacy = load(directory.join("allow.wasm").as_os_str())?;
+    if legacy.has_deferred_policy() {
+        bail!("legacy generation unexpectedly exports deferred policy");
+    }
+    for name in [
+        "allow",
+        "typed-allow",
+        "typed-deny",
+        "typed-trap",
+        "typed-reject",
+        "typed-oversize",
+        "typed-schema",
+    ] {
+        let runtime = load(directory.join(format!("{name}.wasm")).as_os_str())?;
+        if name != "allow" && !runtime.has_deferred_policy() {
+            bail!("{name} lacks deferred policy");
+        }
+        for phase in ["pbx-offline", "pbx-inbound"] {
+            let mut input = request("INVITE");
+            input.metadata.request_uri = "sip:m-alice.blue@local.sip".into();
+            input.metadata.source_address.clear();
+            input.metadata.listener = phase.into();
+            input.metadata.revision = if phase == "pbx-offline" { 1 } else { 2 };
+            if !matches!(runtime.invoke_for_recovery_check(&init(1), input), Ok(Ok(Decision::Relay(target))) if target.uri == "sip:m-alice.blue@local.sip" && target.listener.is_none())
+            {
+                bail!("{name} did not grant normal routing for {phase}");
+            }
+        }
+    }
+    let admission = Admission {
+        generation: 1,
+        request_uri: "sip:m-alice.blue@local.sip".into(),
+        revision: 1,
+        registration_revision: 7,
+    };
+    let allow = load(directory.join("typed-allow.wasm").as_os_str())?;
+    if !allow.has_deferred_policy() {
+        bail!("typed generation lacks deferred policy");
+    }
+    let saved = allow
+        .admit_deferred(&init(1), &admission)?
+        .ok_or_else(|| anyhow::anyhow!("typed admission refused"))?;
+    let event = |state: Vec<u8>, schema: u32, generation: u64, cause| RegistrationEvent {
+        generation,
+        request_uri: admission.request_uri.clone(),
+        revision: 2,
+        registration_revision: 8,
+        cause,
+        remaining_ms: 1000,
+        saved: Continuation { schema, state },
+    };
+    for cause in [Trigger::Wake, Trigger::Registration] {
+        if !matches!(
+            allow.resume_deferred(
+                &init(1),
+                &event(saved.state.clone(), saved.schema, 1, cause)
+            ),
+            Ok(Resolution::Append)
+        ) {
+            bail!("typed continuation did not approve valid event");
+        }
+    }
+    let deny = load(directory.join("typed-deny.wasm").as_os_str())?;
+    if !matches!(
+        deny.resume_deferred(
+            &init(1),
+            &event(saved.state.clone(), saved.schema, 1, Trigger::Registration)
+        ),
+        Ok(Resolution::Deny)
+    ) {
+        bail!("typed denial was not preserved");
+    }
+    let trap = load(directory.join("typed-trap.wasm").as_os_str())?;
+    if trap
+        .resume_deferred(
+            &init(1),
+            &event(saved.state.clone(), saved.schema, 1, Trigger::Registration),
+        )
+        .is_ok()
+    {
+        bail!("typed trap was not reported as an error");
+    }
+    if !matches!(trap.admit_deferred(&init(1), &admission), Ok(Some(_))) {
+        bail!("trapped generation did not recover for a fresh admission");
+    }
+    if !matches!(
+        allow.resume_deferred(
+            &init(1),
+            &event(saved.state.clone(), saved.schema, 1, Trigger::Registration)
+        ),
+        Ok(Resolution::Append)
+    ) {
+        bail!("valid generation did not recover after trap");
+    }
+    let reject = load(directory.join("typed-reject.wasm").as_os_str())?;
+    if !matches!(reject.admit_deferred(&init(1), &admission), Ok(None)) {
+        bail!("refused admission was not preserved");
+    }
+    for name in ["typed-oversize", "typed-schema"] {
+        let runtime = load(directory.join(format!("{name}.wasm")).as_os_str())?;
+        if runtime.admit_deferred(&init(1), &admission).is_ok() {
+            bail!("{name} output was accepted");
+        }
+    }
+    let mut changed = saved.state.clone();
+    if changed.is_empty() {
+        bail!("fixture returned empty continuation");
+    }
+    changed[0] ^= 1;
+    if !matches!(
+        allow.resume_deferred(
+            &init(1),
+            &event(changed, saved.schema, 1, Trigger::Registration)
+        ),
+        Ok(Resolution::Deny)
+    ) {
+        bail!("altered continuation was not denied by guest");
+    }
+    if matches!(
+        allow.resume_deferred(
+            &init(1),
+            &event(saved.state.clone(), saved.schema, 2, Trigger::Registration)
+        ),
+        Ok(Resolution::Append)
+    ) {
+        bail!("generation mismatch was approved");
+    }
+    if allow
+        .resume_deferred(
+            &init(1),
+            &event(vec![0; 257], saved.schema, 1, Trigger::Registration),
+        )
+        .is_ok()
+    {
+        bail!("oversized continuation input was accepted");
+    }
+    if allow
+        .resume_deferred(
+            &init(1),
+            &event(
+                saved.state.clone(),
+                saved.schema + 1,
+                1,
+                Trigger::Registration,
+            ),
+        )
+        .is_ok()
+    {
+        bail!("continuation with incompatible schema was accepted");
+    }
+    let mut invalid_event = event(saved.state.clone(), saved.schema, 1, Trigger::Registration);
+    invalid_event.remaining_ms = 0;
+    if allow.resume_deferred(&init(1), &invalid_event).is_ok() {
+        bail!("expired event was accepted");
+    }
+    let mut invalid = admission;
+    invalid.revision = 0;
+    if allow.admit_deferred(&init(1), &invalid).is_ok() {
+        bail!("zero revision was accepted");
+    }
+    invalid.revision = 1;
+    invalid.request_uri = "x".repeat(65_537);
+    if allow.admit_deferred(&init(1), &invalid).is_ok() {
+        bail!("oversized admission input was accepted");
+    }
+    println!(
+        "PASS typed deferred admission, resume, denial, trap, input/output bounds and recovery"
+    );
+    Ok(())
+}
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() != 2 {
-        bail!("usage: failure_conformance FAILURE_COMPONENT TEST_COMPONENT | --parking DIRECTORY");
+        bail!(
+            "usage: failure_conformance FAILURE_COMPONENT TEST_COMPONENT | --parking DIRECTORY | --deferred DIRECTORY"
+        );
     }
     if args[0] == "--parking" {
         return parking(&args[1]);
+    }
+    if args[0] == "--deferred" {
+        return deferred(&args[1]);
     }
     let failure = load(&args[0])?;
     let fixture = load(&args[1])?;
