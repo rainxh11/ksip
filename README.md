@@ -61,7 +61,12 @@ docker run --rm -v "$PWD:/workspace" -v ksip-cache:/cache ksip-dev:0.2.2 \
 The runner rejects duplicate binaries and checks OPTIONS, an unknown method,
 an actual runtime trap, a successful new invocation after the trap, and a
 typed initialization error for each guest. The linker grants no WASI access.
-The [Linux workflow](.github/workflows/linux.yml) also runs native SDK checks.
+See the [Rust](sdks/rust/README.md), [Go](sdks/go/README.md) and
+[C#](sdks/csharp/README.md) SDK guides for their Docker checks and limitations.
+
+For integrated scenarios, see the [two-registrar lab](lab/cluster-sip/README.md),
+[access route privacy checks](lab/topology/README.md) and
+[rolling upgrade and rollback lab](lab/maintenance/README.md).
 
 ## Exercise routing over UDP
 

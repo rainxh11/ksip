@@ -1,0 +1,11 @@
+ARG OLD=ksip:rolling-old
+ARG NEW=ksip:rolling-new
+FROM ${OLD} AS previous
+FROM ${NEW} AS candidate
+FROM ksip-dev:0.2.2
+COPY --from=previous /usr/local/bin/ksip /bin/ksip-old
+COPY --from=candidate /usr/local/bin/ksip /bin/ksip-new
+USER 10001:10001
+ENV NO_COLOR=1
+WORKDIR /lab
+CMD ["python3", "-Bu", "rolling.py"]

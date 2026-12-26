@@ -150,9 +150,10 @@ def intruder():
         raise AssertionError("untrusted request received a drain response")
 
 
-if sys.argv[1] == "upstream":
-    upstream()
-elif sys.argv[1] == "intruder":
-    intruder()
-else:
-    probe()
+if __name__ == "__main__":
+    if sys.argv[1] == "upstream":
+        upstream()
+    elif sys.argv[1] == "intruder":
+        intruder()
+    else:
+        probe()
