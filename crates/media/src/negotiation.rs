@@ -105,7 +105,11 @@ pub(crate) fn validate(
     let mut fingerprint = false;
     let mut setup = false;
     let mut mux = false;
+    let mut extmap_allow_mixed = false;
     let mut candidates = 0;
+    let mut udp_candidates = 0;
+    let mut extmap_ids = Vec::new();
+    let mut extmap_uris = Vec::new();
     let mut payloads: Vec<&str> = Vec::new();
     let unspecified = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
     let address_ok = |value: &str, zero: bool| {
@@ -136,6 +140,9 @@ pub(crate) fn validate(
                 || p[3] != "IN"
                 || p[4] != "IP4"
                 || !(address_ok(p[5], transport == Transport::WebRtc)
+                    // Chromium uses this fixed session-origin placeholder; it is
+                    // not an approved media address or an ICE candidate.
+                    || (transport == Transport::WebRtc && p[5] == "127.0.0.1")
                     || origin_extra.is_some_and(|ip| p[5].parse::<IpAddr>().ok() == Some(ip)))
             {
                 return Err(Error::Invalid);
@@ -180,19 +187,71 @@ pub(crate) fn validate(
                     return Err(Error::Invalid);
                 }
                 let p: Vec<_> = rest.split_ascii_whitespace().collect();
-                if p.len() != 8
+                if p.len() < 8
+                    || p.len() > 16
+                    || !(p.len() - 8).is_multiple_of(2)
                     || p[0].is_empty()
+                    || p[0].len() > 32
+                    || !p[0]
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
                     || p[1] != "1"
-                    || !p[2].eq_ignore_ascii_case("udp")
                     || p[3].parse::<u32>().is_err()
                     || !address_ok(p[4], false)
-                    || !port_ok(p[5], false)
                     || p[6] != "typ"
                     || !["host", "srflx", "relay"].contains(&p[7])
                 {
                     return Err(Error::Invalid);
                 }
+                let udp = p[2].eq_ignore_ascii_case("udp");
+                let tcp = p[2].eq_ignore_ascii_case("tcp");
+                if !(udp && port_ok(p[5], false) || tcp && p[5] == "9" && p[7] == "host") {
+                    return Err(Error::Invalid);
+                }
+                let (mut generation, mut network_id, mut tcp_type) = (false, false, false);
+                for pair in p[8..].as_chunks::<2>().0 {
+                    match pair {
+                        ["generation", value] if !generation && value.parse::<u32>().is_ok() => {
+                            generation = true
+                        }
+                        ["network-id", value]
+                            if !network_id && value.parse::<u16>().is_ok_and(|n| n > 0) =>
+                        {
+                            network_id = true
+                        }
+                        ["tcptype", "active"] if tcp && !tcp_type => tcp_type = true,
+                        _ => return Err(Error::Invalid),
+                    }
+                }
+                if tcp != tcp_type {
+                    return Err(Error::Invalid);
+                }
                 candidates += 1;
+                udp_candidates += usize::from(udp);
+            } else if let Some(value) = x.strip_prefix("extmap:") {
+                let p: Vec<_> = value.split_ascii_whitespace().collect();
+                if transport != Transport::WebRtc || !m || p.len() != 2 {
+                    return Err(Error::Invalid);
+                }
+                let id = p[0]
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|id| (1..=14).contains(id))
+                    .ok_or(Error::Invalid)?;
+                if extmap_ids.contains(&id)
+                    || extmap_uris.contains(&p[1])
+                    || ![
+                        "urn:ietf:params:rtp-hdrext:ssrc-audio-level",
+                        "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time",
+                        "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01",
+                        "urn:ietf:params:rtp-hdrext:sdes:mid",
+                    ]
+                    .contains(&p[1])
+                {
+                    return Err(Error::Invalid);
+                }
+                extmap_ids.push(id);
+                extmap_uris.push(p[1]);
             } else if let Some(value) = x.strip_prefix("rtpmap:") {
                 let p: Vec<_> = value.split_ascii_whitespace().collect();
                 if p.len() != 2
@@ -253,6 +312,11 @@ pub(crate) fn validate(
                     return Err(Error::Invalid);
                 }
                 mux = true;
+            } else if x == "extmap-allow-mixed" {
+                if transport != Transport::WebRtc || extmap_allow_mixed {
+                    return Err(Error::Invalid);
+                }
+                extmap_allow_mixed = true;
             } else if let Some(value) = x.strip_prefix("rtcp:") {
                 let p: Vec<_> = value.split_ascii_whitespace().collect();
                 if p.is_empty()
@@ -292,11 +356,98 @@ pub(crate) fn validate(
     }
     if !(v && o && s && t && c && m)
         || (transport == Transport::WebRtc
-            && !(ice_user && ice_pwd && fingerprint && setup && mux && candidates > 0))
+            && !(ice_user && ice_pwd && fingerprint && setup && mux && udp_candidates > 0))
         || (transport == Transport::PlainRtp
             && (ice_user || ice_pwd || fingerprint || setup || mux || candidates > 0))
     {
         return Err(Error::Invalid);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chromium_offer() -> String {
+        let fingerprint = vec!["AB"; 32].join(":");
+        format!(
+            "v=0\r\no=- 123456789 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\na=extmap-allow-mixed\r\na=msid-semantic: WMS\r\nm=audio 12000 UDP/TLS/RTP/SAVPF 0 8\r\nc=IN IP4 172.30.97.20\r\na=rtcp:9 IN IP4 0.0.0.0\r\na=candidate:123 1 udp 2122260223 172.30.97.20 12000 typ host generation 0 network-id 1\r\na=candidate:456 1 tcp 1518280447 172.30.97.20 9 typ host tcptype active generation 0 network-id 1\r\na=ice-ufrag:abcd\r\na=ice-pwd:abcdefghijklmnopqrstuvwx\r\na=ice-options:trickle\r\na=fingerprint:sha-256 {fingerprint}\r\na=setup:actpass\r\na=mid:0\r\na=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\na=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time\r\na=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\na=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\na=sendrecv\r\na=msid:synthetic synthetic\r\na=rtcp-mux\r\na=rtcp-rsize\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:8 PCMA/8000\r\na=ssrc:123 cname:synthetic\r\n"
+        )
+    }
+
+    fn check(sdp: &str) -> Result<(), Error> {
+        validate(
+            sdp.as_bytes(),
+            Transport::WebRtc,
+            &["172.30.97.20".parse().unwrap()],
+            Some((12000, 13000)),
+            &[Codec::Pcmu, Codec::Pcma],
+            None,
+        )
+    }
+
+    #[test]
+    fn chromium_audio_offer_accepts_observed_bounded_attributes() {
+        assert!(check(&chromium_offer()).is_ok());
+    }
+
+    #[test]
+    fn browser_extensions_never_authorize_other_addresses_ports_or_codecs() {
+        let offer = chromium_offer();
+        for bad in [
+            offer.replace("c=IN IP4 172.30.97.20", "c=IN IP4 127.0.0.1"),
+            offer.replace("udp 2122260223 172.30.97.20", "udp 2122260223 172.30.97.21"),
+            offer.replace("tcp 1518280447 172.30.97.20", "tcp 1518280447 172.30.97.21"),
+            offer.replace(
+                "udp 2122260223 172.30.97.20 12000",
+                "udp 2122260223 172.30.97.20 13001",
+            ),
+            offer.replace(
+                "tcp 1518280447 172.30.97.20 9",
+                "tcp 1518280447 172.30.97.20 12001",
+            ),
+            offer.replace("tcptype active", "tcptype passive"),
+            offer.replace("tcptype active ", ""),
+            offer.replace("generation 0 network-id 1", "generation 0 generation 1"),
+            offer.replace("generation 0 network-id 1", "generation 0 network-id 0"),
+            offer.replace(
+                "generation 0 network-id 1",
+                "generation 0 raddr 172.30.97.21",
+            ),
+            offer.replace(
+                "a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid",
+                "a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid",
+            ),
+            offer.replace(
+                "urn:ietf:params:rtp-hdrext:sdes:mid",
+                "https://unapproved.invalid/ext",
+            ),
+            offer.replace("RTP/SAVPF 0 8", "RTP/SAVPF 0 8 111"),
+            offer
+                .lines()
+                .filter(|line| !line.starts_with("a=candidate:123"))
+                .collect::<Vec<_>>()
+                .join("\r\n")
+                + "\r\n",
+        ] {
+            assert!(check(&bad).is_err(), "unsafe mutation accepted");
+        }
+    }
+
+    #[test]
+    fn loopback_origin_exception_does_not_apply_to_plain_rtp() {
+        let plain = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nc=IN IP4 172.30.97.20\r\nm=audio 12000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n";
+        assert!(
+            validate(
+                plain.as_bytes(),
+                Transport::PlainRtp,
+                &["172.30.97.20".parse().unwrap()],
+                Some((12000, 13000)),
+                &[Codec::Pcmu],
+                None
+            )
+            .is_err()
+        );
+    }
 }
