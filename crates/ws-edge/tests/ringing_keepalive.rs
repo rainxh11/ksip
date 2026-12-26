@@ -88,7 +88,10 @@ impl Mobile {
 
     fn set_timeout(&self) {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
-        assert!(!remaining.is_zero(), "fixture exceeded its overall deadline");
+        assert!(
+            !remaining.is_zero(),
+            "fixture exceeded its overall deadline"
+        );
         let timeout = Some(remaining.min(IO_TIMEOUT));
         self.stream.set_read_timeout(timeout).unwrap();
         self.stream.set_write_timeout(timeout).unwrap();
@@ -113,7 +116,12 @@ impl Mobile {
         }
         let mask = [0x13, 0x37, 0x5a, 0xc3];
         frame.extend_from_slice(&mask);
-        frame.extend(payload.iter().enumerate().map(|(i, byte)| *byte ^ mask[i % 4]));
+        frame.extend(
+            payload
+                .iter()
+                .enumerate()
+                .map(|(i, byte)| *byte ^ mask[i % 4]),
+        );
         self.set_timeout();
         self.stream.write_all(&frame).unwrap();
     }
@@ -286,5 +294,8 @@ fn ringing_flow_survives_keepalives_past_twenty_seconds_then_declines() {
     assert_eq!(snapshot.invalid, 0);
     assert_eq!(snapshot.rejected, 0);
     assert_eq!(snapshot.post_upgrade_failure, 0);
-    assert!(Instant::now() < deadline, "bounded complete fixture lifetime");
+    assert!(
+        Instant::now() < deadline,
+        "bounded complete fixture lifetime"
+    );
 }
