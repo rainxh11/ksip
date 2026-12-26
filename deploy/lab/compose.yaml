@@ -31,7 +31,7 @@ services:
       lab:
         ipv4_address: 172.29.83.10
   capture-a: &capture
-    image: ksip:lab-probe
+    image: ${KSIP_LAB_PROBE_IMAGE:-ksip:lab-probe}
     build:
       context: ../..
       dockerfile: lab/asterisk/Dockerfile
@@ -61,7 +61,7 @@ services:
     depends_on:
       asterisk-b: {condition: service_healthy}
   probe-net:
-    image: ksip:lab-probe
+    image: ${KSIP_LAB_PROBE_IMAGE:-ksip:lab-probe}
     build:
       context: ../..
       dockerfile: lab/asterisk/Dockerfile
@@ -71,7 +71,7 @@ services:
         ipv4_address: 172.29.83.20
   test-runner:
     profiles: [runner]
-    image: ksip:lab-probe
+    image: ${KSIP_LAB_PROBE_IMAGE:-ksip:lab-probe}
     build:
       context: ../..
       dockerfile: lab/asterisk/Dockerfile

@@ -2,8 +2,10 @@
 set -eu
 # Run from repository root on a Docker host. Both suites share one private subnet.
 root=$(pwd)
-mkdir -p "$root/artifacts"
-out=$(mktemp -d "$root/artifacts/reference-run.XXXXXXXX")
+output_root=${KSIP_REFERENCE_OUTPUT_ROOT:-"$root/artifacts"}
+case "$output_root" in /*) ;; *) echo 'Absolute output root required' >&2; exit 2;; esac
+mkdir -p "$output_root"
+out=$(mktemp -d "$output_root/reference-run.XXXXXXXX")
 project="ksip-ref-$(printf '%s' "${out##*.}" | tr '[:upper:]' '[:lower:]')"
 base="$out/lab/reference/compose.yml"
 override="$out/lab/reference/reference.override.yml"
