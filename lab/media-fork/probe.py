@@ -140,14 +140,14 @@ class Lab:
     def operation(self, command, branch):
         return any(o.get('command') == command and o.get('branch') == branch and o.get('result') == 'ok' for o in self.operations)
 
-    def teardown(self, a, b, both):
-        for branch, answered in [(a, True), (b, both)]:
+    def teardown(self, a, b, answered_branches):
+        for branch in (a, b):
             self.wait(lambda: any(o['command'] == 'delete' and o['branch'] == branch
                                   and not o['tagged'] and o['result'] == 'ok' for o in self.operations),
                       'sealed branch cleanup missing', 38)
             ops = [(o['command'], o['tagged'], o['result']) for o in self.operations if o['branch'] == branch]
             expected = [('offer', False, 'ok')]
-            if answered:
+            if branch in answered_branches:
                 expected.extend([('answer', True, 'ok'), ('delete', True, 'ok')])
             expected.append(('delete', False, 'ok'))
             assert ops == expected, f'unexpected relay operations {ops}'
@@ -186,7 +186,28 @@ def main():
     control('a', '180'); control('b', '180')
     lab.wait(lambda: lab.reply(180, 'INVITE'), 'no provisional response')
     scenario = os.environ.get('KSIP_MEDIA_FORK_SCENARIO', 'baseline')
-    assert scenario in ('baseline', 'late-200', 'overlap'), 'unknown scenario'
+    assert scenario in ('baseline', 'late-200', 'overlap', 'caller-cancel'), 'unknown scenario'
+    if scenario == 'caller-cancel':
+        lab.sip.sendto(request('CANCEL', call, branch, to, uri), KSIP)
+        lab.wait(lambda: lab.reply(200, 'CANCEL'), 'caller CANCEL not acknowledged')
+        assert field(lab.reply(200, 'CANCEL'), 'Call-ID') == call[0]
+        for leg in ('a', 'b'):
+            lab.wait(lambda: 'CANCEL' in control(leg)['events'], 'branch CANCEL missing')
+            assert 'BAD_CANCEL_BRANCH' not in control(leg)['events']
+        control('a', '487')
+        lab.wait(lambda: 'ACK' in control('a')['events'], 'first 487 not ACKed')
+        assert not lab.reply(487, 'INVITE'), 'final forwarded before second termination'
+        control('b', '487')
+        lab.wait(lambda: 'ACK' in control('b')['events'], 'second 487 not ACKed')
+        lab.wait(lambda: lab.reply(487, 'INVITE'), 'aggregate 487 missing')
+        final = lab.reply(487, 'INVITE')
+        assert field(final, 'Call-ID') == call[0] and field(final, 'CSeq') == '1 INVITE'
+        lab.sip.sendto(request('ACK', call, branch, field(final, 'To'), uri), KSIP)
+        lab.teardown(a['branch'], b['branch'], set())
+        assert not lab.reply(200, 'INVITE'), 'caller got an unsolicited answer'
+        assert len([r for r in lab.responses if r.startswith('SIP/2.0 487 ')]) == 1
+        print('PASS caller CANCEL, two branch 487 ACKs, one aggregate 487 and independent relay cleanup', flush=True)
+        return
     if scenario == 'overlap':
         # Both containers use the host monotonic clock. Release both finals
         # before the caller ACKs either one, independent of arrival order.
@@ -275,7 +296,7 @@ def main():
             and field(text, 'To') == dialog_to and field(text, 'Call-ID') == call[0] for text in lab.responses),
             'remaining dialog BYE/200 missing')
         lab.wait(lambda: lab.operation('delete', a['branch']), 'remaining branch delete missing', 38)
-        lab.teardown(a['branch'], b['branch'], True)
+        lab.teardown(a['branch'], b['branch'], {a['branch'], b['branch']})
         for name in ('a', 'b'):
             state = control(name)
             assert sum(e['event'] == 'BYE' for e in state['timeline']) == 1, 'unexpected BYE count'
@@ -301,7 +322,7 @@ def main():
     lab.sip.sendto(request('BYE', call, f'z9hG4bK-bye-{nonce}', dialog_to, target.group(1), route, cseq=2), KSIP)
     lab.wait(lambda: lab.reply(200, 'BYE') and 'BYE' in control('a')['events'], 'winner BYE/200 missing')
     lab.wait(lambda: lab.operation('delete', a['branch']), 'successful winner branch NG delete not observed', 38)
-    lab.teardown(a['branch'], b['branch'], False)
+    lab.teardown(a['branch'], b['branch'], {a['branch']})
     print('PASS winner BYE/200, branch delete and relay call absence', flush=True)
 
 

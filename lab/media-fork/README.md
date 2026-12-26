@@ -22,7 +22,7 @@ docker run --rm --network none -e PYTHONDONTWRITEBYTECODE=1 \
   python3 -m unittest -v test_fixtures
 ```
 
-On 2026-12-26, the fixture tests passed 5/5. Compose configuration and shell syntax passed. An intentionally pre-feature server (`2ae348c`) rejected the opt-in configuration and the Compose gate exited 1; this negative run verifies no acceptance against that older binary. The fork-enabled candidate passed the three live cases described here. See [replacement progress](../../docs/replacement-progress.md) for release evidence.
+On 2026-12-26, the fixture tests passed 5/5. Compose configuration and shell syntax passed. An intentionally pre-feature server (`2ae348c`) rejected the opt-in configuration and the Compose gate exited 1; this negative run verifies no acceptance against that older binary. The fork-enabled candidate passed the four live cases described here. See [replacement progress](../../docs/replacement-progress.md) for release evidence.
 
 ## Late second 2xx scenario
 
@@ -55,3 +55,13 @@ period to observe that last command.
 The topology requires two fixed direct endpoints, each with one dialog.
 Extra tags on one Via receive bounded native handling, but the lab does
 not validate shared-branch audio for a downstream forking proxy.
+
+## Caller cancellation
+
+Run `KSIP_MEDIA_FORK_SCENARIO=caller-cancel sh lab/media-fork/run.sh`.
+After provisional signaling the caller sends CANCEL on the original
+branch. The probe requires a 200 for that transaction, a matching CANCEL
+at each endpoint and a transaction ACK at each endpoint for its 487.
+The caller receives one aggregate 487, sends the non-2xx ACK, and waits
+through retention. Neither leg may stage an answer. Both relay sessions
+must disappear after one final delete per branch.
