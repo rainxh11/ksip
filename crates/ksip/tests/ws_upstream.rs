@@ -213,6 +213,21 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         .unwrap();
     let (repeat, _) = pbx.recv_from(&mut buf).unwrap();
     assert_eq!(&buf[..repeat], first.serialize());
+    let provisional = response(&first, 180, "");
+    pbx.send_to(&provisional, advertised).unwrap();
+    let provisional_events = coordinator
+        .poll_network(1500, wall, &mut registrar, &mut devices)
+        .unwrap();
+    assert!(
+        matches!(&provisional_events[..], [Event::Response { flow: received, bytes }] if *received == flow && bytes.starts_with(b"SIP/2.0 180 "))
+    );
+    pbx.send_to(&provisional, advertised).unwrap();
+    assert!(
+        coordinator
+            .poll_network(1500, wall, &mut registrar, &mut devices)
+            .unwrap()
+            .is_empty()
+    );
     let challenge = response(
         &first,
         401,
@@ -251,7 +266,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         &retry,
         200,
         &format!(
-            "Contact: <sip:m-alice@{}>;expires=40\r\nExpires: 40\r\n",
+            "Contact: <sip:m-alice@{}>;expires=2\r\nExpires: 2\r\n",
             advertised
         ),
     );
@@ -270,7 +285,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
     assert_eq!(reply.transaction_fields().unwrap().cseq_number, 3);
     assert_eq!(
         reply.header_values("contact").next().unwrap(),
-        "<sip:alice@client.invalid;transport=ws>;expires=40"
+        "<sip:alice@client.invalid;transport=ws>;expires=2"
     );
     assert!(matches!(
         &events[1],
@@ -292,6 +307,50 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         coordinator.begin(ingress(), 1505).unwrap(),
         Begin::Cached(_)
     ));
+    let proxy_request = String::from_utf8(first.serialize())
+        .unwrap()
+        .replace("REGISTER", "OPTIONS");
+    let proxy_request =
+        Message::parse_datagram(proxy_request.as_bytes(), &ParseLimits::default()).unwrap();
+    let proxy_reply = Message::parse_datagram(
+        &proxy_request.local_response(200, "OK").unwrap(),
+        &ParseLimits::default(),
+    )
+    .unwrap();
+    fake.send_to(&proxy_request.serialize(), advertised)
+        .unwrap();
+    pbx.send_to(&proxy_request.serialize(), advertised).unwrap();
+    pbx.send_to(&proxy_reply.serialize(), advertised).unwrap();
+    pbx.send_to(&ok, advertised).unwrap();
+    coordinator
+        .poll_network(1505, wall, &mut registrar, &mut devices)
+        .unwrap();
+    let received = coordinator.drain_proxy();
+    assert_eq!(received.len(), 2);
+    assert_eq!(received[0], proxy_request);
+    assert_eq!(received[1], proxy_reply);
+    assert_eq!(
+        coordinator.send_proxy(&first),
+        Err(ksip::ws_upstream::Error::Invalid)
+    );
+    coordinator.send_proxy(&proxy_request).unwrap();
+    let (size, source) = pbx.recv_from(&mut buf).unwrap();
+    assert_eq!(source, advertised);
+    assert_eq!(&buf[..size], proxy_request.serialize());
+    assert!(coordinator.drain_proxy().is_empty());
+    for _ in 0..130 {
+        pbx.send_to(&proxy_request.serialize(), advertised).unwrap();
+    }
+    for _ in 0..3 {
+        coordinator
+            .poll_network(1505, wall, &mut registrar, &mut devices)
+            .unwrap();
+    }
+    assert_eq!(coordinator.proxy_dropped(), 2);
+    for _ in 0..4 {
+        assert_eq!(coordinator.drain_proxy().len(), 32);
+    }
+    assert!(coordinator.drain_proxy().is_empty());
     let altered = String::from_utf8(request().serialize())
         .unwrap()
         .replace("expires=60", "expires=30");
@@ -308,13 +367,16 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         coordinator.begin(spoof, 1505),
         Err(ksip::ws_upstream::Error::Invalid)
     ));
+    assert!(
+        matches!(coordinator.begin(ingress(), 3504).unwrap(), Begin::Cached(bytes) if bytes.starts_with(b"SIP/2.0 503 "))
+    );
     live.store(false, Ordering::Release);
     coordinator
-        .disconnect(flow, 1506, &mut registrar, &mut devices)
+        .disconnect(flow, 3505, &mut registrar, &mut devices)
         .unwrap();
     assert!(
         registrar
-            .lookup(1, "sip:m-alice.blue@lab.invalid")
+            .lookup(3, "sip:m-alice.blue@lab.invalid")
             .unwrap()
             .is_empty()
     );
@@ -328,7 +390,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         message: request(),
         push: None,
     };
-    let id2 = match coordinator.begin(next, 2000).unwrap() {
+    let id2 = match coordinator.begin(next, 4000).unwrap() {
         Begin::Pending(value) => value,
         _ => panic!("expected new flow"),
     };
@@ -339,7 +401,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
             revision,
             ..
         }) = coordinator
-            .poll_auth(2000, wall)
+            .poll_auth(4000, wall)
             .unwrap()
             .into_iter()
             .next()
@@ -350,11 +412,11 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(2));
     };
-    coordinator.approve(id2, rev2, 2000, wall).unwrap();
+    coordinator.approve(id2, rev2, 4000, wall).unwrap();
     let (n, _) = pbx.recv_from(&mut buf).unwrap();
     let timed = Message::parse_datagram(&buf[..n], &ParseLimits::default()).unwrap();
     let events = coordinator
-        .poll_network(34_000, wall, &mut registrar, &mut devices)
+        .poll_network(36_000, wall, &mut registrar, &mut devices)
         .unwrap();
     assert!(
         matches!(&events[..], [Event::Response { flow: received, bytes }] if *received == flow2 && bytes.starts_with(b"SIP/2.0 504 "))
@@ -370,13 +432,13 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
     pbx.send_to(&late, advertised).unwrap();
     assert!(
         coordinator
-            .poll_network(34_001, wall, &mut registrar, &mut devices)
+            .poll_network(36_001, wall, &mut registrar, &mut devices)
             .unwrap()
             .is_empty()
     );
     assert!(
         registrar
-            .lookup(34, "sip:m-alice.blue@lab.invalid")
+            .lookup(36, "sip:m-alice.blue@lab.invalid")
             .unwrap()
             .is_empty()
     );
@@ -388,7 +450,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         message: request(),
         push: None,
     };
-    let id3 = match coordinator.begin(third, 35_000).unwrap() {
+    let id3 = match coordinator.begin(third, 37_000).unwrap() {
         Begin::Pending(value) => value,
         _ => panic!("expected new flow"),
     };
@@ -399,7 +461,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
             revision,
             ..
         }) = coordinator
-            .poll_auth(35_000, wall)
+            .poll_auth(37_000, wall)
             .unwrap()
             .into_iter()
             .next()
@@ -411,11 +473,11 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         thread::sleep(Duration::from_millis(2));
     };
     assert!(matches!(
-        coordinator.approve(id3, rev3, 35_000, wall + 301),
+        coordinator.approve(id3, rev3, 37_000, wall + 301),
         Err(ksip::ws_upstream::Error::Denied)
     ));
     assert!(matches!(
-        coordinator.poll_network(35_001, wall, &mut registrar, &mut devices),
+        coordinator.poll_network(37_001, wall, &mut registrar, &mut devices),
         Err(ksip::ws_upstream::Error::Stale)
     ));
     pbx.set_read_timeout(Some(Duration::from_millis(40)))

@@ -12,7 +12,7 @@ use ksip_sip::{Message, ParseLimits, StartLine};
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     net::{IpAddr, SocketAddr, UdpSocket},
     num::NonZeroU64,
     sync::{
@@ -22,6 +22,8 @@ use std::{
 };
 
 const LIMIT: usize = 4096;
+const PROXY_QUEUE: usize = 128;
+const PROXY_BATCH: usize = 32;
 
 /// Host-authorized mapping. Passwords must be loaded from a protected source.
 pub struct Account {
@@ -91,6 +93,8 @@ pub struct Ingress {
 struct Cached {
     digest: [u8; 32],
     response: Vec<u8>,
+    valid_until_ms: u64,
+    expired_response: Vec<u8>,
     expires_ms: u64,
 }
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -122,6 +126,8 @@ pub struct Coordinator {
     transactions: client::ClientTransactions,
     tx_owner: BTreeMap<client::Id, u64>,
     completed: BTreeMap<TxKey, Cached>,
+    proxy_inbound: VecDeque<Message>,
+    proxy_dropped: u64,
     pending: BTreeMap<u64, Pending>,
     last_ms: u64,
     last_wall: u64,
@@ -138,6 +144,40 @@ fn atom(value: &str, max: usize) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+fn proxy_message(message: &Message) -> bool {
+    let Ok(fields) = message.transaction_fields() else {
+        return false;
+    };
+    !fields.cseq_method.eq_ignore_ascii_case("REGISTER")
+        && fields.via.transport.eq_ignore_ascii_case("UDP")
+        && message.via_chain().is_ok()
+        && message.max_forwards().is_ok()
+        && message.serialize().len() <= 16_384
+}
+
+fn success_cache_ms(response: &Message) -> Option<u64> {
+    let mut contacts = response.header_values("contact");
+    let contact = contacts.next()?;
+    if contacts.next().is_some() {
+        return None;
+    }
+    let (_, parameters) = contact.split_once('>')?;
+    let mut expiry = None;
+    for item in parameters.split(';').filter(|v| !v.is_empty()) {
+        let (name, value) = item.trim().split_once('=')?;
+        if name.eq_ignore_ascii_case("expires") {
+            if expiry.is_some() {
+                return None;
+            }
+            expiry = Some(value.parse::<u64>().ok()?);
+        }
+    }
+    match expiry? {
+        0 => Some(32_000),
+        seconds => Some(seconds.saturating_mul(1_000).min(32_000)),
+    }
 }
 impl Coordinator {
     /// The socket must already be bound to the configured private listener.
@@ -160,7 +200,7 @@ impl Coordinator {
             || settings.accounts.is_empty()
             || settings.accounts.len() > LIMIT
             || settings.capacity == 0
-            || settings.capacity > LIMIT
+            || settings.capacity > LIMIT / 2
             || !(1_000..=120_000).contains(&settings.registration_timeout_ms)
         {
             return Err(Error::Invalid);
@@ -189,9 +229,12 @@ impl Coordinator {
             adapter,
             credentials,
             owner: Owner::new(capacity).map_err(|_| Error::Invalid)?,
-            transactions: client::ClientTransactions::new(capacity).map_err(|_| Error::Invalid)?,
+            transactions: client::ClientTransactions::new(capacity * 2)
+                .map_err(|_| Error::Invalid)?,
             tx_owner: BTreeMap::new(),
             completed: BTreeMap::new(),
+            proxy_inbound: VecDeque::new(),
+            proxy_dropped: 0,
             pending: BTreeMap::new(),
             last_ms: 0,
             last_wall: 0,
@@ -212,6 +255,47 @@ impl Coordinator {
         Ok(())
     }
 
+    /// Drain at most one bounded batch of verified-source non-REGISTER messages.
+    /// The caller must still perform native transaction and dialog authorization.
+    pub fn drain_proxy(&mut self) -> Vec<Message> {
+        let count = self.proxy_inbound.len().min(PROXY_BATCH);
+        self.proxy_inbound.drain(..count).collect()
+    }
+
+    pub fn proxy_dropped(&self) -> u64 {
+        self.proxy_dropped
+    }
+
+    /// Revalidate and atomically replace the host credential snapshot.
+    pub fn replace_credentials(
+        &mut self,
+        snapshot: secrets::Snapshot,
+        wall_seconds: u64,
+    ) -> Result<(), secrets::Error> {
+        if wall_seconds < self.last_wall {
+            return Err(secrets::Error::Stale);
+        }
+        self.credentials.replace(snapshot, wall_seconds)?;
+        self.last_wall = wall_seconds;
+        Ok(())
+    }
+
+    /// Send only validated non-REGISTER SIP messages to the fixed PBX.
+    /// Success is a send attempt, not a delivery guarantee.
+    pub fn send_proxy(&self, message: &Message) -> Result<(), Error> {
+        if !proxy_message(message) {
+            return Err(Error::Invalid);
+        }
+        let bytes = message.serialize();
+        if bytes.len() > 16_384 {
+            return Err(Error::Invalid);
+        }
+        if self.socket.send_to(&bytes, self.settings.upstream).ok() != Some(bytes.len()) {
+            return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+
     /// Submit a parsed REGISTER. Push metadata must be independently host-authorized.
     /// Exact same-flow retransmissions never submit another introspection.
     pub fn begin(&mut self, input: Ingress, now_ms: u64) -> Result<Begin, Error> {
@@ -224,7 +308,7 @@ impl Coordinator {
             push,
         } = input;
         self.advance_clock(now_ms)?;
-        if !alive.load(Ordering::Acquire) || self.pending.len() >= self.settings.capacity {
+        if !alive.load(Ordering::Acquire) {
             return Err(Error::Busy);
         }
         let digest: [u8; 32] = Sha256::digest(message.serialize()).into();
@@ -239,7 +323,11 @@ impl Coordinator {
         self.completed.retain(|_, value| value.expires_ms > now_ms);
         if let Some(cached) = self.completed.get(&key) {
             return if cached.digest == digest {
-                Ok(Begin::Cached(cached.response.clone()))
+                Ok(Begin::Cached(if now_ms < cached.valid_until_ms {
+                    cached.response.clone()
+                } else {
+                    cached.expired_response.clone()
+                }))
             } else {
                 Err(Error::Invalid)
             };
@@ -399,7 +487,7 @@ impl Coordinator {
         revision: u64,
         now_ms: u64,
         wall_seconds: u64,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<Event>, Error> {
         self.advance_clock(now_ms)?;
         self.advance_wall(wall_seconds)?;
         let pending = self.pending.get_mut(&id).ok_or(Error::Stale)?;
@@ -418,9 +506,9 @@ impl Coordinator {
             .map_err(|_| Error::Denied)?;
         let request = pending.authorized.take().ok_or(Error::Stale)?;
         let mut random = [0u8; 16];
-        SystemRandom::new()
-            .fill(&mut random)
-            .map_err(|_| Error::Unavailable)?;
+        if SystemRandom::new().fill(&mut random).is_err() {
+            return Ok(self.failure(id, 503, "Service Unavailable", now_ms));
+        }
         let branch = format!(
             "z9hG4bK-ksip-{}",
             random
@@ -428,16 +516,16 @@ impl Coordinator {
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>()
         );
-        let started = self
-            .transactions
-            .start(
-                now_ms,
-                self.settings.upstream,
-                &request,
-                &self.settings.advertised.to_string(),
-                &branch,
-            )
-            .map_err(|_| Error::Busy)?;
+        let started = match self.transactions.start(
+            now_ms,
+            self.settings.upstream,
+            &request,
+            &self.settings.advertised.to_string(),
+            &branch,
+        ) {
+            Ok(started) => started,
+            Err(_) => return Ok(self.failure(id, 503, "Service Unavailable", now_ms)),
+        };
         if !started.fresh {
             return Err(Error::Stale);
         }
@@ -447,22 +535,21 @@ impl Coordinator {
             .is_err()
         {
             let _ = self.transactions.abandon(started.id);
-            self.owner.cancel(id);
-            self.pending.remove(&id);
-            return Err(Error::Denied);
+            return Ok(self.failure(id, 502, "Bad Gateway", now_ms));
         }
-        let (target, bytes) = self
-            .transactions
-            .publish(now_ms, started.id)
-            .map_err(|_| Error::Unavailable)?;
+        let (target, bytes) = match self.transactions.publish(now_ms, started.id) {
+            Ok(value) => value,
+            Err(_) => {
+                let _ = self.transactions.abandon(started.id);
+                return Ok(self.failure(id, 503, "Service Unavailable", now_ms));
+            }
+        };
         self.tx_owner.insert(started.id, id);
         if self.socket.send_to(&bytes, target).ok() != Some(bytes.len()) {
             let _ = self.transactions.stop(started.id);
-            self.owner.cancel(id);
-            self.pending.remove(&id);
-            return Err(Error::Unavailable);
+            return Ok(self.failure(id, 502, "Bad Gateway", now_ms));
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Fail a policy decision without committing any network effect.
@@ -497,6 +584,8 @@ impl Coordinator {
             Cached {
                 digest: pending.digest,
                 response: bytes.clone(),
+                valid_until_ms: now_ms.saturating_add(32_000),
+                expired_response: bytes.clone(),
                 expires_ms: now_ms.saturating_add(32_000),
             },
         );
@@ -531,9 +620,41 @@ impl Coordinator {
             else {
                 continue;
             };
-            let Ok(client::Response::Final(tx)) =
-                self.transactions.response(now_ms, peer, &response)
-            else {
+            if proxy_message(&response) {
+                if self.proxy_inbound.len() == PROXY_QUEUE {
+                    self.proxy_dropped = self.proxy_dropped.saturating_add(1);
+                } else {
+                    self.proxy_inbound.push_back(response);
+                }
+                continue;
+            }
+            let result = match self.transactions.response(now_ms, peer, &response) {
+                Ok(result) => result,
+                Err(_) => continue,
+            };
+            if let client::Response::Provisional(tx) = result {
+                if let Some(id) = self.tx_owner.get(&tx).copied()
+                    && let Some(pending) = self.pending.get(&id)
+                    && now_ms < pending.deadline_ms
+                    && pending.alive.load(Ordering::Acquire)
+                {
+                    let context = registration::Context {
+                        id,
+                        now: now_ms / 1000,
+                        wall: wall_seconds,
+                        revision: pending.revision,
+                        peer,
+                    };
+                    if let Ok(message) = self.owner.provisional(context, &response) {
+                        events.push(Event::Response {
+                            flow: pending.flow,
+                            bytes: message.serialize(),
+                        });
+                    }
+                }
+                continue;
+            }
+            let client::Response::Final(tx) = result else {
                 continue;
             };
             let Some(id) = self.tx_owner.get(&tx).copied() else {
@@ -644,12 +765,19 @@ impl Coordinator {
                         if !pending.alive.load(Ordering::Acquire) {
                             continue;
                         }
+                        let retention = success_cache_ms(&committed.response).unwrap_or(0);
                         let bytes = committed.response.serialize();
+                        let expired_response = pending
+                            .original
+                            .local_response(503, "Service Unavailable")
+                            .map_err(|_| Error::Invalid)?;
                         self.completed.insert(
                             pending.key,
                             Cached {
                                 digest: pending.digest,
                                 response: bytes.clone(),
+                                valid_until_ms: now_ms.saturating_add(retention),
+                                expired_response,
                                 expires_ms: now_ms.saturating_add(32_000),
                             },
                         );
@@ -683,6 +811,8 @@ impl Coordinator {
                         Cached {
                             digest: pending.digest,
                             response: bytes.clone(),
+                            valid_until_ms: now_ms.saturating_add(32_000),
+                            expired_response: bytes.clone(),
                             expires_ms: now_ms.saturating_add(32_000),
                         },
                     );
