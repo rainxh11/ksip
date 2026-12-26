@@ -59,10 +59,16 @@ pub struct PushConfig {
     /// Exact SIP host of the PBX's permanent mobile parking contacts.
     pub parking_host: String,
     pub journal_path: std::path::PathBuf,
+    /// Maximum number of retained push effect IDs in the journal.
+    #[serde(default = "default_journal_max_ids")]
+    pub journal_max_ids: usize,
     pub endpoint: SocketAddr,
     pub hmac_secret_ref: String,
     pub timeout_ms: u64,
     pub trusted_isolated_network: bool,
+}
+fn default_journal_max_ids() -> usize {
+    4096
 }
 fn atom(s: &str, max: usize) -> bool {
     !s.is_empty()
@@ -206,6 +212,7 @@ impl AccessConfig {
                 || p.journal_path
                     .components()
                     .any(|part| matches!(part, Component::ParentDir))
+                || !(4096..=1_048_576).contains(&p.journal_max_ids)
                 || self
                     .accounts
                     .windows(2)
@@ -316,6 +323,29 @@ trusted_isolated_network = true
     #[test]
     fn accepts_scoped_synthetic_profile() {
         assert!(check(GOOD).is_ok());
+    }
+    #[test]
+    fn push_journal_capacity_defaults_and_accepts_inclusive_bounds() {
+        assert_eq!(parse(GOOD).push.unwrap().journal_max_ids, 4096);
+        for value in [4096, 1_048_576] {
+            let profile = GOOD.replace("[push]", &format!("[push]\njournal_max_ids = {value}"));
+            assert_eq!(parse(&profile).push.unwrap().journal_max_ids, value);
+            assert!(check(&profile).is_ok());
+        }
+    }
+    #[test]
+    fn push_journal_capacity_rejects_out_of_range_and_invalid_types() {
+        for value in ["0", "4095", "1048577"] {
+            let profile = GOOD.replace("[push]", &format!("[push]\njournal_max_ids = {value}"));
+            assert!(check(&profile).is_err(), "accepted {value}");
+        }
+        for value in ["-1", "'4096'", "4096.0", "true", "[]"] {
+            let profile = GOOD.replace("[push]", &format!("[push]\njournal_max_ids = {value}"));
+            assert!(
+                toml::from_str::<AccessConfig>(&profile).is_err(),
+                "accepted {value}"
+            );
+        }
     }
     #[test]
     fn via_topology_is_explicit_and_disallows_push_parking() {
