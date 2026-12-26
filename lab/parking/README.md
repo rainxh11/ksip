@@ -130,7 +130,13 @@ The runner invokes the following checks with networking disabled.
     The sixth kills the isolated KSIP process after a lost gateway reply,
     restarts with the same journal and registers the device again. Repeating
     the old INVITE must return a repeatable 503 with no second push. A new
-    Call-ID must reach the gateway.
+    Call-ID must reach the gateway. Two additional cases leave one or two
+    free journal entries after registration. The first rejects the INVITE
+    with 503 and no gateway traffic. The second consumes exactly the last
+    two entries for the wake and matching cancel. Both verify the offline
+    audit tool refuses to read a journal held by the real KSIP process.
+    The runner also executes [six offline checks](test_journal_audit.py).
+    See the [operator procedure](../../docs/push-journal.md).
 
 The test components exercise policy boundaries using synthetic identities.
 For the separate access policy used with a private PBX, see the

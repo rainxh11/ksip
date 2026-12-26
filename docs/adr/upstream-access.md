@@ -46,7 +46,18 @@ binding. This can leave a PBX contact until its own expiry.
   effect journal. The writer reserves up to 4,096 IDs before transmission.
   A reserved ID remains consumed after a crash. A full, locked or corrupt
   journal fails closed. Gateway acceptance cannot prove handset delivery.
-  Operators still need a reconciliation and retention procedure.
+  The [offline audit procedure](../push-journal.md) reports capacity and
+  unmatched reservations. Provider reconciliation and automatic retirement
+  of IDs remain open.
+
+Each newly admitted native wake reserves capacity for its exact matching
+cancellation. At 4,095 records an otherwise idle writer can still accept
+a registration, but cannot start another wake. A matching cancellation
+consumes its held slot. A definitive non-send releases the hold without
+removing the wake ID. A lost gateway response keeps the hold. A restart
+discards transient holds alongside the live transactions and retains every
+persisted ID. This protects the record budget only. Queue saturation, a
+disk failure or an unreachable gateway can still prevent cancellation.
 
 ## Push results while a phone is offline
 

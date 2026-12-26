@@ -41,6 +41,7 @@ docker run --rm --network none \
     forge build --offline --locked -p ksip --features browser-edge --bin ksip
     sha256sum /cache/forge-target/debug/ksip /cache/guest/parking-generations/*.wasm
     if [ "$KSIP_PARK_SUITE" = typed ]; then
+      python3 -B lab/parking/test_journal_audit.py
       dir=/cache/guest/parking-generations
       forge run --offline --locked -p ksip-runtime --bin failure_conformance -- --deferred "$dir"
       forge run --offline --locked -p ksip-runtime --bin failure_conformance -- --late-fork "$dir"

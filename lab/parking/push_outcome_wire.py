@@ -8,6 +8,7 @@ from pathlib import Path
 import secrets
 import tempfile
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -143,6 +144,12 @@ def scenario(mode, *, announce=True):
 def capacity_scenario(slots):
     def run(root, key, process, logpath, udp, ws_port, pbx, clients):
         journal = root / "push.journal"
+        # Prove the offline operator tool honors the Rust owner's live lock.
+        audit = Path(__file__).resolve().parents[2] / "scripts" / "push_journal_audit.py"
+        result = subprocess.run([sys.executable, "-B", audit, journal],
+                                capture_output=True, timeout=4, check=False)
+        assert result.returncode == 1 and not result.stdout
+        assert result.stderr.strip() == b"Journal unavailable or invalid"
         before = journal.read_text().splitlines()
         assert len(before) == len(set(before)) == 4096 - slots
         assert before[-1].startswith("reg-")
