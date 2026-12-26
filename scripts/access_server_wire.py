@@ -237,7 +237,7 @@ def call(ws, pbx, label="allowed INVITE, 2xx ACK and BYE across WS and UDP", hol
     failed_refresh = None
     if hold:
         failed_refresh = hold_resume(ws, pbx, peer, final, forwarded, call_id, private_contact)
-        bye_cseq = 6
+        bye_cseq = 7
     ws.send(dialog_request("BYE", bye_cseq, final, call_id))
     bye, bye_peer = pbx.recvfrom(65535)
     assert bye_peer == peer and bye.startswith(b"BYE ")
@@ -311,11 +311,12 @@ def hold_resume(ws, pbx, peer, initial, initial_forwarded, call_id, private_cont
         assert forwarded_ack.startswith("ACK sip:m-alice@browser.invalid;transport=ws SIP/2.0\r\n")
         assert fields(forwarded_ack, "CSeq") == [f"{seq} ACK"]
     check("PBX hold and resume retain WS target, SDP and ACK")
+    transfer_notify_replay(ws, pbx, peer, initial, call_id, target, route, from_header, to_header)
 
     # A non-2xx ACK belongs to the INVITE transaction and reuses its branch.
     # It must stop UDP final-response retransmissions even if the URI is an
     # exposed dialog alias rather than the native private target.
-    seq = 52
+    seq = 62
     branch = "z9hG4bK-pbx-failed-refresh"
     rejected = (f"INVITE {target} SIP/2.0\r\nVia: SIP/2.0/UDP {HOST}:{PBX_PORT};branch={branch}\r\n"
                 f"From: {from_header}\r\nTo: {to_header}\r\nCall-ID: {call_id}\r\nCSeq: {seq} INVITE\r\n"
@@ -328,6 +329,63 @@ def hold_resume(ws, pbx, peer, initial, initial_forwarded, call_id, private_cont
     assert source == peer and trying.startswith(b"SIP/2.0 100 ")
     return (refresh, target, branch, from_header, to_header, route, seq)
 
+
+
+def transfer_notify_replay(ws, pbx, peer, initial, call_id, target, route, from_header, to_header):
+    refer = dialog_request("REFER", 6, initial, call_id).replace(
+        "Content-Length: 0\r\n", "Refer-To: <sip:100@local.sip>\r\nContent-Length: 0\r\n")
+    ws.send(refer)
+    raw, source = pbx.recvfrom(65535)
+    forwarded = raw.decode()
+    assert source == peer and forwarded.startswith("REFER ")
+    refer_seq = fields(forwarded, "CSeq")[0].split()[0]
+    pbx.sendto(pbx_reply(forwarded, 202), peer)
+    accepted = ws.recv()
+    assert accepted.startswith("SIP/2.0 202 ") and fields(accepted, "CSeq") == ["6 REFER"]
+
+    notifications = []
+    for seq, state, body in ((60, "active;expires=300", "SIP/2.0 180 Ringing"),
+                             (61, "terminated;reason=noresource", "SIP/2.0 200 OK")):
+        raw = (f"NOTIFY {target} SIP/2.0\r\nVia: SIP/2.0/UDP {HOST}:{PBX_PORT};branch=z9hG4bK-notify-{seq}\r\n"
+               f"From: {from_header}\r\nTo: {to_header}\r\nCall-ID: {call_id}\r\nCSeq: {seq} NOTIFY\r\n"
+               f"Max-Forwards: 70\r\nRoute: {route}\r\nEvent: refer;id={refer_seq}\r\n"
+               f"Subscription-State: {state}\r\nContent-Type: message/sipfrag;version=2.0\r\n"
+               f"Content-Length: {len(body.encode())}\r\n\r\n{body}")
+        pbx.sendto(raw.encode(), peer)
+        received = ws.recv()
+        assert received.startswith("NOTIFY ") and fields(received, "CSeq") == [f"{seq} NOTIFY"]
+        notifications.append((raw, received))
+    # Retransmit the earlier in-flight transaction only after the later final
+    # NOTIFY. It must not be rejected or delivered as a fresh notification.
+    pbx.sendto(notifications[0][0].encode(), peer)
+    no_pbx(pbx)
+    wrong = notifications[0][0].replace("z9hG4bK-notify-60", "z9hG4bK-notify-forged")
+    pbx.sendto(wrong.encode(), peer)
+    ws.sock.settimeout(0.4)
+    try:
+        unexpected = ws.recv()
+        raise AssertionError("wrong-branch NOTIFY reached WS")
+    except socket.timeout:
+        pass
+    finally:
+        ws.sock.settimeout(4)
+    pbx.settimeout(0.4)
+    try:
+        failure, source = pbx.recvfrom(65535)
+        assert source == peer and failure.startswith(b"SIP/2.0 481 ")
+    except socket.timeout:
+        pass
+    finally:
+        pbx.settimeout(4)
+    for _, received in notifications:
+        ws.send(pbx_reply(received, 200).decode())
+    replies = set()
+    for _ in range(2):
+        response, source = pbx.recvfrom(65535)
+        assert source == peer and response.startswith(b"SIP/2.0 200 ")
+        replies.add(fields(response.decode(), "CSeq")[0])
+    assert replies == {"60 NOTIFY", "61 NOTIFY"}
+    check("rapid NOTIFY retransmission is exact and wrong branch fails closed")
 
 def finish_failed_refresh(ws, pbx, peer, call_id, context):
     refresh, target, branch, from_header, to_header, route, seq = context

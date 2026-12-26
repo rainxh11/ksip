@@ -292,6 +292,7 @@ pub(super) fn restore_event_id(message: &Message, id: u32) -> Option<Message> {
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, num::NonZeroU64};
 const MAX_SUBSCRIPTIONS: usize = 256;
+const MAX_NOTIFY_EVENTS: usize = 32;
 const SUBSCRIPTION_TTL_MS: u64 = 300_000;
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Side {
@@ -313,7 +314,7 @@ struct Subscription {
     original_digest: [u8; 32],
     expires_ms: u64,
     closed: bool,
-    final_digest: Option<[u8; 32]>,
+    notifications: BTreeMap<(u32, String), [u8; 32]>,
 }
 #[derive(Default)]
 pub(super) struct Guard {
@@ -323,6 +324,7 @@ pub(super) struct Permit {
     key: Key,
     digest: [u8; 32],
     terminated: bool,
+    notification: (u32, String),
     original_event_id: Option<u32>,
 }
 impl Permit {
@@ -411,7 +413,7 @@ impl Guard {
                 original_digest,
                 expires_ms: now_ms.checked_add(SUBSCRIPTION_TTL_MS)?,
                 closed: false,
-                final_digest: None,
+                notifications: BTreeMap::new(),
             },
         );
         Some(())
@@ -435,7 +437,13 @@ impl Guard {
                 && Some(key.to.as_str()) == tx.from_tag
                 && state.expires_ms > now_ms
                 && event.id.is_none_or(|id| id == state.forwarded_cseq)
-                && (!state.closed || state.final_digest == Some(digest))
+                && match state
+                    .notifications
+                    .get(&(tx.cseq_number, tx.via.branch.to_owned()))
+                {
+                    Some(previous) => *previous == digest,
+                    None => !state.closed && state.notifications.len() < MAX_NOTIFY_EVENTS,
+                }
         });
         let (key, _) = matches.next()?;
         if matches.next().is_some() {
@@ -445,15 +453,36 @@ impl Guard {
             key: key.clone(),
             digest,
             terminated: event.terminated,
+            notification: (tx.cseq_number, tx.via.branch.to_owned()),
             original_event_id: event.id.map(|_| key.refer_cseq),
         })
+    }
+    /// Previously admitted bytes are eligible only for native transaction replay.
+    pub fn duplicate(
+        &self,
+        flow: NonZeroU64,
+        side: Side,
+        message: &Message,
+        now_ms: u64,
+    ) -> Option<Permit> {
+        let permit = self.permit(flow, side, message, now_ms)?;
+        let state = self.subscriptions.get(&permit.key)?;
+        (state.notifications.get(&permit.notification) == Some(&permit.digest)).then_some(permit)
     }
     /// Consume only after the native owner admitted and produced a forwarding action.
     pub fn commit(&mut self, permit: Permit) -> Option<()> {
         let state = self.subscriptions.get_mut(&permit.key)?;
+        if let Some(previous) = state.notifications.get(&permit.notification) {
+            return (*previous == permit.digest).then_some(());
+        }
+        if state.closed || state.notifications.len() >= MAX_NOTIFY_EVENTS {
+            return None;
+        }
+        state
+            .notifications
+            .insert(permit.notification, permit.digest);
         if permit.terminated {
             state.closed = true;
-            state.final_digest = Some(permit.digest);
         }
         Some(())
     }
@@ -621,5 +650,54 @@ mod tests {
         )
         .unwrap();
         assert!(guard.permit(flow, Side::Pbx, &wrong, 1).is_none());
+    }
+    #[test]
+    fn prior_active_notify_replays_after_later_termination_only_for_exact_bytes() {
+        let flow = NonZeroU64::new(2).unwrap();
+        let refer = make("REFER", "Refer-To: <sip:123@local.sip>\r\n", "");
+        let forwarded = refer
+            .forward_request("127.0.0.1:5060", "z9hG4bK-host", None, None)
+            .unwrap();
+        let mut guard = Guard::default();
+        guard.record(flow, Side::Ws, &refer, &forwarded, 0).unwrap();
+        let reverse = |msg: Message| {
+            let raw = String::from_utf8(msg.serialize())
+                .unwrap()
+                .replace("tag=from", "tag=swap")
+                .replace("tag=to", "tag=from")
+                .replace("tag=swap", "tag=to");
+            Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap()
+        };
+        let first = reverse(make(
+            "NOTIFY",
+            "Event: refer;id=3\r\nSubscription-State: active;expires=300\r\nContent-Type: message/sipfrag\r\n",
+            "SIP/2.0 180 Ringing",
+        ));
+        let final_wire = String::from_utf8(first.serialize())
+            .unwrap()
+            .replace("z9hG4bK-one", "z9hG4bK-two")
+            .replace("CSeq: 3 NOTIFY", "CSeq: 4 NOTIFY")
+            .replace("active;expires=300", "terminated;reason=noresource")
+            .replace("180 Ringing", "200 Success");
+        let last = Message::parse_datagram(final_wire.as_bytes(), &ParseLimits::default()).unwrap();
+        guard
+            .commit(guard.permit(flow, Side::Pbx, &first, 1).unwrap())
+            .unwrap();
+        guard
+            .commit(guard.permit(flow, Side::Pbx, &last, 2).unwrap())
+            .unwrap();
+        assert!(guard.duplicate(flow, Side::Pbx, &first, 3).is_some());
+        assert!(guard.duplicate(flow, Side::Pbx, &last, 3).is_some());
+        let changed = String::from_utf8(first.serialize())
+            .unwrap()
+            .replace("z9hG4bK-one", "z9hG4bK-other");
+        let changed = Message::parse_datagram(changed.as_bytes(), &ParseLimits::default()).unwrap();
+        assert!(guard.duplicate(flow, Side::Pbx, &changed, 3).is_none());
+        assert!(guard.permit(flow, Side::Pbx, &changed, 3).is_none());
+        assert!(
+            guard
+                .duplicate(NonZeroU64::new(3).unwrap(), Side::Pbx, &first, 3)
+                .is_none()
+        );
     }
 }

@@ -290,6 +290,16 @@ impl Owner {
             return Ok(None);
         }
         let leg = self.legs.get(&key).ok_or(Error::Unauthorized)?;
+        let source = match side {
+            transfer::Side::Ws => endpoint(&leg.flow),
+            transfer::Side::Pbx => Endpoint::Udp(self.config.pbx),
+        };
+        if method == "NOTIFY"
+            && leg.engine.correlated_at(message, source, now_ms)
+            && let Some(permit) = self.transfers.duplicate(key.0, side, message, now_ms)
+        {
+            return Ok(Some(permit));
+        }
         if self.transfer_tenant.as_deref() != Some(leg.proof.tenant.as_str()) {
             return Err(Error::Unauthorized);
         }
