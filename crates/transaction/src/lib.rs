@@ -3,6 +3,7 @@
 use ksip_sip::{Message, ParseLimits, StartLine};
 use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
+mod access_update;
 pub mod deferred;
 mod dialog_target;
 pub mod digest_retry;
@@ -224,6 +225,7 @@ struct Dialog {
     generation: u64,
     media: bool,
     media_ready: bool,
+    access_update_eligible: bool,
     media_id: TransactionId,
     media_revision: u64,
 }
@@ -269,6 +271,10 @@ struct Transaction {
     timer_c_cancelled: bool,
     reserved: bool,
     refresh: Option<Refresh>,
+    access_update: Option<access_update::AccessUpdate>,
+    early_access_update_cseq: u32,
+    early_access_tag: Option<String>,
+    early_access_ambiguous: bool,
     recovery_attempted: bool,
     relay_attempted: bool,
     operation_attempted: bool,
@@ -302,6 +308,7 @@ pub struct Engine {
     active_generation: u64,
     media_enabled: bool,
     transfer_enabled: bool,
+    access_update_pbx: Option<SocketAddr>,
     reliable_endpoints: Vec<flow::Endpoint>,
     trusted_uri_users: Vec<String>,
 }
@@ -501,6 +508,7 @@ impl Engine {
             active_generation: 1,
             media_enabled: false,
             transfer_enabled: false,
+            access_update_pbx: None,
             reliable_endpoints: Vec::new(),
             trusted_uri_users: Vec::new(),
         }
@@ -508,6 +516,28 @@ impl Engine {
     /// Enable host-admitted REFER and refer-event NOTIFY on established dialogs.
     pub fn enable_dialog_transfer(&mut self) {
         self.transfer_enabled = true;
+    }
+    /// Enable only bodyless, non-refreshing UPDATE from this fixed UDP PBX on
+    /// an admitted WS/WSS access leg. The host must validate dialog aliases and
+    /// flow liveness; this must be configured before native state is created.
+    pub fn enable_access_bodyless_update(&mut self, pbx: SocketAddr) -> bool {
+        if pbx.port() == 0
+            || pbx.ip().is_unspecified()
+            || pbx.ip().is_multicast()
+            || pbx == self.config.advertised
+            || self.media_enabled
+            || self.config.alternate.is_some()
+            || !self.transactions.is_empty()
+            || !self.dialogs.is_empty()
+            || (Some(pbx) != self.config.trusted_ingress && Some(pbx) != self.config.upstream)
+            || self
+                .access_update_pbx
+                .is_some_and(|existing| existing != pbx)
+        {
+            return false;
+        }
+        self.access_update_pbx = Some(pbx);
+        true
     }
     /// Authorize an operator-approved URI user for this engine's fixed domains.
     /// This is host configuration, not an identity check or a guest capability.
@@ -1057,16 +1087,21 @@ impl Engine {
                             || (matches!(method.as_str(), "ACK" | "CANCEL")
                                 && t.key.method == "INVITE"
                                 && key.matches_invite(&t.key)))
-                }) || ((matches!(method.as_str(), "ACK" | "BYE" | "INVITE")
-                    || (self.transfer_enabled && matches!(method.as_str(), "REFER" | "NOTIFY")))
+                }) || (method == "UPDATE"
                     && self
-                        .dialog_destination(
-                            &key,
-                            message.transaction_fields().ok().and_then(|f| f.to_tag),
-                            peer,
-                            uri,
-                        )
-                        .is_some())
+                        .access_update_route(message, &key, peer, 0)
+                        .is_some_and(|route| route.target == *uri))
+                    || ((matches!(method.as_str(), "ACK" | "BYE" | "INVITE")
+                        || (self.transfer_enabled
+                            && matches!(method.as_str(), "REFER" | "NOTIFY")))
+                        && self
+                            .dialog_destination(
+                                &key,
+                                message.transaction_fields().ok().and_then(|f| f.to_tag),
+                                peer,
+                                uri,
+                            )
+                            .is_some())
             }
         }
     }
@@ -1291,6 +1326,46 @@ impl Engine {
         {
             return handled(vec![]);
         }
+        let access_route = if method == "UPDATE" {
+            if self.access_update_pbx != Some(peer)
+                || self.endpoint_for_peer(peer) != flow::Endpoint::Udp(peer)
+                || !access_update::bodyless(&message)
+            {
+                return unhandled();
+            }
+            if let Some(existing) = self
+                .transactions
+                .iter()
+                .find(|tx| tx.source == peer && tx.key == key)
+            {
+                if existing.access_update.is_none()
+                    || existing.original != message
+                    || now >= existing.deadline
+                {
+                    return handled(vec![]);
+                }
+                return handled(
+                    existing
+                        .cached
+                        .as_ref()
+                        .map(|bytes| Action::Send {
+                            peer,
+                            bytes: bytes.clone(),
+                        })
+                        .into_iter()
+                        .collect(),
+                );
+            }
+            let Some(route) = self.access_update_route(&message, &key, peer, now) else {
+                return handled(vec![]);
+            };
+            if route.target != uri {
+                return handled(vec![]);
+            }
+            Some(route)
+        } else {
+            None
+        };
         // Duplicate server transaction: replay only the most recent cached response.
         if let Some(tx) = self
             .transactions
@@ -1512,12 +1587,22 @@ impl Engine {
             && method == "INVITE"
             && (admission.is_some()
                 || user_for(uri, &self.config.domain, &self.trusted_uri_users).is_some());
-        let dialog_destination = self.dialog_destination(&key, tag, peer, uri);
+        let dialog_destination = access_route
+            .as_ref()
+            .map(|route| (route.destination, route.generation))
+            .or_else(|| self.dialog_destination(&key, tag, peer, uri));
         let in_dialog = (matches!(method, "BYE" | "INVITE")
-            || (self.transfer_enabled && matches!(method, "REFER" | "NOTIFY")))
+            || (self.transfer_enabled && matches!(method, "REFER" | "NOTIFY"))
+            || (method == "UPDATE"
+                && access_route
+                    .as_ref()
+                    .is_some_and(|route| route.initial.is_none())))
             && dialog_destination.is_some()
             && !is_initial;
-        if !is_initial && !in_dialog {
+        let early_update = access_route
+            .as_ref()
+            .is_some_and(|route| route.initial.is_some());
+        if !is_initial && !in_dialog && !early_update {
             if method == "INVITE" && tag.is_some() {
                 return handled(vec![]);
             }
@@ -1765,6 +1850,18 @@ impl Engine {
         } else {
             0
         };
+        let access_update = match access_route.as_ref() {
+            Some(route) => {
+                let Some(to_tag) = tag else {
+                    return handled(vec![]);
+                };
+                Some(access_update::AccessUpdate {
+                    response_contact: route.response_contact.clone(),
+                    to_tag: to_tag.to_owned(),
+                })
+            }
+            None => None,
+        };
         let mut tx = Transaction {
             id,
             generation,
@@ -1796,6 +1893,10 @@ impl Engine {
             timer_c_cancelled: false,
             reserved: false,
             refresh,
+            access_update,
+            early_access_update_cseq: 0,
+            early_access_tag: None,
+            early_access_ambiguous: false,
             recovery_attempted: false,
             relay_attempted: false,
             operation_attempted: false,
@@ -1845,6 +1946,14 @@ impl Engine {
                     }
                 });
             if let Some(request) = request {
+                if let Some(initial) = access_route.as_ref().and_then(|route| route.initial)
+                    && let Some(invite) = self
+                        .transactions
+                        .iter_mut()
+                        .find(|invite| invite.id == initial)
+                {
+                    invite.early_access_update_cseq = tx.key.cseq;
+                }
                 if in_dialog
                     && let Some(dialog) = self.dialogs.iter_mut().find(|d| {
                         d.call_id == tx.key.call_id
@@ -2074,6 +2183,17 @@ impl Engine {
         {
             return handled(vec![]);
         }
+        if key.method == "UPDATE"
+            && let Some(update) = self.transactions.iter().find(|tx| {
+                tx.access_update.is_some() && tx.destination == Some(peer)
+                    && tx.branch == key.branch && tx.key.call_id == key.call_id
+                    && tx.key.from_tag == key.from_tag
+                    && tx.forwarded.as_ref().and_then(|request| request.transaction_fields().ok())
+                        .is_some_and(|fields| fields.cseq_number == key.cseq && fields.cseq_method == key.method)
+            })
+            && !self.access_update_route(&update.original, &update.key, update.source, now)
+                .is_some_and(|route| route.destination == peer && matches!(update.original.start_line(), StartLine::Request { uri, .. } if *uri == route.target))
+        { return handled(vec![]); }
         let Some(tx) = self.transactions.iter_mut().find(|t| {
             t.destination == Some(peer)
                 && t.branch == key.branch
@@ -2117,6 +2237,18 @@ impl Engine {
         }
         if tx.forwarded.is_none() {
             return handled(vec![]);
+        }
+        if let Some(update) = &tx.access_update {
+            let response_tag = message
+                .transaction_fields()
+                .ok()
+                .and_then(|fields| fields.to_tag);
+            if !access_update::bodyless(&message)
+                || (status != 100 && response_tag != Some(update.to_tag.as_str()))
+                || !access_update::unchanged_contact(&message, &update.response_contact)
+            {
+                return handled(vec![]);
+            }
         }
         if self.media_enabled
             && tx.key.method == "INVITE"
@@ -2191,6 +2323,9 @@ impl Engine {
             }
         }
         let previous_final = tx.last_status.filter(|s| *s >= 200);
+        if tx.access_update.is_some() && previous_final.is_some() {
+            return handled(vec![]);
+        }
         if previous_final.is_some_and(|previous| {
             previous != status && !(tx.key.method == "INVITE" && (200..300).contains(&status))
         }) {
@@ -2308,6 +2443,7 @@ impl Engine {
                     generation: tx.generation,
                     media: true,
                     media_ready: false,
+                    access_update_eligible: false,
                     media_id: tx.id,
                     media_revision: tx.revision,
                 });
@@ -2357,6 +2493,30 @@ impl Engine {
             peer: tx.source,
             bytes: bytes.clone(),
         }];
+        if self.access_update_pbx.is_some()
+            && tx.key.method == "INVITE"
+            && tx.refresh.is_none()
+            && (101..200).contains(&status)
+            && let Some(tag) = message
+                .transaction_fields()
+                .ok()
+                .and_then(|fields| fields.to_tag)
+        {
+            match &tx.early_access_tag {
+                Some(previous) if previous != tag => tx.early_access_ambiguous = true,
+                None => tx.early_access_tag = Some(tag.to_owned()),
+                _ => (),
+            }
+            if tx.early_access_ambiguous {
+                for dialog in self
+                    .dialogs
+                    .iter_mut()
+                    .filter(|dialog| dialog.media_id == tx.id)
+                {
+                    dialog.access_update_eligible = false;
+                }
+            }
+        }
         tx.cached = Some(bytes);
         tx.last_status = Some(status);
         if status < 200 {
@@ -2415,6 +2575,24 @@ impl Engine {
                     d.call_id == fields.call_id && d.caller_tag == from && d.callee_tag == to
                 })
             {
+                let ambiguous_access = tx.early_access_ambiguous
+                    || tx
+                        .early_access_tag
+                        .as_deref()
+                        .is_some_and(|early| early != to)
+                    || self
+                        .dialogs
+                        .iter()
+                        .any(|dialog| dialog.media_id == tx.id && dialog.callee_tag != to);
+                if ambiguous_access {
+                    for dialog in self
+                        .dialogs
+                        .iter_mut()
+                        .filter(|dialog| dialog.media_id == tx.id)
+                    {
+                        dialog.access_update_eligible = false;
+                    }
+                }
                 self.dialogs.push(Dialog {
                     call_id: fields.call_id.into(),
                     initial_uri: match tx.original.start_line() {
@@ -2431,14 +2609,23 @@ impl Engine {
                     peer_endpoint: tx.destination_endpoint.unwrap_or(flow::Endpoint::Udp(peer)),
                     expires: now.saturating_add(DIALOG_LIFETIME),
                     caller_cseq: tx.key.cseq,
-                    caller_request_cseq: tx.key.cseq,
+                    caller_request_cseq: if Some(tx.source) == self.access_update_pbx {
+                        tx.key.cseq.max(tx.early_access_update_cseq)
+                    } else {
+                        tx.key.cseq
+                    },
                     caller_cseq_offset: u32::from(tx.digest.is_some()),
                     callee_cseq: 0,
-                    callee_request_cseq: 0,
+                    callee_request_cseq: if Some(peer) == self.access_update_pbx {
+                        tx.early_access_update_cseq
+                    } else {
+                        0
+                    },
                     terminating: false,
                     generation: tx.generation,
                     media: tx.media_offered,
                     media_ready: true,
+                    access_update_eligible: !ambiguous_access,
                     media_id: tx.id,
                     media_revision: tx.revision,
                 });

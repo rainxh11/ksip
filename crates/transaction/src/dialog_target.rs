@@ -57,6 +57,16 @@ impl Engine {
         if self.endpoint_for_peer(endpoint.peer()) != endpoint {
             return None;
         }
+        if matches!(message.start_line(), StartLine::Request { method, .. } if method == "UPDATE") {
+            let fields = message.transaction_fields().ok()?;
+            if !endpoint.accepts_via(fields.via.transport) {
+                return None;
+            }
+            let key = Key::from(message)?;
+            return self
+                .access_update_route(message, &key, endpoint.peer(), now)
+                .map(|route| route.target);
+        }
         let method = match message.start_line() {
             StartLine::Request { method, .. }
                 if matches!(method.as_str(), "ACK" | "BYE" | "INVITE")
