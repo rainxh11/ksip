@@ -37,6 +37,25 @@ The current host makes a second legacy `on-request` call on resume. The [access 
 
 An isolated run on the shared working tree after access generation commits `10925e5`, `ed6e1d5`, `4c4585d` and `13787f5` passed **6 scenarios**. The built server SHA-256 was `70fa3c9fbb5e7ea82e200cc9cb12c9e238eec247149451bd899cfb7b69c2923b`; concurrent unrelated checkout edits mean this is not clean-commit acceptance evidence. The two guest components had SHA-256 digests `d80960a1b4999bc321c14b5ba35a015d8262863a2760595a7d5b2c5ec1ef7cf4` (allow) and `3fc4bd2ed3c4b93c4e5b05f289ee2bc43dd9f89cfc72c906f63a0f3018bb08ae` (deny).
 
+## Registration during offline authorization
+
+Run `sh lab/parking/run-reload.sh race` from the repository root. The
+runner sets `KSIP_RACE_COMPONENT` to the absolute path of the allow
+component in the guest volume. It runs the ignored Forge test
+`access_server::registration_admission_race` with Docker networking disabled.
+When running all ignored tests together, supply the same variable and
+include both `scripts` and `lab/parking` in the workspace.
+
+The test starts a second copy of the Rust test executable. A temporary
+file pauses consumption of parking policy results after lookup while
+registration, CANCEL and transaction timers continue. The fixture
+releases the result after the WS client sees registration succeed and
+within the original two-second deadline. It checks cancellation, a
+marker for an unrelated call, and an ordinary registration that connects
+one branch through ACK and BYE without a push or cancellation event.
+The file check and server adapter exist only in test builds. Run the
+other wire gates separately against the intended release executable.
+
 ## Pinned resume authorization
 
 The runner first executes `failure_conformance --parking` in Wasmtime. Each of the three resume components must grant offline admission, return the expected inbound outcome (relay, drop or guest trap) and accept a subsequent offline request. The network test alone cannot distinguish a trap from an explicit denial because both produce 503.

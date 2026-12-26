@@ -2,8 +2,8 @@
 # Build the real server and policy generations, then exercise signed reloads.
 set -eu
 case "${1:-reload}" in
-  reload|resume) suite=${1:-reload} ;;
-  *) echo 'usage: run-reload.sh [reload|resume]' >&2; exit 2 ;;
+  reload|resume|race) suite=${1:-reload} ;;
+  *) echo 'usage: run-reload.sh [reload|resume|race]' >&2; exit 2 ;;
 esac
 target_volume=${KSIP_PARKING_TARGET_VOLUME:-ksip-parking-target}
 guest_volume=${KSIP_PARKING_GUEST_VOLUME:-ksip-access-server-guest}
@@ -33,6 +33,11 @@ docker run --rm --network none \
   -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/cache/forge-target \
   -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_BUILD_JOBS=2 \
   -w /work ksip-dev:0.2.2 sh -ec '
+    if [ "$KSIP_PARK_SUITE" = race ]; then
+      export KSIP_RACE_COMPONENT=/cache/guest/parking-generations/allow.wasm
+      exec forge test --offline --locked -p ksip --bin ksip --all-features -- \
+        --exact access_server::registration_admission_race --ignored --nocapture
+    fi
     forge build --offline --locked -p ksip --features browser-edge --bin ksip
     sha256sum /cache/forge-target/debug/ksip /cache/guest/parking-generations/*.wasm
     if [ "$KSIP_PARK_SUITE" = resume ]; then
