@@ -56,6 +56,8 @@ pub struct ParkingResume {
     pub cause: Trigger,
     pub expires: Instant,
     pub saved: Option<Continuation>,
+    /// Only the owner can request authorization for an additional branch.
+    pub late_fork: bool,
 }
 enum Route {
     Outgoing,
@@ -386,6 +388,9 @@ impl PolicyWorker {
         let now = Instant::now();
         if let Some(p) = &resume
             && (p.expires < deadline
+                || (p.late_fork
+                    && (!generation.has_late_fork_policy()
+                        || !matches!(p.cause, Trigger::Registration)))
                 || p.expires.saturating_duration_since(now) > Duration::from_secs(30)
                 || p.registration_revision == 0
                 || p.saved.is_some() != generation.has_deferred_policy()
@@ -667,11 +672,32 @@ fn evaluate(policy: &Policy, job: &Job) -> Option<Grant> {
                     .ok()?,
                 saved: proof.saved.clone()?,
             };
-            matches!(
+            if !matches!(
                 runtime.resume_deferred(init, &input),
                 Ok(Resolution::Append)
-            )
-            .then_some(Grant::Allow)
+            ) {
+                return None;
+            }
+            if proof.late_fork {
+                let event = RegistrationEvent {
+                    remaining_ms: proof
+                        .expires
+                        .checked_duration_since(Instant::now())?
+                        .as_millis()
+                        .try_into()
+                        .ok()?,
+                    ..input
+                };
+                if Instant::now() >= job.deadline
+                    || !matches!(
+                        runtime.authorize_late_fork(init, &event),
+                        Ok(Resolution::Append)
+                    )
+                {
+                    return None;
+                }
+            }
+            Some(Grant::Allow)
         }
         Route::Incoming | Route::Outgoing => Some(Grant::Allow),
     }

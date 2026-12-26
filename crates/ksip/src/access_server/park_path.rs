@@ -28,6 +28,7 @@ struct Entry<G> {
     fingerprint: Option<String>,
     correlation: ksip_transaction::parking::Correlation,
     registration_revision: u64,
+    watching_second: bool,
     deadline_ms: u64,
     pin: Arc<G>,
 }
@@ -92,6 +93,13 @@ fn active_wait<G>(entry: &Entry<G>, now_ms: u64) -> bool {
             .engine
             .parked_invite_pending(entry.transaction, entry.revision, now_ms)
 }
+fn late_open<G>(entry: &Entry<G>, now_ms: u64) -> bool {
+    entry.watching_second
+        && now_ms < entry.deadline_ms
+        && entry
+            .engine
+            .parked_append_pending(entry.transaction, now_ms)
+}
 impl<G> Path<G> {
     pub fn new(capacity: usize) -> Result<Self, Error> {
         if capacity == 0 || capacity > 4096 {
@@ -124,12 +132,15 @@ impl<G> Path<G> {
         let tenant_count = self
             .entries
             .values()
-            .filter(|e| e.identity.tenant == identity.tenant && active_wait(e, now_ms))
+            .filter(|e| {
+                e.identity.tenant == identity.tenant
+                    && (active_wait(e, now_ms) || late_open(e, now_ms))
+            })
             .count();
         let aor_count = self
             .entries
             .values()
-            .filter(|e| e.identity == identity && active_wait(e, now_ms))
+            .filter(|e| e.identity == identity && (active_wait(e, now_ms) || late_open(e, now_ms)))
             .count();
         if self.entries.len() >= self.capacity
             || tenant_count >= 64
@@ -234,6 +245,7 @@ impl<G> Path<G> {
                 fingerprint: Some(key),
                 correlation,
                 registration_revision,
+                watching_second: false,
                 deadline_ms,
                 pin,
             },
@@ -446,6 +458,91 @@ impl<G> Path<G> {
     pub fn original_invite(&self, id: u64) -> Option<Message> {
         let entry = self.entries.get(&id)?;
         entry.engine.parked_original(entry.transaction)
+    }
+    /// Transfer the existing wait quota to a single, bounded second-device
+    /// watch. Called by the same owner that just committed the first leg.
+    pub fn arm_second(&mut self, id: u64, now_ms: u64, enabled: impl FnOnce(&G) -> bool) -> bool {
+        let Some(entry) = self.entries.get_mut(&id) else {
+            return false;
+        };
+        if entry.fingerprint.is_some()
+            || entry.watching_second
+            || now_ms >= entry.deadline_ms
+            || !enabled(&entry.pin)
+            || !entry
+                .engine
+                .parked_append_pending(entry.transaction, now_ms)
+        {
+            return false;
+        }
+        entry.watching_second = true;
+        true
+    }
+    pub fn second_open(&self, id: u64, now_ms: u64) -> bool {
+        self.entries
+            .get(&id)
+            .is_some_and(|entry| late_open(entry, now_ms))
+    }
+    pub fn close_second(&mut self, id: u64) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.watching_second = false;
+        }
+    }
+    pub fn second_resume(&self, id: u64, now_ms: u64) -> Option<Resume<G>> {
+        let entry = self
+            .entries
+            .get(&id)
+            .filter(|entry| late_open(entry, now_ms))?;
+        Some(Resume {
+            id,
+            revision: entry.revision,
+            request: entry.engine.parked_original(entry.transaction)?,
+            generation: entry.pin.clone(),
+            user: ksip_sip::SipUri::parse(&entry.identity.aor)
+                .ok()?
+                .user?
+                .to_owned(),
+            deadline_ms: entry.deadline_ms,
+        })
+    }
+    /// The caller holds the owner and has just rechecked the exact binding,
+    /// transport and worker result. Consume the opportunity before dispatch.
+    pub fn append_second(
+        &mut self,
+        id: u64,
+        proof: &ksip::access::device::DeviceProof,
+        endpoint: Endpoint,
+        primary_advertised: std::net::SocketAddr,
+        advertised: std::net::SocketAddr,
+        now_ms: u64,
+    ) -> Option<Vec<Action>> {
+        let entry = self.entries.get_mut(&id)?;
+        if !late_open(entry, now_ms)
+            || !proof.event.active
+            || proof.event.tenant != entry.identity.tenant
+            || proof.event.aor != entry.identity.aor
+            || proof.event.device.get().get() == entry.correlation.device
+            || proof.event.registration_revision <= entry.registration_revision
+            || !matches!(endpoint, Endpoint::Reliable { id, .. } if id.get() == proof.flow.get())
+        {
+            return None;
+        }
+        let qualified = ksip_sip::SipUri::parse(&entry.identity.aor).ok()?.user?;
+        let mobile = qualified
+            .strip_suffix(&format!(".{}", entry.identity.tenant))
+            .filter(|user| user.starts_with("m-") && user.len() > 2)?;
+        entry.watching_second = false;
+        let actions = entry.engine.append_parked_branch(
+            entry.transaction,
+            endpoint,
+            &proof.contact,
+            qualified,
+            mobile,
+            primary_advertised,
+            advertised,
+            now_ms,
+        );
+        (!actions.is_empty()).then_some(actions)
     }
     pub fn dialog_target(
         &self,

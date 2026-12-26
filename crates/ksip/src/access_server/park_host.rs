@@ -1,6 +1,7 @@
 //! Trusted PBX offline-call host. The access owner serializes this with the
 //! registrar, device store and flow registry; all network effects follow native
 //! state commit and journal reservation.
+mod late;
 use super::{
     mobile::{CallIntent, CommittedWake, Mobile},
     park_path,
@@ -77,6 +78,7 @@ struct Call {
     ws_face: Option<String>,
     ws_alias: Option<String>,
     pbx_alias: Option<String>,
+    second: Option<late::Leg>,
     cancel: bool,
 }
 pub struct ParkHost {
@@ -88,6 +90,8 @@ pub struct ParkHost {
     ordinary: BTreeMap<u64, u64>,
     pending: BTreeMap<u64, Pending>,
     resumes: BTreeMap<u64, PendingResume>,
+    late: BTreeMap<u64, late::Watch>,
+    late_jobs: BTreeMap<u64, late::Pending>,
     calls: BTreeMap<u64, Call>,
     cancel_effects: BTreeSet<String>,
     next: u64,
@@ -144,6 +148,8 @@ impl ParkHost {
             ordinary: BTreeMap::new(),
             pending: BTreeMap::new(),
             resumes: BTreeMap::new(),
+            late: BTreeMap::new(),
+            late_jobs: BTreeMap::new(),
             calls: BTreeMap::new(),
             cancel_effects: BTreeSet::new(),
             next: 1,
@@ -227,6 +233,9 @@ impl ParkHost {
             let key = device.device.get().get();
             if ordinary && device.active && self.devices.get(&key) == Some(device) {
                 self.ordinary.insert(key, device.revision);
+                for watch in self.late.values_mut() {
+                    watch.notify(device);
+                }
             } else {
                 self.ordinary.remove(&key);
             }
@@ -600,6 +609,7 @@ impl ParkHost {
             .get(&resume.id)
             .and_then(|call| call.saved.clone());
         let trigger = policy::ParkingResume {
+            late_fork: false,
             registration_revision: device.registration_revision,
             cause: if baseline.is_some() {
                 ksip_runtime::Trigger::Registration
@@ -765,6 +775,14 @@ impl ParkHost {
                         if flow.secure { "wss" } else { "ws" }
                     ));
                     call.ws_alias = Some(contact_uri(&message).ok_or("missing parked contact")?);
+                    if let Some(saved) = call.saved.take()
+                        && self
+                            .path
+                            .arm_second(id, now_ms, |g| g.has_late_fork_policy())
+                    {
+                        self.late
+                            .insert(id, late::Watch::new(device, endpoint, advertised, saved));
+                    }
                 }
             }
             transformed
@@ -822,7 +840,7 @@ impl ParkHost {
         self.devices.retain(|_, event| {
             if event.active {
                 ctx.devices
-                    .recheck(now_ms / 1000, event, ctx.registrar, |flow| {
+                    .recheck_route(now_ms / 1000, event, ctx.registrar, |flow| {
                         ctx.flows.is_live(flow)
                     })
                     .is_ok()
@@ -836,6 +854,10 @@ impl ParkHost {
                 .is_some_and(|event| event.active && event.revision == *revision)
         });
         while let Some((done, saved)) = self.try_offline_result() {
+            if let Some(job) = self.late_jobs.remove(&done.id) {
+                self.finish_second(ctx, job, done, saved.is_none(), now_ms)?;
+                continue;
+            }
             if let Some(job) = self.resumes.remove(&done.id) {
                 let allowed = done.revision == job.revision && done.allow && saved.is_none();
                 self.finish_resume(ctx, job, allowed, now_ms)?;
@@ -928,6 +950,7 @@ impl ParkHost {
                                 ws_face: None,
                                 ws_alias: None,
                                 pbx_alias: None,
+                                second: None,
                                 cancel: false,
                             },
                         );
@@ -988,6 +1011,7 @@ impl ParkHost {
                             ws_face: None,
                             ws_alias: None,
                             pbx_alias: None,
+                            second: None,
                             cancel: false,
                         },
                     );
@@ -1037,6 +1061,7 @@ impl ParkHost {
         for (id, actions) in self.path.tick(now_ms) {
             self.send_path(ctx, id, actions)?;
         }
+        self.service_second(ctx, start, now_ms);
         let ended: Vec<_> = self
             .calls
             .iter()
@@ -1188,7 +1213,15 @@ fn map_pbx_response<G>(
     id: u64,
     mut message: Message,
 ) -> Result<Message, &'static str> {
-    let face = calls.get(&id).and_then(|call| call.ws_face.clone());
+    let face = calls.get(&id).and_then(|call| {
+        let rr = message.header_values("record-route").next();
+        if let Some(leg) = &call.second
+            && rr.is_some_and(|value| value.trim() == format!("<{}>", leg.face))
+        {
+            return Some(leg.face.clone());
+        }
+        call.ws_face.clone()
+    });
     if let Some(face) = face
         && matches!(message.start_line(), StartLine::Response { .. })
         && message
@@ -1232,12 +1265,14 @@ fn restore_parked_dialog<G>(
     }
     let mut result = None;
     for (id, call) in calls {
-        let alias = if endpoint == Endpoint::Udp(pbx) {
-            call.pbx_alias.as_deref()
+        let (alias, face) = if endpoint == Endpoint::Udp(pbx) {
+            (call.pbx_alias.as_deref(), None)
         } else if call.endpoint == Some(endpoint) {
-            call.ws_alias.as_deref()
+            (call.ws_alias.as_deref(), call.ws_face.as_deref())
+        } else if let Some(leg) = call.second.as_ref().filter(|leg| leg.endpoint == endpoint) {
+            (Some(leg.alias.as_str()), Some(leg.face.as_str()))
         } else {
-            None
+            continue;
         };
         let Some(alias) = alias else {
             continue;
@@ -1246,14 +1281,12 @@ fn restore_parked_dialog<G>(
             continue;
         };
         let mut mapped = rewrite_target(message, &target).ok_or("invalid parked dialog target")?;
-        if call.endpoint == Some(endpoint) && mapped.header_values("route").next().is_some() {
+        if let Some(face) = face
+            && mapped.header_values("route").next().is_some()
+        {
             let core = format!("sip:{};lr", advertised);
-            mapped = ksip::access::call_wire::map_proxy_route(
-                &mapped,
-                call.ws_face.as_deref().ok_or("missing WS face")?,
-                &core,
-            )
-            .map_err(|_| "invalid parked dialog route")?;
+            mapped = ksip::access::call_wire::map_proxy_route(&mapped, face, &core)
+                .map_err(|_| "invalid parked dialog route")?;
         }
         if result.replace(mapped).is_some() {
             return Err("ambiguous parked dialog");
@@ -1567,6 +1600,7 @@ mod tests {
                 ws_face: Some(ws_face.clone()),
                 ws_alias: contact_uri(&branch),
                 pbx_alias: None,
+                second: None,
                 cancel: false,
             },
         )]);
