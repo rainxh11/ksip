@@ -51,6 +51,7 @@ pub enum Error {
 }
 
 /// All events are consumed on the same native owner loop.
+#[allow(clippy::large_enum_variant)] // Bounded batch; avoid a post-commit allocation.
 pub enum Event {
     /// The pinned guest policy must approve before the request is sent.
     Authorize {
