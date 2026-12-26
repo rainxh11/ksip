@@ -161,6 +161,9 @@ class Lab:
 
 
 def main():
+    if os.environ.get('KSIP_MEDIA_FORK_SCENARIO') in ('prack-a', 'prack-b'):
+        from reliable import run
+        return run(os.environ['KSIP_MEDIA_FORK_SCENARIO'])
     lab = Lab()
     lab.wait(lambda: lab.tap_ready, 'NG observer not ready')
     end = time.monotonic() + 10
