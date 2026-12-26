@@ -1,23 +1,66 @@
 //! Replica-only routing proof retained from admission through dialog teardown.
 //! The remote Contact is never used as a socket destination by this server.
-use ksip::cluster::{RemoteContact, Scope, delivery::Request, session::Session};
+use ksip::cluster::{Owner, RemoteContact, Scope, delivery::Request, session::Session};
 use ksip::registration::Server;
 use ksip_sip::{Message, ParseLimits};
-use ksip_transaction::{Engine, TransactionId};
+use ksip_transaction::{
+    Action, Engine, RegisteredAdmission, TransactionId,
+    cluster_hop::{Identity, OfflineIdentity},
+};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     net::SocketAddr,
     time::{SystemTime, UNIX_EPOCH},
 };
 
 const MAX_ROUTES: usize = 1024;
+const MAX_WAITS: usize = 64;
+const MAX_PER_AOR: usize = 8;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
+enum Target {
+    Online(RemoteContact),
+    Offline(Owner, u64),
+}
+
+struct Wait {
+    revision: u64,
+    admission: RegisteredAdmission,
+    caller: SocketAddr,
+}
+
+#[derive(PartialEq, Eq)]
 pub(super) struct Candidate {
     scope: Scope,
-    target: RemoteContact,
+    target: Target,
     source_revision: u64,
+}
+
+impl Candidate {
+    fn follows(&self, prior: &Self) -> bool {
+        if self == prior {
+            return true;
+        }
+        // The destination may register while WASM is deciding whether the
+        // original logical location is allowed. Never replace an active flow.
+        self.scope == prior.scope
+            && self.source_revision == prior.source_revision
+            && matches!((&prior.target, &self.target),
+                (Target::Offline(owner, revision), Target::Online(now))
+                if *owner == now.owner && now.revision > *revision)
+    }
+}
+
+fn identity(scope: &Scope, target: &RemoteContact) -> Option<Identity> {
+    Identity::new(
+        target.owner.node.get(),
+        target.owner.epoch.get(),
+        scope.tenant(),
+        scope.aor(),
+        target.revision,
+        target.contact.flow_id.get(),
+    )
 }
 
 struct Pin {
@@ -31,6 +74,9 @@ pub(super) struct Routes {
     tenant: String,
     remote: Vec<String>,
     pins: RefCell<HashMap<TransactionId, Pin>>,
+    wait_ms: u64,
+    waits: RefCell<HashMap<TransactionId, Wait>>,
+    next_poll: Cell<u64>,
 }
 
 impl Routes {
@@ -41,6 +87,9 @@ impl Routes {
             tenant: settings.tenant.clone(),
             remote: settings.aors.clone(),
             pins: RefCell::new(HashMap::new()),
+            wait_ms: settings.registration_wait_ms,
+            waits: RefCell::new(HashMap::new()),
+            next_poll: Cell::new(0),
         })
     }
 
@@ -109,13 +158,19 @@ impl<'a> Relay<'a> {
         let (source_revision, _) = registrar.cluster_snapshot(source, monotonic).ok()?;
         let scope = Scope::new(&self.routes.tenant, destination).ok()?;
         let wall = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-        let contacts = self.session?.borrow_mut().contacts(&scope, wall).ok()?;
-        let [target] = contacts.as_slice() else {
-            return None;
+        let mut session = self.session?.borrow_mut();
+        let contacts = session.contacts(&scope, wall).ok()?;
+        let target = match contacts.as_slice() {
+            [one] => Target::Online(one.clone()),
+            [] if self.routes.wait_ms != 0 => {
+                let (owner, revision) = session.offline(&scope, wall).ok()??;
+                Target::Offline(owner, revision)
+            }
+            _ => return None,
         };
         Some(Candidate {
             scope,
-            target: target.clone(),
+            target,
             source_revision,
         })
     }
@@ -165,21 +220,18 @@ impl<'a> Relay<'a> {
         ) else {
             return fail(engine);
         };
-        if current != pin.candidate {
+        if !current.follows(&pin.candidate) {
             return fail(engine);
         }
 
         match &result.decision {
             WorkDecision::Location(uri) => {
-                let target = current.target;
-                let Some(identity) = ksip_transaction::cluster_hop::Identity::new(
-                    target.owner.node.get(),
-                    target.owner.epoch.get(),
-                    current.scope.tenant(),
-                    current.scope.aor(),
-                    target.revision,
-                    target.contact.flow_id.get(),
-                ) else {
+                let Target::Online(target) = &current.target else {
+                    return self
+                        .park(engine, result, admission, uri, &current, now)
+                        .unwrap_or_else(|| fail(engine));
+                };
+                let Some(identity) = identity(&current.scope, target) else {
                     return fail(engine);
                 };
                 engine.complete_cluster_replica(
@@ -197,6 +249,103 @@ impl<'a> Relay<'a> {
             }
             _ => engine.complete_route(result.id, result.revision, RouteDecision::Failed, now),
         }
+    }
+
+    fn park(
+        self,
+        engine: &mut Engine,
+        result: &ksip::proxy::Completion,
+        admission: &RegisteredAdmission,
+        uri: &str,
+        candidate: &Candidate,
+        now: u64,
+    ) -> Option<Vec<Action>> {
+        let Target::Offline(owner, revision) = candidate.target else {
+            return None;
+        };
+        let mut waits = self.routes.waits.borrow_mut();
+        if waits.len() >= MAX_WAITS
+            || waits.contains_key(&result.id)
+            || waits
+                .values()
+                .filter(|w| w.admission.recipient_aor == admission.recipient_aor)
+                .count()
+                >= MAX_PER_AOR
+        {
+            return None;
+        }
+        let proof = OfflineIdentity::new(
+            owner.node.get(),
+            owner.epoch.get(),
+            candidate.scope.tenant(),
+            candidate.scope.aor(),
+            candidate.source_revision,
+            revision,
+        )?;
+        let parked = engine.park_cluster_registered(
+            result.id,
+            result.revision,
+            uri,
+            admission,
+            proof,
+            now,
+            self.routes.wait_ms,
+        )?;
+        waits.insert(
+            result.id,
+            Wait {
+                revision: parked.revision,
+                admission: admission.clone(),
+                caller: result.peer,
+            },
+        );
+        Some(parked.actions)
+    }
+
+    /// The packet owner reads only durable in-memory projections. No guest
+    /// execution or external I/O can intervene between recheck and resume.
+    pub(super) fn poll(self, engine: &mut Engine, registrar: &mut Server, now: u64) -> Vec<Action> {
+        let mut actions = Vec::new();
+        let mut waits = self.routes.waits.borrow_mut();
+        if waits.is_empty() || now < self.routes.next_poll.get() {
+            return actions;
+        }
+        self.routes.next_poll.set(now.saturating_add(25));
+        waits.retain(|&id, wait| {
+            if !engine.cluster_wait_pending(id, wait.revision, now) {
+                return false;
+            }
+            let from = &wait.admission.source_aor;
+            let to = &wait.admission.recipient_aor;
+            let Some(candidate) = self.lookup(registrar, from, to, now / 1000) else {
+                return true;
+            };
+            let Target::Online(target) = candidate.target else {
+                return true;
+            };
+            if !registrar.source_active(
+                from,
+                &wait.admission.source_contact,
+                wait.caller,
+                now / 1000,
+            ) {
+                return true;
+            }
+            let Some(identity) = identity(&candidate.scope, &target) else {
+                return true;
+            };
+            actions.extend(engine.resume_cluster_wait(
+                id,
+                wait.revision,
+                candidate.source_revision,
+                &wait.admission,
+                identity,
+                &target.contact.uri,
+                now,
+            ));
+            engine.cluster_wait_pending(id, wait.revision, now)
+        });
+        actions
     }
 
     /// Only actions produced by native transactions for the reserved peer

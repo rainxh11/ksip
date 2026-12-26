@@ -191,6 +191,10 @@ pub struct RegistrarConfig {
 #[serde(deny_unknown_fields)]
 pub struct RegistrarCluster {
     pub role: String,
+    /// Upper bound for resolving a guest-approved offline logical destination.
+    /// Zero retains immediate 404 on an empty registration.
+    #[serde(default)]
+    pub registration_wait_ms: u64,
     pub node: u64,
     pub epoch: u64,
     pub peer_node: u64,
@@ -669,6 +673,8 @@ fn load_registrar(
             let mut seen = std::collections::BTreeSet::new();
             if setting.received_udp
                 || setting.persistence.is_some()
+                || (c.registration_wait_ms != 0
+                    && (c.role != "replica" || !(1000..=10_000).contains(&c.registration_wait_ms)))
                 || !matches!(c.role.as_str(), "owner" | "replica")
                 || c.node == 0
                 || c.epoch == 0
@@ -1449,8 +1455,25 @@ mod durable_config_tests {
         let base = "[server]\nlisten='127.0.0.1:5060'\nworkers=1\nqueue_capacity=8\n[routing]\ncomponent='router.wasm'\n[application]\ndomain='sip.lab.invalid'\n[registrar]\ncredentials='users.ha1'\nnonce_ttl_seconds=30\nadvertised='127.0.0.1:5060'\n[registrar.cluster]\nrole='replica'\nnode=1\nepoch=1\npeer_node=2\npeer_epoch=1\npeer_uid=1000\npeer_pid=42\npeer_sip='127.0.0.1:5061'\nsocket_dir='/tmp/socket'\ncheckpoint_dir='/tmp/checkpoint'\ntenant='test'\naors=['sip:bob@sip.lab.invalid']\n";
         let path = dir.join("server.toml");
         std::fs::write(&path, base).unwrap();
-        assert!(Config::load(&path).is_ok());
+        let load_wait = || {
+            Config::load(&path)
+                .unwrap()
+                .registrar
+                .unwrap()
+                .cluster
+                .unwrap()
+                .registration_wait_ms
+        };
+        assert_eq!(load_wait(), 0);
+        for value in [1000, 10_000] {
+            std::fs::write(&path, format!("{base}registration_wait_ms={value}\n")).unwrap();
+            assert_eq!(load_wait(), value);
+        }
         for bad in [
+            format!("{base}registration_wait_ms=999\n"),
+            format!("{base}registration_wait_ms=10001\n"),
+            format!("{base}registration_wait_ms=-1\n"),
+            format!("{base}registration_wait_ms=true\n"),
             base.replace("sip:bob@sip.lab.invalid", "sip:alice@sip.lab.invalid"),
             base.replace("sip:bob@sip.lab.invalid", "sip:bob@other.invalid"),
             base.replace("peer_pid=42", "peer_pid=0"),

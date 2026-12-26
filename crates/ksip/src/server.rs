@@ -1038,12 +1038,17 @@ fn service_timers(state: &mut LoopState) {
         state.generations.as_ref(),
     ) {
         let now = elapsed_ms(state.clock_start);
-        let actions = engine.tick(now);
+        let mut actions = engine.expire_cluster_waits(now);
+        actions.extend(engine.tick(now));
+        let relay = replica::Relay::new(&state.cluster_routes, &state.cluster);
+        if let (Some(relay), Some(registrar)) = (relay, state.registrar.as_mut()) {
+            actions.extend(relay.poll(engine, registrar, now));
+        }
         if let Some(media) = state.media.as_ref() {
             media.borrow().cancel_stale(engine);
         }
         let dispatch = Dispatch {
-            cluster_routes: replica::Relay::new(&state.cluster_routes, &state.cluster),
+            cluster_routes: relay,
             workers,
             generations,
             reload: state.reload.as_ref(),
@@ -1326,7 +1331,8 @@ fn service_worker_completions(state: &mut LoopState) {
                     break;
                 };
                 let now = elapsed_ms(*clock_start);
-                let actions = engine.tick(now);
+                let mut actions = engine.expire_cluster_waits(now);
+                actions.extend(engine.tick(now));
                 drive_actions(engine, dispatch, socket, actions, now, proxy_send_errors);
                 if let Some(services) = services.as_mut() {
                     services.cancel_stale(engine);
@@ -2207,6 +2213,10 @@ fn ingress_loop(state: &mut LoopState) {
                         stream_flows,
                     };
                     let now = elapsed_ms(*clock_start);
+                    if relay.is_some() {
+                        let expired = engine.expire_cluster_waits(now);
+                        drive_actions(engine, dispatch, socket, expired, now, proxy_send_errors);
+                    }
                     let outcome = engine.receive(message.clone(), peer, now);
                     let mut actions = outcome.actions;
                     if let Some(accounting) = cdr.as_mut()
