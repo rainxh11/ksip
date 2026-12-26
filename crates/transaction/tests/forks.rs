@@ -101,6 +101,46 @@ fn response(req: &Message, status: u16, reason: &str, tag: &str, contact: &str) 
 }
 
 #[test]
+fn media_and_fork_are_denied_before_any_branch_or_media_effect() {
+    assert!(!engine().enable_media());
+    let mut e = Engine::new(Config {
+        advertised: addr("127.0.0.1:5060"),
+        trusted_ingress: ingress(),
+        upstream: first(),
+        alternate: None,
+        domain: "sip.lab.invalid".into(),
+        target_domain: "asterisk-a.invalid".into(),
+        max_transactions: 8,
+    });
+    assert!(e.enable_media());
+    let out = e.receive(invite("111"), ingress(), 0);
+    let (id, revision) = out
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Route { id, revision, .. } => Some((*id, *revision)),
+            _ => None,
+        })
+        .unwrap();
+    let actions = e.complete_route(
+        id,
+        revision,
+        RouteDecision::Fork {
+            uri: "sip:111@asterisk-a.invalid".into(),
+            parallel: true,
+        },
+        1,
+    );
+    assert_eq!(statuses(&actions), vec![(ingress(), 403)]);
+    assert!(requests(&actions, "INVITE").is_empty());
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, Action::Media(_)))
+    );
+}
+
+#[test]
 fn serial_503_advances_once_with_distinct_branch_and_ack() {
     let mut e = engine();
     let legs = begin(&mut e, "110", false);
