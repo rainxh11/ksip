@@ -112,7 +112,7 @@ impl Coordinator {
     /// access to the engine. Default mode preserves the configured bridge.
     pub fn begin_native(
         &mut self,
-        engine: &ksip_transaction::Engine,
+        engine: &mut ksip_transaction::Engine,
         work: &ksip_transaction::MediaWork,
         now: u64,
     ) -> Result<Vec<Completion>, Error> {
@@ -146,7 +146,7 @@ impl Coordinator {
                 self.begin_fenced_answer(engine, work, request, now)
             }
             ksip_transaction::MediaPhase::Delete if work.seal_branch => {
-                self.begin_sealed_cleanup(engine, work, request)
+                self.begin_sealed_cleanup(engine, work, request, now)
             }
             _ => Err(Error::Conflict),
         }
@@ -237,9 +237,10 @@ impl Coordinator {
     /// was never sent. A sent or stale INVITE cannot use this early cleanup.
     pub fn begin_sealed_cleanup(
         &mut self,
-        engine: &ksip_transaction::Engine,
+        engine: &mut ksip_transaction::Engine,
         work: &ksip_transaction::MediaWork,
         request: Request,
+        now: u64,
     ) -> Result<Vec<Completion>, Error> {
         if request.action != Action::Delete
             || request.id != work.id.0
@@ -260,10 +261,19 @@ impl Coordinator {
             work.relay_branch.clone(),
         );
         if let Some(identity) = self.unsent_branches.get(&key) {
-            if *identity != (work.id.0, work.generation) {
+            let parent = engine.fork_media_cleanup_parent(work).unwrap_or(work.id);
+            if *identity != (parent.0, work.generation) {
                 return Err(Error::Conflict);
             }
             self.unsent_branches.remove(&key);
+            engine.complete_media(
+                work.id,
+                work.revision,
+                work.generation,
+                work.phase,
+                Ok(Vec::new()),
+                now,
+            );
             return Ok(Vec::new());
         }
         if !self.seal_branch(&work.call_id, &work.from_tag, &work.relay_branch) {
@@ -708,7 +718,7 @@ mod tests {
             coordinator.begin(offer(2, "other")),
             Err(Error::Capacity)
         ));
-        let engine = ksip_transaction::Engine::new(ksip_transaction::Config {
+        let mut engine = ksip_transaction::Engine::new(ksip_transaction::Config {
             advertised: "127.0.0.1:5060".parse().unwrap(),
             trusted_ingress: "127.0.0.1:5061".parse().unwrap(),
             upstream: "127.0.0.1:5070".parse().unwrap(),
@@ -731,7 +741,7 @@ mod tests {
             source_ip: "172.29.92.20".parse().unwrap(),
         };
         assert!(matches!(
-            coordinator.begin_native(&engine, &work, 0),
+            coordinator.begin_native(&mut engine, &work, 0),
             Err(Error::Conflict)
         ));
         assert_eq!(coordinator.unsent_branches.len(), 1);
@@ -806,7 +816,7 @@ mod tests {
 
     #[test]
     fn fenced_answer_rejects_work_not_owned_by_native_engine() {
-        let engine = ksip_transaction::Engine::new(ksip_transaction::Config {
+        let mut engine = ksip_transaction::Engine::new(ksip_transaction::Config {
             advertised: "127.0.0.1:5060".parse().unwrap(),
             trusted_ingress: "127.0.0.1:5061".parse().unwrap(),
             upstream: "127.0.0.1:5070".parse().unwrap(),
@@ -845,7 +855,7 @@ mod tests {
         request.action = Action::Delete;
         request.sdp.clear();
         assert!(matches!(
-            coordinator.begin_sealed_cleanup(&engine, &cleanup, request),
+            coordinator.begin_sealed_cleanup(&mut engine, &cleanup, request, 0),
             Err(Error::Conflict)
         ));
         assert!(coordinator.branches.is_empty());

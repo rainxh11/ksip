@@ -208,13 +208,13 @@ fn cancel_fences_both_unsent_offers_before_sealed_cleanup() {
         .actions
         .iter()
         .filter_map(|action| match action {
-            Action::Media(work) if work.phase == MediaPhase::Delete => Some(work),
+            Action::Media(work) if work.phase == MediaPhase::Delete => Some(work.clone()),
             _ => None,
         })
         .collect();
     assert_eq!(cleanups.len(), 2);
     assert_ne!(cleanups[0].relay_branch, cleanups[1].relay_branch);
-    for cleanup in cleanups {
+    for cleanup in &cleanups {
         assert!(cleanup.seal_branch);
         assert!(engine.media_unsent_fork_cleanup_current(cleanup));
         let mut forged = cleanup.clone();
@@ -252,6 +252,36 @@ fn cancel_fences_both_unsent_offers_before_sealed_cleanup() {
                 .is_empty()
         );
     }
+    let first = &cleanups[0];
+    let second = &cleanups[1];
+    assert_ne!(first.id, second.id);
+    engine.complete_media(
+        first.id,
+        first.revision,
+        first.generation,
+        first.phase,
+        Ok(Vec::new()),
+        4,
+    );
+    assert_eq!(engine.quiescence_snapshot().fork_media_reservations, 1);
+    engine.complete_media(
+        second.id,
+        second.revision,
+        second.generation,
+        second.phase,
+        Err(()),
+        4,
+    );
+    assert_eq!(engine.quiescence_snapshot().fork_media_reservations, 1);
+    engine.complete_media(
+        second.id,
+        second.revision,
+        second.generation,
+        second.phase,
+        Ok(Vec::new()),
+        5,
+    );
+    assert_eq!(engine.quiescence_snapshot().fork_media_reservations, 1);
 }
 
 #[test]

@@ -1103,6 +1103,16 @@ impl Engine {
         result: Result<Vec<u8>, ()>,
         now: u64,
     ) -> Vec<Action> {
+        if phase == MediaPhase::Delete {
+            if let Some(parent) =
+                self.fork_media_ownership
+                    .finish(id, revision, generation, result.is_ok())
+                && result.is_ok()
+            {
+                self.fork_media_ownership.release(parent, generation);
+            }
+            return Vec::new();
+        }
         let fork_offer =
             phase == MediaPhase::Offer && self.forks.iter().any(|group| group.contains(id));
         let Some(tx) = self
@@ -1159,9 +1169,11 @@ impl Engine {
                 && let Some(status) = response_status
                 && self.forks.iter().any(|group| group.contains(id))
             {
-                return self
+                let mut actions = self
                     .fork_response(id, status, handled(actions), now)
                     .actions;
+                self.ticket_unsent_fork_cleanups(&mut actions);
+                return actions;
             }
             return actions;
         }
@@ -1208,6 +1220,7 @@ impl Engine {
                     .actions,
             );
         }
+        self.ticket_unsent_fork_cleanups(&mut actions);
         actions
     }
     /// State-only fence for queued media jobs; advance the clock with `tick` first.
@@ -1262,6 +1275,9 @@ impl Engine {
         if work.phase != MediaPhase::Delete || !work.seal_branch {
             return false;
         }
+        if self.fork_media_ownership.current(work) {
+            return true;
+        }
         self.forks.iter().any(|group| group.contains(work.id))
             && self.transactions.iter().any(|tx| {
                 tx.id == work.id && tx.revision == work.revision && tx.generation == work.generation
@@ -1273,6 +1289,61 @@ impl Engine {
                             && expected.relay_branch == work.relay_branch && expected.sdp == work.sdp
                             && expected.source_ip == work.source_ip)
             })
+    }
+
+    /// Parent transaction associated with an exact pending cleanup ticket.
+    pub fn fork_media_cleanup_parent(&self, work: &MediaWork) -> Option<TransactionId> {
+        self.fork_media_ownership.parent(work)
+    }
+
+    fn ticket_unsent_fork_cleanups(&mut self, actions: &mut [Action]) {
+        for action in actions.iter_mut() {
+            let Action::Media(work) = action else {
+                continue;
+            };
+            if work.phase != MediaPhase::Delete
+                || !work.seal_branch
+                || self.fork_media_ownership.current(work)
+            {
+                continue;
+            }
+            let parent = work.id;
+            let revision = work.revision;
+            let generation = work.generation;
+            if !self.media_unsent_fork_cleanup_current(work)
+                || !self.fork_media_ownership.seal(parent, generation)
+            {
+                *action = Action::MediaFailure {
+                    id: parent,
+                    revision,
+                    phase: MediaPhase::Delete,
+                };
+                continue;
+            }
+            let Some(id) = self
+                .fork_media_ownership
+                .cleanup_id(parent, generation, None)
+            else {
+                *action = Action::MediaFailure {
+                    id: parent,
+                    revision,
+                    phase: MediaPhase::Delete,
+                };
+                continue;
+            };
+            let mut ticket = work.clone();
+            ticket.id = id;
+            ticket.revision = 1;
+            if self.fork_media_ownership.issue(parent, ticket.clone()) {
+                *action = Action::Media(ticket);
+            } else {
+                *action = Action::MediaFailure {
+                    id: parent,
+                    revision,
+                    phase: MediaPhase::Delete,
+                };
+            }
+        }
     }
     /// Reserve the sole recovery dispatch after the host classifies an eligible
     /// runtime failure and confirms an equivalent security policy. This method
@@ -1600,6 +1671,7 @@ impl Engine {
         let mut due = self.expire_dialogs(now);
         let mut outcome = self.receive_inner(message, peer, now);
         due.append(&mut outcome.actions);
+        self.ticket_unsent_fork_cleanups(&mut due);
         outcome.actions = due;
         outcome
     }
@@ -3364,6 +3436,7 @@ impl Engine {
                 self.transactions.iter().map(|t| t.id).collect();
             self.forks.retain(|g| live.contains(&g.primary));
         }
+        self.ticket_unsent_fork_cleanups(&mut actions);
         actions
     }
     pub fn next_deadline(&self) -> Option<u64> {

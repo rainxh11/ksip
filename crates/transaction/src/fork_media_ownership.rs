@@ -292,6 +292,17 @@ impl Book {
             .any(|cleanup| cleanup.state == State::Pending && same_work(&cleanup.work, work))
     }
 
+    pub fn parent(&self, work: &MediaWork) -> Option<TransactionId> {
+        self.slots
+            .iter()
+            .find(|slot| {
+                slot.cleanups.iter().any(|cleanup| {
+                    cleanup.state == State::Pending && same_work(&cleanup.work, work)
+                })
+            })
+            .map(|slot| slot.branch.parent)
+    }
+
     /// Indeterminate failures remain pinned and are never replayed.
     pub fn finish(
         &mut self,
@@ -299,26 +310,27 @@ impl Book {
         revision: u64,
         generation: u64,
         succeeded: bool,
-    ) -> bool {
-        let Some(cleanup) = self
-            .slots
-            .iter_mut()
-            .flat_map(|slot| &mut slot.cleanups)
-            .find(|cleanup| {
+    ) -> Option<TransactionId> {
+        let slot = self.slots.iter_mut().find(|slot| {
+            slot.cleanups.iter().any(|cleanup| {
                 cleanup.work.id == id
                     && cleanup.work.revision == revision
                     && cleanup.work.generation == generation
                     && cleanup.state == State::Pending
             })
-        else {
-            return false;
-        };
+        })?;
+        let cleanup = slot.cleanups.iter_mut().find(|cleanup| {
+            cleanup.work.id == id
+                && cleanup.work.revision == revision
+                && cleanup.work.generation == generation
+                && cleanup.state == State::Pending
+        })?;
         cleanup.state = if succeeded {
             State::Succeeded
         } else {
             State::Uncertain
         };
-        true
+        Some(slot.branch.parent)
     }
 
     pub fn release(&mut self, parent: TransactionId, generation: u64) -> bool {
@@ -425,8 +437,8 @@ mod tests {
         let mut forged = ticket.clone();
         forged.relay_branch = "b".into();
         assert!(!book.current(&forged));
-        assert!(!book.finish(ticket.id, 2, 1, true));
-        assert!(book.finish(ticket.id, 1, 1, false));
+        assert!(book.finish(ticket.id, 2, 1, true).is_none());
+        assert_eq!(book.finish(ticket.id, 1, 1, false), Some(TransactionId(1)));
         assert!(!book.current(&ticket));
         assert!(!book.issue(TransactionId(1), work(109, "a", Some("one"))));
         assert!(book.seal(TransactionId(1), 1));
@@ -444,10 +456,16 @@ mod tests {
         assert!(book.seal(TransactionId(1), 1));
         assert!(!book.register_tag(TransactionId(1), 1, "late"));
         assert!(!book.issue(TransactionId(1), work(116, "a", None)));
-        assert!(book.finish(tagged.id, tagged.revision, tagged.generation, true));
+        assert_eq!(
+            book.finish(tagged.id, tagged.revision, tagged.generation, true),
+            Some(TransactionId(1))
+        );
         let base = work(116, "a", None);
         assert!(book.issue(TransactionId(1), base.clone()));
-        assert!(book.finish(base.id, base.revision, base.generation, true));
+        assert_eq!(
+            book.finish(base.id, base.revision, base.generation, true),
+            Some(TransactionId(1))
+        );
         assert!(book.release(TransactionId(1), 1));
         assert_eq!(book.len(), 1);
     }
