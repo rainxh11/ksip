@@ -7,9 +7,11 @@ pub enum Error {
     Unsupported,
 }
 
-/// The caller must construct this from a successful, unexpired authentication result.
+/// The caller must bind the SIP login to the attested user and tenant through
+/// an authorized host account mapping before constructing this value.
 pub struct Identity<'a> {
     pub user: &'a str,
+    pub sip_user: &'a str,
     pub tenant: &'a str,
 }
 
@@ -34,13 +36,13 @@ fn rewrite_address(value: &str, identity: &Identity<'_>) -> Result<String, Error
     let uri = &value[start + 1..end];
     let rest = uri.strip_prefix("sip:").ok_or(Error::Invalid)?;
     let (user, host) = rest.split_once('@').ok_or(Error::Invalid)?;
-    if !user.eq_ignore_ascii_case(identity.user) || host.is_empty() || host.contains('@') {
+    if !user.eq_ignore_ascii_case(identity.sip_user) || host.is_empty() || host.contains('@') {
         return Err(Error::Invalid);
     }
     Ok(format!(
         "{}<sip:{}.{}@{}>{}",
         &value[..start],
-        identity.user,
+        identity.sip_user,
         identity.tenant,
         host,
         &value[end + 1..]
@@ -59,6 +61,7 @@ pub fn initial(
     proxy_host: &str,
 ) -> Result<Transformed, Error> {
     if !atom(identity.user)
+        || !atom(identity.sip_user)
         || !atom(identity.tenant)
         || proxy_host.is_empty()
         || proxy_host.len() > 255
@@ -116,7 +119,7 @@ pub fn initial(
                 }
                 format!(
                     "<sip:{}@{}>{}",
-                    identity.user,
+                    identity.sip_user,
                     proxy_host,
                     expiry.map_or(String::new(), |v| format!(";expires={v}"))
                 )
@@ -282,6 +285,7 @@ mod tests {
             &message("REGISTER", ""),
             Identity {
                 user: "alice",
+                sip_user: "alice",
                 tenant: "tenant",
             },
             "127.0.0.1:5060",
@@ -334,12 +338,55 @@ mod tests {
         );
     }
     #[test]
+    fn preserves_exact_host_authorized_sip_alias() {
+        let original = message("REGISTER", "");
+        let bytes = String::from_utf8(original.serialize())
+            .unwrap()
+            .replace("alice", "m-alice");
+        let aliased = Message::parse_datagram(bytes.as_bytes(), &ParseLimits::default()).unwrap();
+        let result = initial(
+            &aliased,
+            Identity {
+                user: "alice",
+                sip_user: "m-alice",
+                tenant: "tenant",
+            },
+            "127.0.0.1:5060",
+        )
+        .unwrap();
+        assert_eq!(
+            result.message.header_values("from").next(),
+            Some("<sip:m-alice.tenant@lab.invalid>;tag=from")
+        );
+        assert_eq!(
+            result.message.header_values("to").next(),
+            Some("<sip:m-alice.tenant@lab.invalid>")
+        );
+        assert_eq!(
+            result.message.header_values("contact").next(),
+            Some("<sip:m-alice@127.0.0.1:5060>;expires=90")
+        );
+        assert!(
+            initial(
+                &aliased,
+                Identity {
+                    user: "alice",
+                    sip_user: "d-alice",
+                    tenant: "tenant"
+                },
+                "127.0.0.1:5060"
+            )
+            .is_err()
+        );
+    }
+    #[test]
     fn rejects_untrusted_identity_and_transaction_owned_requests() {
         assert!(
             initial(
                 &message("REGISTER", ""),
                 Identity {
                     user: "bob",
+                    sip_user: "bob",
                     tenant: "tenant"
                 },
                 "127.0.0.1"
@@ -351,6 +398,7 @@ mod tests {
                 &message("INVITE", ";tag=established"),
                 Identity {
                     user: "alice",
+                    sip_user: "alice",
                     tenant: "tenant"
                 },
                 "127.0.0.1"
@@ -362,6 +410,7 @@ mod tests {
                 &message("CANCEL", ""),
                 Identity {
                     user: "alice",
+                    sip_user: "alice",
                     tenant: "tenant"
                 },
                 "127.0.0.1"
@@ -373,6 +422,7 @@ mod tests {
                 &message("REGISTER", ""),
                 Identity {
                     user: "alice",
+                    sip_user: "alice",
                     tenant: "bad\r\nvalue"
                 },
                 "127.0.0.1"
