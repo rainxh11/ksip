@@ -17,10 +17,21 @@ struct Reservation {
     token: u64,
     native: Option<(NonZeroU64, Direction, TransactionId)>,
 }
+pub struct Egress<'a> {
+    pub flow: NonZeroU64,
+    pub direction: Direction,
+    pub transaction: Option<TransactionId>,
+    pub peer: Endpoint,
+    pub sent_by: &'a str,
+    pub core: &'a str,
+    pub face: &'a str,
+    pub now: u64,
+}
 pub struct State {
     mapper: Mapper,
     entries: Vec<Reservation>,
     next: u64,
+    routes: super::routes::Routes,
 }
 impl State {
     pub fn new() -> Result<Self, &'static str> {
@@ -28,9 +39,15 @@ impl State {
             mapper: Mapper::new(4096).map_err(|_| "topology unavailable")?,
             entries: Vec::new(),
             next: 1,
+            routes: super::routes::Routes::new(),
         })
     }
-    pub fn stage(&mut self, source: Endpoint, m: &Message) -> Result<Option<u64>, &'static str> {
+    pub fn stage(
+        &mut self,
+        source: Endpoint,
+        m: &Message,
+        now: u64,
+    ) -> Result<Option<u64>, &'static str> {
         let StartLine::Request { method, .. } = m.start_line() else {
             return Ok(None);
         };
@@ -66,6 +83,10 @@ impl State {
         if self.entries.try_reserve(1).is_err() {
             self.mapper.retire(token);
             return Err("topology capacity");
+        }
+        if let Err(error) = self.routes.stage(token, source, m, now) {
+            self.mapper.retire(token);
+            return Err(error);
         }
         self.entries.push(Reservation {
             source,
@@ -132,21 +153,47 @@ impl State {
             self.entries[i].native = Some(key);
         } else if self.entries[i].native.is_none() {
             self.mapper.retire(token);
+            self.routes.retire(token);
             self.entries.remove(i);
         }
         Ok(())
     }
-    pub fn outbound(
-        &mut self,
-        flow: NonZeroU64,
-        direction: Direction,
-        transaction: Option<TransactionId>,
-        peer: Endpoint,
-        sent_by: &str,
-        m: &Message,
-    ) -> Result<Message, &'static str> {
+    pub fn outbound(&mut self, egress: Egress<'_>, m: &Message) -> Result<Message, &'static str> {
+        let Egress {
+            flow,
+            direction,
+            transaction,
+            peer,
+            sent_by,
+            core,
+            face,
+            now,
+        } = egress;
+        let native = transaction.map(|tx| (flow, direction, tx));
+        let token = native.and_then(|key| {
+            self.entries
+                .iter()
+                .find(|e| e.native == Some(key))
+                .map(|e| e.token)
+        });
+        let routed = if let (Some(token), Some(native)) = (token, native) {
+            self.routes.outbound(
+                super::routes::Egress {
+                    reservation: token,
+                    native,
+                    peer,
+                    core,
+                    face,
+                    now,
+                },
+                m,
+            )?
+        } else {
+            m.clone()
+        };
+        let m = &routed;
         let StartLine::Request { method, .. } = m.start_line() else {
-            return Ok(m.clone());
+            return Ok(routed);
         };
         let chain = m.via_chain().map_err(|_| "invalid topology via")?;
         if !chain[0].sent_by.eq_ignore_ascii_case(sent_by) {
@@ -171,26 +218,50 @@ impl State {
             .hide(entry.token, peer, sent_by, m)
             .map_err(|_| "topology mapping failed")
     }
-    pub fn inbound(&self, source: Endpoint, m: &Message) -> Result<Message, &'static str> {
+    pub fn inbound(
+        &self,
+        source: Endpoint,
+        m: &Message,
+        now: u64,
+    ) -> Result<Message, &'static str> {
         if !matches!(m.start_line(), StartLine::Response { .. }) {
-            return Ok(m.clone());
+            return self.routes.request(source, m, now);
         }
-        self.mapper
+        let (token, restored) = self
+            .mapper
             .restore(source, m)
-            .map(|(_, m)| m)
-            .map_err(|_| "unmatched topology response")
+            .map_err(|_| "unmatched topology response")?;
+        self.routes.response(token, source, &restored, now)
+    }
+    pub fn disconnect(&mut self, flow: NonZeroU64) {
+        self.routes.disconnect(flow);
+    }
+    pub fn check_initial(&self, message: &Message) -> Result<(), &'static str> {
+        if matches!(message.start_line(), StartLine::Request { method, .. } if method == "INVITE")
+            && message
+                .transaction_fields()
+                .is_ok_and(|fields| fields.to_tag.is_none())
+            && (message.header_values("route").next().is_some()
+                || message.header_values("record-route").next().is_some())
+        {
+            return Err("unsupported initial route set");
+        }
+        Ok(())
     }
     pub fn reap(
         &mut self,
         owner: &calls::Owner,
         proofs: impl Fn(NonZeroU64) -> Option<calls::Flow>,
+        now: u64,
     ) {
+        self.routes.reap(now);
         self.entries.retain(|e| {
             let keep = e.native.is_some_and(|(id, dir, tx)| {
                 proofs(id).is_some_and(|f| owner.transaction_live(&f, dir, tx))
             });
             if !keep {
                 self.mapper.retire(e.token);
+                self.routes.retire(e.token);
             }
             keep
         });
@@ -214,15 +285,15 @@ mod tests {
         let source = Endpoint::Udp("127.0.0.1:5000".parse().unwrap());
         let mut state = State::new().unwrap();
         let req = request();
-        let token = state.stage(source, &req).unwrap();
-        assert_eq!(state.stage(source, &req).unwrap(), token);
+        let token = state.stage(source, &req, 1).unwrap();
+        assert_eq!(state.stage(source, &req, 1).unwrap(), token);
         assert_eq!(state.mapper.available(), 4093);
         let changed = parse(
             &String::from_utf8(req.serialize())
                 .unwrap()
                 .replace("Max-Forwards: 70", "Max-Forwards: 69"),
         );
-        assert!(state.stage(source, &changed).is_err());
+        assert!(state.stage(source, &changed, 1).is_err());
         let flow = NonZeroU64::new(1).unwrap();
         let action = calls::Event::Authorize {
             flow,
@@ -238,7 +309,7 @@ mod tests {
                 .unwrap()
                 .replace("z9hG4bK-in", "z9hG4bK-other"),
         );
-        let second = state.stage(source, &next).unwrap();
+        let second = state.stage(source, &next, 1).unwrap();
         let conflict = calls::Event::Authorize {
             flow,
             direction: Direction::PbxToWs,
@@ -253,7 +324,7 @@ mod tests {
     fn rejected_admission_releases_reserved_capacity() {
         let source = Endpoint::Udp("127.0.0.1:5000".parse().unwrap());
         let mut state = State::new().unwrap();
-        let token = state.stage(source, &request()).unwrap();
+        let token = state.stage(source, &request(), 1).unwrap();
         state.bind(token, &[]).unwrap();
         assert!(state.entries.is_empty());
         assert_eq!(state.mapper.available(), 4096);

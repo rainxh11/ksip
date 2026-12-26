@@ -624,6 +624,9 @@ impl CallPath {
     }
     pub fn disconnect(&mut self, flow: NonZeroU64) {
         self.owner.disconnect(flow);
+        if let Some(topology) = &mut self.topology {
+            topology.disconnect(flow);
+        }
         self.proofs.remove(&flow);
         self.pending.retain(|_, p| p.flow != flow);
         self.policy_records.retain(|(id, _, _), _| *id != flow);
@@ -999,7 +1002,8 @@ impl CallPath {
         wall: u64,
     ) -> Result<(), &'static str> {
         let message = if let Some(topology) = &self.topology {
-            topology.inbound(endpoint(&flow), &message)?
+            topology.check_initial(&message)?;
+            topology.inbound(endpoint(&flow), &message, now_ms)?
         } else {
             message
         };
@@ -1073,7 +1077,7 @@ impl CallPath {
             None
         };
         let reservation = if let Some(topology) = &mut self.topology {
-            topology.stage(endpoint(&flow), &transformed)?
+            topology.stage(endpoint(&flow), &transformed, now_ms)?
         } else {
             None
         };
@@ -1142,7 +1146,8 @@ impl CallPath {
                 .map_err(|_| "PBX send failed");
         }
         let message = if let Some(topology) = &self.topology {
-            topology.inbound(Endpoint::Udp(self.pbx), &message)?
+            topology.check_initial(&message)?;
+            topology.inbound(Endpoint::Udp(self.pbx), &message, now_ms)?
         } else {
             message
         };
@@ -1228,7 +1233,7 @@ impl CallPath {
             None
         };
         let reservation = if let Some(topology) = &mut self.topology {
-            topology.stage(Endpoint::Udp(self.pbx), &message)?
+            topology.stage(Endpoint::Udp(self.pbx), &message, now_ms)?
         } else {
             None
         };
@@ -1396,15 +1401,26 @@ impl CallPath {
                                 self.activate_refresh_alias(key, &message, now_ms)?;
                             }
                         }
+                        let (core, face) = if self.topology.is_some() {
+                            let secure = self.proofs.get(&flow).ok_or("missing flow")?.flow.secure;
+                            (self.core(), self.face(secure)?)
+                        } else {
+                            (String::new(), String::new())
+                        };
                         if let Some(topology) = &mut self.topology {
                             let dest =
                                 endpoint(&self.proofs.get(&flow).ok_or("missing flow")?.flow);
                             message = topology.outbound(
-                                flow,
-                                direction,
-                                transaction,
-                                dest,
-                                &self.advertised.to_string(),
+                                super::topology::Egress {
+                                    flow,
+                                    direction,
+                                    transaction,
+                                    peer: dest,
+                                    sent_by: &self.advertised.to_string(),
+                                    core: &core,
+                                    face: &face,
+                                    now: now_ms,
+                                },
                                 &message,
                             )?;
                         }
@@ -1548,13 +1564,24 @@ impl CallPath {
                                 return Err("ambiguous PBX response");
                             }
                         }
+                        let (core, face) = if self.topology.is_some() {
+                            let secure = self.proofs.get(&flow).ok_or("missing flow")?.flow.secure;
+                            (self.core(), self.face(secure)?)
+                        } else {
+                            (String::new(), String::new())
+                        };
                         if let Some(topology) = &mut self.topology {
                             message = topology.outbound(
-                                flow,
-                                direction,
-                                transaction,
-                                Endpoint::Udp(self.pbx),
-                                &self.advertised.to_string(),
+                                super::topology::Egress {
+                                    flow,
+                                    direction,
+                                    transaction,
+                                    peer: Endpoint::Udp(self.pbx),
+                                    sent_by: &self.advertised.to_string(),
+                                    core: &core,
+                                    face: &face,
+                                    now: now_ms,
+                                },
                                 &message,
                             )?;
                         }
@@ -1833,9 +1860,11 @@ impl CallPath {
             }
         }
         if let Some(topology) = &mut self.topology {
-            topology.reap(&self.owner, |id| {
-                self.proofs.get(&id).map(|proof| proof.flow.clone())
-            });
+            topology.reap(
+                &self.owner,
+                |id| self.proofs.get(&id).map(|proof| proof.flow.clone()),
+                now_ms,
+            );
         }
         self.policy_records
             .retain(|(_, direction, transaction), record| {

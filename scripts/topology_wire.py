@@ -24,11 +24,22 @@ def topology_inbound_invite(ws, pbx, server_port):
                 f"From: <sip:caller@local.sip>;tag=caller\r\nTo: <sip:m-alice.blue@local.sip>\r\nCall-ID: {call_id}\r\n"
                 f"CSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:caller@{HOST}:{PBX_PORT};transport=udp>\r\nContent-Length: 0\r\n\r\n")
     peer = (HOST, server_port)
+    hostile = original.replace("Max-Forwards:", "Record-Route: <sip:hop1.invalid;lr>, <sip:hop2.invalid;lr>\r\nMax-Forwards:")
+    pbx.sendto(hostile.encode(), peer)
+    ws.sock.settimeout(0.4)
+    try:
+        ws.recv()
+        raise AssertionError("PBX multihop initial route reached websocket")
+    except socket.timeout:
+        pass
+    finally:
+        ws.sock.settimeout(4)
+    check("unsupported PBX multihop route rejected")
     pbx.sendto(original.encode(), peer)
     incoming = ws.recv()
     assert incoming.startswith("INVITE ")
     routes = fields(incoming, "Record-Route")
-    assert len(routes) == 1
+    assert len(routes) == 1 and routes[0].startswith("<sip:r") and "@" in routes[0]
     ws.send(pbx_reply(incoming, 200, f"Record-Route: {routes[0]}\r\nContact: <sip:m-alice@browser.invalid;transport=ws>\r\n").decode())
     while True:
         response, _ = pbx.recvfrom(65535)
@@ -37,6 +48,7 @@ def topology_inbound_invite(ws, pbx, server_port):
     response = response.decode()
     target = fields(response, "Contact")[0].split("<", 1)[1].split(">", 1)[0]
     route = fields(response, "Record-Route")[0]
+    assert route.startswith("<sip:r") and "@" in route
     from_header, to_header = fields(response, "From")[0], fields(response, "To")[0]
     def dialog(method, seq):
         return (f"{method} {target} SIP/2.0\r\nVia: SIP/2.0/UDP {HOST}:{PBX_PORT};branch=z9hG4bK-{secrets.token_hex(8)}\r\n"
@@ -44,6 +56,17 @@ def topology_inbound_invite(ws, pbx, server_port):
                 f"Max-Forwards: 70\r\nRoute: {route}\r\nContent-Length: 0\r\n\r\n")
     pbx.sendto(dialog("ACK", 1).encode(), peer)
     assert ws.recv().startswith("ACK ")
+    forged = dialog("BYE", 2).replace(route, route.replace("<sip:r", "<sip:x", 1))
+    pbx.sendto(forged.encode(), peer)
+    ws.sock.settimeout(0.4)
+    try:
+        ws.recv()
+        raise AssertionError("forged PBX route reached websocket")
+    except socket.timeout:
+        pass
+    finally:
+        ws.sock.settimeout(4)
+    check("forged PBX route alias denied")
     pbx.sendto(dialog("BYE", 2).encode(), peer)
     bye = ws.recv()
     assert bye.startswith("BYE ")
@@ -90,9 +113,15 @@ def topology_digest_retry(ws, pbx):
     retry, _ = pbx.recvfrom(65535)
     assert retry.startswith(b"INVITE ") and fields(retry.decode(), "CSeq") == ["42 INVITE"]
     assert fields(retry.decode(), "Authorization")
+    initial_routes = fields(forwarded, "Record-Route")
+    assert len(initial_routes) == 1 and initial_routes[0].startswith("<sip:r")
+    assert fields(retry.decode(), "Record-Route") == initial_routes, "retry changed route alias"
     final_wire = pbx_reply(retry.decode(), 200, f"Record-Route: {fields(retry.decode(), 'Record-Route')[0]}\r\nContact: <sip:opaque@{HOST}:{PBX_PORT};transport=udp>\r\n")
     forged = final_wire.replace(b"Call-ID:", b"Via: SIP/2.0/UDP evil.invalid;branch=z9hG4bK-evil\r\nCall-ID:")
     pbx.sendto(forged, peer)
+    wrong_route = final_wire.replace(b"Record-Route: <sip:r", b"Record-Route: <sip:x", 1)
+    assert wrong_route != final_wire
+    pbx.sendto(wrong_route, peer)
     pbx.sendto(final_wire, peer)
     final = receive_final(ws)
     assert fields(final, "CSeq") == ["41 INVITE"]
@@ -101,7 +130,27 @@ def topology_digest_retry(ws, pbx):
     ws.send(dialog_request("ACK", 41, final, call_id))
     ack, _ = pbx.recvfrom(65535)
     assert ack.startswith(b"ACK ")
-    ws.send(dialog_request("BYE", 42, final, call_id))
+    route = fields(final, "Record-Route")[0]
+    assert route.startswith("<sip:r") and "@" in route, "missing opaque route alias"
+    valid_bye = dialog_request("BYE", 42, final, call_id)
+    forged_bye = valid_bye.replace(route, route.replace("<sip:r", "<sip:x", 1))
+    ws.send(forged_bye)
+    deadline = time.monotonic() + 0.4
+    try:
+        while time.monotonic() < deadline:
+            pbx.settimeout(max(0.01, deadline - time.monotonic()))
+            try:
+                unexpected, cancel_peer = pbx.recvfrom(65535)
+            except socket.timeout:
+                break
+            if unexpected.startswith(b"CANCEL "):
+                pbx.sendto(pbx_reply(unexpected.decode(), 200), cancel_peer)
+                continue
+            raise AssertionError("forged route leaked " + unexpected.decode().split(" ", 1)[0])
+    finally:
+        pbx.settimeout(4)
+    check("forged WS route alias denied")
+    ws.send(valid_bye)
     bye, _ = pbx.recvfrom(65535)
     assert bye.startswith(b"BYE ")
     pbx.sendto(pbx_reply(bye.decode(), 200), peer)
@@ -189,6 +238,11 @@ trusted_isolated_network = true
                 no_pbx(pbx)
                 check("inactive token denied before PBX")
                 register(client, pbx, 1)
+                hostile = request("INVITE", 17, target="sip:100@local.sip").replace(
+                    "Max-Forwards:", "Record-Route: <sip:hop1.invalid;lr>, <sip:hop2.invalid;lr>\r\nMax-Forwards:")
+                client.send(hostile)
+                no_pbx(pbx)
+                check("unsupported multihop initial route rejected")
                 call(client, pbx, "topology INVITE, 2xx ACK and BYE", hold=True)
                 topology_inbound_invite(client, pbx, udp)
                 topology_cancel(client, pbx)
