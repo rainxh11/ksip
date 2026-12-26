@@ -504,6 +504,15 @@ impl BranchSessions {
     pub fn is_empty(&self) -> bool {
         self.branches.is_empty()
     }
+
+    /// Whether an exact branch still owns a relay journal entry.
+    pub fn contains(&self, call_id: &str, from_tag: &str, branch: &str) -> bool {
+        self.branches.contains_key(&BranchKey {
+            call_id: call_id.to_owned(),
+            from_tag: from_tag.to_owned(),
+            branch: branch.to_owned(),
+        })
+    }
 }
 #[derive(Serialize)]
 struct NgRequest<'a> {

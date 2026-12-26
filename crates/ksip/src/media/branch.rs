@@ -2,7 +2,7 @@
 use super::{Identity, Worker};
 use ksip_media::{Action, Begin, BranchSessions, Client, Completion, Config, Error, Job, Request};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -19,6 +19,7 @@ pub struct Coordinator {
     worker: Worker,
     identities: HashMap<Identity, Branch>,
     pending: HashMap<Identity, Arc<AtomicBool>>,
+    fenced: HashSet<Branch>,
 }
 
 impl Coordinator {
@@ -28,6 +29,7 @@ impl Coordinator {
             worker: Worker::new(config)?,
             identities: HashMap::new(),
             pending: HashMap::new(),
+            fenced: HashSet::new(),
         })
     }
 
@@ -43,6 +45,9 @@ impl Coordinator {
             request.from_tag.clone(),
             branch.to_owned(),
         );
+        if request.action != Action::Delete && self.fenced.contains(&session) {
+            return Err(Error::Conflict);
+        }
         if self
             .identities
             .get(&identity)
@@ -94,6 +99,25 @@ impl Coordinator {
         }
     }
 
+    /// Fence an existing branch before scheduling its terminal cleanup.
+    /// Queued offer/answer work is cancelled where possible; a job already
+    /// executing still finishes and its result is journaled before delete.
+    /// The native owner must separately fence its transaction revision and
+    /// must not admit another offer using an obsolete branch identity.
+    pub fn fence_branch(&mut self, call_id: &str, from_tag: &str, branch: &str) -> bool {
+        if !self.sessions.contains(call_id, from_tag, branch) {
+            return false;
+        }
+        let key = (call_id.to_owned(), from_tag.to_owned(), branch.to_owned());
+        self.fenced.insert(key.clone());
+        for (identity, cancel) in &self.pending {
+            if self.identities.get(identity) == Some(&key) {
+                cancel.store(true, Ordering::Release);
+            }
+        }
+        true
+    }
+
     fn dispatch(&mut self, job: Job, cancel: Arc<AtomicBool>) -> Vec<Completion> {
         match self.worker.submit(job, cancel) {
             Ok(()) => Vec::new(),
@@ -116,8 +140,9 @@ impl Coordinator {
         if let Some((call_id, from_tag, branch)) = self.identities.remove(&key)
             && ((completion.action == Action::Delete && completion.result.is_ok())
                 || (completion.action == Action::Offer && unsent))
+            && self.sessions.forget(&call_id, &from_tag, &branch)
         {
-            self.sessions.forget(&call_id, &from_tag, &branch);
+            self.fenced.remove(&(call_id, from_tag, branch));
         }
         let mut completed = vec![completion];
         if let Some(job) = finished.next {
@@ -190,6 +215,48 @@ mod tests {
     }
 
     #[test]
+    fn fence_blocks_new_effects_and_cancels_only_the_matching_branch() {
+        let mut owner = Coordinator::new(config()).unwrap();
+        let Begin::Dispatch(first) = owner.sessions.begin("first", offer(1)).unwrap() else {
+            panic!()
+        };
+        let Begin::Dispatch(_second) = owner.sessions.begin("second", offer(2)).unwrap() else {
+            panic!()
+        };
+        let first_identity = (1, 1, 1, Action::Offer);
+        let second_identity = (2, 1, 1, Action::Offer);
+        owner.identities.insert(
+            first_identity,
+            ("same-call".into(), "caller".into(), "first".into()),
+        );
+        owner.identities.insert(
+            second_identity,
+            ("same-call".into(), "caller".into(), "second".into()),
+        );
+        let first_cancel = Arc::new(AtomicBool::new(false));
+        let second_cancel = Arc::new(AtomicBool::new(false));
+        owner
+            .pending
+            .insert(first_identity, Arc::clone(&first_cancel));
+        owner
+            .pending
+            .insert(second_identity, Arc::clone(&second_cancel));
+        assert!(!owner.fence_branch("other-call", "caller", "first"));
+        assert!(owner.fence_branch("same-call", "caller", "first"));
+        assert!(first_cancel.load(Ordering::Acquire));
+        assert!(!second_cancel.load(Ordering::Acquire));
+        assert!(matches!(
+            owner.begin("first", offer(1)),
+            Err(Error::Conflict)
+        ));
+        assert!(owner.fence_branch("same-call", "caller", "first"));
+        owner.finish(Client::fail_unsent(first), true);
+        assert!(!owner.fence_branch("same-call", "caller", "first"));
+        assert!(owner.fenced.is_empty());
+        assert_eq!(owner.sessions.len(), 1);
+    }
+
+    #[test]
     fn deferred_delete_runs_after_stale_offer_and_failed_cleanup_remains_pinned() {
         let mut owner = Coordinator::new(config()).unwrap();
         let Begin::Dispatch(job) = owner.sessions.begin("first", offer(1)).unwrap() else {
@@ -199,15 +266,10 @@ mod tests {
         delete.revision = 2;
         delete.action = Action::Delete;
         delete.sdp.clear();
-        assert!(matches!(
-            owner.sessions.begin("first", delete),
-            Ok(Begin::Deferred)
-        ));
         let branch = ("same-call".into(), "caller".into(), "first".into());
-        owner
-            .identities
-            .insert((1, 1, 1, Action::Offer), branch.clone());
-        owner.identities.insert((1, 2, 1, Action::Delete), branch);
+        owner.identities.insert((1, 1, 1, Action::Offer), branch);
+        assert!(owner.fence_branch("same-call", "caller", "first"));
+        assert!(owner.begin("first", delete).unwrap().is_empty());
         owner.worker.outstanding = super::super::CAPACITY;
         let completions = owner.finish(Client::fail_unsent(job), true);
         assert_eq!(completions.len(), 2);
@@ -215,6 +277,7 @@ mod tests {
         assert_eq!(completions[1].action, Action::Delete);
         assert!(completions[1].result.is_err());
         assert_eq!(owner.sessions.len(), 1);
+        assert_eq!(owner.fenced.len(), 1);
         assert!(!owner.sessions.forget("same-call", "caller", "first"));
     }
 }
