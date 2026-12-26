@@ -681,9 +681,12 @@ impl Owner {
         if self.calls.is_some() {
             self.with_calls(logger, |calls, ctx| calls.service(ctx, start, now, wall));
         }
-        if let Some(mobile) = &mut self.mobile {
+        {
             use push::publication::Outcome;
             for _ in 0..32 {
+                let Some(mobile) = &mut self.mobile else {
+                    break;
+                };
                 match mobile.poll(
                     now,
                     wall,
@@ -698,10 +701,11 @@ impl Owner {
                 ) {
                     Ok(None) => break,
                     Ok(Some((key, outcome))) => {
-                        if outcome != Outcome::Queued
-                            && let Some(park) = &mut self.parking
-                        {
-                            park.effect_completed(&key);
+                        if outcome != Outcome::Queued {
+                            self.with_parking(logger, wall, |park, ctx| {
+                                park.effect_completed(ctx, &key, outcome, now)
+                                    .map(|_| false)
+                            });
                         }
                         if !matches!(outcome, Outcome::Queued | Outcome::Completed) {
                             self.effect_failures = self.effect_failures.saturating_add(1);

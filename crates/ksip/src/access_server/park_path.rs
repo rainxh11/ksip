@@ -753,11 +753,37 @@ impl<G> Path<G> {
                 .any(|entry| entry.call_id == fields.call_id)
         })
     }
+    pub(super) fn wait_id(&self, fingerprint: &str) -> Option<u64> {
+        self.fingerprints.get(fingerprint).copied()
+    }
+
     /// Check a journal reservation immediately before submitting its wake.
     pub fn is_waiting(&self, id: u64, now_ms: u64) -> bool {
         self.entries
             .get(&id)
             .is_some_and(|entry| active_wait(entry, now_ms))
+    }
+
+    /// A definite asynchronous wake failure may end only the original wait.
+    /// Release the index after the transaction has committed its cached final.
+    pub fn fail_wake(&mut self, id: u64, now_ms: u64, no_targets: bool) -> Vec<Action> {
+        let Some(entry) = self.entries.get_mut(&id).filter(|e| active_wait(e, now_ms)) else {
+            return Vec::new();
+        };
+        let Some(parked) = entry.parked.as_mut() else {
+            return Vec::new();
+        };
+        let actions =
+            entry
+                .engine
+                .fail_parked_wake(entry.transaction, entry.revision, now_ms, no_targets);
+        if !actions.is_empty() {
+            parked.owner.close(entry.transaction);
+            if let Some(key) = entry.fingerprint.take() {
+                self.fingerprints.remove(&key);
+            }
+        }
+        actions
     }
 
     /// Abort a wait when a local durable-intent reservation was not accepted.
@@ -1017,6 +1043,33 @@ mod tests {
         );
         (result, request)
     }
+    #[test]
+    fn failed_wakes_release_quota_once_and_retain_the_native_response() {
+        let (_, _, event) = register();
+        let mut path = Path::new(16).unwrap();
+        for n in 0..6 {
+            let now = 1_001 + n;
+            let (staged, request) = stage_named(&mut path, &event, &format!("failed-{n}"), now);
+            let id = staged.ok().unwrap().id;
+            let actions = path.fail_wake(id, now, n % 2 == 0);
+            assert_eq!(actions.len(), 1);
+            assert!(path.fail_wake(id, now, n % 2 != 0).is_empty());
+            assert!(!path.is_waiting(id, now));
+            assert!(path.fingerprints.is_empty());
+            let (key, replay) = path
+                .receive(request, Endpoint::Udp(addr("127.0.0.1:5061")), now)
+                .unwrap()
+                .unwrap();
+            assert_eq!(key, id);
+            let [Action::Send { peer, bytes }] = actions.as_slice() else {
+                panic!("expected one final")
+            };
+            assert!(matches!(replay.actions.as_slice(),
+                [Action::Send { peer: dest, bytes: cached }] if dest == peer && cached == bytes));
+        }
+        assert_eq!(path.entries.len(), 6);
+    }
+
     #[test]
     fn cancelled_waits_release_aor_quota_while_native_state_remains() {
         let (_, _, event) = register();

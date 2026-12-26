@@ -13,6 +13,7 @@ use ksip::{
         policy::{self, OfflineMobile},
         secrets::EnvSecrets,
     },
+    push::publication::Outcome,
     ws_access::Registry,
     ws_upstream::{Coordinator, Event},
 };
@@ -78,11 +79,45 @@ struct PendingResume {
     endpoint: Endpoint,
     allow_siblings: bool,
 }
+/// The journal owns deduplication across restarts. Consume the first
+/// terminal event once here even if a later completion contradicts it.
+enum WakeDelivery {
+    Pending(String),
+    Attempted,
+}
+#[derive(PartialEq, Eq, Debug)]
+enum WakeFailure {
+    Unsent,
+    NoTargets,
+}
+fn settle_wake(
+    wake: &mut Option<WakeDelivery>,
+    key: &str,
+    outcome: Outcome,
+) -> Option<WakeFailure> {
+    if !matches!(wake, Some(WakeDelivery::Pending(id)) if id == key) {
+        return None;
+    }
+    match outcome {
+        Outcome::Queued => None,
+        Outcome::Completed | Outcome::Unknown | Outcome::NoTargets => {
+            // A lost reply may still wake the handset. Preserve the original
+            // deadline and never retry. An accepted event needs teardown.
+            *wake = Some(WakeDelivery::Attempted);
+            (outcome == Outcome::NoTargets).then_some(WakeFailure::NoTargets)
+        }
+        Outcome::Expired | Outcome::JournalFailed | Outcome::NotQueued | Outcome::Suppressed => {
+            *wake = None;
+            Some(WakeFailure::Unsent)
+        }
+    }
+}
+
 struct Call {
     tenant: String,
     aor: String,
     call_id: String,
-    wake: Option<String>,
+    wake: Option<WakeDelivery>,
     // Keyed by native wait ID. Retain only until the wait is closed.
     saved: Option<ksip_runtime::Continuation>,
     deadline_ms: u64,
@@ -566,14 +601,49 @@ impl ParkHost {
     }
     pub fn effect_authorized(&self, effect_id: &str, now_ms: u64) -> bool {
         self.cancel_effects.contains(effect_id)
-            || self.calls.iter().any(|(id, call)| {
-                call.wake.as_deref() == Some(effect_id)
-                    && now_ms < call.deadline_ms
-                    && self.path.is_waiting(*id, now_ms)
-            })
+            || effect_id
+                .strip_prefix("wake:")
+                .and_then(|key| self.path.wait_id(key))
+                .is_some_and(|id| {
+                    self.calls.get(&id).is_some_and(|call| {
+                        matches!(&call.wake, Some(WakeDelivery::Pending(key)) if key == effect_id)
+                            && now_ms < call.deadline_ms
+                            && self.path.is_waiting(id, now_ms)
+                    })
+                })
     }
-    pub fn effect_completed(&mut self, effect_id: &str) {
-        self.cancel_effects.remove(effect_id);
+    pub fn effect_completed(
+        &mut self,
+        ctx: &mut Context<'_>,
+        effect_id: &str,
+        outcome: Outcome,
+        now_ms: u64,
+    ) -> Result<(), &'static str> {
+        if outcome == Outcome::Queued || self.cancel_effects.remove(effect_id) {
+            return Ok(());
+        }
+        let Some(fingerprint) = effect_id.strip_prefix("wake:") else {
+            return Ok(());
+        };
+        let Some(id) = self.path.wait_id(fingerprint) else {
+            return Ok(());
+        };
+        let Some(call) = self.calls.get_mut(&id) else {
+            return Ok(());
+        };
+        let Some(failure) = settle_wake(&mut call.wake, effect_id, outcome) else {
+            return Ok(());
+        };
+        let actions = self
+            .path
+            .fail_wake(id, now_ms, failure == WakeFailure::NoTargets);
+        if actions.is_empty() {
+            return Ok(());
+        }
+        self.resumes.retain(|_, job| job.parked != id);
+        let sent = self.send_path(ctx, id, actions);
+        let cancelled = self.cancel(ctx, id);
+        sent.and(cancelled)
     }
     pub fn wake(
         &mut self,
@@ -705,12 +775,13 @@ impl ParkHost {
         if !self.path.is_waiting(id, now_ms) {
             return Ok(());
         }
-        let actions = self
-            .path
-            .abort_staged(id, now_ms)
-            .map_err(|_| "resume abort failed")?;
-        self.send_path(ctx, id, actions)?;
-        self.cancel(ctx, id)
+        let actions = self.path.fail_wake(id, now_ms, false);
+        if actions.is_empty() {
+            return Err("resume abort failed");
+        }
+        let sent = self.send_path(ctx, id, actions);
+        let cancelled = self.cancel(ctx, id);
+        sent.and(cancelled)
     }
     fn finish_resume(
         &mut self,
@@ -1086,7 +1157,7 @@ impl ParkHost {
                             tenant: p.identity.tenant,
                             aor: p.identity.aor,
                             call_id: staged.call_id,
-                            wake: Some(effect),
+                            wake: Some(WakeDelivery::Pending(effect)),
                             saved,
                             deadline_ms: staged.deadline_ms,
                             endpoint: None,
@@ -1485,6 +1556,26 @@ mod tests {
     use ksip_registrar::{Changes, ContactMetadata, ContactUpdate, Registration};
     use std::num::NonZeroU64;
     #[test]
+    fn only_the_first_matching_terminal_wake_result_can_end_a_wait() {
+        for (result, expected) in [
+            (Outcome::Completed, None),
+            (Outcome::Unknown, None),
+            (Outcome::NoTargets, Some(WakeFailure::NoTargets)),
+            (Outcome::NotQueued, Some(WakeFailure::Unsent)),
+            (Outcome::Suppressed, Some(WakeFailure::Unsent)),
+            (Outcome::Expired, Some(WakeFailure::Unsent)),
+            (Outcome::JournalFailed, Some(WakeFailure::Unsent)),
+        ] {
+            let mut wake = Some(WakeDelivery::Pending("wake:a".into()));
+            assert_eq!(settle_wake(&mut wake, "wake:b", Outcome::NoTargets), None);
+            assert_eq!(settle_wake(&mut wake, "wake:a", Outcome::Queued), None);
+            assert_eq!(settle_wake(&mut wake, "wake:a", result), expected);
+            assert_eq!(wake.is_none(), expected == Some(WakeFailure::Unsent));
+            assert_eq!(settle_wake(&mut wake, "wake:a", Outcome::NoTargets), None);
+            assert_eq!(settle_wake(&mut wake, "wake:a", Outcome::Expired), None);
+        }
+    }
+    #[test]
     fn parking_target_requires_configured_host_port_and_exact_alias() {
         fn message(host: &str, port: u16, user: &str, to_user: &str) -> Message {
             let wire = format!(
@@ -1704,7 +1795,7 @@ mod tests {
                 tenant: "2251399624".into(),
                 aor: aor.into(),
                 call_id: staged.call_id,
-                wake: Some("wake".into()),
+                wake: Some(WakeDelivery::Pending("wake".into())),
                 saved: None,
                 deadline_ms: staged.deadline_ms,
                 endpoint: Some(endpoint),
