@@ -9,7 +9,7 @@ described by the plan. Never count scaffolding as an accepted feature.
 ## Ownership
 
 - GPT-6.3 high orchestrates, assigns paths, reviews code and integrates evidence.
-  Use up to six concurrent GPT-6.1 Terra high implementers. Escalate to GPT-6.1
+  Use up to twelve concurrent GPT-6.1 Terra high implementers. Escalate to GPT-6.1
   Sol high only for a concrete blocker. Children do not delegate.
 - State scope, invariants, tests and risks before implementation. Coordinate
   shared interfaces and lockfile changes. Keep changes reviewable and commit
@@ -53,3 +53,19 @@ described by the plan. Never count scaffolding as an accepted feature.
   SIP operations. Keep UTC microseconds, severity and service columns, bounded
   fields, sensitive-data redaction, NO_COLOR and plain-text output support.
   Test console behavior from the real server process.
+
+## Replacement and migration
+
+- Follow ksip-plan/KSIP_Module_Replacement_Plan/AGENTS.md and its roadmap.
+  Preserve existing SDKs. Add new capability surfaces through versioned WIT
+  and native Rust. Keep milestone dependencies and record comparison failures.
+- Use parallel implementation tasks with explicit interface owners. Limit
+  hill climbing to one candidate for a plan behavior. Routine regression
+  tests and acceptance runs remain mandatory.
+- Keep the private Saylo copy, local overrides, credentials, captures and
+  generated evidence under .cache/saylo-e2e, excluded from Git and Docker
+  build contexts. Never include that copy in a KSIP source distribution.
+  Run the Saylo backend stack only on the authorized VPS. Use fresh isolated
+  storage, synthetic accounts and loopback tunnels for test APIs. Windows
+  is permitted for the Saylo PowerShell and headless Android test harness.
+  Never treat a Kamailio-backed call as KSIP acceptance.
