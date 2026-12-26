@@ -177,11 +177,32 @@ struct CallErrors {
     reasons: std::collections::BTreeMap<&'static str, u64>,
 }
 impl CallErrors {
-    fn sample(&mut self, reason: &'static str) -> Option<u64> {
-        self.total = self.total.saturating_add(1);
+    fn sample_count(&mut self, reason: &'static str, amount: u64) -> Option<u64> {
+        if amount == 0 {
+            return None;
+        }
+        self.total = self.total.saturating_add(amount);
         let count = self.reasons.entry(reason).or_default();
-        *count = count.saturating_add(1);
-        count.is_power_of_two().then_some(*count)
+        let previous = *count;
+        *count = count.saturating_add(amount);
+        (previous == 0 || previous.ilog2() != count.ilog2()).then_some(*count)
+    }
+    fn sample(&mut self, reason: &'static str) -> Option<u64> {
+        self.sample_count(reason, 1)
+    }
+    fn report_registration(&mut self, logger: &Logger, reason: &'static str, amount: u64) {
+        if let Some(count) = self.sample_count(reason, amount) {
+            logger.emit(
+                Level::Warn,
+                "SIPWS",
+                None,
+                reason,
+                &[
+                    ("registration_errors", self.total.into()),
+                    ("reason_count", count.into()),
+                ],
+            );
+        }
     }
     fn report(&mut self, logger: &Logger, reason: &'static str) {
         if let Some(count) = self.sample(reason) {
@@ -210,11 +231,24 @@ fn different_call_failures_have_independent_sampling() {
     assert_eq!(errors.total, 5);
 }
 
+#[test]
+fn registration_failure_batches_are_sampled_by_fixed_reason() {
+    let mut errors = CallErrors::default();
+    assert_eq!(errors.sample_count("invalid response", 0), None);
+    assert_eq!(errors.sample_count("invalid response", 1), Some(1));
+    assert_eq!(errors.sample_count("invalid response", 2), Some(3));
+    assert_eq!(errors.sample_count("invalid response", 1), Some(4));
+    assert_eq!(errors.sample_count("invalid response", 1), None);
+    assert_eq!(errors.sample_count("retry failed", 1), Some(1));
+    assert_eq!(errors.total, 6);
+}
+
 struct Owner {
     parking: Option<park_host::ParkHost>,
     pbx: std::net::SocketAddr,
     calls: Option<call_path::CallPath>,
     call_errors: CallErrors,
+    registration_errors: CallErrors,
     mobile: Option<mobile::Mobile>,
     effect_failures: u64,
     refresh: secrets::RefreshWorker,
@@ -519,6 +553,10 @@ impl Owner {
             }
             self.apply(event, start);
         }
+        for (reason, count) in self.upstream.drain_diagnostics() {
+            self.registration_errors
+                .report_registration(logger, reason, count);
+        }
         for message in self.upstream.drain_proxy() {
             let peer = Endpoint::Udp(self.pbx);
             if self.with_parking(logger, |park, ctx| {
@@ -665,6 +703,7 @@ pub fn run(
         pbx: profile.upstream,
         calls,
         call_errors: CallErrors::default(),
+        registration_errors: CallErrors::default(),
         mobile,
         effect_failures: 0,
         refresh,

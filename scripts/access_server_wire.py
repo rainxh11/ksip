@@ -5,6 +5,7 @@ All credentials are generated at runtime and never printed.
 """
 import base64
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,8 @@ TOKEN = synthetic_token()
 BAD_TOKEN = synthetic_token()
 PASSWORD = secrets.token_hex(24)
 BASIC = base64.b64encode(secrets.token_bytes(24)).decode()
+PUSH_SECRET = secrets.token_hex(32)
+PUSH_TOKEN = secrets.token_hex(24)
 PASSED = []
 
 
@@ -140,6 +143,36 @@ class Introspection(BaseHTTPRequestHandler):
         pass
 
 
+class PushGateway(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    error = None
+
+    def log_message(self, *_):
+        pass
+
+    def handle_request(self):
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            assert 0 < size <= 4096
+            raw = self.rfile.read(size)
+            timestamp = self.headers["X-Saylo-Timestamp"]
+            nonce = self.headers["X-Saylo-Nonce"]
+            signed = f"{timestamp}\n{nonce}\n{self.command}\n{self.path}\n".encode() + raw
+            expected = hmac.new(PUSH_SECRET.encode(), signed, hashlib.sha256).hexdigest()
+            assert hmac.compare_digest(expected, self.headers["X-Saylo-Signature"])
+            assert self.path in ("/internal/v1/push-bindings", "/internal/v1/push-bindings/refresh", "/internal/v1/push-bindings/remove")
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+        except BaseException as exc:
+            PushGateway.error = exc
+            raise
+
+    do_POST = handle_request
+    do_PUT = handle_request
+
+
 def free_port(kind=socket.SOCK_STREAM):
     with socket.socket(socket.AF_INET, kind) as sock:
         sock.bind((HOST, 0))
@@ -161,10 +194,29 @@ def self_checks():
     return Introspection.seen
 
 
-def register(ws, pbx, seq):
-    ws.send(request("REGISTER", seq))
-    try:
+def recv_register(pbx):
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        pbx.settimeout(max(0.05, deadline - time.monotonic()))
         raw, peer = pbx.recvfrom(65535)
+        if raw.startswith(b"REGISTER "):
+            pbx.settimeout(4)
+            return raw, peer
+        assert raw.startswith(b"INVITE "), "unexpected concurrent PBX traffic"
+    raise AssertionError("no upstream REGISTER")
+
+
+def register(ws, pbx, seq, *, call_id=None, mobile=None, invalid_reply=False, reject_final=False):
+    wire = request("REGISTER", seq, call_id=call_id)
+    if mobile:
+        contact = "Contact: <sip:m-alice@browser.invalid;transport=ws"
+        if mobile == "full":
+            contact += f";pn-provider=fcm;pn-prid={PUSH_TOKEN};pn-param=synthetic"
+        contact += '>;+sip.instance="<urn:uuid:synthetic-device>";expires=60\r\n'
+        wire = wire.replace("Contact: <sip:m-alice@browser.invalid;transport=ws>;expires=60\r\n", contact)
+    ws.send(wire)
+    try:
+        raw, peer = recv_register(pbx)
     except socket.timeout:
         ws.sock.settimeout(0.2)
         try:
@@ -179,17 +231,32 @@ def register(ws, pbx, seq):
     assert not fields(first, "Authorization") and not fields(first, "X-authorization-jwt")
     assert "m-alice.blue" in first
     pbx.sendto(pbx_reply(first, 401, 'WWW-Authenticate: Digest realm="pbx.invalid", nonce="synthetic-nonce", algorithm=SHA-256, qop="auth"\r\n'), peer)
-    raw, peer2 = pbx.recvfrom(65535)
+    raw, peer2 = recv_register(pbx)
     retry = raw.decode()
     assert peer2 == peer and fields(retry, "Authorization") and TOKEN not in retry and PASSWORD not in retry
     assert fields(first, "CSeq") != fields(retry, "CSeq")
     contact = fields(retry, "Contact")
     assert len(contact) == 1
     # No global Expires header: only the Contact parameter establishes lifetime.
-    pbx.sendto(pbx_reply(retry, 200, f"Contact: {contact[0]}\r\n"), peer)
-    result = ws.recv()
-    assert result.startswith("SIP/2.0 200 ") and "browser.invalid" in result
-    assert TOKEN not in result and PASSWORD not in result and not fields(result, "Authorization")
+    upstream_contact = "<sip:invalid@wrong.invalid>;expires=59" if invalid_reply else contact[0].replace("expires=60", "expires=59")
+    extra = f"Contact: {upstream_contact}\r\nExpires: 60\r\n"
+    if mobile:
+        extra += f"Contact: <sip:m-alice.blue@park.invalid:{peer[1]}>\r\n"
+    pbx.sendto(pbx_reply(retry, 403 if reject_final else 200, "" if reject_final else extra), peer)
+    for _ in range(8):
+        result = ws.recv()
+        if fields(result, "CSeq") == [f"{seq} REGISTER"]:
+            break
+        assert result.startswith("SIP/2.0 100 ") and fields(result, "CSeq")[0].endswith(" INVITE")
+    else:
+        raise AssertionError("no registration final response")
+    expected = "SIP/2.0 403 " if reject_final else "SIP/2.0 502 " if invalid_reply else "SIP/2.0 200 "
+    status = result.split(" ", 2)[1] if result.startswith("SIP/2.0 ") else "invalid"
+    assert result.startswith(expected), f"unexpected registration status code {status if status.isdigit() else 'invalid'}"
+    if not invalid_reply and not reject_final:
+        assert "browser.invalid" in result
+    assert all(secret not in result for secret in (TOKEN, PASSWORD, PUSH_TOKEN)) and not fields(result, "Authorization")
+    return (int(fields(first, "CSeq")[0].split()[0]), int(fields(retry, "CSeq")[0].split()[0]))
 
 
 def dialog_request(method, seq, reply, call_id, body=""):
@@ -215,7 +282,7 @@ def receive_final(ws):
     raise AssertionError("no final response")
 
 
-def call(ws, pbx, label="allowed INVITE, 2xx ACK and BYE across WS and UDP", hold=False):
+def call(ws, pbx, label="allowed INVITE, 2xx ACK and BYE across WS and UDP", hold=False, registration_call_id=None):
     call_id = secrets.token_hex(8) + "@lab.invalid"
     invite = request("INVITE", 3, target="sip:100@local.sip", call_id=call_id.removesuffix("@lab.invalid"))
     offer = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=synthetic\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=sendrecv\r\n"
@@ -227,6 +294,9 @@ def call(ws, pbx, label="allowed INVITE, 2xx ACK and BYE across WS and UDP", hol
     assert all(value not in forwarded for value in (TOKEN, PASSWORD, BASIC)) and not fields(forwarded, "X-authorization-jwt")
     rr = fields(forwarded, "Record-Route")
     assert len(rr) == 1
+    if registration_call_id is not None:
+        register(ws, pbx, 7, call_id=registration_call_id, mobile="refresh")
+        check("same-flow mobile refresh while INVITE awaits answer")
     private_contact = f"sip:opaque-pbx@{HOST}:{PBX_PORT};transport=udp"
     if hold:
         pbx.sendto(pbx_reply(forwarded, 180, f"Record-Route: {rr[0]}\r\nContact: <{private_contact}>\r\n"), peer)
@@ -579,6 +649,9 @@ def main():
         http = ThreadingHTTPServer((HOST, 0), Introspection)
         thread = threading.Thread(target=http.serve_forever, daemon=True)
         thread.start()
+        gateway = ThreadingHTTPServer((HOST, 0), PushGateway)
+        gateway_thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+        gateway_thread.start()
         udp, ws_port = free_port(socket.SOCK_DGRAM), free_port()
         cfg = root / "server.toml"
         cfg.write_text(f"""[server]
@@ -617,9 +690,17 @@ issuer = 'https://issuer.invalid'
 audience = 'ksip'
 timeout_ms = 2000
 trusted_isolated_network = true
+[access.push]
+parking_host = 'park.invalid'
+journal_path = '{root / "push.journal"}'
+endpoint = '{HOST}:{gateway.server_port}'
+hmac_secret_ref = 'env:KSIP_TEST_PUSH'
+timeout_ms = 2000
+trusted_isolated_network = true
 """)
         env = os.environ.copy()
         env["KSIP_TEST_BASIC"] = BASIC
+        env["KSIP_TEST_PUSH"] = PUSH_SECRET
         with (root / "server.log").open("w+b") as log:
             server = subprocess.Popen([sys.argv[1], "--config", str(cfg)], env=env, stdout=log, stderr=log)
             clients = []
@@ -641,9 +722,18 @@ trusted_isolated_network = true
                 assert denied.startswith("SIP/2.0 403 ")
                 no_pbx(pbx)
                 check("inactive token denied before PBX")
-                register(client, pbx, 2)
+                registration_call_id = secrets.token_hex(8)
+                first = register(client, pbx, 2, call_id=registration_call_id, mobile="full")
+                second = register(client, pbx, 3, call_id=registration_call_id, mobile="refresh")
+                third = register(client, pbx, 4, call_id=registration_call_id, mobile="refresh")
+                assert first[1] == second[0] and second[1] == third[0]
+                check("rapid same-flow mobile registration and refresh")
+                register(client, pbx, 5, call_id=registration_call_id, mobile="refresh", invalid_reply=True)
+                check("invalid upstream registration response yields local 502")
+                register(client, pbx, 6, call_id=registration_call_id, mobile="refresh", reject_final=True)
+                check("upstream registration 4xx is separately diagnosed")
                 check("JWT, WASM, Digest retry and Contact-only expiry")
-                call(client, pbx, hold=True)
+                call(client, pbx, hold=True, registration_call_id=registration_call_id)
                 client.send(request("INVITE", 3, target="sip:999@local.sip"))
                 # Some rejected requests are intentionally dropped; neither path may reach PBX.
                 no_pbx(pbx)
@@ -671,11 +761,19 @@ trusted_isolated_network = true
                 http.shutdown()
                 thread.join(timeout=3)
                 http.server_close()
+                gateway.shutdown()
+                gateway_thread.join(timeout=3)
+                gateway.server_close()
+                assert PushGateway.error is None, "synthetic push gateway validation failed"
                 pbx.close()
                 log.flush()
                 log.seek(0)
                 output = log.read()
-                assert all(secret.encode() not in output for secret in (TOKEN, BAD_TOKEN, PASSWORD, BASIC)), "credential in server output"
+                assert all(secret.encode() not in output for secret in (TOKEN, BAD_TOKEN, PASSWORD, BASIC, PUSH_TOKEN, PUSH_SECRET)), "credential in server output"
+                if "invalid upstream registration response yields local 502" in PASSED:
+                    assert b"REGISTER commit invalid response" in output, "missing bounded registration failure diagnostic"
+                if "upstream registration 4xx is separately diagnosed" in PASSED:
+                    assert b"REGISTER upstream 4xx final" in output, "missing upstream failure diagnostic"
                 if "unknown target did not reach PBX" in PASSED:
                     assert b"destination denied" in output, "unknown target was not denied by call policy"
                 assert server.returncode in (0, -15), f"server exit {server.returncode}"

@@ -51,6 +51,70 @@ pub enum Error {
     Denied,
 }
 
+/// Fixed, non-sensitive failure categories for the native registration owner.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum Diagnostic {
+    Stage,
+    InitialSend,
+    RetryCredentials,
+    RetryChallenge,
+    RetryAck,
+    RetryReservation,
+    RetryDuplicate,
+    RetryPublish,
+    RetrySend,
+    ConfirmCredentials,
+    CommitInvalid,
+    CommitBusy,
+    CommitStale,
+    CommitDenied,
+    CommitUpstream,
+    CommitFailed,
+    Upstream3xx,
+    Upstream4xx,
+    Upstream5xx,
+    Upstream6xx,
+    RejectCorrelation,
+    RetransmitInvalid,
+    RetransmitTarget,
+    RetransmitSend,
+    UntrustedSource,
+    OversizedUpstream,
+    MalformedUpstream,
+    UnmatchedFinal,
+}
+const DIAGNOSTIC_NAMES: [&str; 28] = [
+    "REGISTER upstream stage failed",
+    "REGISTER initial send failed",
+    "REGISTER retry credentials unavailable",
+    "REGISTER challenge retry rejected",
+    "REGISTER unexpected retry ACK",
+    "REGISTER retry reservation failed",
+    "REGISTER retry duplicate rejected",
+    "REGISTER retry publish failed",
+    "REGISTER retry send failed",
+    "REGISTER commit credentials unavailable",
+    "REGISTER commit invalid response",
+    "REGISTER commit busy",
+    "REGISTER commit stale",
+    "REGISTER commit denied",
+    "REGISTER commit upstream failure",
+    "REGISTER commit failed",
+    "REGISTER upstream 3xx final",
+    "REGISTER upstream 4xx final",
+    "REGISTER upstream 5xx final",
+    "REGISTER upstream 6xx final",
+    "REGISTER final correlation rejected",
+    "REGISTER retransmit authorization expired",
+    "REGISTER retransmit target rejected",
+    "REGISTER retransmit send failed",
+    "REGISTER untrusted UDP source ignored",
+    "REGISTER oversized upstream packet ignored",
+    "REGISTER malformed upstream packet ignored",
+    "REGISTER unmatched upstream final ignored",
+];
+
 /// All events are consumed on the same native owner loop.
 #[allow(clippy::large_enum_variant)] // Bounded batch; avoid a post-commit allocation.
 pub enum Event {
@@ -137,6 +201,7 @@ pub struct Coordinator {
     completed: BTreeMap<TxKey, Cached>,
     proxy_inbound: VecDeque<Message>,
     proxy_dropped: u64,
+    diagnostics: [u64; DIAGNOSTIC_NAMES.len()],
     pending: BTreeMap<u64, Pending>,
     last_ms: u64,
     last_wall: u64,
@@ -249,6 +314,7 @@ impl Coordinator {
             completed: BTreeMap::new(),
             proxy_inbound: VecDeque::new(),
             proxy_dropped: 0,
+            diagnostics: [0; DIAGNOSTIC_NAMES.len()],
             pending: BTreeMap::new(),
             last_ms: 0,
             last_wall: 0,
@@ -278,6 +344,19 @@ impl Coordinator {
 
     pub fn proxy_dropped(&self) -> u64 {
         self.proxy_dropped
+    }
+    fn note(&mut self, diagnostic: Diagnostic) {
+        let count = &mut self.diagnostics[diagnostic as usize];
+        *count = count.saturating_add(1);
+    }
+    /// Drain only fixed reason categories; no SIP fields or credential data.
+    pub fn drain_diagnostics(&mut self) -> Vec<(&'static str, u64)> {
+        let counts = std::mem::take(&mut self.diagnostics);
+        DIAGNOSTIC_NAMES
+            .into_iter()
+            .zip(counts)
+            .filter(|(_, count)| *count != 0)
+            .collect()
     }
 
     /// Host-only credential snapshot; authorization must be repeated at each use.
@@ -569,6 +648,7 @@ impl Coordinator {
             .is_err()
         {
             let _ = self.transactions.abandon(started.id);
+            self.note(Diagnostic::Stage);
             return Ok(self.failure(id, 502, "Bad Gateway", now_ms));
         }
         let (target, bytes) = match self.transactions.publish(now_ms, started.id) {
@@ -581,6 +661,7 @@ impl Coordinator {
         self.tx_owner.insert(started.id, id);
         if self.socket.send_to(&bytes, target).ok() != Some(bytes.len()) {
             let _ = self.transactions.stop(started.id);
+            self.note(Diagnostic::InitialSend);
             return Ok(self.failure(id, 502, "Bad Gateway", now_ms));
         }
         Ok(None)
@@ -647,11 +728,17 @@ impl Coordinator {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(_) => return Err(Error::Unavailable),
             };
-            if peer != self.settings.upstream || length > 16_384 {
+            if peer != self.settings.upstream {
+                self.note(Diagnostic::UntrustedSource);
+                continue;
+            }
+            if length > 16_384 {
+                self.note(Diagnostic::OversizedUpstream);
                 continue;
             }
             let Ok(response) = Message::parse_datagram(&buf[..length], &ParseLimits::default())
             else {
+                self.note(Diagnostic::MalformedUpstream);
                 continue;
             };
             if proxy_message(&response) {
@@ -664,7 +751,21 @@ impl Coordinator {
             }
             let result = match self.transactions.response(now_ms, peer, &response) {
                 Ok(result) => result,
-                Err(_) => continue,
+                Err(_) => {
+                    if matches!(
+                        response.start_line(),
+                        StartLine::Response {
+                            status: 200..=699,
+                            ..
+                        }
+                    ) && response
+                        .transaction_fields()
+                        .is_ok_and(|fields| fields.cseq_method == "REGISTER")
+                    {
+                        self.note(Diagnostic::UnmatchedFinal);
+                    }
+                    continue;
+                }
             };
             if let client::Response::Provisional(tx) = result {
                 if let Some(id) = self.tx_owner.get(&tx).copied()
@@ -744,6 +845,7 @@ impl Coordinator {
                 ) {
                     Ok(value) => value,
                     Err(_) => {
+                        self.note(Diagnostic::RetryCredentials);
                         if let Some(event) = self.failure(id, 502, "Bad Gateway", now_ms) {
                             events.push(event);
                         }
@@ -759,11 +861,11 @@ impl Coordinator {
                         realm: &self.settings.upstream_realm,
                     },
                 );
-                let success = retry
-                    .ok()
+                let attempt = retry
+                    .map_err(|_| Diagnostic::RetryChallenge)
                     .and_then(|retry| {
                         if retry.ack.is_some() {
-                            return None;
+                            return Err(Diagnostic::RetryAck);
                         }
                         let started = self
                             .transactions
@@ -773,27 +875,29 @@ impl Coordinator {
                                 retry.request,
                                 &self.settings.advertised.to_string(),
                             )
-                            .ok()?;
+                            .map_err(|_| Diagnostic::RetryReservation)?;
                         if !started.fresh {
-                            return None;
+                            return Err(Diagnostic::RetryDuplicate);
                         }
                         let (target, bytes) = match self.transactions.publish(now_ms, started.id) {
                             Ok(value) => value,
                             Err(_) => {
                                 let _ = self.transactions.abandon(started.id);
-                                return None;
+                                return Err(Diagnostic::RetryPublish);
                             }
                         };
                         self.tx_owner.insert(started.id, id);
                         if self.socket.send_to(&bytes, target).ok() != Some(bytes.len()) {
                             let _ = self.transactions.stop(started.id);
-                            return None;
+                            return Err(Diagnostic::RetrySend);
                         }
-                        Some(())
-                    })
-                    .is_some();
-                if !success && let Some(event) = self.failure(id, 502, "Bad Gateway", now_ms) {
-                    events.push(event);
+                        Ok(())
+                    });
+                if let Err(reason) = attempt {
+                    self.note(reason);
+                    if let Some(event) = self.failure(id, 502, "Bad Gateway", now_ms) {
+                        events.push(event);
+                    }
                 }
             } else if (200..300).contains(&status) {
                 if pending.identity.as_ref().is_none_or(|identity| {
@@ -805,6 +909,7 @@ impl Coordinator {
                         )
                         .is_err()
                 }) {
+                    self.note(Diagnostic::ConfirmCredentials);
                     if let Some(event) = self.failure(id, 502, "Bad Gateway", now_ms) {
                         events.push(event);
                     }
@@ -874,13 +979,27 @@ impl Coordinator {
                             publication: committed.publication,
                         });
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        self.note(match error {
+                            registration::Error::Invalid => Diagnostic::CommitInvalid,
+                            registration::Error::Busy => Diagnostic::CommitBusy,
+                            registration::Error::Stale => Diagnostic::CommitStale,
+                            registration::Error::Denied => Diagnostic::CommitDenied,
+                            registration::Error::Upstream => Diagnostic::CommitUpstream,
+                            registration::Error::Commit => Diagnostic::CommitFailed,
+                        });
                         if let Some(event) = self.failure(id, 502, "Bad Gateway", now_ms) {
                             events.push(event);
                         }
                     }
                 }
             } else if let Ok(restored) = self.owner.reject(context, &response) {
+                self.note(match status {
+                    300..=399 => Diagnostic::Upstream3xx,
+                    400..=499 => Diagnostic::Upstream4xx,
+                    500..=599 => Diagnostic::Upstream5xx,
+                    _ => Diagnostic::Upstream6xx,
+                });
                 if let Some(pending) = self.pending.remove(&id)
                     && pending.alive.load(Ordering::Acquire)
                 {
@@ -900,8 +1019,11 @@ impl Coordinator {
                         bytes,
                     });
                 }
-            } else if let Some(event) = self.failure(id, 502, "Bad Gateway", now_ms) {
-                events.push(event);
+            } else {
+                self.note(Diagnostic::RejectCorrelation);
+                if let Some(event) = self.failure(id, 502, "Bad Gateway", now_ms) {
+                    events.push(event);
+                }
             }
         }
         let actions = self
@@ -931,12 +1053,20 @@ impl Coordinator {
                                     .is_ok()
                             })
                     });
-                    if (!valid
-                        || target != self.settings.upstream
-                        || self.socket.send_to(&bytes, target).ok() != Some(bytes.len()))
-                        && let Some(event) = self.failure(id, 502, "Bad Gateway", now_ms)
-                    {
-                        events.push(event);
+                    let reason = if !valid {
+                        Some(Diagnostic::RetransmitInvalid)
+                    } else if target != self.settings.upstream {
+                        Some(Diagnostic::RetransmitTarget)
+                    } else if self.socket.send_to(&bytes, target).ok() != Some(bytes.len()) {
+                        Some(Diagnostic::RetransmitSend)
+                    } else {
+                        None
+                    };
+                    if let Some(reason) = reason {
+                        self.note(reason);
+                        if let Some(event) = self.failure(id, 502, "Bad Gateway", now_ms) {
+                            events.push(event);
+                        }
                     }
                 }
                 client::Action::Timeout { id: tx } => {
