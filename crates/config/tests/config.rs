@@ -42,6 +42,7 @@ fn loads_guest_snapshot_and_defaults() {
     assert!(!config.allow_edits);
     assert!(!config.csharp_clock);
     assert!(config.proxy.is_none());
+    assert!(config.outbound.is_none());
     let enabled = Lab::new()
         .load(&VALID.replace(
             "component = 'router.wasm'",
@@ -50,6 +51,15 @@ fn loads_guest_snapshot_and_defaults() {
         .unwrap();
     assert!(enabled.allow_edits);
     assert!(!format!("{config:?}").contains("sip.lab.invalid"));
+}
+
+#[test]
+fn explicit_outbound_fails_closed_until_native_server_wiring_exists() {
+    let lab = Lab::new();
+    for value in ["tcp", "tls", "udp"] {
+        let text = format!("{VALID}\n[outbound]\ntransport = '{value}'\n");
+        assert!(lab.load(&text).is_err());
+    }
 }
 #[test]
 fn rejects_bad_settings_and_domain() {

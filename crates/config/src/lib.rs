@@ -33,6 +33,8 @@ pub struct Config {
     pub registrar: Option<RegistrarConfig>,
     /// Optional stream listeners; TLS identity remains host-only.
     pub stream: Option<StreamConfig>,
+    /// Explicit reliable upstream settings; currently rejected pending server wiring.
+    pub outbound: Option<OutboundConfig>,
     /// Optional native SIP WebSocket listeners and explicit browser origins.
     pub websocket: Option<WebSocketConfig>,
     /// Pinned local signed reload policy, limited to the single-proxy profile.
@@ -107,6 +109,18 @@ pub struct StreamTls {
     pub client_ca: Vec<u8>,
 }
 
+pub enum OutboundConfig {
+    Tcp,
+    Tls(OutboundTls),
+}
+
+pub struct OutboundTls {
+    pub server_name: String,
+    pub certificate: Vec<u8>,
+    pub private_key: Zeroizing<Vec<u8>>,
+    pub server_ca: Vec<u8>,
+}
+
 pub struct WebSocketConfig {
     pub ws_listen: Option<SocketAddr>,
     pub wss: Option<WebSocketTls>,
@@ -172,6 +186,7 @@ struct RawConfig {
     proxy: Option<Proxy>,
     registrar: Option<RawRegistrar>,
     stream: Option<RawStream>,
+    outbound: Option<RawOutbound>,
     websocket: Option<RawWebSocket>,
     reload: Option<reload::RawReload>,
     services: Option<Services>,
@@ -235,6 +250,15 @@ struct RawStream {
     certificate: Option<String>,
     private_key: Option<String>,
     client_ca: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawOutbound {
+    transport: String,
+    server_name: Option<String>,
+    certificate: Option<String>,
+    private_key: Option<String>,
+    server_ca: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -579,6 +603,29 @@ fn load_stream(path: &Path, raw: RawStream) -> Result<StreamConfig, ConfigError>
     })
 }
 
+fn load_outbound(path: &Path, raw: RawOutbound) -> Result<OutboundConfig, ConfigError> {
+    match (
+        raw.transport.as_str(),
+        raw.server_name,
+        raw.certificate,
+        raw.private_key,
+        raw.server_ca,
+    ) {
+        ("tcp", None, None, None, None) => Ok(OutboundConfig::Tcp),
+        ("tls", Some(server_name), Some(certificate), Some(private_key), Some(server_ca))
+            if valid_domain(&server_name) =>
+        {
+            Ok(OutboundConfig::Tls(OutboundTls {
+                server_name,
+                certificate: stream_file(path, &certificate, ".pem")?,
+                private_key: Zeroizing::new(stream_file(path, &private_key, ".key")?),
+                server_ca: stream_file(path, &server_ca, ".pem")?,
+            }))
+        }
+        _ => Err(ConfigError("invalid outbound transport configuration")),
+    }
+}
+
 fn load_websocket(
     path: &Path,
     raw: RawWebSocket,
@@ -691,6 +738,9 @@ impl Config {
             std::str::from_utf8(&bytes).map_err(|_| ConfigError("configuration is not UTF-8"))?;
         let raw: RawConfig = toml::from_str(text)
             .map_err(|_| ConfigError("invalid configuration format or fields"))?;
+        if raw.outbound.is_some() {
+            return Err(ConfigError("outbound transport is not yet enabled"));
+        }
         if raw.server.listen.port() == 0 {
             return Err(ConfigError("listener port must be nonzero"));
         }
@@ -786,6 +836,10 @@ impl Config {
             .stream
             .map(|setting| load_stream(path, setting))
             .transpose()?;
+        let outbound = raw
+            .outbound
+            .map(|setting| load_outbound(path, setting))
+            .transpose()?;
         let websocket = raw
             .websocket
             .map(|setting| load_websocket(path, setting, stream.as_ref()))
@@ -872,6 +926,7 @@ impl Config {
                 proxy,
                 registrar,
                 stream,
+                outbound,
                 websocket,
                 reload,
                 services,
@@ -879,5 +934,47 @@ impl Config {
                 dispatcher: raw.dispatcher,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod outbound_tests {
+    use super::*;
+
+    #[test]
+    fn validates_outbound_material_and_names_before_enablement() {
+        let root =
+            std::env::temp_dir().join(format!("ksip-outbound-config-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["client.pem", "client.key", "ca.pem"] {
+            std::fs::write(root.join(name), b"synthetic").unwrap();
+        }
+        let path = root.join("server.toml");
+        let parse = |text: &str| toml::from_str::<RawOutbound>(text).unwrap();
+        assert!(matches!(
+            load_outbound(&path, parse("transport = 'tcp'")),
+            Ok(OutboundConfig::Tcp)
+        ));
+        let tls = "transport = 'tls'\nserver_name = 'upstream.lab.invalid'\ncertificate = 'client.pem'\nprivate_key = 'client.key'\nserver_ca = 'ca.pem'";
+        assert!(matches!(
+            load_outbound(&path, parse(tls)),
+            Ok(OutboundConfig::Tls(_))
+        ));
+        assert!(
+            load_outbound(
+                &path,
+                parse(&tls.replace("upstream.lab.invalid", "-invalid"))
+            )
+            .is_err()
+        );
+        assert!(load_outbound(&path, parse(&tls.replace("ca.pem", "../ca.pem"))).is_err());
+        assert!(
+            load_outbound(
+                &path,
+                parse("transport = 'tcp'\nserver_name = 'unexpected'")
+            )
+            .is_err()
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
