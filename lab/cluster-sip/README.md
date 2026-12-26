@@ -1,12 +1,16 @@
-# Same-host cluster bridge boundary
+# Two KSIP registrars on one Linux host
 
-## UDP process controls
+## UDP process gate
 
 Use a populated Linux Docker build cache and the validated `location.wasm`
 from [the received UDP lab](../registrar-nat/README.md). The harness uses
 strict UDP registration. The same guest handles both profiles.
 
 ```sh
+docker run --rm --network none -v "$PWD:/workspace:ro" -w /workspace \
+  -v ksip-registry:/cache/cargo -v ksip-gate-482fdcf:/cache/forge-target \
+  -e CARGO_INCREMENTAL=0 -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_BUILD_JOBS=2 \
+  ksip-dev:0.2.2 forge build --offline --locked -p ksip --features browser-edge
 docker run --rm --network none --user 10001:10001 \
   -v "$PWD:/src:ro" -v ksip-gate-482fdcf:/target:ro \
   -e KSIP_BIN=/target/debug/ksip -e KSIP_TEST_COMPONENT=/src/artifacts/location.wasm \
@@ -21,13 +25,31 @@ listener and verifies that a remote call cannot reach the second endpoint.
 Each process has its own temporary credentials. No packets, passwords or
 registrations persist. Passing these controls alone earns no cluster credit.
 
-## Snapshot bridge
+The remaining scenarios launch real owner and replica servers with separate
+HA1 files and listener addresses. The supervisor starts both behind a pipe
+barrier, records the exact process IDs and supplies reciprocal peer settings.
+It starts the owner first, then the replica. See `paired` in [live.py](live.py)
+for the complete generated TOML. Use only private directories owned by the
+service UID. Their sockets are specific to a single boot.
 
-This is an opt-in Linux host interface. It is not yet wired into the production
-SIP listener or registrar. It cannot route a remote call, move a socket or
-resume a deferred transaction. A remote contact is only a candidate; the owner
-must recheck the exact epoch, registration revision, expiry and live flow before
-any later use. Do not count this as a P4 SIP gate or HA.
+The gate checks the committed snapshot after REGISTER, refresh, deletion,
+natural expiry and return. It kills the owner, checks that local registration
+still works, then restarts both processes under new epochs with the old
+checkpoint and client sockets intact. Only a fresh REGISTER restores calls.
+The signaling tests check both Via hops, Max-Forwards, both Record-Route
+values, ACK/BYE, CANCEL/487 and registration removal before the caller's ACK.
+
+## Snapshot and delivery channels
+
+Only the strict volatile authenticated UDP registrar profile supports this
+opt-in hop. The replica requires a single eligible remote candidate and
+pins its revision and flow across the WASM policy call. The SIP owner checks
+the projection, current native revision, contact, expiry and observed peer
+before sending to the callee. A separate verified channel carries requests
+to the owner. Its queue holds up to 16 packets with a one-second limit.
+SIP responses return through the configured UDP hop. Native transactions
+handle correlated follow-ups against the original grant. A rejected IPC
+delivery never authorizes a direct datagram to the Contact.
 
 The transport is a Unix-domain socket in an operator-created private directory.
 The supervisor must provide exact peer PID, UID, node ID and externally fenced
@@ -69,9 +91,9 @@ docker run --rm --network none -v "$PWD:/workspace" \
     forge test --offline --locked -p ksip --lib cluster::host::tests'
 ```
 
-The tests use synthetic Registrar state and actual separate OS processes, not
-KSIP SIP server processes. They check peer PID/UID, bad frames, bounded staging,
+The focused host tests use synthetic Registrar state and separate OS processes.
+They check peer PID/UID, bad frames, bounded staging,
 source process loss, epoch restart, untrusted old checkpoints, rollback and
-conflicting snapshots, plus storage failures and unsafe file paths. Complete
-cross-node SIP visibility, live owner recheck, deferred transaction ownership,
-and process/server wiring remain unimplemented.
+conflicting snapshots, storage failures and unsafe file paths. Neither suite
+establishes independent-host failover, distributed fencing, socket migration,
+or continuation of a live transaction after loss of its process.

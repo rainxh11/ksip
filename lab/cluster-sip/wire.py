@@ -56,14 +56,15 @@ class Endpoint:
     def credentials(self):
         return f"{self.user}:{DOMAIN}:{self.ha1()}\n"
 
-    def send(self, server, method, uri, to, call, seq, extra=()):
-        via = f"SIP/2.0/UDP {addr(self.sock.getsockname())};branch=z9hG4bK-{token()};rport"
+    def send(self, server, method, uri, to, call, seq, extra=(), branch=None):
+        branch = branch or f"z9hG4bK-{token()}"
+        via = f"SIP/2.0/UDP {addr(self.sock.getsockname())};branch={branch};rport"
         self.sock.sendto(encode([
             f"{method} {uri} SIP/2.0", f"Via: {via}", f"From: <{self.aor}>;tag={call}",
             f"To: {to}", f"Call-ID: {call}", f"CSeq: {seq} {method}", "Max-Forwards: 70",
             f"Contact: <{self.contact}>", *extra,
         ]), server)
-        return via.split("branch=")[1].split(";")[0]
+        return branch
 
     def receive(self, peer, call, cseq, timeout=3):
         self.sock.settimeout(timeout)
@@ -123,7 +124,7 @@ def quiet(*endpoints, seconds=0.35):
     assert not ready, "unexpected delivery to an inactive endpoint"
 
 
-def invite(caller, callee, *, egress, denied=(), stale=()):
+def invite(caller, callee, *, egress, denied=(), stale=(), before_ack=None):
     call = token()
     branch = caller.send(INGRESS, "INVITE", callee.aor, f"<{callee.aor}>", call, 1)
     first = caller.receive(INGRESS, call, "1 INVITE")
@@ -137,6 +138,10 @@ def invite(caller, callee, *, egress, denied=(), stale=()):
     assert first.startswith("SIP/2.0 100 "), "missing INVITE admission"
     request = callee.receive(egress, call, "1 INVITE")
     assert request.startswith(f"INVITE {callee.contact} SIP/2.0\r\n"), "wrong registered target"
+    hops = [INGRESS, OWNER] if egress == OWNER else [INGRESS]
+    assert len(values(request, "Via")) == len(hops) + 1
+    assert field(request, "Max-Forwards") == str(70 - len(hops))
+    assert values(request, "Record-Route") == [f"<sip:{addr(h)};lr>" for h in reversed(hops)]
     assert f"branch={branch}" in values(request, "Via")[-1]
     tag = token()
     for status in ("180 Ringing", "200 OK"):
@@ -147,7 +152,9 @@ def invite(caller, callee, *, egress, denied=(), stale=()):
         assert field(reply, "To").endswith(f";tag={tag}")
     assert field(reply, "Contact") == f"<{callee.contact}>"
     routes = list(reversed(values(reply, "Record-Route")))
-    assert routes and routes[0] == f"<sip:{addr(INGRESS)};lr>", "missing ingress route"
+    assert routes == [f"<sip:{addr(h)};lr>" for h in hops], "wrong dialog route set"
+    if before_ack:
+        before_ack()
     for method, number in (("ACK", 1), ("BYE", 2)):
         caller.send(INGRESS, method, callee.contact, field(reply, "To"), call, number,
                     [f"Route: {r}" for r in routes])
@@ -158,3 +165,27 @@ def invite(caller, callee, *, egress, denied=(), stale=()):
     callee.answer(egress, packet, "200 OK", tag)
     assert caller.receive(INGRESS, call, "2 BYE").startswith("SIP/2.0 200 ")
     quiet(callee, *stale)
+
+
+def cancel(caller, callee):
+    call, tag = token(), token()
+    to = f"<{callee.aor}>"
+    branch = caller.send(INGRESS, "INVITE", callee.aor, to, call, 1)
+    assert caller.receive(INGRESS, call, "1 INVITE").startswith("SIP/2.0 100 ")
+    request = callee.receive(OWNER, call, "1 INVITE")
+    callee.answer(OWNER, request, "180 Ringing", tag)
+    assert caller.receive(INGRESS, call, "1 INVITE").startswith("SIP/2.0 180 ")
+    caller.send(INGRESS, "CANCEL", callee.aor, to, call, 1, branch=branch)
+    assert caller.receive(INGRESS, call, "1 CANCEL").startswith("SIP/2.0 200 ")
+    downstream = callee.receive(OWNER, call, "1 CANCEL")
+    assert downstream.startswith(f"CANCEL {callee.contact} SIP/2.0\r\n")
+    assert values(request, "Via")[0] == field(downstream, "Via")
+    callee.answer(OWNER, downstream, "200 OK", tag)
+    callee.answer(OWNER, request, "487 Request Terminated", tag)
+    ack = callee.receive(OWNER, call, "1 ACK")
+    assert ack.startswith(f"ACK {callee.contact} SIP/2.0\r\n")
+    assert field(ack, "Via") == field(downstream, "Via")
+    final = caller.receive(INGRESS, call, "1 INVITE")
+    assert final.startswith("SIP/2.0 487 ")
+    caller.send(INGRESS, "ACK", callee.aor, field(final, "To"), call, 1, branch=branch)
+    quiet(caller, callee, seconds=0.75)
