@@ -23,6 +23,73 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### WebSocket close replies and transfer evidence
+
+Sol traced a missing WebSocket Close reply to the listener dropping
+the socket while tungstenite still had the reply queued. The previous
+Alpine release failed the process check on the first missing reply,
+exit 1. Before the fix the focused Forge test exited 101, with
+3/5 passing. The WS client saw a reset and the verified WSS client
+reported an unexpected EOF. These are transport regressions reproduced
+on loopback. The earlier mobile interruption has no matching capture
+to establish that it shared this cause.
+
+The listener owner added counters in `3152670` and a bounded reply
+flush in `cf9f2f1`. The access owner added independent aggregate reporting
+in `9cefdc4`. The browser bridge owner fixed both directions in
+`5d7b86d`. See [close handling and counter meanings](adr/upstream-access.md#websocket-termination).
+Neither the SIP decision API nor the routing component ABI changed.
+
+| Orchestrator verification on Linux Docker | Result |
+|---|---|
+| Forge 0.2.2 `fmt --all -- --check`, `clippy --locked --offline --workspace --all-features --all-targets -- -D warnings`, `test --offline --locked --workspace --all-features --quiet` and `build --offline --locked -p ksip --bin ksip --features browser-edge` | Exit 0. All 741 ordinary tests passed, including the five socket regressions from `8711078` and both bridge tests. |
+| `forge test --locked --offline -p ksip -p ksip-ws-edge --all-features -- --ignored --test-threads=1 --nocapture` with the isolated component fixtures | Exit 0. All 12 passed, including the 22-second ringing connection, generation pinning, registration races, drain and durable restart. |
+| Multistage `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:close-5d7b86d .` and `python3 -Bu scripts/ws_close_wire.py KSIP_BINARY ACCESS_WASM` | Exit 0. The non-root Alpine release passed 10 WS and nine verified WSS outcomes in each of three process runs. Tested exact Close replies, hostile input redaction, local framing rejects, EOF and shutdown. |
+| Isolated typed reload, late fork, upstream failure, challenge selection, push and journal wire drivers | Exit 0. Four pinned resume, six reload and ten late-fork scenarios passed, plus all 32 upstream, challenge, push and journal checks. |
+| Clean archive, fresh Forge-built `ws-lab` guest, `KSIP_BROWSER_IMAGE=ksip:close-5d7b86d sh lab/browser/run.sh all` | Exit 0. React/SIP.js passed 9/9 with Asterisk. WS and verified WSS registration, audio, mute, teardown, answer before second leg, forwarding off/on, DND, blind and attended transfer, and denied relay all passed. No denied INVITE reached the upstream. |
+| [Chromium and RTPengine](../lab/media-browser/README.md) Compose gate on the same release | Exit 0. ICE, DTLS and SRTP were established. The browser sent and received 63 packets and decoded 9,840 samples. The synthetic endpoint decoded 60 packets. BYE/200 and relay cleanup passed. This uses a fixed test ingress, separate from the Asterisk suite. |
+
+The transfer evidence owner added `scripts/transfer_audit.py` in
+`a6dd081` and covered remote-first attended teardown in `100e7e4`.
+The first Docker run mounted a read-only filesystem without scratch
+space and two CLI fixtures could not create temporary files. With an
+isolated writable tmpfs, `python3 -B -m unittest test_transfer_audit test_call_suite_audit`
+passed all 36 checks. The earlier failed mobile log contained two successful
+transfer sequences with one peer-initiated BYE and a later push error.
+The transfer audit recognized both sequences while rejecting the failed
+run with exit 2. It checks method, direction, CSeq and order. It cannot
+recover dialog IDs, hold SDP or NOTIFY bodies from this log format.
+
+The orchestrator verified the archive checksum, the old and new image IDs
+and idle Asterisk before rolling the Saylo edge alone. The running lab
+image ID is `sha256:b6713042252662bf2cd417fcf590362c67147b31a4663afb2c8234b423a8193b`.
+The current and rollback policies matched. All 404 journal entries present
+before the switch were retained. The previous release is
+`ksip:redirect-5eba49a`.
+
+The existing private PowerShell runner used the headless Android emulator
+and the remote Docker backend. It exited 0 on the first run. The separate
+`call_suite_audit.py` and `transfer_audit.py` checks ran with read-only
+input inside network-isolated Docker and both exited 0. Browser audio,
+all six mobile scenarios, both background disconnects, four complete
+incoming sequences and five audio and mute checks passed. The transfer
+audit matched two incoming calls, two outgoing INVITE sequences, two
+REFER/202 pairs, five NOTIFY/200 pairs and three local BYE/200 pairs.
+The phone returned 403 to one UPDATE and one crossed BYE. Neither counted
+as a successful teardown. There were zero SignalR errors. Afterward all
+19 containers were running, the edge had zero restarts, the journal had
+416 entries, and Asterisk had zero active calls and channels.
+
+The edge reported six successful WS upgrades, three normal peer closures,
+two other peer Close events and one abrupt read termination. No local
+protocol, capacity or invalid SIP exits were counted. A post-run clock
+check put the VPS roughly 4.5 to 7.7 seconds behind the runner and the
+emulator within 0.2 seconds of the runner. Assuming similar offsets during
+the call, the abrupt counter was published after the last logged BYE/200.
+Coalescing and the absence of per-flow identifiers prevent assigning an
+exact disconnect time or endpoint. The previous mobile failure remains
+unresolved. The earlier SIP replay exception is still pending.
+
 ### Bounded redirection and SIP replay
 
 The orchestrator reviewed the [redirect decision](adr/transaction.md#one-authorized-redirect)

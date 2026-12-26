@@ -13,9 +13,16 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
-- The Saylo lab runs `ksip:redirect-5eba49a` with the access policy
-  unchanged. Keep `ksip:unavailable-9cbde41` and its matching policy
-  for rollback. Preserve the current 65,536-ID journal. See the
+- The private Saylo edge runs `ksip:close-5d7b86d` as 10001:10001.
+  Keep `ksip:redirect-5eba49a` plus its matching policy for rollback.
+  Preserve the current 65,536-ID journal. The new release flushes
+  WebSocket Close replies and reports bounded termination categories.
+  The orchestrator verified 741 regular and 12 isolated Rust tests,
+  19 WS/WSS process outcomes, nine React/SIP.js cases, Chromium media
+  through RTPengine and six headless Android cases. One abrupt flow
+  termination was observed. The earlier mobile failure remains
+  unexplained. See [evidence and limitations](docs/replacement-progress.md#websocket-close-replies-and-transfer-evidence).
+- The earlier redirect release kept the access policy unchanged. See the
   [redirect and SIP evidence](docs/replacement-progress.md#bounded-redirection-and-sip-replay)
   and [both phone runs](docs/replacement-progress.md#saylo-on-the-redirect-release).
   Rust, TinyGo and C# guests each passed all 15 redirect cases. Sol
