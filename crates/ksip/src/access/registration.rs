@@ -681,6 +681,13 @@ impl Owner {
                 (None, None) => return Err(Error::Invalid),
             }
         };
+        // An upstream grant can outlive the identity that authorized it.
+        // Bound the native lease and both expiry fields sent to the client.
+        let remaining = entry
+            .auth_expires_at
+            .ok_or(Error::Denied)?
+            .saturating_sub(wall);
+        let granted = granted.min(u32::try_from(remaining).unwrap_or(u32::MAX));
         if !deregister && granted == 0 {
             return Err(Error::Invalid);
         }
@@ -1202,6 +1209,61 @@ mod tests {
             Some("<sip:alice@client.invalid;transport=ws>;expires=59")
         );
         assert!(result.device_event.is_some());
+    }
+    #[test]
+    fn local_lease_and_client_expiry_stop_at_identity_deadline() {
+        let mut owner = Owner::new(1).unwrap();
+        let mut initial = start(flow());
+        initial.push = None;
+        let id = owner
+            .begin(1, initial, "token".into(), |_, _, _, _, _| Ok(()))
+            .unwrap();
+        let sent = forwarded(&owner.authenticated(2, 995, 7, output(id)).unwrap());
+        owner.stage(id, 2, 7, sent.clone()).unwrap();
+        let response = response(
+            &sent,
+            200,
+            "Contact: <sip:alice@proxy.invalid>;expires=299\r\n",
+        );
+        let mut registrar =
+            Registrar::new(Limits::default(), &["sip:alice.blue@lab.invalid"]).unwrap();
+        let mut devices = device::Store::new(1).unwrap();
+        let result = owner
+            .complete(
+                Context {
+                    id,
+                    now: 3,
+                    wall: 997,
+                    revision: 7,
+                    peer: "127.0.0.1:5060".parse().unwrap(),
+                },
+                &response,
+                &mut registrar,
+                &mut devices,
+            )
+            .unwrap();
+        assert_eq!(result.response.header_values("expires").next(), Some("3"));
+        assert!(
+            result
+                .response
+                .header_values("contact")
+                .next()
+                .unwrap()
+                .ends_with(";expires=3")
+        );
+        assert_eq!(
+            registrar
+                .lookup(5, "sip:alice.blue@lab.invalid")
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            registrar
+                .lookup(6, "sip:alice.blue@lab.invalid")
+                .unwrap()
+                .is_empty()
+        );
     }
     #[test]
     fn upstream_expiry_missing_duplicate_mismatched_or_invalid_is_rejected() {
