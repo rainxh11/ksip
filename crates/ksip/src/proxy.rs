@@ -416,6 +416,9 @@ fn evaluate_edited_relay(policy: &Policy, job: &Job, user: &str, request: Reques
                 || policy.group.as_ref().is_some_and(|group| {
                     target.uri == format!("sip:{user}@{}", group.serial_domain)
                         || target.uri == format!("sip:{user}@{}", group.parallel_domain)
+                        || group.redirect_domain.as_ref().is_some_and(|domain| {
+                            target.uri == format!("sip:{user}@{domain}")
+                        })
                 })
         },
     );
@@ -445,8 +448,10 @@ fn evaluate_edited_relay(policy: &Policy, job: &Job, user: &str, request: Reques
                     edited: ksip_transaction::edited_relay::StagedRequest(candidate),
                     generation: job.generation.id,
                 }),
-                fork @ RouteDecision::Fork { .. } if candidate == job.message => {
-                    WorkDecision::Native(fork)
+                decision @ (RouteDecision::Fork { .. } | RouteDecision::Redirect { .. })
+                    if candidate == job.message =>
+                {
+                    WorkDecision::Native(decision)
                 }
                 _ => WorkDecision::Native(RouteDecision::Failed),
             }
@@ -521,6 +526,13 @@ fn translate(
         }
         Decision::Relay(target) if target.listener.is_none() => {
             if let Some(group) = group {
+                if group.redirect_domain.as_ref().is_some_and(|domain| {
+                    target.uri == format!("sip:{user}@{domain}")
+                }) {
+                    return RouteDecision::Redirect {
+                        uri: format!("sip:{user}@{target_domain}"),
+                    };
+                }
                 let parallel = if target.uri == format!("sip:{user}@{}", group.serial_domain) {
                     false
                 } else if target.uri == format!("sip:{user}@{}", group.parallel_domain) {
@@ -630,6 +642,7 @@ mod tests {
             alternate: "192.0.2.11:5060".parse().unwrap(),
             serial_domain: "serial.invalid".into(),
             parallel_domain: "parallel.invalid".into(),
+            redirect_domain: Some("redirect.invalid".into()),
             media_single_dialog: false,
         };
         let relay = |uri: &str, listener: Option<String>| {
@@ -650,7 +663,30 @@ mod tests {
                 _ => panic!("expected fork"),
             }
         }
+        assert!(matches!(
+            translate(
+                relay("sip:100@redirect.invalid", None),
+                "100",
+                "primary.invalid",
+                Some(&group)
+            ),
+            RouteDecision::Redirect { uri } if uri == "sip:100@primary.invalid"
+        ));
+        let mut without_redirect = group.clone();
+        without_redirect.redirect_domain = None;
+        assert!(matches!(
+            translate(
+                relay("sip:100@redirect.invalid", None),
+                "100",
+                "primary.invalid",
+                Some(&without_redirect)
+            ),
+            RouteDecision::Failed
+        ));
         for (uri, listener) in [
+            ("sip:101@redirect.invalid", None),
+            ("sip:100@redirect.invalid;transport=udp", None),
+            ("sip:100@redirect.invalid", Some("other".into())),
             ("sip:101@serial.invalid", None),
             ("sip:100@serial.invalid;transport=udp", None),
             ("sip:100@parallel.invalid", Some("other".into())),

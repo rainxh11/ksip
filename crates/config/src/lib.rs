@@ -276,6 +276,7 @@ pub struct Group {
     pub alternate: SocketAddr,
     pub serial_domain: String,
     pub parallel_domain: String,
+    pub redirect_domain: Option<String>,
     /// Operator assertion: both direct peers create at most one dialog per branch.
     #[serde(default)]
     pub media_single_dialog: bool,
@@ -605,7 +606,10 @@ fn validate_proxy(
         {
             return Err(ConfigError("proxy alternate conflicts with an endpoint"));
         }
-        for domain in [&group.serial_domain, &group.parallel_domain] {
+        for domain in [&group.serial_domain, &group.parallel_domain]
+            .into_iter()
+            .chain(group.redirect_domain.iter())
+        {
             if !valid_domain(domain)
                 || domain.parse::<IpAddr>().is_ok()
                 || domain == local_domain
@@ -614,7 +618,11 @@ fn validate_proxy(
                 return Err(ConfigError("invalid proxy group domain"));
             }
         }
-        if group.serial_domain == group.parallel_domain {
+        if group.serial_domain == group.parallel_domain
+            || group.redirect_domain.as_ref().is_some_and(|domain| {
+                domain == &group.serial_domain || domain == &group.parallel_domain
+            })
+        {
             return Err(ConfigError("proxy group domains must be distinct"));
         }
     }

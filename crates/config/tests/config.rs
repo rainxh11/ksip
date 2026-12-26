@@ -349,6 +349,14 @@ fn proxy_group_is_strict_and_host_only() {
     assert_eq!(group.alternate.to_string(), "172.29.83.13:5060");
     assert_eq!(group.serial_domain, "serial.lab.invalid");
     assert_eq!(group.parallel_domain, "parallel.lab.invalid");
+    assert_eq!(group.redirect_domain, None);
+    let redirect = lab
+        .load(&format!("{VALID}{PROXY}{GROUP}redirect_domain = 'redirect.lab.invalid'\n"))
+        .unwrap();
+    assert_eq!(
+        redirect.proxy.unwrap().group.unwrap().redirect_domain.as_deref(),
+        Some("redirect.lab.invalid")
+    );
     assert!(!group.media_single_dialog);
     assert!(
         lab.load(&format!(
@@ -396,6 +404,13 @@ fn rejects_invalid_proxy_group() {
         GROUP.replace("serial.lab.invalid", "parallel.lab.invalid"),
         GROUP.replace("serial.lab.invalid", "BAD.invalid"),
         GROUP.replace("serial.lab.invalid", "127.0.0.1"),
+        format!("{GROUP}redirect_domain = ''\n"),
+        format!("{GROUP}redirect_domain = 'BAD.invalid'\n"),
+        format!("{GROUP}redirect_domain = '127.0.0.1'\n"),
+        format!("{GROUP}redirect_domain = 'sip.lab.invalid'\n"),
+        format!("{GROUP}redirect_domain = 'target.lab.invalid'\n"),
+        format!("{GROUP}redirect_domain = 'serial.lab.invalid'\n"),
+        format!("{GROUP}redirect_domain = 'parallel.lab.invalid'\n"),
     ] {
         assert!(
             lab.load(&format!("{VALID}{PROXY}{bad}")).is_err(),

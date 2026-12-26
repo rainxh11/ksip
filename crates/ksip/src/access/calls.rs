@@ -1051,7 +1051,9 @@ impl Owner {
         }
         if matches!(
             decision,
-            RouteDecision::Fork { .. } | RouteDecision::EditedRelay { .. }
+            RouteDecision::Fork { .. }
+                | RouteDecision::Redirect { .. }
+                | RouteDecision::EditedRelay { .. }
         ) {
             return Err(Error::Unsupported);
         }
