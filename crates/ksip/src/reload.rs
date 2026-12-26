@@ -1,5 +1,5 @@
 //! Signed, bounded single-flight reload orchestration. No network control plane.
-use ksip::generation::{Generation, Manager};
+use ksip::generation::{Generation, Manager, RoutingProfile};
 use ksip::logging::{Level, Logger};
 use ksip_config::ReloadConfig;
 use ksip_runtime::Initialization;
@@ -27,6 +27,7 @@ struct Pending {
 pub struct Controller {
     config: ReloadConfig,
     initialization: Arc<Initialization>,
+    profile: RoutingProfile,
     signal: Arc<AtomicBool>,
     pending: Option<Pending>,
     draining: Vec<u64>,
@@ -41,10 +42,13 @@ impl Controller {
         signal: Arc<AtomicBool>,
         initial: Arc<Generation>,
     ) -> Self {
-        let fallback = config.fallback_on_trap.then_some(initial);
+        let profile = initial.profile();
+        let fallback = (config.fallback_on_trap && matches!(profile, RoutingProfile::Legacy))
+            .then_some(initial);
         Self {
             config,
             initialization,
+            profile,
             signal,
             pending: None,
             draining: Vec::new(),
@@ -111,27 +115,56 @@ impl Controller {
             } else {
                 let config = self.config.clone();
                 let initialization = Arc::clone(&self.initialization);
-                let active = manager.active().id;
+                let current = manager.active();
+                let active = current.id;
+                let profile = self.profile;
+                let profile_matches = current.profile() == profile
+                    && match (profile, config.scoped_grants()) {
+                        (RoutingProfile::Legacy, None) => true,
+                        (RoutingProfile::Scoped(a), Some(b)) => {
+                            a.read_request_uri == b.read_request_uri
+                                && a.rewrite_request_uri == b.rewrite_request_uri
+                                && a.append_header == b.append_header
+                                && a.relay == b.relay
+                        }
+                        _ => false,
+                    };
                 let (sender, result) = mpsc::sync_channel(1);
                 match thread::Builder::new()
                     .name("ksip-reload".into())
                     .spawn(move || {
-                        let candidate = config
-                            .candidate(&initialization.config_digest, active)
-                            .ok()
-                            .and_then(|candidate| {
-                                Generation::stage(
-                                    &candidate.component,
-                                    &initialization,
-                                    candidate.generation,
-                                )
-                                .ok()
-                                .map(|generation| Candidate {
-                                    expected: candidate.expected,
-                                    generation,
-                                    allow_fallback: candidate.allow_fallback,
-                                })
-                            });
+                        let candidate = profile_matches
+                            .then(|| {
+                                config
+                                    .candidate(&initialization.config_digest, active)
+                                    .ok()
+                                    .and_then(|candidate| {
+                                        let staged = match profile {
+                                            RoutingProfile::Legacy => Generation::stage(
+                                                &candidate.component,
+                                                &initialization,
+                                                candidate.generation,
+                                            ),
+                                            RoutingProfile::Scoped(grants)
+                                                if !candidate.allow_fallback =>
+                                            {
+                                                Generation::stage_typed(
+                                                    &candidate.component,
+                                                    &initialization,
+                                                    candidate.generation,
+                                                    grants,
+                                                )
+                                            }
+                                            RoutingProfile::Scoped(_) => return None,
+                                        };
+                                        staged.ok().map(|generation| Candidate {
+                                            expected: candidate.expected,
+                                            generation,
+                                            allow_fallback: candidate.allow_fallback,
+                                        })
+                                    })
+                            })
+                            .flatten();
                         let _ = sender.try_send(candidate);
                     }) {
                     Ok(thread) => self.pending = Some(Pending { result, thread }),

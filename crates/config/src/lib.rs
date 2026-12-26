@@ -873,7 +873,10 @@ impl Config {
                 || raw.stream.is_some()
                 || raw.outbound.is_some()
                 || raw.websocket.is_some()
-                || raw.reload.is_some()
+                || raw
+                    .reload
+                    .as_ref()
+                    .is_some_and(|reload| reload.fallback_on_trap)
                 || raw.services.is_some()
                 || raw.media.is_some()
                 || raw.dispatcher.is_some()
@@ -985,7 +988,7 @@ impl Config {
         if raw.reload.is_some()
             && (raw.registrar.is_some()
                 || csharp_clock
-                || raw.routing.allow_edits
+                || (raw.routing.allow_edits && !scoped_profile)
                 || raw.proxy.as_ref().is_none_or(|proxy| proxy.group.is_some()))
         {
             return Err(ConfigError("incompatible reload configuration"));
@@ -1105,7 +1108,9 @@ impl Config {
             )?;
             let reload = raw
                 .reload
-                .map(|setting| reload::load(path, setting, &component, services.is_some()))
+                .map(|setting| {
+                    reload::load(path, setting, &component, services.is_some(), scoped_grants)
+                })
                 .transpose()?;
             let config_json = serde_json::to_vec(&raw.application)
                 .map_err(|_| ConfigError("cannot serialize application"))?;

@@ -276,10 +276,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let reload = match (
         config.as_ref().and_then(|config| config.reload.as_ref()),
-        prepared.as_ref(),
         generations.as_ref(),
     ) {
-        (Some(reload), Some((_, initialization)), Some(generations)) => {
+        (Some(reload), Some(generations)) => {
             let signal = Arc::new(AtomicBool::new(false));
             signal_hook::flag::register(signal_hook::consts::SIGHUP, Arc::clone(&signal))?;
             logger.emit(
@@ -298,12 +297,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
             Some(crate::reload::Controller::new(
                 reload.clone(),
-                Arc::clone(initialization),
+                Arc::clone(&generations.active().init),
                 signal,
                 generations.active(),
             ))
         }
-        (Some(_), _, _) => return Err("reload requires a configured proxy".into()),
+        (Some(_), _) => return Err("reload requires a configured proxy".into()),
         _ => None,
     };
     drop(prepared);

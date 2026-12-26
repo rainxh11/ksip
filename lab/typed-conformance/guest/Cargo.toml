@@ -11,5 +11,6 @@ wit-bindgen = "=0.49.0"
 [features]
 incompatible = []
 forbidden = []
+reload-v2 = []
 [profile.release]
 panic = "abort"

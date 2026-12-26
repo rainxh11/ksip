@@ -4,8 +4,10 @@ The single-proxy profile supports routing-only replacement via SIGHUP. The
 operator controls the bootstrap, trust key and static host configuration.
 
 An operator may opt in to `[reload]` only for the fixed single-proxy profile.
-Registrar, C# clock, guest edits and proxy groups are incompatible. Native TCP
-and TLS health listeners may remain enabled. In this profile the stateless
+Registrar, C# clock and proxy groups are incompatible. Guest edits remain
+incompatible with legacy 0.1 reload; explicitly granted scoped-v02 edits are
+allowed under the native staged-relay constraints. Native TCP and TLS health
+listeners remain available only for the legacy profile. In this profile the stateless
 guest `sip:route@domain` path is disabled. Only the configured proxy path uses the
 routing generation. The initial `router.wasm` remains the trusted bootstrap
 component loaded by the operator at startup.
@@ -45,6 +47,18 @@ signed manifest must contain `service_profile = "route-lookups-v1"`. The field
 is forbidden when services are absent. A signed candidate cannot modify the
 startup endpoints, service names or permissions; those remain host-owned.
 
+For explicitly configured `profile = "scoped-v02"`, the signed world is
+`ksip:scoped/scoped-router@0.2.0` and every manifest must include a
+`[scoped_grants]` table with all four boolean fields `read_request_uri`,
+`rewrite_request_uri`, `append_header`, and `relay`. Every field, including a
+false value, is required and must equal the immutable operator startup grants.
+Legacy manifests must not include this table. Scoped reload rejects named
+services, fallback opt-in or fallback authorization, legacy components, and
+unsupported profiles; it does not switch ABIs or grants. Scoped candidates are
+compiled and instantiated before activation, but 0.2 has no initialization
+export. See [the typed lab](../../lab/typed-conformance/README.md) for an
+example and the limited loopback process test.
+
 `fallback_on_trap` defaults to false. A candidate authorizes fallback only if
 the operator sets it to true and the signed manifest explicitly includes
 `fallback_sha256`, matching the initial bootstrap component loaded at startup.
@@ -56,7 +70,8 @@ not a later filesystem read. The signer keeps the private key outside KSIP.
 ## Activation and retirement
 
 One background worker verifies and compiles the candidate. It initializes a
-fresh guest before offering the result to the ingress loop. Only that loop can
+fresh legacy guest, or instantiates a scoped guest without an initialization
+export, before offering the result to the ingress loop. Only that loop can
 activate a candidate, after checking the expected generation and unchanged
 configuration. It never replaces a listener or modifies a live guest.
 Transactions and dialogs keep their original generation, including forks and

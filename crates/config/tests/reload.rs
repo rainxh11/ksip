@@ -288,3 +288,86 @@ fn signed_service_profile_is_required_only_for_fixed_services() {
     fs::write(lab.dir.join("candidate.toml"), approved).unwrap();
     assert!(reload.candidate(&configured.config_digest, 1).is_err());
 }
+
+#[test]
+fn scoped_reload_requires_exact_world_and_all_signed_operator_grants() {
+    let lab = Lab::new();
+    let base = BASE.replace("component='router.wasm'", "component='router.wasm'\nprofile='scoped-v02'\nallow_edits=true\n[routing.scoped_grants]\nread_request_uri=true\nrewrite_request_uri=true\nappend_header=true\nrelay=true");
+    let config = lab.config(&format!("{base}{RELOAD}")).unwrap();
+    let reload = config.reload.as_ref().unwrap();
+    let valid = format!(
+        "{}[scoped_grants]\nread_request_uri=true\nrewrite_request_uri=true\nappend_header=true\nrelay=true\n",
+        lab.manifest(&config.config_digest).replace(
+            "ksip:routing/router@0.1.0",
+            "ksip:scoped/scoped-router@0.2.0"
+        )
+    );
+    lab.sign(&valid);
+    assert!(
+        !reload
+            .candidate(&config.config_digest, 1)
+            .unwrap()
+            .allow_fallback
+    );
+    for bad in [
+        valid.replace("ksip:scoped/scoped-router@0.2.0", "ksip:routing/router@0.1.0"),
+        valid.replace("ksip:scoped/scoped-router@0.2.0", "ksip:scoped/scoped-router@0.3.0"),
+        valid.replace("read_request_uri=true\n", ""),
+        valid.replace("rewrite_request_uri=true", "rewrite_request_uri=false"),
+        valid.replace("append_header=true", "append_header=false"),
+        valid.replace("relay=true", "relay=false"),
+        format!("{valid}unrecognized=true\n"),
+        valid.replace("[scoped_grants]", "fallback_sha256='0000000000000000000000000000000000000000000000000000000000000000'\n[scoped_grants]"),
+        valid.replace("expected=1", "expected=0"),
+        valid.replace("generation=2", "generation=1"),
+    ] {
+        lab.sign(&bad);
+        assert!(reload.candidate(&config.config_digest, 1).is_err());
+    }
+    let legacy = lab.load();
+    let legacy_with_grants = format!(
+        "{}[scoped_grants]\nread_request_uri=false\nrewrite_request_uri=false\nappend_header=false\nrelay=false\n",
+        lab.manifest(&legacy.config_digest)
+    );
+    lab.sign(&legacy_with_grants);
+    assert!(
+        legacy
+            .reload
+            .unwrap()
+            .candidate(&legacy.config_digest, 1)
+            .is_err()
+    );
+    assert!(
+        lab.config(&format!("{base}{RELOAD}fallback_on_trap=true\n"))
+            .is_err()
+    );
+}
+
+#[test]
+fn scoped_reload_requires_false_grants_to_be_explicit_too() {
+    let lab = Lab::new();
+    let base = BASE.replace(
+        "component='router.wasm'",
+        "component='router.wasm'\nprofile='scoped-v02'",
+    );
+    let config = lab.config(&format!("{base}{RELOAD}")).unwrap();
+    let reload = config.reload.unwrap();
+    let valid = format!(
+        "{}[scoped_grants]\nread_request_uri=false\nrewrite_request_uri=false\nappend_header=false\nrelay=false\n",
+        lab.manifest(&config.config_digest).replace(
+            "ksip:routing/router@0.1.0",
+            "ksip:scoped/scoped-router@0.2.0"
+        )
+    );
+    lab.sign(&valid);
+    assert!(reload.candidate(&config.config_digest, 1).is_ok());
+    for field in [
+        "read_request_uri=false\n",
+        "rewrite_request_uri=false\n",
+        "append_header=false\n",
+        "relay=false\n",
+    ] {
+        lab.sign(&valid.replace(field, ""));
+        assert!(reload.candidate(&config.config_digest, 1).is_err());
+    }
+}

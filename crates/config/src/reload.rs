@@ -1,5 +1,5 @@
 //! Strict, signed, local routing-only candidate loading.
-use crate::{COMPONENT_LIMIT, ConfigError};
+use crate::{COMPONENT_LIMIT, ConfigError, ScopedGrantsConfig};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -11,7 +11,8 @@ use std::{
 };
 
 const MANIFEST_LIMIT: u64 = 16 * 1024;
-const WORLD: &str = "ksip:routing/router@0.1.0";
+const LEGACY_WORLD: &str = "ksip:routing/router@0.1.0";
+const SCOPED_WORLD: &str = "ksip:scoped/scoped-router@0.2.0";
 
 /// Pinned verification policy. No private keys or host paths are exposed in Debug.
 #[derive(Clone)]
@@ -21,6 +22,7 @@ pub struct ReloadConfig {
     manifest: String,
     bootstrap_sha256: String,
     services_enabled: bool,
+    scoped_grants: Option<ScopedGrantsConfig>,
     pub fallback_on_trap: bool,
 }
 impl fmt::Debug for ReloadConfig {
@@ -56,6 +58,24 @@ struct Manifest {
     world: String,
     fallback_sha256: Option<String>,
     service_profile: Option<String>,
+    scoped_grants: Option<ManifestGrants>,
+}
+/// No defaults: a signed typed manifest must explicitly enumerate every grant.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestGrants {
+    read_request_uri: bool,
+    rewrite_request_uri: bool,
+    append_header: bool,
+    relay: bool,
+}
+impl ManifestGrants {
+    fn matches(&self, grants: ScopedGrantsConfig) -> bool {
+        self.read_request_uri == grants.read_request_uri
+            && self.rewrite_request_uri == grants.rewrite_request_uri
+            && self.append_header == grants.append_header
+            && self.relay == grants.relay
+    }
 }
 fn valid_name(name: &str, suffix: &str, max: usize) -> bool {
     let mut parts = Path::new(name).components();
@@ -111,7 +131,11 @@ pub(crate) fn load(
     raw: RawReload,
     bootstrap: &[u8],
     services_enabled: bool,
+    scoped_grants: Option<ScopedGrantsConfig>,
 ) -> Result<ReloadConfig, ConfigError> {
+    if scoped_grants.is_some() && (raw.fallback_on_trap || services_enabled) {
+        return Err(ConfigError("incompatible scoped reload policy"));
+    }
     if !valid_name(&raw.public_key, ".pub", 255) || !valid_name(&raw.manifest, ".toml", 251) {
         return Err(ConfigError("reload requires sibling filenames"));
     }
@@ -130,11 +154,17 @@ pub(crate) fn load(
         manifest: raw.manifest,
         bootstrap_sha256: format!("{:x}", Sha256::digest(bootstrap)),
         services_enabled,
+        scoped_grants,
         fallback_on_trap: raw.fallback_on_trap,
     })
 }
 
 impl ReloadConfig {
+    /// Immutable operator-scoped grants; `None` denotes the legacy ABI.
+    pub fn scoped_grants(&self) -> Option<ScopedGrantsConfig> {
+        self.scoped_grants
+    }
+
     /// Read once, authenticate the exact manifest bytes, and return verified component bytes.
     /// Any failure is sanitized and must leave the current active generation unchanged.
     pub fn candidate(&self, config_digest: &str, active: u64) -> Result<Candidate, ConfigError> {
@@ -158,11 +188,24 @@ impl ReloadConfig {
             return Err(ConfigError("stale reload generation"));
         }
         if manifest.state_schema != 1
-            || manifest.world != WORLD
+            || manifest.world
+                != if self.scoped_grants.is_some() {
+                    SCOPED_WORLD
+                } else {
+                    LEGACY_WORLD
+                }
             || manifest.config_digest != config_digest
             || !valid_digest(&manifest.config_digest)
         {
             return Err(ConfigError("incompatible reload manifest"));
+        }
+        match (self.scoped_grants, &manifest.scoped_grants) {
+            (Some(expected), Some(actual)) if actual.matches(expected) => {}
+            (None, None) => {}
+            _ => return Err(ConfigError("incompatible signed scoped grants")),
+        }
+        if self.scoped_grants.is_some() && manifest.fallback_sha256.is_some() {
+            return Err(ConfigError("scoped reload does not permit fallback"));
         }
         if !matches!(
             (self.services_enabled, manifest.service_profile.as_deref()),

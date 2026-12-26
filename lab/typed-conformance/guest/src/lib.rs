@@ -65,7 +65,11 @@ impl Guest for Fixture {
         if ctx
             .append_header(&Header {
                 name: "X-Policy-Trace".into(),
-                value: b"yes".to_vec(),
+                value: if cfg!(feature = "reload-v2") {
+                    b"v2".to_vec()
+                } else {
+                    b"yes".to_vec()
+                },
             })
             .is_err()
         {

@@ -52,10 +52,51 @@ grant guest capabilities. Native proxy validation still restricts target and
 header edits, and the transaction owner performs revision-checked commit.
 
 Scoped-v02 currently requires a configured single trusted UDP proxy and
-rejects access, registrar, WS, TCP/TLS, outbound, reload, named services,
-media, dispatcher, proxy groups and `--dns-pin` combinations before binding.
-The signed reload format remains 0.1-only. The 0.2 WIT has no initialization
+rejects access, registrar, WS, TCP/TLS, outbound, named services, media,
+dispatcher, proxy groups and `--dns-pin` combinations before binding. Signed
+reload is supported only with the same typed profile and grants, and with
+fallback disabled. The 0.2 WIT has no initialization
 export; startup compiles and instantiates the component before binding, but
 does not run a policy event as a readiness probe. Active manager generations
 pin their immutable ABI and grants, and activation rejects changes to either.
 This is a restricted relay profile, not 0.2 SIP or SDK parity.
+
+## Signed scoped reload
+
+Use the existing pinned Ed25519 public-key and detached-signature reload setup
+with `fallback_on_trap = false`. The signed manifest must name the 0.2 world
+and explicitly list **all four** operator grants, including any false values:
+
+```toml
+expected = 1
+generation = 2
+component = "candidate.wasm"
+sha256 = "<64 lowercase hex characters>"
+config_digest = "<current application config digest>"
+state_schema = 1
+world = "ksip:scoped/scoped-router@0.2.0"
+
+[scoped_grants]
+read_request_uri = true
+rewrite_request_uri = true
+append_header = true
+relay = true
+```
+
+The manifest's grants must exactly match startup policy, not expand, reduce,
+or default it. Missing or unknown flags, typed fallback authorization, other
+worlds, incompatible components, signature or digest failures, and nonconsecutive
+sequences are rejected without changing the active generation. An operator may
+sign known-good previous component bytes as a new consecutive generation to
+roll back behavior; existing in-flight leases retain their original component
+and grants. Normal 0.1 signed manifests
+retain their existing format. Changing ABI, grants or configuration requires a
+restart and a separately authorized startup configuration.
+
+Sequence checks apply within the running process: `expected` must equal the
+active ID and `generation` must be exactly one greater. The loader does not
+persist an anti-rollback counter across restart; a restart returns to the
+configured bootstrap generation. Do not treat this as cross-restart rollback
+protection or a production key-management procedure. The lab creates and
+destroys a synthetic signing key in a temporary directory and exercises real
+HUP activation on loopback with Docker networking disabled.

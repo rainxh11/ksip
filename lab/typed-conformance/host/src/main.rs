@@ -37,6 +37,7 @@ fn main() -> Result<()> {
     let incompatible = std::fs::read(paths.next().context("incompatible component path")?)?;
     let forbidden = std::fs::read(paths.next().context("forbidden component path")?)?;
     let legacy = std::fs::read(paths.next().context("legacy component path")?)?;
+    let v2 = std::fs::read(paths.next().context("typed v2 component path")?)?;
     ensure!(
         Runtime::compile(&valid).is_err(),
         "legacy host accepted typed component"
@@ -241,7 +242,7 @@ fn main() -> Result<()> {
         ),
         "grant change activated"
     );
-    let second = Generation::stage_typed(&valid, &init, 2, all())
+    let second = Generation::stage_typed(&v2, &init, 2, all())
         .map_err(|e| anyhow::anyhow!("stage second: {e:?}"))?;
     ensure!(
         matches!(
@@ -257,11 +258,68 @@ fn main() -> Result<()> {
         manager.active().id == 2 && pinned.id == 1,
         "typed generation not pinned"
     );
+    let active_result = manager
+        .active()
+        .propose_typed(request("INVITE", 7), |_, _| true)
+        .map_err(|_| anyhow::anyhow!("active invocation failed"))?
+        .map_err(|_| anyhow::anyhow!("active proposal denied"))?;
+    ensure!(
+        active_result
+            .1
+            .headers
+            .iter()
+            .any(|h| h.name == "X-Policy-Trace" && h.value == b"v2"),
+        "new generation marker missing"
+    );
+    let old_result = pinned
+        .propose_typed(request("INVITE", 7), |_, _| true)
+        .map_err(|_| anyhow::anyhow!("pinned invocation failed"))?
+        .map_err(|_| anyhow::anyhow!("pinned proposal denied"))?;
+    ensure!(
+        old_result
+            .1
+            .headers
+            .iter()
+            .any(|h| h.name == "X-Policy-Trace" && h.value == b"yes"),
+        "pinned generation changed"
+    );
+
     ensure!(
         pinned
             .propose_typed(request("INVITE", 7), |_, _| true)
             .is_ok_and(|r| r.is_ok()),
         "pinned typed generation stopped working"
+    );
+    let pinned_second = manager.active();
+    let restored = Generation::stage_typed(&valid, &init, 3, all())
+        .map_err(|e| anyhow::anyhow!("stage authorized rollback: {e:?}"))?;
+    manager
+        .activate(2, restored)
+        .map_err(|e| anyhow::anyhow!("activate authorized rollback: {e:?}"))?;
+    let restored_result = manager
+        .active()
+        .propose_typed(request("INVITE", 7), |_, _| true)
+        .map_err(|_| anyhow::anyhow!("restored invocation failed"))?
+        .map_err(|_| anyhow::anyhow!("restored proposal denied"))?;
+    ensure!(
+        restored_result
+            .1
+            .headers
+            .iter()
+            .any(|h| h.name == "X-Policy-Trace" && h.value == b"yes"),
+        "authorized rollback did not restore v1 behavior"
+    );
+    let second_result = pinned_second
+        .propose_typed(request("INVITE", 7), |_, _| true)
+        .map_err(|_| anyhow::anyhow!("v2 pinned invocation failed"))?
+        .map_err(|_| anyhow::anyhow!("v2 pinned proposal denied"))?;
+    ensure!(
+        second_result
+            .1
+            .headers
+            .iter()
+            .any(|h| h.name == "X-Policy-Trace" && h.value == b"v2"),
+        "v2 pinned generation changed during rollback"
     );
     ensure!(
         manager.collect(&[]).is_empty(),
@@ -271,6 +329,11 @@ fn main() -> Result<()> {
     ensure!(
         manager.collect(&[]) == vec![1],
         "unpinned typed generation not drained"
+    );
+    drop(pinned_second);
+    ensure!(
+        manager.collect(&[]) == vec![2],
+        "unpinned v2 generation not drained"
     );
     let denied = Generation::stage_typed(&valid, &init, 9, ScopedGrants::default())
         .map_err(|e| anyhow::anyhow!("stage denied: {e:?}"))?;
