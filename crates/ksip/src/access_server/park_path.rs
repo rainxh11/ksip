@@ -24,8 +24,6 @@ struct Entry<G> {
     transaction: TransactionId,
     revision: u64,
     call_id: String,
-    cancel_attempted: bool,
-    wake_submitted: bool,
     identity: Identity,
     fingerprint: Option<String>,
     correlation: ksip_transaction::parking::Correlation,
@@ -61,40 +59,6 @@ pub enum Error {
     Ambiguous,
 }
 
-/// Authorized policy data prepared from the trusted PBX INVITE. The callee is
-/// always the exact identity AoR; caller/display must be validated by the host.
-pub struct WakeDetails {
-    pub caller: String,
-    pub display: String,
-    pub timeout: std::time::Duration,
-}
-pub enum Begin {
-    Existing {
-        id: u64,
-        outcome: Outcome,
-    },
-    Started {
-        staged: Staged,
-        submit: Result<(), push::worker::SubmitError>,
-    },
-    Rejected(StageFailure),
-    Invalid,
-}
-pub struct Routed {
-    pub id: u64,
-    pub outcome: Outcome,
-    pub cancel: Option<Result<(), push::worker::SubmitError>>,
-}
-pub struct Claimed {
-    pub id: u64,
-    pub actions: Vec<Action>,
-    pub cancel: Option<Result<(), push::worker::SubmitError>>,
-}
-pub struct Timed {
-    pub id: u64,
-    pub actions: Vec<Action>,
-    pub cancel: Option<Result<(), push::worker::SubmitError>>,
-}
 fn fingerprint(call_id: &str) -> String {
     let digest = Sha256::digest(call_id.as_bytes());
     let mut out = String::with_capacity(64);
@@ -123,205 +87,6 @@ impl<G> Path<G> {
         })
     }
 
-    /// Handle one already-authorized PBX INVITE. Native retransmission matching
-    /// happens before admission, so duplicates never enqueue another wake.
-    #[allow(clippy::too_many_arguments)]
-    pub fn begin<A: push::Authenticator + 'static>(
-        &mut self,
-        config: ksip_transaction::Config,
-        peer: std::net::SocketAddr,
-        message: Message,
-        identity: Identity,
-        device: NonZeroU64,
-        registration_revision: u64,
-        now_ms: u64,
-        pin: Arc<G>,
-        details: WakeDetails,
-        worker: &push::worker::Worker<A>,
-    ) -> Begin {
-        if !matches!(message.start_line(), ksip_sip::StartLine::Request { method, .. } if method == "INVITE")
-        {
-            return Begin::Invalid;
-        }
-        match self.receive(message.clone(), Endpoint::Udp(peer), now_ms) {
-            Ok(Some((id, outcome))) => return Begin::Existing { id, outcome },
-            Err(_) => return Begin::Invalid,
-            Ok(None) => {}
-        }
-        if peer != config.trusted_ingress {
-            return Begin::Invalid;
-        }
-        let mut engine = Engine::new(config);
-        let initial = engine.receive(message, peer, now_ms);
-        let Some((transaction, revision)) = initial.actions.iter().find_map(|a| match a {
-            Action::Route { id, revision, .. } => Some((*id, *revision)),
-            _ => None,
-        }) else {
-            return Begin::Invalid;
-        };
-        let tenant = identity.tenant.clone();
-        let callee = identity.aor.clone();
-        let staged = match self.stage(
-            engine,
-            transaction,
-            revision,
-            identity,
-            device,
-            registration_revision,
-            now_ms,
-            pin,
-        ) {
-            Ok(staged) => staged,
-            Err(failure) => return Begin::Rejected(failure),
-        };
-        let effect_id = format!("wake:{}", fingerprint(&staged.call_id));
-        let submit = worker.submit_call(
-            &tenant,
-            &effect_id,
-            push::worker::CallEvent::Wake {
-                call_id: staged.call_id.clone(),
-                callee,
-                caller: details.caller,
-                display: details.display,
-            },
-            details.timeout,
-        );
-        if submit.is_ok() {
-            self.entries
-                .get_mut(&staged.id)
-                .expect("staged entry")
-                .wake_submitted = true;
-            return Begin::Started { staged, submit };
-        }
-        let entry = self.entries.get_mut(&staged.id).expect("staged entry");
-        entry.owner.close(entry.transaction);
-        let actions = entry
-            .engine
-            .abort_parked_invite(entry.transaction, entry.revision, now_ms);
-        if let Some(key) = entry.fingerprint.take() {
-            self.fingerprints.remove(&key);
-        }
-        Begin::Started {
-            staged: Staged {
-                ringing: actions,
-                ..staged
-            },
-            submit,
-        }
-    }
-
-    fn cancel_push<A: push::Authenticator + 'static>(
-        &mut self,
-        id: u64,
-        worker: &push::worker::Worker<A>,
-        timeout: std::time::Duration,
-    ) -> Option<Result<(), push::worker::SubmitError>> {
-        let entry = self.entries.get_mut(&id)?;
-        if !entry.wake_submitted || entry.cancel_attempted {
-            return None;
-        }
-        entry.cancel_attempted = true;
-        let effect_id = format!("cancel:{}", fingerprint(&entry.call_id));
-        Some(worker.submit_call(
-            &entry.identity.tenant,
-            &effect_id,
-            push::worker::CallEvent::Cancel {
-                call_id: entry.call_id.clone(),
-                callee: entry.identity.aor.clone(),
-            },
-            timeout,
-        ))
-    }
-
-    /// The server calls this before its ordinary call owner for each packet.
-    pub fn receive_and_notify<A: push::Authenticator + 'static>(
-        &mut self,
-        message: Message,
-        endpoint: Endpoint,
-        now_ms: u64,
-        worker: &push::worker::Worker<A>,
-        timeout: std::time::Duration,
-    ) -> Result<Option<Routed>, Error> {
-        let Some((id, outcome)) = self.receive(message, endpoint, now_ms)? else {
-            return Ok(None);
-        };
-        let terminal = self
-            .entries
-            .get(&id)
-            .is_some_and(|entry| entry.fingerprint.is_none());
-        let cancel = if terminal {
-            self.cancel_push(id, worker, timeout)
-        } else {
-            None
-        };
-        Ok(Some(Routed {
-            id,
-            outcome,
-            cancel,
-        }))
-    }
-
-    /// The server calls this on an authenticated, committed REGISTER wake.
-    #[allow(clippy::too_many_arguments)]
-    pub fn registered_and_notify<A: push::Authenticator + 'static>(
-        &mut self,
-        wake: &push::contact::Wake,
-        event: &DeviceEvent,
-        endpoint: Endpoint,
-        now_ms: u64,
-        devices: &mut Store,
-        registrar: &mut Registrar,
-        flow_live: impl FnOnce(NonZeroU64) -> bool,
-        worker: &push::worker::Worker<A>,
-        timeout: std::time::Duration,
-    ) -> Result<Claimed, Error> {
-        let (id, actions) =
-            self.registered(wake, event, endpoint, now_ms, devices, registrar, flow_live)?;
-        let cancel = self.cancel_push(id, worker, timeout);
-        Ok(Claimed {
-            id,
-            actions,
-            cancel,
-        })
-    }
-
-    pub fn tick_and_notify<A: push::Authenticator + 'static>(
-        &mut self,
-        now_ms: u64,
-        worker: &push::worker::Worker<A>,
-        timeout: std::time::Duration,
-    ) -> Vec<Timed> {
-        let actions = self.tick(now_ms);
-        let terminal: Vec<_> = self
-            .entries
-            .iter()
-            .filter_map(|(id, entry)| {
-                (entry.fingerprint.is_none() && entry.wake_submitted && !entry.cancel_attempted)
-                    .then_some(*id)
-            })
-            .collect();
-        let mut output: Vec<_> = actions
-            .into_iter()
-            .map(|(id, actions)| Timed {
-                id,
-                actions,
-                cancel: None,
-            })
-            .collect();
-        for id in terminal {
-            let cancel = self.cancel_push(id, worker, timeout);
-            if let Some(event) = output.iter_mut().find(|event| event.id == id) {
-                event.cancel = cancel;
-            } else {
-                output.push(Timed {
-                    id,
-                    actions: vec![],
-                    cancel,
-                });
-            }
-        }
-        output
-    }
     /// `engine` already contains the trusted PBX's admitted initial INVITE.
     /// This consumes and retains it, so no other owner may process that call.
     /// Return the Call-ID for the gateway wake event. The journal and bounded
@@ -447,8 +212,6 @@ impl<G> Path<G> {
                 transaction,
                 revision: parked_revision,
                 call_id: call_id.clone(),
-                cancel_attempted: false,
-                wake_submitted: false,
                 identity,
                 fingerprint: Some(key),
                 correlation,
@@ -604,6 +367,40 @@ impl<G> Path<G> {
         self.entries
             .retain(|_, entry| !entry.engine.live_generations().is_empty());
         before - self.entries.len()
+    }
+    pub fn contains_id(&self, id: u64) -> bool {
+        self.entries.contains_key(&id)
+    }
+    /// A known Call-ID is retained even when a dialog URI is unsupported, so
+    /// the server can fail closed instead of handing it to another engine.
+    pub fn owns_message(&self, message: &Message) -> bool {
+        message.transaction_fields().is_ok_and(|fields| {
+            self.entries
+                .values()
+                .any(|entry| entry.call_id == fields.call_id)
+        })
+    }
+    /// Check a journal reservation immediately before submitting its wake.
+    pub fn is_waiting(&self, id: u64, now_ms: u64) -> bool {
+        self.entries.get(&id).is_some_and(|entry| {
+            entry.fingerprint.is_some()
+                && entry
+                    .engine
+                    .parked_invite_pending(entry.transaction, entry.revision, now_ms)
+        })
+    }
+
+    /// Abort a wait when a local durable-intent reservation was not accepted.
+    pub fn abort_staged(&mut self, id: u64, now_ms: u64) -> Result<Vec<Action>, Error> {
+        let entry = self.entries.get_mut(&id).ok_or(Error::Missing)?;
+        entry.owner.close(entry.transaction);
+        let actions = entry
+            .engine
+            .abort_parked_invite(entry.transaction, entry.revision, now_ms);
+        if let Some(key) = entry.fingerprint.take() {
+            self.fingerprints.remove(&key);
+        }
+        Ok(actions)
     }
     pub fn resolve_send(
         &self,
@@ -798,50 +595,30 @@ mod tests {
         );
     }
     #[test]
-    fn rejected_push_admission_fails_closed_and_retains_native_transaction() {
+    fn quota_failure_returns_native_engine_and_response() {
         let (_, _, event) = register();
-        let mut path = Path::new(4).unwrap();
-        let client = push::PushClient::new(
-            addr("127.0.0.1:1"),
-            "different-tenant",
-            push::GatewayAuth::new(b"01234567890123456789012345678901").unwrap(),
-        )
-        .unwrap();
-        let worker = push::worker::Worker::new(client).unwrap();
-        let config = Config {
-            advertised: addr("127.0.0.1:5060"),
-            trusted_ingress: addr("127.0.0.1:5061"),
-            upstream: addr("127.0.0.1:5070"),
-            alternate: None,
-            domain: "sip.lab.invalid".into(),
-            target_domain: "asterisk-a.invalid".into(),
-            max_transactions: 8,
-        };
-        let begin = path.begin(
-            config,
-            addr("127.0.0.1:5061"),
-            invite(),
-            Identity {
-                tenant: "tenant-a".into(),
-                aor: AOR.into(),
-            },
-            event.device.get(),
-            event.registration_revision,
-            1_000,
-            Arc::new(()),
-            WakeDetails {
-                caller: "sip:a@client.invalid".into(),
-                display: "Caller".into(),
-                timeout: std::time::Duration::from_secs(1),
-            },
-            &worker,
-        );
-        let Begin::Started { staged, submit } = begin else {
-            panic!("expected completed admission")
-        };
-        assert_eq!(submit, Err(push::worker::SubmitError::Denied));
-        assert_eq!(staged.ringing.len(), 1);
-        let Action::Send { bytes, .. } = &staged.ringing[0] else {
+        let mut path = Path::new(1).unwrap();
+        let _first = stage(&mut path, &event);
+        let (engine, id, revision) = engine();
+        let failure = path
+            .stage(
+                engine,
+                id,
+                revision,
+                Identity {
+                    tenant: "tenant-a".into(),
+                    aor: AOR.into(),
+                },
+                event.device.get(),
+                event.registration_revision,
+                1_002,
+                Arc::new(()),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(failure.error, Error::Capacity);
+        assert_eq!(failure.actions.len(), 1);
+        let Action::Send { bytes, .. } = &failure.actions[0] else {
             panic!("send")
         };
         let response = Message::parse_datagram(bytes, &ParseLimits::default()).unwrap();
@@ -849,12 +626,14 @@ mod tests {
             response.start_line(),
             ksip_sip::StartLine::Response { status: 503, .. }
         ));
-        assert!(path.fingerprints.is_empty());
-        let (_, retransmit) = path
-            .receive(invite(), Endpoint::Udp(addr("127.0.0.1:5061")), 1_001)
-            .unwrap()
-            .unwrap();
-        assert_eq!(retransmit.actions.len(), 1);
+        let mut engine = *failure.engine;
+        assert_eq!(
+            engine
+                .receive(invite(), addr("127.0.0.1:5061"), 1_003)
+                .actions
+                .len(),
+            1
+        );
     }
     #[test]
     fn duplicate_and_cancel_remove_wake_and_release_bounded_capacity() {
