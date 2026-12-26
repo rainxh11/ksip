@@ -20,6 +20,7 @@ mod fork_challenge_tests;
 mod fork_media_ownership;
 #[cfg(test)]
 mod fork_media_tests;
+mod media_update;
 pub mod parked_native;
 pub mod parking;
 mod stream_routes;
@@ -289,15 +290,18 @@ struct Dialog {
     callee_tag: String,
     caller_target: String,
     callee_target: String,
+    target_refresh_id: TransactionId,
     peer: SocketAddr,
     caller: SocketAddr,
     caller_endpoint: flow::Endpoint,
     peer_endpoint: flow::Endpoint,
     expires: u64,
     caller_cseq: u32,
+    caller_accepted_cseq: Option<u32>,
     caller_request_cseq: u32,
     caller_cseq_offset: u32,
     callee_cseq: u32,
+    callee_accepted_cseq: Option<u32>,
     callee_request_cseq: u32,
     caller_bye: Option<TransactionId>,
     callee_bye: Option<TransactionId>,
@@ -1654,9 +1658,95 @@ impl Engine {
         to_tag: Option<&str>,
         source: SocketAddr,
         uri: &str,
+        now: u64,
     ) -> Option<(SocketAddr, u64)> {
-        self.dialog_for_request(key, to_tag, source, uri)
+        self.dialog_for_request(key, to_tag, source, uri, now)
             .map(|dialog| (dialog.endpoints_from(source).1.peer(), dialog.generation))
+    }
+    fn successful_dialog_ack_target(
+        &self,
+        dialog: &Dialog,
+        key: &Key,
+        source: SocketAddr,
+        now: u64,
+    ) -> Option<String> {
+        let from_caller = source == dialog.caller;
+        let accepted = if from_caller {
+            dialog.caller_accepted_cseq
+        } else {
+            dialog.callee_accepted_cseq
+        };
+        // Keep the latest success for the dialog lifetime. Older successes are
+        // eligible only while their bounded native transaction is retained.
+        let retained = self.transactions.iter().find(|tx| {
+            tx.source_endpoint == dialog.endpoints_from(source).0
+                && tx.key.cseq == key.cseq
+                && now < tx.deadline
+                && tx.last_status.is_some_and(|s| (200..300).contains(&s))
+                && (tx.refresh.as_ref().is_some_and(|refresh| {
+                    refresh.matches(dialog) && refresh.initiator_is_caller == from_caller
+                }) || (from_caller && tx.id == dialog.media_id && tx.refresh.is_none()))
+        });
+        if let Some(tx) = retained {
+            let response = tx
+                .cached
+                .as_ref()
+                .and_then(|bytes| Message::parse_datagram(bytes, &ParseLimits::default()).ok());
+            if let Some(response) = response
+                && response.transaction_fields().is_ok_and(|fields| {
+                    if from_caller {
+                        fields.from_tag == Some(dialog.caller_tag.as_str())
+                            && fields.to_tag == Some(dialog.callee_tag.as_str())
+                    } else {
+                        fields.from_tag == Some(dialog.callee_tag.as_str())
+                            && fields.to_tag == Some(dialog.caller_tag.as_str())
+                    }
+                })
+            {
+                return contact_target(&response);
+            }
+        }
+        (accepted == Some(key.cseq)).then(|| {
+            if from_caller {
+                dialog.callee_target.clone()
+            } else {
+                dialog.caller_target.clone()
+            }
+        })
+    }
+    fn non2xx_ack_matches(
+        &self,
+        key: &Key,
+        to_tag: Option<&str>,
+        endpoint: flow::Endpoint,
+        now: u64,
+    ) -> bool {
+        let Some(to_tag) = to_tag else {
+            return false;
+        };
+        self.transactions.iter().any(|tx| {
+            if tx.source_endpoint != endpoint
+                || tx.key.method != "INVITE"
+                || !key.matches_invite(&tx.key)
+                || now >= tx.deadline
+            {
+                return false;
+            }
+            let cached = if let Some(group) = self.forks.iter().find(|g| g.primary == tx.id) {
+                if !group.complete || group.accepted {
+                    return false;
+                }
+                group.cached.as_ref()
+            } else {
+                if !tx.last_status.is_some_and(|s| s >= 300) {
+                    return false;
+                }
+                tx.cached.as_ref()
+            };
+            cached
+                .and_then(|bytes| Message::parse_datagram(bytes, &ParseLimits::default()).ok())
+                .is_some_and(|m| m.transaction_fields().ok().and_then(|f| f.to_tag) == Some(to_tag))
+        })
     }
     fn dialog_for_request(
         &self,
@@ -1664,6 +1754,7 @@ impl Engine {
         to_tag: Option<&str>,
         source: SocketAddr,
         uri: &str,
+        now: u64,
     ) -> Option<&Dialog> {
         self.dialogs.iter().find(|d| {
             d.call_id == key.call_id
@@ -1671,11 +1762,15 @@ impl Engine {
                 && ((source == d.caller
                     && key.from_tag.as_deref() == Some(&d.caller_tag)
                     && to_tag == Some(&d.callee_tag)
-                    && uri == d.callee_target)
+                    && (key.method == "ACK" || uri == d.callee_target))
                     || (source == d.peer
                         && key.from_tag.as_deref() == Some(&d.callee_tag)
                         && to_tag == Some(&d.caller_tag)
-                        && uri == d.caller_target))
+                        && (key.method == "ACK" || uri == d.caller_target)))
+                && (key.method != "ACK"
+                    || self
+                        .successful_dialog_ack_target(d, key, source, now)
+                        .is_some_and(|target| target == uri))
         })
     }
     /// Identify traffic associated with existing native state for ingress admission.
@@ -1730,6 +1825,7 @@ impl Engine {
                                 message.transaction_fields().ok().and_then(|f| f.to_tag),
                                 peer,
                                 uri,
+                                0,
                             )
                             .is_some())
             }
@@ -1987,11 +2083,13 @@ impl Engine {
         {
             return self.delayed_ack(index, message, key, peer, now);
         }
+        if self.media_enabled && method == "UPDATE" {
+            return self.reject_media_update(&message, &key, peer, uri, now);
+        }
         if self.media_enabled
-            && ((method == "UPDATE")
-                || (method != "INVITE"
-                    && !(self.transfer_enabled && method == "NOTIFY")
-                    && !message.body().is_empty()))
+            && method != "INVITE"
+            && !(self.transfer_enabled && method == "NOTIFY")
+            && !message.body().is_empty()
         {
             return handled(vec![]);
         }
@@ -2175,7 +2273,7 @@ impl Engine {
                 return handled(vec![]);
             }
             let tag = message.transaction_fields().ok().and_then(|f| f.to_tag);
-            if let Some(dialog) = self.dialog_for_request(&key, tag, peer, uri) {
+            if let Some(dialog) = self.dialog_for_request(&key, tag, peer, uri, now) {
                 let endpoints = dialog.endpoints_from(peer);
                 let destination = endpoints.1.peer();
                 let routes = self
@@ -2216,13 +2314,6 @@ impl Engine {
                                 }
                         })
                 });
-                if matching_refresh.is_some_and(|i| {
-                    self.transactions[i]
-                        .last_status
-                        .is_none_or(|s| !(200..300).contains(&s))
-                }) {
-                    return handled(vec![]);
-                }
                 if self.next_id == u64::MAX {
                     return handled(vec![]);
                 }
@@ -2255,7 +2346,7 @@ impl Engine {
         let dialog_destination = access_route
             .as_ref()
             .map(|route| (route.destination, route.generation))
-            .or_else(|| self.dialog_destination(&key, tag, peer, uri));
+            .or_else(|| self.dialog_destination(&key, tag, peer, uri, now));
         let in_dialog = (matches!(method, "BYE" | "INVITE")
             || (self.transfer_enabled && matches!(method, "REFER" | "NOTIFY"))
             || (method == "UPDATE"
@@ -3039,7 +3130,7 @@ impl Engine {
                 }) {
                     return handled(vec![]);
                 }
-                if tx.last_status.is_some_and(|s| s >= 300) {
+                if !tx.timed_out && tx.last_status.is_some_and(|s| s >= 300) {
                     return handled(vec![]);
                 }
             }
@@ -3290,15 +3381,18 @@ impl Engine {
                     callee_tag: to_tag.into(),
                     caller_target,
                     callee_target,
+                    target_refresh_id: tx.id,
                     peer,
                     caller: tx.source,
                     caller_endpoint: tx.source_endpoint,
                     peer_endpoint: tx.destination_endpoint.unwrap_or(flow::Endpoint::Udp(peer)),
                     expires: now.saturating_add(DIALOG_LIFETIME),
                     caller_cseq: tx.key.cseq,
+                    caller_accepted_cseq: Some(tx.key.cseq),
                     caller_request_cseq: tx.key.cseq,
                     caller_cseq_offset: 0,
                     callee_cseq: 0,
+                    callee_accepted_cseq: None,
                     callee_request_cseq: 0,
                     caller_bye: None,
                     callee_bye: None,
@@ -3470,18 +3564,28 @@ impl Engine {
             if previous_final.is_none()
                 && (200..300).contains(&status)
                 && let Some(refresh) = &tx.refresh
-                && let Some(dialog) = self
-                    .dialogs
-                    .iter_mut()
-                    .find(|d| refresh.matches(d) && !d.terminating())
-                && let Some(contact) = contact_target(&message)
+                && let Some(dialog) = self.dialogs.iter_mut().find(|d| refresh.matches(d))
             {
-                if refresh.initiator_is_caller {
-                    dialog.caller_target = refresh.proposed_contact.clone();
-                    dialog.callee_target = contact;
+                let accepted = if refresh.initiator_is_caller {
+                    &mut dialog.caller_accepted_cseq
                 } else {
-                    dialog.callee_target = refresh.proposed_contact.clone();
-                    dialog.caller_target = contact;
+                    &mut dialog.callee_accepted_cseq
+                };
+                *accepted = Some(accepted.map_or(tx.key.cseq, |n| n.max(tx.key.cseq)));
+                // A late success needs its ACK, but cannot replace targets
+                // already committed by a newer request on either dialog leg.
+                if !dialog.terminating()
+                    && tx.id.0 >= dialog.target_refresh_id.0
+                    && let Some(contact) = contact_target(&message)
+                {
+                    dialog.target_refresh_id = tx.id;
+                    if refresh.initiator_is_caller {
+                        dialog.caller_target = refresh.proposed_contact.clone();
+                        dialog.callee_target = contact;
+                    } else {
+                        dialog.callee_target = refresh.proposed_contact.clone();
+                        dialog.caller_target = contact;
+                    }
                 }
             }
             if tx.key.method == "INVITE"
@@ -3558,12 +3662,14 @@ impl Engine {
                     callee_tag: to.into(),
                     caller_target,
                     callee_target,
+                    target_refresh_id: tx.id,
                     peer,
                     caller: tx.source,
                     caller_endpoint: tx.source_endpoint,
                     peer_endpoint: tx.destination_endpoint.unwrap_or(flow::Endpoint::Udp(peer)),
                     expires: now.saturating_add(DIALOG_LIFETIME),
                     caller_cseq: tx.key.cseq,
+                    caller_accepted_cseq: Some(tx.key.cseq),
                     caller_request_cseq: if Some(tx.source) == self.access_update_pbx {
                         tx.key.cseq.max(tx.early_access_update_cseq)
                     } else {
@@ -3571,6 +3677,7 @@ impl Engine {
                     },
                     caller_cseq_offset: u32::from(tx.digest.is_some()),
                     callee_cseq: 0,
+                    callee_accepted_cseq: None,
                     callee_request_cseq: if Some(peer) == self.access_update_pbx {
                         tx.early_access_update_cseq
                     } else {

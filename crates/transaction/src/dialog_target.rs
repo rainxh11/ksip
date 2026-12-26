@@ -85,6 +85,10 @@ impl Engine {
             .transactions
             .iter()
             .any(|tx| tx.source_endpoint == endpoint && tx.key == key);
+        // Exact non-2xx ACKs must reach native transaction absorption even
+        // though they do not authorize end-to-end dialog forwarding.
+        let non2xx_ack =
+            method == "ACK" && self.non2xx_ack_matches(&key, fields.to_tag, endpoint, now);
         let mut matches = self.dialogs.iter().filter_map(|dialog| {
             if dialog.call_id != key.call_id
                 || now >= dialog.expires
@@ -92,38 +96,33 @@ impl Engine {
             {
                 return None;
             }
-            let (target, last_invite, last_request) = if dialog.caller_endpoint == endpoint
+            let (target, last_request) = if dialog.caller_endpoint == endpoint
                 && key.from_tag.as_deref() == Some(dialog.caller_tag.as_str())
                 && fields.to_tag == Some(dialog.callee_tag.as_str())
             {
-                (
-                    &dialog.callee_target,
-                    dialog.caller_cseq,
-                    dialog.caller_request_cseq,
-                )
+                (&dialog.callee_target, dialog.caller_request_cseq)
             } else if dialog.peer_endpoint == endpoint
                 && key.from_tag.as_deref() == Some(dialog.callee_tag.as_str())
                 && fields.to_tag == Some(dialog.caller_tag.as_str())
             {
-                (
-                    &dialog.caller_target,
-                    dialog.callee_cseq,
-                    dialog.callee_request_cseq,
-                )
+                (&dialog.caller_target, dialog.callee_request_cseq)
             } else {
                 return None;
             };
-            let valid_sequence = if method == "ACK" {
-                last_invite > 0 && key.cseq == last_invite
+            if method == "ACK" {
+                if non2xx_ack {
+                    Some(target.clone())
+                } else {
+                    self.successful_dialog_ack_target(dialog, &key, endpoint.peer(), now)
+                }
             } else {
-                key.cseq > last_request || duplicate
-            };
-            valid_sequence.then_some(target)
+                (key.cseq > last_request || duplicate).then(|| target.clone())
+            }
         });
         let target = matches.next()?;
         if matches.next().is_some() {
             return None;
         }
-        Some(target.clone())
+        Some(target)
     }
 }
