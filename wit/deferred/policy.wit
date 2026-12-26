@@ -34,3 +34,17 @@ interface policy {
 world deferred-policy {
     export policy;
 }
+
+/// Additional opt-in for a second, distinct, authenticated device on a
+/// still-ringing call. The first branch is already committed. Only ordinary
+/// registration events qualify. Native code verifies the binding again,
+/// limits the fork to two branches and discards late results after a final.
+interface late-fork {
+    use policy.{registration-event, resolution};
+    authorize: func(input: registration-event) -> resolution;
+}
+
+world late-fork-policy {
+    export policy;
+    export late-fork;
+}
