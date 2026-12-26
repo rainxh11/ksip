@@ -4,6 +4,7 @@
 mod challenges;
 mod media;
 mod proxy;
+mod redirect;
 mod registrar;
 mod unavailable;
 mod uri;
