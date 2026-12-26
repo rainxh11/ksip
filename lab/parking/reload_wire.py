@@ -1,0 +1,225 @@
+"""Signed generation swaps while real access-profile calls are parked.
+
+Only for an isolated Docker --network none container with synthetic identities.
+"""
+import hashlib
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import ThreadingHTTPServer
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import parking_wire as gate
+import access_server_wire as base
+
+
+def run(*args):
+    subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+
+
+def sign(root, key, expected, generation, component):
+    content = (root / component).read_bytes()
+    digest = hashlib.sha256(b'{"domain":"local.sip"}').hexdigest()
+    manifest = (f'expected={expected}\ngeneration={generation}\ncomponent="{component}"\n'
+                f'sha256="{hashlib.sha256(content).hexdigest()}"\nconfig_digest="{digest}"\n'
+                'state_schema=1\nworld="ksip:routing/router@0.1.0"\n')
+    temporary = root / "candidate.next"
+    signature = root / "candidate.next.sig"
+    temporary.write_text(manifest)
+    run("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", str(key), "-in", str(temporary), "-out", str(signature))
+    assert signature.stat().st_size == 64
+    os.replace(signature, root / "candidate.toml.sig")
+    os.replace(temporary, root / "candidate.toml")
+
+
+def wait_log(path, text, count, process, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.read_text(errors="replace").count(text) >= count:
+            return
+        if process.poll() is not None:
+            raise AssertionError("server exited during generation test")
+        time.sleep(.05)
+    raise AssertionError(f"missing log event {text!r}")
+
+
+def response(code, call_id):
+    return gate.status_for(code, "INVITE", call_id)
+
+
+def main():
+    if not Path("/.dockerenv").is_file() or set(os.listdir("/sys/class/net")) != {"lo"}:
+        raise SystemExit("run only inside Docker --network none")
+    if len(sys.argv) != 4:
+        raise SystemExit("usage: reload_wire.py KSIP_BINARY ALLOW_COMPONENT DENY_COMPONENT")
+    with tempfile.TemporaryDirectory(prefix="ksip-park-reload-") as temporary:
+        root = Path(temporary); root.chmod(0o700)
+        (root / "router.wasm").write_bytes(Path(sys.argv[2]).read_bytes())
+        (root / "allow.wasm").write_bytes(Path(sys.argv[2]).read_bytes())
+        (root / "deny.wasm").write_bytes(Path(sys.argv[3]).read_bytes())
+        key = root / "test-only-key.pem"; public = root / "test-only-pub.der"
+        run("openssl", "genpkey", "-algorithm", "ED25519", "-out", str(key))
+        run("openssl", "pkey", "-in", str(key), "-pubout", "-outform", "DER", "-out", str(public))
+        der = public.read_bytes()
+        assert len(der) == 44 and der[:12] == bytes.fromhex("302a300506032b6570032100")
+        (root / "signing.pub").write_bytes(der[-32:]); public.unlink()
+        credentials = root / "credentials.json"
+        credentials.write_text(__import__("json").dumps({"version":1,"created_at_unix":int(time.time()),"accounts":[{"username":"m-alice.blue","password":gate.PASSWORD}]}))
+        credentials.chmod(0o600)
+        pbx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); pbx.bind((gate.HOST, base.PBX_PORT)); pbx.settimeout(5)
+        introspection = ThreadingHTTPServer((gate.HOST, 0), base.Introspection)
+        gateway = ThreadingHTTPServer((gate.HOST, 0), gate.Gateway)
+        threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in (introspection, gateway)]
+        for thread in threads: thread.start()
+        udp, ws_port = base.free_port(socket.SOCK_DGRAM), base.free_port()
+        cfg = root / "server.toml"
+        cfg.write_text(f'''[server]
+listen='{gate.HOST}:{udp}'
+workers=1
+queue_capacity=16
+[routing]
+component='router.wasm'
+[application]
+domain='local.sip'
+[websocket]
+ws_listen='{gate.HOST}:{ws_port}'
+allowed_origins=[]
+[access]
+dial_users=['100']
+ws_advertised='{gate.HOST}:{ws_port}'
+advertised='{gate.HOST}:{udp}'
+upstream='{gate.HOST}:{base.PBX_PORT}'
+allowed_sip_domain='local.sip'
+upstream_realm='pbx.invalid'
+credential_snapshot='credentials.json'
+credential_max_age_seconds=300
+pending_capacity=16
+registration_timeout_ms=4000
+[[access.accounts]]
+sip_user='m-alice'
+identity_name='alice'
+tenant_code='blue'
+upstream_username='m-alice.blue'
+[access.introspection]
+endpoint='{gate.HOST}:{introspection.server_port}'
+path='/introspect'
+tenant_header='X-Tenant-Id'
+basic_secret_ref='env:KSIP_TEST_BASIC'
+issuer='https://issuer.invalid'
+audience='ksip'
+timeout_ms=2000
+trusted_isolated_network=true
+[access.push]
+parking_host='park.invalid'
+journal_path='{root / 'push.journal'}'
+endpoint='{gate.HOST}:{gateway.server_port}'
+hmac_secret_ref='env:KSIP_TEST_PUSH'
+timeout_ms=2000
+trusted_isolated_network=true
+[reload]
+public_key='signing.pub'
+manifest='candidate.toml'
+fallback_on_trap=false
+''')
+        logpath = root / "server.log"
+        env = {**os.environ, "KSIP_TEST_BASIC":gate.BASIC, "KSIP_TEST_PUSH":gate.PUSH_SECRET,
+               "NO_COLOR":"1", "CONSOLE_LOG_SHOW_EXTRA_FIELDS":"true"}
+        clients = []
+        with logpath.open("w+b") as output:
+            process = subprocess.Popen([sys.argv[1], "--config", str(cfg)], env=env, stdout=output, stderr=output)
+            try:
+                wait_log(logpath, "Routing generation activated", 1, process)
+                until = time.monotonic() + 20
+                while True:
+                    try:
+                        client = base.Ws(ws_port); clients.append(client); break
+                    except (OSError, ConnectionError):
+                        assert time.monotonic() < until
+                        time.sleep(.05)
+                gate.register(client, pbx, 1, full=True); gate.wait_binding()
+                client.close(); clients.remove(client); time.sleep(.5)
+                old_id = "old-" + secrets.token_hex(6) + "@parking.invalid"
+                old = gate.pbx_invite(udp, old_id, "z9hG4bK-old")
+                cancel_id = "cancel-" + secrets.token_hex(6) + "@parking.invalid"
+                cancelled = gate.pbx_invite(udp, cancel_id, "z9hG4bK-cancel-old")
+                for message, call_id in ((old, old_id), (cancelled, cancel_id)):
+                    pbx.sendto(message.encode(), (gate.HOST, udp))
+                    gate.recv_pbx(pbx, response(180, call_id)); gate.wait_event("invite", call_id)
+                print("PASS two generation-1 native waits committed", flush=True)
+                sign(root, key, 1, 2, "deny.wasm"); os.kill(process.pid, signal.SIGHUP)
+                wait_log(logpath, "Routing generation activated", 2, process)
+                denied_id = "denied-" + secrets.token_hex(6) + "@parking.invalid"
+                denied = gate.pbx_invite(udp, denied_id, "z9hG4bK-denied")
+                pbx.sendto(denied.encode(), (gate.HOST, udp))
+                forbidden, _ = gate.recv_pbx(pbx, response(403, denied_id))
+                pbx.sendto(gate.pbx_non2xx_ack(denied, forbidden).encode(), (gate.HOST, udp))
+                time.sleep(.2); assert not gate.events("invite", denied_id)
+                print("PASS generation 2 denies new offline request", flush=True)
+                # A failed signed candidate must preserve the deny generation.
+                sign(root, key, 1, 3, "allow.wasm"); os.kill(process.pid, signal.SIGHUP)
+                wait_log(logpath, "Routing generation rejected", 1, process)
+                sign(root, key, 2, 3, "allow.wasm"); os.kill(process.pid, signal.SIGHUP)
+                wait_log(logpath, "Routing generation activated", 3, process)
+                print("PASS invalid candidate preserves generation; generation 3 activates", flush=True)
+                pbx.sendto(old.encode(), (gate.HOST, udp))
+                gate.recv_pbx(pbx, response(180, old_id)); assert len(gate.events("invite", old_id)) == 1
+                pbx.sendto(gate.pbx_cancel(cancelled).encode(), (gate.HOST, udp))
+                gate.recv_pbx(pbx, gate.status_for(200, "CANCEL", cancel_id))
+                terminated, _ = gate.recv_pbx(pbx, response(487, cancel_id))
+                pbx.sendto(gate.pbx_non2xx_ack(cancelled, terminated).encode(), (gate.HOST, udp))
+                gate.wait_event("cancel", cancel_id)
+                resumed = base.Ws(ws_port); clients.append(resumed)
+                gate.register(resumed, pbx, 2, wake=hashlib.sha256(old_id.encode()).hexdigest())
+                branch = resumed.recv(); assert branch.startswith("INVITE ") and base.fields(branch, "Call-ID") == [old_id]
+                rr = base.fields(branch, "Record-Route"); assert len(rr) == 1
+                accepted_ws = base.pbx_reply(branch, 200, f"Contact: <sip:m-alice@browser.invalid;transport=ws>\r\nRecord-Route: {rr[0]}\r\n").decode()
+                resumed.send(accepted_ws)
+                accepted, _ = gate.recv_pbx(pbx, response(200, old_id))
+                pbx.sendto(gate.pbx_in_dialog("ACK", accepted, 1, pbx).encode(), (gate.HOST, udp))
+                assert resumed.recv().startswith("ACK ")
+                resumed.send(gate.ws_bye(branch, accepted_ws))
+                bye, peer = gate.recv_pbx(pbx, lambda m: m.startswith("BYE ") and base.fields(m,"Call-ID") == [old_id])
+                pbx.sendto(base.pbx_reply(bye, 200), peer)
+                assert resumed.recv().startswith("SIP/2.0 200 ")
+                gate.wait_event("cancel", old_id)
+                assert len(gate.events("invite", old_id)) == len(gate.events("invite", cancel_id)) == 1
+                print("PASS generation-1 wait resumes and sibling cancels after two reloads", flush=True)
+                resumed.close(); clients.remove(resumed); time.sleep(.5)
+                new_id = "new-" + secrets.token_hex(6) + "@parking.invalid"
+                new = gate.pbx_invite(udp, new_id, "z9hG4bK-new")
+                pbx.sendto(new.encode(), (gate.HOST, udp))
+                gate.recv_pbx(pbx, response(180, new_id)); gate.wait_event("invite", new_id)
+                pbx.sendto(gate.pbx_cancel(new).encode(), (gate.HOST, udp))
+                gate.recv_pbx(pbx, gate.status_for(200, "CANCEL", new_id))
+                terminated, _ = gate.recv_pbx(pbx, response(487, new_id))
+                pbx.sendto(gate.pbx_non2xx_ack(new, terminated).encode(), (gate.HOST, udp))
+                gate.wait_event("cancel", new_id)
+                print("PASS generation-3 policy handles new wait", flush=True)
+                wait_log(logpath, "Routing generation retired", 2, process, timeout=40)
+                retired = [line for line in logpath.read_text(errors="replace").splitlines() if "Routing generation retired" in line]
+                assert any("generation=1" in line for line in retired)
+                assert any("generation=2" in line for line in retired)
+                print("PASS old generation leases retire after native state drains", flush=True)
+                print("PASS 6 isolated access reload scenarios", flush=True)
+            finally:
+                for client in clients: client.close()
+                process.terminate()
+                try: process.wait(timeout=8)
+                except subprocess.TimeoutExpired: process.kill(); process.wait()
+                introspection.shutdown(); gateway.shutdown()
+                for thread in threads: thread.join(timeout=3)
+                introspection.server_close(); gateway.server_close(); pbx.close()
+                output.flush(); output.seek(0); data=output.read()
+                assert all(secret.encode() not in data for secret in (gate.TOKEN,gate.PASSWORD,gate.BASIC,gate.PUSH_SECRET,gate.PUSH_TOKEN)), "secret in output"
+                if process.returncode not in (0,-15):
+                    raise AssertionError(f"server exit {process.returncode}: {data.decode(errors='replace')[-3000:]}")
+
+if __name__ == "__main__":
+    main()
