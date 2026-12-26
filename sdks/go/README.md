@@ -8,9 +8,9 @@ docker run --rm -v "$PWD:/work" ksip-go-sdk:0.1
 ```
 
 This generates bindings from the repository WIT, runs native policy tests,
-builds `artifacts/go.wasm`, `artifacts/go-production.wasm`, and
-`artifacts/go-proxy.wasm`, validates each
-and prints their component interfaces. The first selects the `ksip_test` tag
+builds and validates `artifacts/go.wasm`, `artifacts/go-production.wasm`
+and `artifacts/go-proxy.wasm`, then prints their component interfaces.
+The first selects the `ksip_test` tag
 and exposes synthetic `TRAP`, `LOOP`, `INVALID`, `INJECT`, `DENY`, `ECHO`,
 `STAGE` and `PROTECTED` methods for host conformance. The production build
 excludes the fixture code; those methods receive the normal 405 reply.
@@ -20,14 +20,21 @@ expects the host to reject changes to Via. These fixtures do not prove that a
 host enforces quotas or protects headers; the actual host tests must do so.
 This is an isolated feasibility fixture, not a supported production SDK.
 
-The separate `ksip_proxy` build tag selects an isolated proxy lab policy that
-matches the Rust `proxy-lab` guest: OPTIONS returns 200; INVITEs to exact lab
-URIs 100, 101 and 102 relay to Asterisk A, 110 to serial, 111 to parallel,
-and 112 to redirect. All other requests receive 403. The host remains
-responsible for validating and authorizing the staged decision. This tag must
-not be combined with `ksip_test`; the lab policy does not enable the synthetic
-host conformance methods. Unit tests cover the mappings and rejection cases;
-real component execution and SIP interoperability require separate host tests.
+The separate `ksip_proxy` build tag selects the same lab policy as the Rust
+`proxy-lab` guest. OPTIONS returns 200. INVITEs for users 100, 101 and 102
+at the exact lab domain select Asterisk A. User 110 selects serial failover,
+111 selects parallel branches and 112 selects the authorized redirect.
+The guest returns 403 for all other requests. The host validates each
+proposal. Build this profile without `ksip_test`.
+
+To check the component in Wasmtime, run the following from the repository
+root. The [wire tests](../../lab/faults/README.md) also accept
+`go-proxy.wasm` wherever the Rust guest is used.
+
+```sh
+docker run --rm -v "$PWD:/workspace" -w /workspace ksip-dev:0.2.2 \
+  forge run --locked -p ksip-runtime --bin proxy_conformance -- artifacts/go-proxy.wasm
+```
 
 The compiler uses `wasm-unknown` with no WASI; the guest allocator forwards
 the canonical ABI realloc operation to the pinned TinyGo internal allocator.
