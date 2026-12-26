@@ -13,11 +13,21 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- The parking owners and orchestrator fixed a missed registration during
+  offline authorization. The prior logic returned 403. The new path
+  connects one eligible device without a push. Clean `2a6a655` passed
+  670 tests, strict Clippy, format, the Alpine build and 68 release
+  wire scenarios. The expanded `b6dbf44` fixture passed 5/5 three times.
+  The private Saylo VPS now runs `2a6a655`. Browser audio and all six
+  headless Android scenarios passed. The phone still rejected an early
+  UPDATE, and client SignalR errors remain. See the [race evidence](docs/replacement-progress.md#registration-during-offline-admission).
+  Remaining gates include multi-device delivery, late additions to an
+  existing fork, typed continuation events and strict reference replay.
 - The parking owners and orchestrator added a second Wasm policy check
   before delivering a woken mobile call. Clean `3b81ddd` passed format,
   strict Clippy, 669 tests, the Alpine build, 3 Wasmtime classifications
-  and 23 real-process parking scenarios. The private Saylo edge now runs
-  that image. Browser audio and all six headless Android cases passed.
+  and 23 real-process parking scenarios. On that earlier Saylo build,
+  browser audio and all six headless Android cases passed.
   The phone returned 403 to an early UPDATE during attended transfer.
   Both hangups succeeded and Asterisk finished with zero active channels
   and calls. See [evidence and scope](docs/replacement-progress.md#mobile-resume-authorization).

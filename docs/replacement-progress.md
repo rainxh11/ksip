@@ -23,6 +23,51 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Registration during offline admission
+
+The parking owner implemented pickup of a verified registration in
+`78a4644` and the fixture owner supplied the wire harness in `15099be`.
+The orchestrator distinguished ordinary mobile registrations from explicit
+wakes, declines, missing tickets and unverified commits in `2a6a655`.
+The [access decision](adr/upstream-access.md#authorization-after-a-mobile-wake)
+describes the two revision checks, binding requirements and push suppression.
+The [Docker runner](../lab/parking/README.md#registration-during-offline-authorization)
+and additional time and concurrency assertions landed in `56b64c0` and
+`b6dbf44`. Neither changed the release executable.
+
+| Check | Result |
+|---|---|
+| Prior `3b81ddd` logic in an isolated Docker copy with the test adapter and dequeue barrier added | Forge exited 101. The ordinary registration case reproduced 403 before ringing. |
+| Clean `2a6a655`, same Forge v0.2.2 format, strict Clippy, workspace tests and browser-edge build as below | All exited 0. 656 regular tests plus 9 isolated component and access fixtures, 2 relay and 3 RTP flow passed, 670 total. The 9 include the instrumented admission test. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:race-2a6a655 .` with the clean archive | Exit 0. Non-root Alpine UID/GID 10001, image `sha256:18af414520ddede3dee41af9a966f11982b21416c97c96e9fbd3d8f1f6104855`. |
+| Extracted release binary with network-disabled Docker, `resume_wire.py`, `reload_wire.py`, `parking_wire.py`, `access_server_wire.py`, `topology_wire.py` | Respectively 4/4, 6/6, 13/13, 22/22 and 23/23. All exited 0. Reused the same verified guest inputs as the prior run. |
+| Clean `b6dbf44`, Linux Docker with networking disabled, `KSIP_RACE_COMPONENT` pointing to the allow guest and `forge test --locked --offline -p ksip --bin ksip --all-features -- --exact access_server::registration_admission_race --ignored --nocapture` | Three consecutive exits 0. All five checks passed each time. Timeout 503 arrived at 2.006, 2.006 and 2.005 seconds. Releasing the queued result preserved identical replay with no delivery or gateway effects. The shell launcher passed a syntax check and its inner test command ran separately. |
+
+The deterministic fixture pauses only consumption of parking policy
+results in a test process. The native event loop, timers, real WS, UDP,
+registration and Wasm workers continue. With one owner, an unrelated
+outgoing call must finish before the original decision is released.
+The release gates above exercise the normal process without the barrier.
+These checks address DEF-06 and part of DEF-17 for this single-device
+profile. They do not establish arbitrary fork append or load capacity.
+
+The orchestrator verified the uploaded archive, matched image IDs, checked
+for idle Asterisk channels and updated only the private Saylo edge.
+The `3b81ddd` image remains available for rollback. During attended transfer,
+the phone received a consultation UPDATE after 180 and before the INVITE
+200. It replied 403. The copied Dart client's UPDATE handler requires
+a confirmed session and otherwise replies 403. No client code changed
+for this result. A retransmitted consultation 200 received a second ACK.
+Both REFERs received 202 and the two attended BYEs received 200.
+The private `Invoke-KsipCalls.ps1 -Scenario all` run exited 0. Browser
+audio and all six headless Android cases passed, including both transfers,
+push and foreground accept and reject. Both push cases began with the app
+paused and SIP disconnected. Five bidirectional audio and mute checks
+passed, including both attended legs. Client logs still included SignalR
+errors. The post-run check found 19 running lab containers, zero active
+Asterisk channels or calls, zero edge restarts and no logged edge panic.
+The isolated services and synthetic identities are for lab acceptance only.
+
 ### Mobile resume authorization
 
 The path and lab owners added a non-consuming registration check
