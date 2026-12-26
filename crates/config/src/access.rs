@@ -53,6 +53,8 @@ pub struct IntrospectionConfig {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PushConfig {
+    /// Exact SIP host of the PBX's permanent mobile parking contacts.
+    pub parking_host: String,
     pub journal_path: std::path::PathBuf,
     pub endpoint: SocketAddr,
     pub hmac_secret_ref: String,
@@ -193,6 +195,8 @@ impl AccessConfig {
         let mut endpoints = vec![self.upstream, self.advertised, i.endpoint];
         if let Some(p) = &self.push {
             if !private_endpoint(p.endpoint)
+                || !valid_domain(&p.parking_host)
+                || p.parking_host == domain
                 || !p.journal_path.is_absolute()
                 || p.journal_path.file_name().is_none()
                 || p.journal_path
@@ -287,6 +291,7 @@ audience = 'api-client'
 timeout_ms = 2000
 trusted_isolated_network = true
 [push]
+parking_host = 'park.lab.invalid'
 journal_path = '/var/lib/ksip/registration.log'
 endpoint = '127.0.0.1:8082'
 hmac_secret_ref = 'env:KSIP_PUSH_KEY'
@@ -311,6 +316,8 @@ trusted_isolated_network = true
     #[test]
     fn rejects_unsafe_fields_and_untrusted_networks() {
         for bad in [
+            GOOD.replace("park.lab.invalid", "sip.lab.invalid"),
+            GOOD.replace("park.lab.invalid", "bad/host"),
             GOOD.replace("ws_advertised = '127.0.0.1:8080'", ""),
             GOOD.replace("127.0.0.1:8080", "0.0.0.0:8080"),
             GOOD.replace("'11', '12'", "'11', '11'"),
