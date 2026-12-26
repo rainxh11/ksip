@@ -671,6 +671,7 @@ impl Coordinator {
         now_ms: u64,
         wall_seconds: u64,
         devices: &device::Store,
+        registrar: &Registrar,
     ) -> Result<Option<Event>, Error> {
         self.advance_clock(now_ms)?;
         self.advance_wall(wall_seconds)?;
@@ -705,6 +706,13 @@ impl Coordinator {
             if !devices.known_mobile(now_ms / 1000, &account.tenant, &aor, key, pending.flow) {
                 return Err(Error::Denied);
             }
+        }
+        if self
+            .owner
+            .check_replay_capacity(id, now_ms / 1000, revision, registrar)
+            .is_err()
+        {
+            return Ok(self.failure(id, 503, "Service Unavailable", now_ms));
         }
         let request = pending.authorized.take().ok_or(Error::Stale)?;
         let mut random = [0u8; 16];

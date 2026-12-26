@@ -37,6 +37,38 @@ fn apply(
     )
 }
 #[test]
+fn replay_capacity_preflight_is_read_only_and_expires_per_aor() {
+    let mut r = registry();
+    for n in 0..16 {
+        r.register(
+            1,
+            ALICE,
+            request(ALICE, &format!("id-{n}"), 1, Changes::Wildcard),
+        )
+        .unwrap();
+    }
+    let new = request(ALICE, "new", 1, Changes::Wildcard);
+    let existing = request(ALICE, "id-0", 1, Changes::Wildcard);
+    assert_eq!(
+        r.check_replay_capacity(300, ALICE, &new, []),
+        Err(Error::LimitExceeded)
+    );
+    assert_eq!(r.check_replay_capacity(300, ALICE, &existing, []), Ok(()));
+    assert_eq!(
+        r.check_replay_capacity(300, BOB, &new, []),
+        Err(Error::Unauthorized)
+    );
+    assert_eq!(
+        r.check_replay_capacity(300, BOB, &request(BOB, "new", 1, Changes::Wildcard), []),
+        Ok(())
+    );
+    assert_eq!(r.check_replay_capacity(301, ALICE, &new, []), Ok(()));
+    // Looking ahead must not advance the registrar clock or alter sequence history.
+    assert_eq!(r.register(2, ALICE, existing), Err(Error::StaleSequence));
+    assert_eq!(r.register(2, ALICE, new.clone()), Err(Error::LimitExceeded));
+    assert!(r.register(301, ALICE, new).is_ok());
+}
+#[test]
 fn expiry_order_update_and_contact_removal() {
     let mut r = registry();
     let mut first = contact("sip:a@127.0.0.1:5060;transport=udp", 30, 500);

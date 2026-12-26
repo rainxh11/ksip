@@ -40,13 +40,20 @@ fn response(msg: &Message, status: u16, headers: &str) -> Vec<u8> {
     raw.replacen("Content-Length:", &format!("{headers}Content-Length:"), 1)
         .into_bytes()
 }
-#[test]
-fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
+struct Fixture {
+    wall: u64,
+    web: thread::JoinHandle<()>,
+    pbx: UdpSocket,
+    advertised: std::net::SocketAddr,
+    coordinator: Coordinator,
+}
+
+fn fixture(requests: usize) -> Fixture {
     let wall = now();
     let http = TcpListener::bind("127.0.0.1:0").unwrap();
     let http_addr = http.local_addr().unwrap();
     let web = thread::spawn(move || {
-        for _ in 0..4 {
+        for _ in 0..requests {
             let (mut peer, _) = http.accept().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let mut request = Vec::new();
@@ -108,7 +115,11 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         },
         push: None,
     };
-    let temp = std::env::temp_dir().join(format!("ksip-ws-upstream-{}", std::process::id()));
+    let temp = std::env::temp_dir().join(format!(
+        "ksip-ws-upstream-{}-{}",
+        std::process::id(),
+        advertised.port()
+    ));
     fs::create_dir(&temp).unwrap();
     let snapshot_path = temp.join("secrets.json");
     fs::write(&snapshot_path, format!(r#"{{"version":1,"created_at_unix":{},"accounts":[{{"username":"m-alice.blue","password":"test-password"}}]}}"#, wall)).unwrap();
@@ -143,13 +154,19 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         capacity: 8,
         registration_timeout_ms: 32000,
     };
-    let mut coordinator = Coordinator::new(settings, socket, adapter, snapshot).unwrap();
-    let mut registrar =
-        Registrar::new(Limits::default(), &["sip:m-alice.blue@lab.invalid"]).unwrap();
-    let mut devices = device::Store::new(8).unwrap();
-    let live = Arc::new(AtomicBool::new(true));
-    let flow = NonZeroU64::new(17).unwrap();
-    let ingress = || Ingress {
+    let coordinator = Coordinator::new(settings, socket, adapter, snapshot).unwrap();
+    fs::remove_dir_all(temp).unwrap();
+    Fixture {
+        wall,
+        web,
+        pbx,
+        advertised,
+        coordinator,
+    }
+}
+
+fn mobile(flow: NonZeroU64, live: &Arc<AtomicBool>) -> Ingress {
+    Ingress {
         flow,
         peer: "127.0.0.1:4000".parse().unwrap(),
         secure: false,
@@ -164,7 +181,24 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
             parameter: "test-param".into(),
             session_expiry: None,
         }),
-    };
+    }
+}
+
+#[test]
+fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
+    let Fixture {
+        wall,
+        web,
+        pbx,
+        advertised,
+        mut coordinator,
+    } = fixture(4);
+    let mut registrar =
+        Registrar::new(Limits::default(), &["sip:m-alice.blue@lab.invalid"]).unwrap();
+    let mut devices = device::Store::new(8).unwrap();
+    let live = Arc::new(AtomicBool::new(true));
+    let flow = NonZeroU64::new(17).unwrap();
+    let ingress = || mobile(flow, &live);
     // The ordinary coordinator test remains artifact-free. When the existing
     // policy fixture is provided, also verify ingress-time generation pinning.
     let generations = std::env::var_os("KSIP_WS_POLICY_COMPONENT").map(|path| {
@@ -242,7 +276,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
     );
     pbx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     coordinator
-        .approve(id, revision, 1000, wall, &devices)
+        .approve(id, revision, 1000, wall, &devices, &registrar)
         .unwrap();
     let mut buf = [0; 16384];
     let (n, from) = pbx.recv_from(&mut buf).unwrap();
@@ -493,7 +527,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         thread::sleep(Duration::from_millis(2));
     };
     coordinator
-        .approve(id2, rev2, 4000, wall, &devices)
+        .approve(id2, rev2, 4000, wall, &devices, &registrar)
         .unwrap();
     let (n, _) = pbx.recv_from(&mut buf).unwrap();
     let timed = Message::parse_datagram(&buf[..n], &ParseLimits::default()).unwrap();
@@ -568,7 +602,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         thread::sleep(Duration::from_millis(2));
     };
     assert!(matches!(
-        coordinator.approve(unknown_id, unknown_rev, 36_100, wall, &devices),
+        coordinator.approve(unknown_id, unknown_rev, 36_100, wall, &devices, &registrar),
         Err(ksip::ws_upstream::Error::Denied)
     ));
     pbx.set_read_timeout(Some(Duration::from_millis(100)))
@@ -628,7 +662,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         thread::sleep(Duration::from_millis(2));
     };
     assert!(matches!(
-        coordinator.approve(id3, rev3, 37_000, wall + 301, &devices),
+        coordinator.approve(id3, rev3, 37_000, wall + 301, &devices, &registrar),
         Err(ksip::ws_upstream::Error::Denied)
     ));
     assert!(matches!(
@@ -642,5 +676,74 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         "stale credentials sent upstream"
     );
     web.join().unwrap();
-    fs::remove_dir_all(temp).unwrap();
+}
+
+#[test]
+fn exhausted_replay_quota_rejects_before_send_and_recovers() {
+    let Fixture {
+        wall,
+        web,
+        pbx,
+        mut coordinator,
+        ..
+    } = fixture(2);
+    let mut registrar =
+        Registrar::new(Limits::default(), &["sip:m-alice.blue@lab.invalid"]).unwrap();
+    let devices = device::Store::new(8).unwrap();
+    let live = Arc::new(AtomicBool::new(true));
+    let ingress = || mobile(NonZeroU64::new(17).unwrap(), &live);
+    use ksip_registrar::{Changes, Registration};
+    for n in 0..16 {
+        registrar
+            .register(
+                1,
+                "sip:m-alice.blue@lab.invalid",
+                Registration {
+                    aor: "sip:m-alice.blue@lab.invalid".into(),
+                    call_id: format!("filled-{n}"),
+                    cseq: 1,
+                    updates: Changes::Wildcard,
+                },
+            )
+            .unwrap();
+    }
+    for (at, rejected) in [(1000, true), (302_000, false)] {
+        let id = match coordinator.begin(ingress(), at).unwrap() {
+            Begin::Pending(id) => id,
+            _ => panic!("expected pending"),
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let revision = loop {
+            if let Some(Event::Authorize {
+                id: got, revision, ..
+            }) = coordinator.poll_auth(at, wall).unwrap().into_iter().next()
+            {
+                assert_eq!(got, id);
+                break revision;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        };
+        let result = coordinator
+            .approve(id, revision, at, wall, &devices, &registrar)
+            .unwrap();
+        let mut buf = [0; 16384];
+        if rejected {
+            assert!(
+                matches!(result, Some(Event::Response { bytes, .. }) if bytes.starts_with(b"SIP/2.0 503 "))
+            );
+            pbx.set_read_timeout(Some(Duration::from_millis(100)))
+                .unwrap();
+            assert!(pbx.recv_from(&mut buf).is_err());
+            assert!(
+                matches!(coordinator.begin(ingress(), at).unwrap(), Begin::Cached(bytes) if bytes.starts_with(b"SIP/2.0 503 "))
+            );
+        } else {
+            assert!(result.is_none());
+            pbx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let (n, _) = pbx.recv_from(&mut buf).unwrap();
+            assert!(buf[..n].starts_with(b"REGISTER "));
+        }
+    }
+    web.join().unwrap();
 }

@@ -939,10 +939,14 @@ impl Owner {
                 self.deny(done.id, done.revision);
                 continue;
             }
-            match self
-                .upstream
-                .approve(done.id, done.revision, now, wall, &self.devices)
-            {
+            match self.upstream.approve(
+                done.id,
+                done.revision,
+                now,
+                wall,
+                &self.devices,
+                &self.registrar,
+            ) {
                 Ok(Some(event)) => self.apply(event, start),
                 Ok(None) => {}
                 Err(_) => self.deny(done.id, done.revision),

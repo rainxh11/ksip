@@ -443,6 +443,33 @@ impl Owner {
             && entry.start.revision == revision
             && entry.start.alive.load(Ordering::Acquire)
     }
+    /// The owner serializes this check with stage. Successful, failed and
+    /// cancelled registrations leave the pending map through normal cleanup.
+    pub(crate) fn check_replay_capacity(
+        &self,
+        id: u64,
+        now: u64,
+        revision: u64,
+        registrar: &Registrar,
+    ) -> Result<(), ksip_registrar::Error> {
+        let entry = self
+            .entries
+            .get(&id)
+            .ok_or(ksip_registrar::Error::InvalidRequest)?;
+        if !Self::live(entry, now, revision) || entry.transformed.is_none() {
+            return Err(ksip_registrar::Error::InvalidRequest);
+        }
+        let staged = self
+            .entries
+            .values()
+            .filter(|other| {
+                other.forwarded.is_some()
+                    && other.start.principal == entry.start.principal
+                    && Self::live(other, now, other.start.revision)
+            })
+            .map(|other| other.registration.call_id.as_str());
+        registrar.check_replay_capacity(now, &entry.start.principal, &entry.registration, staged)
+    }
     /// Called only for the matching native transaction revision; never run HTTP here.
     pub fn authenticated(
         &mut self,
@@ -1041,6 +1068,49 @@ mod tests {
         let raw = raw.replacen("Content-Length:", &format!("{extra}Content-Length:"), 1);
         Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap()
     }
+    #[test]
+    fn staged_call_id_occupies_last_slot_until_cancel() {
+        let mut owner = Owner::new(2).unwrap();
+        let registrar = Registrar::new(
+            Limits {
+                max_call_ids_per_aor: 1,
+                ..Limits::default()
+            },
+            &["sip:alice.blue@lab.invalid"],
+        )
+        .unwrap();
+        let first = begin(&mut owner, flow());
+        let mut second_start = start(flow());
+        second_start.flow = NonZeroU64::new(10).unwrap();
+        let raw = String::from_utf8(request().serialize())
+            .unwrap()
+            .replace("Call-ID: synthetic", "Call-ID: second");
+        second_start.request =
+            Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        let second = owner
+            .begin(
+                1,
+                second_start,
+                "synthetic-token".into(),
+                |_, _, _, _, _| Ok(()),
+            )
+            .unwrap();
+        let first_msg = owner.authenticated(2, 10, 7, output(first)).unwrap();
+        owner.authenticated(2, 10, 7, output(second)).unwrap();
+        owner
+            .check_replay_capacity(first, 2, 7, &registrar)
+            .unwrap();
+        owner.stage(first, 2, 7, forwarded(&first_msg)).unwrap();
+        assert_eq!(
+            owner.check_replay_capacity(second, 2, 7, &registrar),
+            Err(ksip_registrar::Error::LimitExceeded)
+        );
+        owner.cancel(first);
+        owner
+            .check_replay_capacity(second, 2, 7, &registrar)
+            .unwrap();
+    }
+
     #[test]
     fn authenticated_correlated_success_commits_and_publishes_once() {
         let mut o = Owner::new(2).unwrap();

@@ -276,6 +276,67 @@ fn sorted_routing(record: &Record, now: u64, method: Option<&str>) -> Vec<Routin
 }
 
 impl Registrar {
+    fn registration_record(
+        &self,
+        now: u64,
+        principal: &str,
+        req: &Registration,
+    ) -> Result<&Record, Error> {
+        if now < self.last_now {
+            return Err(Error::ClockRegression);
+        }
+        if principal != req.aor {
+            return Err(Error::Unauthorized);
+        }
+        let record = self.records.get(&req.aor).ok_or(Error::Unauthorized)?;
+        if !valid_text(&req.call_id, 128) || req.cseq > 2_147_483_647 {
+            return Err(Error::InvalidRequest);
+        }
+        Ok(record)
+    }
+
+    /// Check replay-history capacity before forwarding an authenticated update.
+    /// The serialized owner supplies previously forwarded but uncommitted Call-IDs
+    /// for this AoR. No sequence is removed or committed by this check.
+    pub fn check_replay_capacity<'a>(
+        &self,
+        now: u64,
+        principal: &str,
+        req: &Registration,
+        staged_ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), Error> {
+        let record = self.registration_record(now, principal, req)?;
+        if matches!(&req.updates, Changes::Contacts(items) if items.is_empty()) {
+            return Ok(());
+        }
+        let retained = |id: &str| {
+            record
+                .sequences
+                .get(id)
+                .is_some_and(|seq| seq.retain_until > now)
+        };
+        if retained(&req.call_id) {
+            return Ok(());
+        }
+        let used = record
+            .sequences
+            .values()
+            .filter(|seq| seq.retain_until > now)
+            .count();
+        let available = self.limits.max_call_ids_per_aor.saturating_sub(used);
+        if available == 0 {
+            return Err(Error::LimitExceeded);
+        }
+        // Only allocate for additional distinct staged IDs. Stop at the bound.
+        let mut other = BTreeSet::new();
+        for id in staged_ids {
+            if id != req.call_id && !retained(id) && other.insert(id) && other.len() >= available {
+                return Err(Error::LimitExceeded);
+            }
+        }
+        Ok(())
+    }
+
     /// Configure a fixed exact-match local AoR allowlist, established by the host.
     pub fn new(limits: Limits, local_aors: &[&str]) -> Result<Self, Error> {
         if limits.max_aors == 0
@@ -573,16 +634,7 @@ impl Registrar {
         req: Registration,
         identity_key: Option<&str>,
     ) -> Result<(Option<Record>, Vec<Binding>), Error> {
-        if now < self.last_now {
-            return Err(Error::ClockRegression);
-        }
-        if principal != req.aor {
-            return Err(Error::Unauthorized);
-        }
-        let record = self.records.get(&req.aor).ok_or(Error::Unauthorized)?;
-        if !valid_text(&req.call_id, 128) || req.cseq > 2_147_483_647 {
-            return Err(Error::InvalidRequest);
-        }
+        let record = self.registration_record(now, principal, &req)?;
         if matches!(&req.updates, Changes::Contacts(items) if items.is_empty()) {
             let result = sorted_active(record, now);
             return Ok((None, result));
