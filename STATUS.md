@@ -9,7 +9,9 @@ over to the replacement roadmap. The current checkout no longer includes the
 CI workflow used for the earlier release.
 
 The orchestrator's latest [replacement ledger](docs/replacement-progress.md)
-credits 26 of 32 source groups (81.25%) and 18 integrated groups (56.25%).
+credits 26 of 32 source groups (81.25%) and 19 integrated groups (59.375%).
+The optional typed 0.2 profile passed its real-component and process gates
+for a single trusted UDP proxy. The existing 0.1 profile remains the default.
 The orchestrator's clean Docker Forge gate at `596b1ab` passed formatting,
 strict Clippy and 478 tests with 11 ignored, exit 0. Direct UDP registration
 recovery requires a trusted external generation. Staged relay edits,

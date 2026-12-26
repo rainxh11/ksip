@@ -12,16 +12,29 @@ P5 specialist services require a deployment-specific review before inclusion.
 | Area | Source | Acceptance | Four groups |
 |---|---:|---:|---|
 | P0 protocol | 100% | 75% | UDP admission, reference replay, inbound TCP and mTLS, outbound streams and dialog affinity |
-| P0 host | 100% | 75% | Staged relay edits, typed event ABI, deployment conformance, sustained overload and fuzzing |
+| P0 host | 100% | 100% | Staged relay edits, typed event ABI, deployment conformance, sustained overload and fuzzing |
 | P1 dispatch and operations | 50% | 50% | Registry and probes, live selection and drain, topology and dialog events, CDR and admin |
 | P1 media | 75% | 25% | Branch reservations, WebRTC and codecs, early and late negotiation, real fork teardown and media |
 | P2 access | 100% | 75% | WS and WSS flow transport, revisioned bindings, authenticated registration and NAT, persistent state and disconnect recovery |
 | P3 deferred calls | 75% | 50% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
 | P4 operations | 50% | 0% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
 | Saylo | 100% | 100% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
-| **Total** | **81.25%** | **56.25%** | **26 source groups, 18 integrated groups** |
+| **Total** | **81.25%** | **59.375%** | **26 source groups, 19 integrated groups** |
 
 ## Evidence and boundaries
+
+- Host owner, [typed deployment lab](../lab/typed-conformance/README.md),
+  `c15c48e` and `7adea67`. The clean `596b1ab` archive with the owned
+  changes passed real Wasmtime and process tests, exit 0. Explicit grants
+  allowed only the tested edits and relay. Missing grants denied them.
+  Both cross-ABI directions, incompatible versions, forbidden imports and
+  invalid configuration failed before bind. An old lease continued to pin
+  its generation. The 13 runtime, seven configuration and four manager tests,
+  strict Clippy and formatting passed. The typed group covers incoming
+  request and relay on one trusted UDP proxy. It does not cover typed
+  services, response routing, tenant resources, SDK migration or signed
+  reload. Legacy Rust embedders now use `Generation::legacy_runtime()`
+  instead of the former public runtime field.
 
 - Orchestrator, clean `596b1ab` release on the new VPS stack. The private
   `Invoke-KsipCalls.ps1 -Scenario all` run passed browser audio and **6/6**
