@@ -8,10 +8,21 @@ earlier table below covers a narrower lab release. Its scores do not carry
 over to the replacement roadmap. The current checkout no longer includes the
 CI workflow used for the earlier release.
 
-The orchestrator credits 31 of 32 source groups (96.875%) and 30 integrated
-groups (93.75%). See the [ledger](docs/replacement-progress.md) for scope,
+The orchestrator credits 32 of 32 tracked source groups (100%) and 31
+integrated groups (96.875%). This counts the named lab profiles only.
+See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- Clean `2066062` passed formatting, strict Clippy and 661 tests through
+  Forge in Linux Docker. The topology wire suite passed 23/23, including
+  two live dialogs after transaction expiry and refusal of wrong-dialog
+  routes and loops. The regular access suite passed 22/22. The live
+  `early-loser` test in `72a4145` confirmed that cancelling an active
+  early stream left the other branch's media intact.
+  The next acceptance gate is the early-CANCEL
+  reference difference. At `26a155c`, both SIPp probes passed 5/5 but
+  the strict comparator exited 1 with 3/4 traces matching. KSIP
+  forwards an intervening 180 that the reference suppresses.
 - Clean `26a155c` passed formatting, strict Clippy and all 660 Forge tests
   in Linux Docker. Six real RTPengine scenarios passed, including tagged
   183 audio before the final response and a delayed offer answered in ACK.

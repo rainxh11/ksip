@@ -13,15 +13,61 @@ P5 specialist services require a deployment-specific review before inclusion.
 |---|---:|---:|---|
 | P0 protocol | 100% | 75% | UDP admission, reference replay, inbound TCP and mTLS, outbound streams and dialog affinity |
 | P0 host | 100% | 100% | Staged relay edits, typed event ABI, deployment conformance, sustained overload and fuzzing |
-| P1 dispatch and operations | 75% | 75% | Registry and probes, live selection and drain, topology and dialog events, CDR and admin |
+| P1 dispatch and operations | 100% | 100% | Registry and probes, live selection and drain, topology and dialog events, CDR and admin |
 | P1 media | 100% | 100% | Branch reservations, WebRTC and codecs, early and late negotiation, real fork teardown and media |
 | P2 access | 100% | 100% | WS and WSS flow transport, revisioned bindings, authenticated registration and NAT, persistent state and disconnect recovery |
 | P3 deferred calls | 100% | 100% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
 | P4 operations | 100% | 100% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
 | Saylo | 100% | 100% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
-| **Total** | **96.875%** | **93.75%** | **31 source groups, 30 integrated groups** |
+| **Total** | **100%** | **96.875%** | **32 source groups, 31 integrated groups** |
 
 ## Evidence and boundaries
+
+- Topology owner and orchestrator, `2a74479` and `2066062`. After
+  transaction reaping, live dialog policy records and outstanding native
+  reservations protect the alias. A completed call no longer occupies
+  a route slot for up to an hour. The deterministic capacity check
+  filled all 512 slots and exercised reclamation and live retention.
+  Focused Docker Forge tests passed 4/4. On a clean archive the
+  formatting, strict Clippy, workspace and separate fixture commands below
+  exited 0. Standard tests passed 648, with all 13 ignored tests passed
+  separately, 661 total. The same multistage browser-edge build as below
+  yielded non-root `ksip:fork-2066062` with image ID
+  `sha256:9f03e37cc32ff75ed6f9e6fcf49cb15a95839e32dfa60d7dffac0069c46a40ff`.
+  With this binary and the existing access-server policy,
+  `python3 -Bu scripts/topology_wire.py` passed 23/23 in network-disabled
+  Linux Docker, exit 0. Both calls on one WebSocket remained usable
+  after 33 seconds. An alias from the other live dialog, a loop and a
+  duplicate Route header failed to reach the PBX. Valid BYEs restored
+  distinct private targets. This completes TOP-01 in the
+  [supported single-hop access profile](../lab/topology/README.md).
+  The mappings are process-local. No arbitrary multi-hop restoration,
+  anonymous identity, SDP masking or restart survival is implied.
+  The standard `python3 -Bu scripts/access_server_wire.py` gate passed
+  22/22 against the same release and policy, exit 0.
+
+- Orchestrator, `72a4145` probe against the Alpine `2066062` release and
+  validated proxy guest below. The same isolated fork Compose command
+  exited 0 for `early-loser`, `early` and `baseline`. In the new case
+  the caller received 11 PCMU packets and B received 10 before A answered.
+  After CANCEL, 487, ACK and tagged deletion, B sent at least 20 more
+  packets without any further delivery to the caller. The caller and
+  winning A still received packets and both sessions were removed.
+  The probe checks counters after a 150 ms drain interval. Docker
+  fixture tests passed 6/6. This extends MED-04 without extra group credit.
+
+- Orchestrator, [reference lab](../lab/reference/README.md) at clean
+  `26a155c`. The pinned Kamailio 6.0.1 and SIPp 3.7.3 probe images were
+  built from the archive and run sequentially with the documented
+  Compose profiles and prebuilt images. Each probe exited 0 with 5/5
+  checks. `python3 -B cancel_gate.py` and
+  `python3 -B provisional_gate.py /artifacts/ksip` exited 0.
+  `python3 -B compare.py` exited 1 with 3/4 matches. KSIP forwarded
+  180 in the early CANCEL case within 0.563 ms. The reference suppressed
+  it. Both delivered 200 CANCEL and 487 INVITE. The comparator remains
+  unchanged. P0 reference replay is the outstanding integrated group.
+  The wrapper itself was not used. Docker reference fixture tests
+  passed 23/23.
 
 - Media, host and transaction owners with orchestrator integration,
   `63c5854`, `2dcf7b2`, `1bdfed5` and `fa733d4`. See the
