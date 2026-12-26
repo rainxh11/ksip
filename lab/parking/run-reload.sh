@@ -54,6 +54,8 @@ docker run --rm --network none \
         "$dir/typed-fork-deny.wasm" "$dir/typed-fork-trap.wasm"
       timeout 90 python3 -Bu lab/parking/offline_devices_wire.py /cache/forge-target/debug/ksip \
         "$dir/typed-fork-allow.wasm"
+      timeout 210 python3 -Bu lab/parking/deferred_churn_wire.py /cache/forge-target/debug/ksip \
+        "$dir/typed-fork-allow.wasm"
       exec timeout 180 python3 -Bu lab/parking/typed_wire.py /cache/forge-target/debug/ksip \
         "$dir/typed-allow.wasm" "$dir/typed-deny.wasm" "$dir/typed-trap.wasm" \
         "$dir/typed-oversize.wasm" "$dir/typed-schema.wasm" "$dir/typed-reject.wasm" \

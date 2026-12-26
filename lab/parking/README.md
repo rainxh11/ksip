@@ -89,6 +89,15 @@ The runner invokes the following checks with networking disabled.
    WS delivery where applicable, and final SIP 486 or 487 with ACK.
    The synthetic gateway records requests. It cannot attest to push
    delivery or the phone chosen by a live gateway.
+7. The [repeated reload gate](deferred_churn_wire.py) keeps one process
+   alive for 12 calls. Two batches each exceed the four simultaneous
+   waits allowed for the address by cancelling and acknowledging one call
+   at a time. A separate wait expires at the native 30-second deadline.
+   A final call must connect and clear through BYE. The gate checks one
+   wake and one cancellation per call, replayed responses and retirement
+   of all three replaced generations. The test uses real transaction
+   timers and can take more than two minutes. It observes quota reuse and
+   logged generation retirement. It does not count all internal resources.
 
 The test components exercise policy boundaries using synthetic identities.
 For the separate access policy used with a private PBX, see the
