@@ -118,6 +118,26 @@ pub struct ParkHost {
     push_timeout: Duration,
 }
 impl ParkHost {
+    #[cfg(test)]
+    pub(super) fn test_resource_counts(&self) -> [usize; 9] {
+        let [entries, fingerprints, generations] = self.path.test_resource_counts();
+        let held_without_job = self
+            .held_late
+            .as_ref()
+            .is_some_and(|done| !self.late_jobs.contains_key(&done.id));
+        [
+            self.pending.len(),
+            self.resumes.len(),
+            self.late.len(),
+            self.late_jobs.len() + usize::from(held_without_job),
+            self.calls.len(),
+            self.cancel_effects.len(),
+            entries,
+            fingerprints,
+            generations,
+        ]
+    }
+
     pub fn new(
         config: &ksip_config::Config,
         _secret: &EnvSecrets,

@@ -104,6 +104,15 @@ fn late_open<G>(entry: &Entry<G>, now_ms: u64) -> bool {
             .parked_append_pending(entry.transaction, now_ms)
 }
 impl<G> Path<G> {
+    #[cfg(test)]
+    pub(super) fn test_resource_counts(&self) -> [usize; 3] {
+        [
+            self.entries.len(),
+            self.fingerprints.len(),
+            self.live_generations().len(),
+        ]
+    }
+
     pub fn new(capacity: usize) -> Result<Self, Error> {
         if capacity == 0 || capacity > 4096 {
             return Err(Error::Invalid);
