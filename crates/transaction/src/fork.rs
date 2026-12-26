@@ -97,6 +97,29 @@ impl Engine {
             })
     }
 
+    /// Recover the original PBX headers for a committed direct WS fork.
+    /// These transactions have no deferred operation or parked fingerprint.
+    pub fn live_fork_original(&self, id: TransactionId) -> Option<Message> {
+        self.transactions
+            .iter()
+            .find(|tx| {
+                tx.id == id
+                    && tx.key.method == "INVITE"
+                    && tx.relay_attempted
+                    && !tx.operation_attempted
+                    && tx.forwarded.is_some()
+                    && Some(tx.source) == self.config.trusted_ingress
+                    && matches!(
+                        tx.destination_endpoint,
+                        Some(flow::Endpoint::Reliable {
+                            transport: flow::ReliableTransport::Ws | flow::ReliableTransport::Wss,
+                            ..
+                        })
+                    )
+            })
+            .map(|tx| tx.original.clone())
+    }
+
     /// Atomically append one host-authorized registered WS contact. The owner
     /// must synchronously recheck the binding, flow and deferred wait deadline.
     #[allow(clippy::too_many_arguments)]

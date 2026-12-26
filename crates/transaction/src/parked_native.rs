@@ -561,7 +561,10 @@ mod tests {
     fn live_fork_commits_two_mapped_branches_in_order() {
         let mut e = engine();
         let (id, revision) = live_routing(&mut e);
+        assert!(e.live_fork_original(id).is_none());
         let actions = e.fork_live_invite(id, revision, "m-test.t", "m-test", live_legs(), 1);
+        assert!(e.live_fork_original(id).is_some());
+        assert!(e.parked_original(id).is_none());
         assert_eq!(actions.len(), 2);
         let first = sent(&actions[0]);
         let second = sent(&actions[1]);
