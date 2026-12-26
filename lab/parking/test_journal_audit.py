@@ -20,9 +20,9 @@ class JournalAudit(unittest.TestCase):
         self.path = self.root / "secret-journal"
         self.path.touch(mode=0o600)
 
-    def audit(self, code):
+    def audit(self, code, *options):
         result = subprocess.run(
-            [sys.executable, "-B", AUDIT, self.path],
+            [sys.executable, "-B", AUDIT, *options, self.path],
             capture_output=True, timeout=4, check=False,
         )
         self.assertEqual(result.returncode, code)
@@ -57,6 +57,34 @@ class JournalAudit(unittest.TestCase):
                 if code != 1:
                     self.assertEqual(summary["remaining"], 4096 - count)
                     self.assertEqual(summary["records"], count)
+
+    def test_configured_capacity_and_full_history_duplicates(self):
+        token = "c" * 64
+        lines = [f"wake:{token}\n"] + [f"secret-{n}\n" for n in range(4096)]
+        lines.append(f"cancel:{token}\n")
+        self.path.write_text("".join(lines))
+        self.audit(1)
+        summary = self.audit(0, "--max-ids", "8192")
+        self.assertEqual(summary, dict(
+            records=4098, remaining=4094, wake=1, cancel=1, paired=1,
+            wake_only=0, cancel_only=0, other=4096,
+        ))
+        with self.path.open("a") as journal:
+            journal.write(lines[0])
+        self.audit(1, "--max-ids", "8192")
+
+    def test_invalid_capacity(self):
+        for value in ("0", "4095", "1048577", "-1", "1.0", "secret", "9" * 100):
+            with self.subTest(value=value):
+                self.audit(1, "--max-ids", value)
+        self.assertEqual(self.audit(0, "--max-ids", "1048576")["remaining"], 1048576)
+
+    def test_stream_rejects_oversized_line_and_incomplete_tail(self):
+        prefix = b"".join(f"secret-{n}\n".encode() for n in range(4096))
+        for tail in (b"x" * 129 + b"\n", b"unfinished"):
+            with self.subTest(tail_length=len(tail)):
+                self.path.write_bytes(prefix + tail)
+                self.audit(1, "--max-ids", "8192")
 
     def test_invalid_or_incomplete(self):
         for content in (b"secret", b"secret\nsecret\n", b"secret\n\n",

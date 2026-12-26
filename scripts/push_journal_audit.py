@@ -2,6 +2,7 @@
 """Inspect an inactive push reservation journal without changing it."""
 
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -9,12 +10,15 @@ import stat
 import sys
 
 MAX_IDS = 4096
-MAX_FILE = MAX_IDS * 129
+MAX_CONFIGURED_IDS = 1_048_576
 VALID_ID = re.compile(rb"[A-Za-z0-9_.:-]{1,128}\Z")
 EFFECT = re.compile(rb"(wake|cancel):([0-9a-f]{64})\Z")
 
 
-def audit(path):
+def audit(path, max_ids=MAX_IDS):
+    if not isinstance(max_ids, int) or isinstance(max_ids, bool) or not MAX_IDS <= max_ids <= MAX_CONFIGURED_IDS:
+        raise ValueError
+    max_file = max_ids * 129
     if not path or path.endswith("/"):
         raise ValueError
     parent, name = os.path.split(path)
@@ -31,44 +35,46 @@ def audit(path):
             meta = os.fstat(fd)
             if (not stat.S_ISREG(meta.st_mode) or meta.st_mode & 0o077
                     or meta.st_uid != directory_meta.st_uid or meta.st_nlink != 1
-                    or meta.st_size > MAX_FILE):
+                    or meta.st_size > max_file):
                 raise ValueError
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            chunks = []
-            remaining = MAX_FILE + 1
-            while remaining:
-                chunk = os.read(fd, min(65536, remaining))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                remaining -= len(chunk)
-            content = b"".join(chunks)
-            if len(content) > MAX_FILE or (content and not content.endswith(b"\n")):
-                raise ValueError
             ids = set()
-            wakes = set()
-            cancels = set()
-            other = 0
-            for line in content.split(b"\n")[:-1]:
-                # Rust str::lines strips the CR in CRLF.
-                if line.endswith(b"\r"):
+            wakes = cancels = paired = other = total_bytes = 0
+            with os.fdopen(fd, "rb", closefd=False) as journal:
+                while True:
+                    # 128 ID bytes plus optional CR and mandatory LF.
+                    line = journal.readline(130)
+                    if not line:
+                        break
+                    total_bytes += len(line)
+                    if total_bytes > max_file or not line.endswith(b"\n"):
+                        raise ValueError
                     line = line[:-1]
-                if not VALID_ID.fullmatch(line) or line in ids:
-                    raise ValueError
-                ids.add(line)
-                if len(ids) > MAX_IDS:
-                    raise ValueError
-                effect = EFFECT.fullmatch(line)
-                if effect is None:
-                    other += 1
-                elif effect.group(1) == b"wake":
-                    wakes.add(effect.group(2))
-                else:
-                    cancels.add(effect.group(2))
-            paired = len(wakes & cancels)
-            return {"records": len(ids), "remaining": MAX_IDS - len(ids),
-                    "wake": len(wakes), "cancel": len(cancels), "paired": paired,
-                    "wake_only": len(wakes) - paired, "cancel_only": len(cancels) - paired,
+                    # Rust str::lines strips the CR in CRLF.
+                    if line.endswith(b"\r"):
+                        line = line[:-1]
+                    digest = hashlib.sha256(line).digest()
+                    if not VALID_ID.fullmatch(line) or digest in ids:
+                        raise ValueError
+                    ids.add(digest)
+                    if len(ids) > max_ids:
+                        raise ValueError
+                    effect = EFFECT.fullmatch(line)
+                    if effect is None:
+                        other += 1
+                    else:
+                        kind, token = effect.groups()
+                        if kind == b"wake":
+                            wakes += 1
+                            counterpart = b"cancel:" + token
+                        else:
+                            cancels += 1
+                            counterpart = b"wake:" + token
+                        if hashlib.sha256(counterpart).digest() in ids:
+                            paired += 1
+            return {"records": len(ids), "remaining": max_ids - len(ids),
+                    "wake": wakes, "cancel": cancels, "paired": paired,
+                    "wake_only": wakes - paired, "cancel_only": cancels - paired,
                     "other": other}
         finally:
             os.close(fd)
@@ -77,11 +83,19 @@ def audit(path):
 
 
 def main():
-    if len(sys.argv) != 2:
-        print("Usage: python3 -B scripts/push_journal_audit.py JOURNAL", file=sys.stderr)
+    args = sys.argv[1:]
+    max_ids = MAX_IDS
+    if len(args) == 3 and args[0] == "--max-ids":
+        if not re.fullmatch(r"[0-9]{1,7}", args[1]):
+            print("Journal unavailable or invalid", file=sys.stderr)
+            return 1
+        max_ids = int(args[1])
+        args = args[2:]
+    if len(args) != 1:
+        print("Usage: python3 -B scripts/push_journal_audit.py [--max-ids N] JOURNAL", file=sys.stderr)
         return 1
     try:
-        result = audit(sys.argv[1])
+        result = audit(args[0], max_ids)
     except (OSError, ValueError):
         print("Journal unavailable or invalid", file=sys.stderr)
         return 1
