@@ -1,0 +1,5 @@
+# Extended RTPengine control tests
+
+Run `sh lab/rtp-extended/run.sh` from a Linux Docker-capable host with the pinned `ksip-dev:0.2.2` image and populated `ksip-registry` cache. The script reuses the pinned RTPengine build and isolated network from `lab/media/compose.yml`; its fixed subnet must be available. It removes its Compose project on exit.
+
+The tests exercise NG request/reply handling for separate branches and a synthetic WebRTC-to-RTP offer and RTP-to-WebRTC answer with PCMU and PCMA. They do not establish ICE connectivity, a DTLS handshake, actual RTP flow, browser interoperability, NAT traversal, or relay resource reclamation. The additive policy accepts only one IPv4 audio media section with PCMU/PCMA and a small, explicitly validated SDP subset. Candidate addresses must be in the caller-provided trusted list; candidate extensions, trickle fragments, multiple media sections, IPv6 and other codecs are rejected. The caller is responsible for authenticating the source and building the trusted address list. The API is not yet connected to SIP transactions or a guest capability.

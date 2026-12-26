@@ -2,6 +2,8 @@
 //! `Client::execute` performs blocking UDP I/O and belongs on a bounded worker,
 //! never the SIP ingress thread. SDP and peer identifiers are deliberately not
 //! exposed through Debug implementations or error messages.
+pub mod negotiation;
+use negotiation::{Codec, Policy, Transport};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -69,6 +71,7 @@ pub struct Job {
     cookie: String,
     config: Config,
     via_branch: Option<String>,
+    policy: Option<Policy>,
 }
 pub enum Begin {
     Dispatch(Job),
@@ -87,6 +90,7 @@ struct SessionKey {
 }
 struct Record {
     request: Request,
+    policy: Option<Policy>,
     token: u64,
     result: Option<Completion>,
     deferred: bool,
@@ -151,6 +155,20 @@ impl Sessions {
     }
     /// Reserve a unique operation before external I/O. Caller handles queue limits.
     pub fn begin(&mut self, request: Request) -> Result<Begin, Error> {
+        self.begin_with_policy(request, None)
+    }
+    /// The opt-in policy is part of the operation identity and validated before send.
+    pub fn begin_negotiation(&mut self, request: Request, policy: Policy) -> Result<Begin, Error> {
+        self.begin_with_policy(request, Some(policy))
+    }
+    fn begin_with_policy(
+        &mut self,
+        request: Request,
+        policy: Option<Policy>,
+    ) -> Result<Begin, Error> {
+        if policy.as_ref().is_some_and(|p| !p.valid()) {
+            return Err(Error::Invalid);
+        }
         if !safe_id(&request.call_id)
             || !safe_id(&request.from_tag)
             || request.to_tag.as_deref().is_some_and(|t| !safe_id(t))
@@ -162,7 +180,23 @@ impl Sessions {
             Action::Answer if request.to_tag.is_none() => return Err(Error::Invalid),
             Action::Delete if !request.sdp.is_empty() => return Err(Error::Invalid),
             Action::Offer | Action::Answer => {
-                validate_sdp(&request.sdp, request.source_ip, None, None)?;
+                if let Some(p) = &policy {
+                    let allowed = if request.action == Action::Offer {
+                        &[Codec::Pcmu, Codec::Pcma][..]
+                    } else {
+                        &p.codecs[..]
+                    };
+                    negotiation::validate(
+                        &request.sdp,
+                        p.input,
+                        &p.trusted_input_addresses,
+                        None,
+                        allowed,
+                        None,
+                    )?;
+                } else {
+                    validate_sdp(&request.sdp, request.source_ip, None, None)?;
+                }
             }
             _ => {}
         }
@@ -173,7 +207,7 @@ impl Sessions {
                 .iter()
                 .find(|r| same_identity(&r.request, &request))
             {
-                if record.request != request {
+                if record.request != request || record.policy != policy {
                     return Err(Error::Conflict);
                 }
                 return Ok(match &record.result {
@@ -208,6 +242,22 @@ impl Sessions {
                 if !offered.is_some_and(|r| r.result.is_ok()) {
                     return Err(Error::Pending);
                 }
+                if policy.is_some() {
+                    let offered_sdp = offered
+                        .and_then(|c| c.result.as_ref().ok())
+                        .and_then(|s| s.as_ref())
+                        .ok_or(Error::Conflict)?;
+                    let offered_payloads =
+                        negotiation::payloads(offered_sdp).ok_or(Error::Conflict)?;
+                    let answer_payloads =
+                        negotiation::payloads(&request.sdp).ok_or(Error::Invalid)?;
+                    if answer_payloads
+                        .iter()
+                        .any(|p| !offered_payloads.contains(p))
+                    {
+                        return Err(Error::Invalid);
+                    }
+                }
             }
             if request.action == Action::Delete
                 && request
@@ -239,6 +289,7 @@ impl Sessions {
                 .any(|r| r.result.is_none() && !r.deferred);
         session.records.push(Record {
             request: request.clone(),
+            policy: policy.clone(),
             token,
             result: None,
             deferred,
@@ -252,6 +303,7 @@ impl Sessions {
                 cookie: format!("k{:016x}{token:016x}", self.nonce),
                 config: self.config,
                 via_branch: None,
+                policy,
             }))
         }
     }
@@ -297,6 +349,7 @@ impl Sessions {
                 cookie: format!("k{:016x}{:016x}", self.nonce, record.token),
                 config: self.config,
                 via_branch: None,
+                policy: record.policy.clone(),
             });
         }
         Some(Finished { completion, next })
@@ -368,6 +421,22 @@ impl BranchSessions {
         })
     }
     pub fn begin(&mut self, branch: &str, request: Request) -> Result<Begin, Error> {
+        self.begin_with_policy(branch, request, None)
+    }
+    pub fn begin_negotiation(
+        &mut self,
+        branch: &str,
+        request: Request,
+        policy: Policy,
+    ) -> Result<Begin, Error> {
+        self.begin_with_policy(branch, request, Some(policy))
+    }
+    fn begin_with_policy(
+        &mut self,
+        branch: &str,
+        request: Request,
+        policy: Option<Policy>,
+    ) -> Result<Begin, Error> {
         if !safe_id(branch) || !safe_id(&request.call_id) || !safe_id(&request.from_tag) {
             return Err(Error::Invalid);
         }
@@ -384,7 +453,7 @@ impl BranchSessions {
                 return Err(Error::Capacity);
             }
             let mut session = Sessions::new(self.config)?;
-            let mut result = session.begin(request)?;
+            let mut result = session.begin_with_policy(request, policy)?;
             if let Begin::Dispatch(job) = &mut result {
                 job.via_branch = Some(branch.to_owned());
             }
@@ -395,7 +464,7 @@ impl BranchSessions {
             .branches
             .get_mut(&key)
             .ok_or(Error::Invalid)?
-            .begin(request)?;
+            .begin_with_policy(request, policy)?;
         if let Begin::Dispatch(job) = &mut result {
             job.via_branch = Some(branch.to_owned());
         }
@@ -451,6 +520,16 @@ struct NgRequest<'a> {
     sdp: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     flags: Option<[&'a str; 1]>,
+    #[serde(rename = "transport protocol", skip_serializing_if = "Option::is_none")]
+    transport: Option<&'a str>,
+    #[serde(rename = "ICE", skip_serializing_if = "Option::is_none")]
+    ice: Option<&'a str>,
+    #[serde(rename = "SDES", skip_serializing_if = "Option::is_none")]
+    sdes: Option<[&'a str; 1]>,
+    #[serde(rename = "rtcp-mux", skip_serializing_if = "Option::is_none")]
+    rtcp_mux: Option<[&'a str; 1]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    codec: Option<negotiation::NgCodec<'a>>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -519,6 +598,37 @@ impl Client {
             via_branch: job.via_branch.as_deref(),
             sdp,
             flags: (job.request.action == Action::Delete).then_some(["fast"]),
+            transport: job
+                .policy
+                .as_ref()
+                .filter(|_| job.request.action != Action::Delete)
+                .map(|p| p.protocol()),
+            ice: job
+                .policy
+                .as_ref()
+                .filter(|_| job.request.action != Action::Delete)
+                .map(|p| p.ice()),
+            sdes: job
+                .policy
+                .as_ref()
+                .filter(|p| job.request.action != Action::Delete && p.output == Transport::WebRtc)
+                .map(|_| ["off"]),
+            rtcp_mux: job
+                .policy
+                .as_ref()
+                .filter(|_| job.request.action != Action::Delete)
+                .map(|p| {
+                    if p.output == Transport::WebRtc {
+                        ["require"]
+                    } else {
+                        ["demux"]
+                    }
+                }),
+            codec: job
+                .policy
+                .as_ref()
+                .filter(|_| job.request.action == Action::Offer)
+                .map(|p| p.codec()),
         })
         .map_err(|_| Error::Invalid)?;
         let mut packet = job.cookie.as_bytes().to_vec();
@@ -587,12 +697,23 @@ impl Client {
             return Ok(None);
         }
         let rewritten = reply.sdp.ok_or(Error::Indeterminate)?.into_bytes();
-        validate_sdp(
-            &rewritten,
-            self.config.relay_ip,
-            Some((self.config.port_min, self.config.port_max)),
-            Some(job.request.source_ip),
-        )
+        if let Some(policy) = &job.policy {
+            negotiation::validate(
+                &rewritten,
+                policy.output,
+                &[self.config.relay_ip],
+                Some((self.config.port_min, self.config.port_max)),
+                &policy.codecs,
+                Some(job.request.source_ip),
+            )
+        } else {
+            validate_sdp(
+                &rewritten,
+                self.config.relay_ip,
+                Some((self.config.port_min, self.config.port_max)),
+                Some(job.request.source_ip),
+            )
+        }
         .map_err(|_| Error::Indeterminate)?;
         Ok(Some(rewritten))
     }
@@ -879,6 +1000,269 @@ mod tests {
         assert!(sessions.forget_deleted("call-1", "caller"));
         assert!(sessions.is_empty());
         server.join().unwrap();
+    }
+    fn avp_sdp(ip: IpAddr) -> Vec<u8> {
+        format!("v=0\r\no=- 1 1 IN IP4 {ip}\r\ns=KSIP\r\nc=IN IP4 {ip}\r\nt=0 0\r\nm=audio 12000 RTP/AVP 0 8\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:8 PCMA/8000\r\na=sendrecv\r\n").into_bytes()
+    }
+    fn webrtc_sdp(ip: IpAddr) -> Vec<u8> {
+        let fingerprint = (0..32).map(|_| "AB").collect::<Vec<_>>().join(":");
+        format!("v=0\r\no=- 1 1 IN IP4 {ip}\r\ns=KSIP\r\nc=IN IP4 {ip}\r\nt=0 0\r\nm=audio 12000 UDP/TLS/RTP/SAVPF 0 8\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:8 PCMA/8000\r\na=ice-ufrag:test\r\na=ice-pwd:abcdefghijklmnopqrstuvwx\r\na=fingerprint:sha-256 {fingerprint}\r\na=setup:actpass\r\na=rtcp-mux\r\na=candidate:1 1 UDP 2130706431 {ip} 12000 typ host\r\na=sendrecv\r\n").into_bytes()
+    }
+    #[test]
+    fn negotiation_validates_address_security_and_sdp_limits() {
+        let source: IpAddr = "10.2.0.4".parse().unwrap();
+        let other: IpAddr = "10.2.0.5".parse().unwrap();
+        let codecs = [Codec::Pcmu, Codec::Pcma];
+        assert!(
+            negotiation::validate(
+                &avp_sdp(source),
+                Transport::PlainRtp,
+                &[source],
+                None,
+                &codecs,
+                None
+            )
+            .is_ok()
+        );
+        let valid = webrtc_sdp(source);
+        assert!(
+            negotiation::validate(&valid, Transport::WebRtc, &[source], None, &codecs, None)
+                .is_ok()
+        );
+        let text = String::from_utf8(valid).unwrap();
+        for bad in [
+            text.replace(
+                "candidate:1 1 UDP 2130706431 10.2.0.4",
+                "candidate:1 1 UDP 2130706431 10.2.0.5",
+            ),
+            text.replace("a=rtcp-mux\r\n", ""),
+            text.replace("sha-256", "sha-1"),
+            text.replace("RTP/SAVPF 0 8", "RTP/SAVPF 0 8 96"),
+            text.replace("c=IN IP4 10.2.0.4", "c=IN IP4 224.0.0.1"),
+        ] {
+            assert!(
+                negotiation::validate(
+                    bad.as_bytes(),
+                    Transport::WebRtc,
+                    &[source],
+                    None,
+                    &codecs,
+                    None
+                )
+                .is_err()
+            );
+        }
+        let bad_origin = text.replace(
+            &format!("o=- 1 1 IN IP4 {source}"),
+            "o=- 1 1 IN IP4 invalid",
+        );
+        assert!(
+            negotiation::validate(
+                bad_origin.as_bytes(),
+                Transport::WebRtc,
+                &[source],
+                None,
+                &codecs,
+                None
+            )
+            .is_err()
+        );
+        let oversized = format!("{text}{}", "a=x\r\n".repeat(1000));
+        assert!(
+            negotiation::validate(
+                oversized.as_bytes(),
+                Transport::WebRtc,
+                &[source],
+                None,
+                &codecs,
+                None
+            )
+            .is_err()
+        );
+        let nat = text.replace(
+            "candidate:1 1 UDP 2130706431 10.2.0.4",
+            "candidate:1 1 UDP 2130706431 10.2.0.5",
+        );
+        assert!(
+            negotiation::validate(
+                nat.as_bytes(),
+                Transport::WebRtc,
+                &[source, other],
+                None,
+                &codecs,
+                None
+            )
+            .is_ok()
+        );
+    }
+    #[test]
+    fn negotiation_encodes_policy_and_rejects_unoffered_answer() {
+        let (config, daemon) = config();
+        let relay = config.relay_ip;
+        let server = thread::spawn(move || {
+            let mut buf = [0; 16384];
+            let (n, peer) = daemon.recv_from(&mut buf).unwrap();
+            let (cookie, body) = std::str::from_utf8(&buf[..n])
+                .unwrap()
+                .split_once(' ')
+                .unwrap();
+            let value: serde_json::Value = serde_json::from_str(body).unwrap();
+            assert_eq!(value["via-branch"], "branch-test");
+            assert_eq!(value["transport protocol"], "RTP/AVP");
+            assert_eq!(value["ICE"], "remove");
+            assert_eq!(value["rtcp-mux"], serde_json::json!(["demux"]));
+            assert_eq!(
+                value["codec"],
+                serde_json::json!({"strip":["all"],"except":["PCMA"]})
+            );
+            let sdp = String::from_utf8(avp_sdp(relay))
+                .unwrap()
+                .replace("12000", "30000")
+                .replace("RTP/AVP 0 8", "RTP/AVP 8")
+                .replace("a=rtpmap:0 PCMU/8000\r\n", "");
+            let reply = serde_json::json!({"result":"ok","sdp":sdp});
+            daemon
+                .send_to(format!("{cookie} {reply}").as_bytes(), peer)
+                .unwrap();
+            assert!(daemon.recv_from(&mut buf).is_err());
+        });
+        let source = "10.2.0.4".parse().unwrap();
+        let mut branches = BranchSessions::new(config).unwrap();
+        let mut offer = request(Action::Offer, 1, source);
+        offer.sdp = webrtc_sdp(source);
+        let policy = Policy {
+            input: Transport::WebRtc,
+            output: Transport::PlainRtp,
+            codecs: vec![Codec::Pcma],
+            trusted_input_addresses: vec![source],
+        };
+        let Begin::Dispatch(job) = branches
+            .begin_negotiation("branch-test", offer.clone(), policy.clone())
+            .unwrap()
+        else {
+            panic!("offer")
+        };
+        let mut conflicting = policy.clone();
+        conflicting.codecs = vec![Codec::Pcmu];
+        assert!(matches!(
+            branches.begin_negotiation("branch-test", offer, conflicting),
+            Err(Error::Conflict)
+        ));
+        assert!(
+            branches
+                .finish(Client::new(config).unwrap().execute(job))
+                .unwrap()
+                .completion
+                .result
+                .is_ok()
+        );
+        let mut answer = request(Action::Answer, 2, source);
+        answer.sdp = avp_sdp(source);
+        let answer_policy = Policy {
+            input: Transport::PlainRtp,
+            output: Transport::WebRtc,
+            codecs: vec![Codec::Pcmu, Codec::Pcma],
+            trusted_input_addresses: vec![source],
+        };
+        assert!(matches!(
+            branches.begin_negotiation("branch-test", answer, answer_policy),
+            Err(Error::Invalid)
+        ));
+        server.join().unwrap();
+    }
+    #[test]
+    #[ignore = "requires the isolated RTPengine lab"]
+    fn real_relay_webrtc_plain_codec_negotiation() {
+        let relay: IpAddr = "172.29.92.12".parse().unwrap();
+        let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
+        probe.connect(SocketAddr::new(relay, 2223)).unwrap();
+        let source = probe.local_addr().unwrap().ip();
+        let config = Config {
+            endpoint: SocketAddr::new(relay, 2223),
+            relay_ip: relay,
+            port_min: 30000,
+            port_max: 30100,
+            timeout_ms: 1000,
+            max_sessions: 2,
+        };
+        let client = Client::new(config).unwrap();
+        let mut sessions = BranchSessions::new(config).unwrap();
+        for (id, codec, payload, other) in
+            [(100, Codec::Pcma, "8", "0"), (200, Codec::Pcmu, "0", "8")]
+        {
+            let call_id = format!("webrtc-call-{id}");
+            let mut offer = request(Action::Offer, id, source);
+            offer.call_id = call_id.clone();
+            offer.sdp = webrtc_sdp(source);
+            let offer_policy = Policy {
+                input: Transport::WebRtc,
+                output: Transport::PlainRtp,
+                codecs: vec![codec],
+                trusted_input_addresses: vec![source],
+            };
+            let Begin::Dispatch(job) = sessions
+                .begin_negotiation("branch-w", offer, offer_policy)
+                .unwrap()
+            else {
+                panic!("offer")
+            };
+            let result = sessions
+                .finish(client.execute(job))
+                .unwrap()
+                .completion
+                .result
+                .unwrap()
+                .unwrap();
+            let result = String::from_utf8(result).unwrap();
+            assert!(result.contains(&format!("RTP/AVP {payload}\r\n")));
+            let mut answer = request(Action::Answer, id + 1, source);
+            answer.call_id = call_id.clone();
+            answer.sdp = String::from_utf8(avp_sdp(source))
+                .unwrap()
+                .replace("RTP/AVP 0 8", &format!("RTP/AVP {payload}"))
+                .lines()
+                .filter(|line| !line.starts_with(&format!("a=rtpmap:{other} ")))
+                .map(|line| format!("{line}\r\n"))
+                .collect::<String>()
+                .into_bytes();
+            let answer_policy = Policy {
+                input: Transport::PlainRtp,
+                output: Transport::WebRtc,
+                codecs: vec![codec],
+                trusted_input_addresses: vec![source],
+            };
+            let Begin::Dispatch(job) = sessions
+                .begin_negotiation("branch-w", answer, answer_policy)
+                .unwrap()
+            else {
+                panic!("answer")
+            };
+            let result = sessions
+                .finish(client.execute(job))
+                .unwrap()
+                .completion
+                .result
+                .unwrap()
+                .unwrap();
+            let result = String::from_utf8(result).unwrap();
+            assert!(result.contains("UDP/TLS/RTP/SAVPF"));
+            assert!(result.contains("a=ice-ufrag:"));
+            assert!(result.contains("a=fingerprint:sha-256 "));
+            let mut delete = request(Action::Delete, id + 2, source);
+            delete.call_id = call_id.clone();
+            let Begin::Dispatch(job) = sessions.begin("branch-w", delete).unwrap() else {
+                panic!("delete")
+            };
+            assert_eq!(
+                sessions
+                    .finish(client.execute(job))
+                    .unwrap()
+                    .completion
+                    .result,
+                Ok(None)
+            );
+            assert!(sessions.forget(&call_id, "caller", "branch-w"));
+        }
     }
     #[test]
     #[ignore = "requires the isolated RTPengine lab"]
