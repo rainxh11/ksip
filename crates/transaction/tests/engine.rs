@@ -2250,6 +2250,261 @@ fn media_profile_rejects_early_media_ack_sdp_and_renegotiation() {
     ));
 }
 
+fn delayed_offer(e: &mut Engine) -> (Message, String, ksip_transaction::MediaWork) {
+    assert!(e.enable_delayed_media());
+    let (_, _, forwarded) = route(e);
+    assert!(forwarded.body().is_empty());
+    let ok = sdp_message(
+        response(&forwarded, 200, "OK"),
+        &sdp_body("10.2.0.11", 14000),
+    );
+    let tag = ok.transaction_fields().unwrap().to_tag.unwrap().to_owned();
+    assert!(
+        e.receive(ok.clone(), addr("127.0.0.1:5071"), 11)
+            .actions
+            .is_empty()
+    );
+    let out = e.receive(ok.clone(), addr("127.0.0.1:5070"), 12);
+    let offer = match &out.actions[..] {
+        [Action::Media(work)] => work.clone(),
+        _ => panic!("expected staged delayed offer"),
+    };
+    (ok, tag, offer)
+}
+
+fn delayed_ack(tag: &str) -> Message {
+    sdp_message(
+        in_dialog(
+            "ACK",
+            "sip:100@asterisk-a.invalid",
+            tag,
+            1,
+            "z9hG4bK-delayed-ack",
+            None,
+        ),
+        &sdp_body("10.2.0.4", 12000),
+    )
+}
+
+#[test]
+fn delayed_media_stages_offer_and_ack_answer_and_caches_retransmissions() {
+    use ksip_transaction::MediaPhase;
+    let mut e = engine();
+    e.set_active_generation(7);
+    let (ok, tag, offer) = delayed_offer(&mut e);
+    assert_eq!(offer.phase, MediaPhase::Offer);
+    assert_eq!(offer.from_tag, tag);
+    assert_eq!(offer.to_tag, None);
+    assert_eq!(offer.generation, 7);
+    assert!(e.media_work_current(&offer, 12));
+    let mut forged = offer.clone();
+    forged.from_tag.push('x');
+    assert!(!e.media_work_current(&forged, 12));
+    assert!(
+        e.receive(ok.clone(), addr("127.0.0.1:5070"), 13)
+            .actions
+            .is_empty()
+    );
+    let rewritten_offer = sdp_body("10.2.0.12", 30000);
+    assert!(
+        e.complete_media(
+            offer.id,
+            offer.revision + 1,
+            offer.generation,
+            offer.phase,
+            Ok(rewritten_offer.clone()),
+            14
+        )
+        .is_empty()
+    );
+    assert!(
+        e.complete_media(
+            offer.id,
+            offer.revision,
+            offer.generation + 1,
+            offer.phase,
+            Ok(rewritten_offer.clone()),
+            14
+        )
+        .is_empty()
+    );
+    let sent_ok = e.complete_media(
+        offer.id,
+        offer.revision,
+        offer.generation,
+        offer.phase,
+        Ok(rewritten_offer.clone()),
+        14,
+    );
+    assert_eq!(sent_ok.len(), 1);
+    assert_eq!(sent(&sent_ok[0]).0, addr("127.0.0.1:5061"));
+    assert_eq!(sent(&sent_ok[0]).1.body(), rewritten_offer);
+    assert!(
+        e.complete_media(
+            offer.id,
+            offer.revision,
+            offer.generation,
+            offer.phase,
+            Ok(rewritten_offer.clone()),
+            15
+        )
+        .is_empty()
+    );
+    let duplicate = e.receive(ok, addr("127.0.0.1:5070"), 16);
+    assert_eq!(sent(&duplicate.actions[0]).1.body(), rewritten_offer);
+
+    let ack = delayed_ack(&tag);
+    assert!(
+        e.receive(ack.clone(), addr("127.0.0.1:5062"), 17)
+            .actions
+            .is_empty()
+    );
+    let forged_ack = delayed_ack("wrong-tag");
+    assert!(
+        e.receive(forged_ack, addr("127.0.0.1:5061"), 18)
+            .actions
+            .is_empty()
+    );
+    let out = e.receive(ack.clone(), addr("127.0.0.1:5061"), 19);
+    let answer = match &out.actions[..] {
+        [Action::Media(work)] => work.clone(),
+        _ => panic!("expected staged ACK answer"),
+    };
+    assert_eq!(answer.phase, MediaPhase::Answer);
+    assert_eq!(answer.from_tag, tag);
+    assert_eq!(answer.to_tag.as_deref(), Some("caller"));
+    assert_eq!(answer.relay_branch, offer.relay_branch);
+    assert!(
+        e.receive(ack.clone(), addr("127.0.0.1:5061"), 20)
+            .actions
+            .is_empty()
+    );
+    let rewritten_answer = sdp_body("10.2.0.12", 30002);
+    let sent_ack = e.complete_media(
+        answer.id,
+        answer.revision,
+        answer.generation,
+        answer.phase,
+        Ok(rewritten_answer.clone()),
+        21,
+    );
+    assert_eq!(sent_ack.len(), 1);
+    let (peer, forwarded_ack) = sent(&sent_ack[0]);
+    assert_eq!(peer, addr("127.0.0.1:5070"));
+    assert!(
+        matches!(forwarded_ack.start_line(), ksip_sip::StartLine::Request { method, .. } if method == "ACK")
+    );
+    assert_eq!(forwarded_ack.body(), rewritten_answer);
+    assert!(
+        e.complete_media(
+            answer.id,
+            answer.revision,
+            answer.generation,
+            answer.phase,
+            Ok(rewritten_answer),
+            22
+        )
+        .is_empty()
+    );
+    let duplicate = e.receive(ack, addr("127.0.0.1:5061"), 23);
+    assert_eq!(duplicate.actions.len(), 1);
+    assert_eq!(sent(&duplicate.actions[0]).1, forwarded_ack);
+
+    let bye = in_dialog(
+        "BYE",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        2,
+        "z9hG4bK-delayed-bye",
+        None,
+    );
+    let forwarded_bye = sent(&e.receive(bye, addr("127.0.0.1:5061"), 24).actions[0]).1;
+    let done = e.receive(
+        refresh_response(&forwarded_bye, 200, None),
+        addr("127.0.0.1:5070"),
+        25,
+    );
+    let deletes: Vec<_> = done
+        .actions
+        .iter()
+        .filter_map(|a| match a {
+            Action::Media(w) if w.phase == MediaPhase::Delete => Some(w),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].relay_branch, offer.relay_branch);
+    assert_eq!(deletes[0].from_tag, tag);
+    assert_eq!(deletes[0].to_tag.as_deref(), Some("caller"));
+}
+
+#[test]
+fn delayed_media_offer_timeout_and_missing_ack_cleanup_are_fenced() {
+    use ksip_transaction::MediaPhase;
+    let mut e = engine();
+    let (_, tag, offer) = delayed_offer(&mut e);
+    let timeout = e.tick(2012);
+    assert!(timeout.iter().any(|a| matches!(
+        a,
+        Action::MediaFailure {
+            phase: MediaPhase::Offer,
+            ..
+        }
+    )));
+    let deletes: Vec<_> = timeout
+        .iter()
+        .filter_map(|a| match a {
+            Action::Media(w) if w.phase == MediaPhase::Delete => Some(w),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].from_tag, tag);
+    assert_eq!(deletes[0].to_tag, None);
+    assert!(
+        e.complete_media(
+            offer.id,
+            offer.revision,
+            offer.generation,
+            offer.phase,
+            Ok(sdp_body("10.2.0.12", 30000)),
+            2013
+        )
+        .is_empty()
+    );
+
+    let mut e = engine();
+    let (_, tag, offer) = delayed_offer(&mut e);
+    assert_eq!(
+        e.complete_media(
+            offer.id,
+            offer.revision,
+            offer.generation,
+            offer.phase,
+            Ok(sdp_body("10.2.0.12", 30000)),
+            14
+        )
+        .len(),
+        1
+    );
+    let expired = e.tick(32014);
+    let deletes: Vec<_> = expired
+        .iter()
+        .filter_map(|a| match a {
+            Action::Media(w) if w.phase == MediaPhase::Delete => Some(w),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].from_tag, tag);
+    assert_eq!(deletes[0].to_tag, None);
+    assert!(
+        e.receive(delayed_ack(&tag), addr("127.0.0.1:5061"), 32015)
+            .actions
+            .is_empty()
+    );
+}
+
 fn received_proof(
     source_revision: u64,
     destination_revision: u64,
