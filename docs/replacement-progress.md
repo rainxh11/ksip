@@ -23,6 +23,40 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Reliable proxy flow deadlines
+
+Sol 6.1 delivered the ingress and polling fix in `dc00145`, outbound
+startup and retries in `220b72c`, tests in `a65fc48` and wire probes
+in `485667e`, `40dc972`, `2ceb907` and `ea2cf64`. The orchestrator
+reviewed these commits and integrated the [runner](../lab/stream-proxy/README.md)
+in `0e10ebb`. On the previous Alpine executable from `ksip:close-5d7b86d`,
+both TCP and mutual TLS passed immediate BYE but reached EOF after ACK
+before delayed BYE, exit 1. CRLF-only admission exceeded six seconds on
+TCP, exit 1.
+
+| Orchestrator verification in Linux Docker | Result |
+|---|---|
+| Forge v0.2.2 `fmt --all -- --check`, `clippy --locked --offline --workspace --all-features --all-targets -- -D warnings`, `test --offline --locked --workspace --all-features --quiet`, `build --offline --locked -p ksip --bin ksip --features browser-edge` | Exit 0. 758 passed, 17 ignored. Focused `-p ksip-transport --test idle_timeout --test outbound_idle` passed 11 and six tests respectively, included once in the total. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:idle-ea2cf64 .` | Exit 0. Non-root Alpine 10001:10001, 40,505,451 bytes. Image ID `sha256:d3d1be68794fdfa7a0b9478cbaab13ae878678cb18b4e94593499029ee23de4b`. |
+| `lab/stream-proxy/run.sh` Compose sequence with disposable volumes, once per debug and extracted release binary | Both exited 0 with 32 checks each, excluding the summary. Both release reconnects exercised closed-flow leases. The OS blocked the debug TCP reconnect. |
+| `lab/stream/run.sh` Compose sequence with the Alpine image and isolated outputs | Exit 0. 10 checks including SIPp TCP and TLS, framing, malformed input, recovery, partial deadlines and certificate checks. |
+| `scripts/ws_close_wire.py`, `scripts/upstream_unavailable_wire.py`, `scripts/fork_challenge_wire.py`, `lab/parking/push_outcome_wire.py`, `lab/parking/journal_capacity_wire.py` with large journal enabled | Exit 0. 19 WS/WSS outcomes plus 8, 7, 4 and 13 regressions respectively. Shell syntax and Python compilation passed. |
+
+On Alpine the upstream sent BYE 6.004 seconds after ACK on TCP and
+6.006 seconds on mutual TLS. Both received the matching 200 on the
+original flows. CANCEL succeeded after 5.255 seconds of silent ringing
+on each transport and 5.6 seconds across two verified TLS legs.
+An incomplete upstream response caused closure at 5.012 seconds.
+The probe saw no replay and the next request received 503. Four
+inbound trickle cases closed between 5.005 and 5.016 seconds.
+
+The wire checks cross the former five-second limit. Rust tests use
+shorter intervals to check idle expiry. The configured clean idle
+budget is 300 seconds. This profile uses a fixed trusted peer and
+explicit synthetic Route. General mixed-transport route sets and
+closed-dialog recovery remain open. The private Saylo deployment
+and the early-CANCEL reference comparison are unchanged.
+
 ### WebSocket close replies and transfer evidence
 
 Sol traced a missing WebSocket Close reply to the listener dropping

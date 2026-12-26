@@ -13,6 +13,15 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- Sol 6.1 fixed premature TCP and mutual TLS closure in `dc00145`
+  and bounded partial upstream responses in `220b72c`. The orchestrator
+  reproduced the old failure on both transports. On local verification
+  Forge, Clippy, 758 workspace tests, 32 proxy checks, 10 standalone
+  checks including SIPp, 19 WS/WSS outcomes and 32 UDP and journal
+  regressions passed. The [evidence](docs/replacement-progress.md#reliable-proxy-flow-deadlines)
+  covers a fixed trusted peer and synthetic route. The strict early-CANCEL
+  replay still differs on one of four traces.
+
 - The private Saylo edge runs `ksip:close-5d7b86d` as 10001:10001.
   Keep `ksip:redirect-5eba49a` plus its matching policy for rollback.
   Preserve the current 65,536-ID journal. The new release flushes
