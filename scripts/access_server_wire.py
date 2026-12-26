@@ -234,8 +234,9 @@ def call(ws, pbx, label="allowed INVITE, 2xx ACK and BYE across WS and UDP", hol
     ack, ack_peer = pbx.recvfrom(65535)
     assert ack_peer == peer and ack.startswith(b"ACK ")
     bye_cseq = 4
+    failed_refresh = None
     if hold:
-        hold_resume(ws, pbx, peer, final, forwarded, call_id, private_contact)
+        failed_refresh = hold_resume(ws, pbx, peer, final, forwarded, call_id, private_contact)
         bye_cseq = 6
     ws.send(dialog_request("BYE", bye_cseq, final, call_id))
     bye, bye_peer = pbx.recvfrom(65535)
@@ -243,6 +244,8 @@ def call(ws, pbx, label="allowed INVITE, 2xx ACK and BYE across WS and UDP", hol
     pbx.sendto(pbx_reply(bye.decode(), 200), peer)
     bye_ok = receive_final(ws)
     assert fields(bye_ok, "CSeq") == [f"{bye_cseq} BYE"]
+    if failed_refresh is not None:
+        finish_failed_refresh(ws, pbx, peer, call_id, failed_refresh)
     check(label)
 
 
@@ -308,6 +311,55 @@ def hold_resume(ws, pbx, peer, initial, initial_forwarded, call_id, private_cont
         assert forwarded_ack.startswith("ACK sip:m-alice@browser.invalid;transport=ws SIP/2.0\r\n")
         assert fields(forwarded_ack, "CSeq") == [f"{seq} ACK"]
     check("PBX hold and resume retain WS target, SDP and ACK")
+
+    # A non-2xx ACK belongs to the INVITE transaction and reuses its branch.
+    # It must stop UDP final-response retransmissions even if the URI is an
+    # exposed dialog alias rather than the native private target.
+    seq = 52
+    branch = "z9hG4bK-pbx-failed-refresh"
+    rejected = (f"INVITE {target} SIP/2.0\r\nVia: SIP/2.0/UDP {HOST}:{PBX_PORT};branch={branch}\r\n"
+                f"From: {from_header}\r\nTo: {to_header}\r\nCall-ID: {call_id}\r\nCSeq: {seq} INVITE\r\n"
+                f"Max-Forwards: 70\r\nRoute: {route}\r\nContact: <{private_contact}>\r\n"
+                f"Content-Type: application/sdp\r\nContent-Length: {len(offer.encode())}\r\n\r\n{offer}")
+    pbx.sendto(rejected.encode(), peer)
+    refresh = ws.recv()
+    assert refresh.startswith("INVITE ") and fields(refresh, "CSeq") == [f"{seq} INVITE"]
+    trying, source = pbx.recvfrom(65535)
+    assert source == peer and trying.startswith(b"SIP/2.0 100 ")
+    return (refresh, target, branch, from_header, to_header, route, seq)
+
+
+def finish_failed_refresh(ws, pbx, peer, call_id, context):
+    refresh, target, branch, from_header, to_header, route, seq = context
+    ws.send(pbx_reply(refresh, 488).decode())
+    downstream_ack = ws.recv()
+    assert downstream_ack.startswith("ACK ") and fields(downstream_ack, "CSeq") == [f"{seq} ACK"]
+    for _ in range(4):
+        raw, source = pbx.recvfrom(65535)
+        response = raw.decode()
+        if response.startswith("SIP/2.0 488 "):
+            break
+        assert response.startswith("SIP/2.0 100 ")
+    else:
+        raise AssertionError("no failed refresh response")
+    assert source == peer and fields(response, "CSeq") == [f"{seq} INVITE"]
+    ack = (f"ACK {target} SIP/2.0\r\nVia: SIP/2.0/UDP {HOST}:{PBX_PORT};branch={branch}\r\n"
+           f"From: {from_header}\r\nTo: {to_header}\r\nCall-ID: {call_id}\r\nCSeq: {seq} ACK\r\n"
+           f"Max-Forwards: 70\r\nRoute: {route}\r\nContent-Length: 0\r\n\r\n")
+    pbx.sendto(ack.replace(branch, branch + "-forged").encode(), peer)
+    pbx.settimeout(2)
+    repeated, source = pbx.recvfrom(65535)
+    assert source == peer and repeated.startswith(b"SIP/2.0 488 ")
+    pbx.sendto(ack.encode(), peer)
+    pbx.settimeout(1.3)
+    try:
+        unexpected, _ = pbx.recvfrom(65535)
+        raise AssertionError("non-2xx response retransmitted after ACK")
+    except socket.timeout:
+        pass
+    finally:
+        pbx.settimeout(4)
+    check("PBX non-2xx ACK stops refresh response retransmissions")
 
 def main():
     if not Path("/.dockerenv").is_file() or set(os.listdir("/sys/class/net")) != {"lo"}:

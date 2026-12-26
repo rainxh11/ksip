@@ -646,6 +646,17 @@ impl CallPath {
         message: Message,
         now_ms: u64,
     ) -> Result<Message, &'static str> {
+        // Non-2xx ACK belongs to the INVITE transaction even after its
+        // dialog has ended. Let the exact native endpoint/branch association
+        // reach the transaction owner before consulting dialog aliases.
+        if matches!(message.start_line(), StartLine::Request { method, .. } if method == "ACK")
+            && self
+                .owner
+                .correlated_leg(now_ms, source, &message)
+                .is_some_and(|(matched, _)| flow.is_none_or(|expected| expected == matched))
+        {
+            return Ok(message);
+        }
         let StartLine::Request { uri, .. } = message.start_line() else {
             return Ok(message);
         };
