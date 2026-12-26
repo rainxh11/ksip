@@ -1,0 +1,22 @@
+[server]
+listen = "0.0.0.0:5060"
+workers = 2
+queue_capacity = 16
+[routing]
+component = "router.wasm"
+allow_edits = false
+[application]
+domain = "sip.lab.invalid"
+[proxy]
+advertised = "172.30.97.10:5060"
+trusted_ingress = "172.30.97.21:5061"
+upstream = "172.30.97.11:5060"
+target_domain = "asterisk-a.invalid"
+[media]
+endpoint = "172.30.97.12:2223"
+relay_ip = "172.30.97.12"
+port_min = 30000
+port_max = 30100
+[media_webrtc]
+browser_ip = "172.30.97.20"
+pbx_ip = "172.30.97.11"
