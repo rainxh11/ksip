@@ -6,7 +6,6 @@ import (
 	"ksip.dev/router-go/gen/ksip/routing/host"
 	"ksip.dev/router-go/gen/ksip/routing/router"
 	"ksip.dev/router-go/gen/ksip/routing/types"
-	"ksip.dev/router-go/sip"
 )
 
 type hostError struct{ value types.HostError }
@@ -39,20 +38,12 @@ func init() {
 	router.Exports.OnRequest = func(ctx cm.Rep) (r cm.Result[router.DecisionShape, router.Decision, router.HostError]) {
 		defer host.Context(ctx).ResourceDrop()
 		c := context{host.Context(ctx)}
-		method, err := c.Method()
+		decision, err := routeRequest(c)
 		if err != nil {
 			r.SetErr(err.(hostError).value)
 			return
 		}
-		reply, handled, err := fixtureRoute(c, method)
-		if !handled && err == nil {
-			reply, err = sip.Route(methodContext(method))
-		}
-		if err != nil {
-			r.SetErr(err.(hostError).value)
-			return
-		}
-		r.SetOK(types.DecisionRespond(types.Reply{Status: reply.Status, Reason: cm.Some(reply.Reason)}))
+		r.SetOK(decision)
 		return
 	}
 	router.Exports.OnEvent = func(ctx cm.Rep, _ router.Event) (r cm.Result[router.DecisionShape, router.Decision, router.HostError]) {
