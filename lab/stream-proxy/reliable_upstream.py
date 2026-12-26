@@ -23,6 +23,20 @@ def response(text, code, reason, extra=''):
     keep = [line + ';tag=uas' if line.lower().startswith('to:') and ';tag=' not in line.lower() else line for line in keep]
     return (f'SIP/2.0 {code} {reason}\r\n' + '\r\n'.join(keep) + '\r\n' + extra + 'Content-Length: 0\r\n\r\n').encode()
 
+def values(text, name):
+    return [value.strip() for line in text.split('\r\n')[1:]
+            if line.lower().startswith(name.lower() + ':')
+            for value in line.split(':', 1)[1].split(',')]
+
+def dialog_identity(text, call, cseq, reverse=False):
+    assert values(text, 'Call-ID') == [call], text
+    assert values(text, 'CSeq') == [cseq], text
+    caller = '<sip:caller@sip.lab.invalid>;tag=caller'
+    callee = '<sip:100@sip.lab.invalid>;tag=uas'
+    assert values(text, 'From') == [callee if reverse else caller], text
+    assert values(text, 'To') == [caller if reverse else callee], text
+    assert not values(text, 'Route'), text
+
 def partial_response(conn, call):
     # Never finish the SIP frame or close it to manufacture a successful timeout.
     # Continue writing well inside five seconds while observing the peer's EOF.
@@ -69,7 +83,7 @@ while True:
         assert conn.getpeercert(), 'missing verified outbound TLS client certificate'
         assert peer[0] == '172.29.87.19', peer
     verified_pending = both
-    pending, dialogs, buf = {}, {}, b''
+    pending, dialogs, bye_pending, buf = {}, {}, {}, b''
     with conn:
         while True:
             while b'\r\n\r\n' not in buf:
@@ -93,6 +107,11 @@ while True:
             events.sendto(packet, ('172.29.87.20', 9090))
             call = next((line.split(':', 1)[1].strip() for line in text.split('\r\n') if line.lower().startswith('call-id:')), '')
             if text.startswith('INVITE '):
+                routes = values(text, 'Record-Route')
+                expected = ([f'<sips:{peer[0]}:5061;transport=tcp;lr>'] if both else
+                            [f'<{"sips" if tls else "sip"}:{peer[0]}:5060;transport=tcp;lr>',
+                             f'<sip:{peer[0]}:5060;transport=udp;lr>'])
+                assert routes == expected, (routes, expected, text)
                 if both and call.startswith('partial-'):
                     partial_response(conn, call)
                     break
@@ -105,20 +124,29 @@ while True:
                     pending[call] = text
                     conn.sendall(response(text, 180, 'Ringing'))
                 elif call.startswith('dialog-'):
-                    dialogs[call] = True
-                    conn.sendall(response(text, 200, 'OK', 'Contact: <sip:100@asterisk-a.invalid>\r\n'))
+                    dialogs[call] = routes
+                    record_routes = ''.join(f'Record-Route: {route}\r\n' for route in routes)
+                    conn.sendall(response(text, 200, 'OK', record_routes + 'Contact: <sip:100@asterisk-a.invalid>\r\n'))
                 else:
                     conn.sendall(response(text, 486, 'Busy Here'))
             elif text.startswith('CANCEL ') and call in pending:
                 conn.sendall(response(text, 200, 'OK'))
                 conn.sendall(response(pending.pop(call), 487, 'Request Terminated'))
             elif text.startswith('ACK ') and call in dialogs:
-                dialogs.pop(call)
+                routes = dialogs.pop(call)
+                dialog_identity(text, call, '1 ACK')
+                assert text.startswith('ACK sip:100@asterisk-a.invalid SIP/2.0\r\n'), text
+                route_headers = ''.join(f'Route: {route}\r\n' for route in routes)
                 bye = (f'BYE sip:caller@172.29.87.20:5061 SIP/2.0\r\n'
                        f'Via: SIP/2.0/{transport} {address[0]}:{address[1]};branch=z9hG4bK-reverse-{call}\r\n'
                        'From: <sip:100@sip.lab.invalid>;tag=uas\r\n'
                        'To: <sip:caller@sip.lab.invalid>;tag=caller\r\n'
                        f'Call-ID: {call}\r\nCSeq: 2 BYE\r\n'
-                       f'Route: <sip:{peer[0]}:5060;lr>\r\n'
+                       f'{route_headers}'
                        'Max-Forwards: 70\r\nContent-Length: 0\r\n\r\n').encode()
+                bye_pending[call] = True
                 conn.sendall(bye)
+            elif text.startswith('SIP/2.0 ') and call in bye_pending:
+                bye_pending.pop(call)
+                assert text.startswith('SIP/2.0 200 '), text
+                dialog_identity(text, call, '2 BYE', reverse=True)

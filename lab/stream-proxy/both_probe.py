@@ -45,9 +45,22 @@ def read(deadline):
     result, buf = buf.split(b'\r\n\r\n', 1)
     return result
 
-def correlated(packet, call, method):
+def correlated(packet, call, method, cseq=1):
     assert f'\r\nCall-ID: {call}\r\n'.encode() in packet + b'\r\n', packet
-    assert f'\r\nCSeq: 1 {method}\r\n'.encode() in packet + b'\r\n', packet
+    assert f'\r\nCSeq: {cseq} {method}\r\n'.encode() in packet + b'\r\n', packet
+
+def values(packet, name):
+    return [value.strip() for line in packet.split(b'\r\n')[1:]
+            if line.lower().startswith(name.lower() + b':')
+            for value in line.split(b':', 1)[1].split(b',')]
+
+def dialog_identity(packet, call, method, cseq=1, reverse=False):
+    correlated(packet, call, method, cseq)
+    caller = b'<sip:caller@sip.lab.invalid>;tag=caller'
+    callee = b'<sip:100@sip.lab.invalid>;tag=uas'
+    assert values(packet, b'From') == [callee if reverse else caller], packet
+    assert values(packet, b'To') == [caller if reverse else callee], packet
+    assert not values(packet, b'Route'), packet
 
 def receive(call, status, method='INVITE'):
     deadline = time.monotonic() + 5
@@ -97,6 +110,7 @@ assert verified[1].split(':')[0] == '172.29.87.19', verified
 assert verified[2] == '172.29.87.21:5061', verified
 wire = upstream('INVITE', call)
 assert wire.count(b'SIP/2.0/TLS ') == 2, wire
+assert values(wire, b'Record-Route') == [b'<sips:172.29.87.19:5061;transport=tcp;lr>'], wire
 assert branch(upstream('ACK', call)) == branch(wire)
 print('PASS mTLS ingress to independent mTLS upstream: INVITE/486/ACK', flush=True)
 
@@ -124,6 +138,37 @@ assert any(response.startswith(b'SIP/2.0 200 ') and b'CSeq: 1 CANCEL' in respons
 assert branch(upstream('CANCEL', call)) == branch(forwarded)
 assert branch(upstream('ACK', call)) == branch(forwarded)
 print('PASS distinct verified mTLS legs: 5.6s quiet then matching CANCEL/200/487/native ACK', flush=True)
+
+call = 'dialog-' + uuid.uuid4().hex
+client.sendall(request(call))
+accepted = receive(call, b'SIP/2.0 200 ')
+dialog_identity(accepted, call, 'INVITE')
+forwarded = upstream('INVITE', call)
+routes = values(forwarded, b'Record-Route')
+assert routes == [b'<sips:172.29.87.19:5061;transport=tcp;lr>'], forwarded
+assert values(accepted, b'Record-Route') == routes, accepted
+learned_routes = ''.join(f'Route: {route.decode()}\r\n' for route in reversed(values(accepted, b'Record-Route')))
+ack = (f'ACK sip:100@asterisk-a.invalid SIP/2.0\r\n'
+       f'Via: SIP/2.0/TLS 172.29.87.20:5061;branch=z9hG4bK-ack-{call}\r\n'
+       'From: <sip:caller@sip.lab.invalid>;tag=caller\r\n'
+       'To: <sip:100@sip.lab.invalid>;tag=uas\r\n'
+       f'Call-ID: {call}\r\nCSeq: 1 ACK\r\n{learned_routes}'
+       'Max-Forwards: 70\r\nContent-Length: 0\r\n\r\n').encode()
+client.sendall(ack)
+forwarded_ack = upstream('ACK', call)
+assert forwarded_ack.startswith(b'ACK sip:100@asterisk-a.invalid SIP/2.0\r\n'), forwarded_ack
+dialog_identity(forwarded_ack, call, 'ACK')
+bye = read(time.monotonic() + 5)
+assert bye.startswith(b'BYE sip:caller@172.29.87.20:5061 SIP/2.0\r\n'), bye
+assert b'Via: SIP/2.0/TLS ' in bye, bye
+dialog_identity(bye, call, 'BYE', cseq=2, reverse=True)
+fields = [line for line in bye.split(b'\r\n')[1:]
+          if line.lower().startswith((b'via:', b'from:', b'to:', b'call-id:', b'cseq:'))]
+client.sendall(b'SIP/2.0 200 OK\r\n' + b'\r\n'.join(fields) + b'\r\nContent-Length: 0\r\n\r\n')
+bye_ok = event()
+assert bye_ok.startswith(b'SIP/2.0 200 '), bye_ok
+dialog_identity(bye_ok, call, 'BYE', cseq=2, reverse=True)
+print('PASS distinct verified mTLS legs: learned single Record-Route 200/ACK and reverse BYE/200', flush=True)
 
 call = 'partial-' + uuid.uuid4().hex
 client.sendall(request(call))
