@@ -54,6 +54,24 @@ fn registration_admission_race() -> Result<(), Failure> {
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+#[ignore = "isolated Docker loopback, compiled deferred policy and native retention timers"]
+fn deferred_churn_drain() -> Result<(), Failure> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let result = std::process::Command::new("python3")
+        .current_dir(root)
+        .args(["-Bu", "lab/parking/deferred_churn_wire.py", "--drain"])
+        .arg(std::env::current_exe()?)
+        .arg(std::env::var("KSIP_RACE_LIVE_COMPONENT")?)
+        .status()?;
+    assert!(
+        result.success(),
+        "deferred resource fixture exited {result}"
+    );
+    Ok(())
+}
+
 const HANDSHAKE_LOG_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
@@ -272,6 +290,8 @@ fn registration_failure_batches_are_sampled_by_fixed_reason() {
 }
 
 struct Owner {
+    #[cfg(test)]
+    last_park_counts: Option<[usize; 9]>,
     parking: Option<park_host::ParkHost>,
     pbx: std::net::SocketAddr,
     calls: Option<call_path::CallPath>,
@@ -694,6 +714,14 @@ impl Owner {
                 }
             }
         }
+        #[cfg(test)]
+        if let Some(park) = &self.parking {
+            let counts = park.test_resource_counts();
+            if self.last_park_counts != Some(counts) {
+                self.last_park_counts = Some(counts);
+                eprintln!("KSIP_TEST_PARK_COUNTS {counts:?}");
+            }
+        }
         Ok(())
     }
 }
@@ -818,6 +846,8 @@ pub fn run(
         None
     };
     let mut owner = Owner {
+        #[cfg(test)]
+        last_park_counts: None,
         parking,
         pbx: profile.upstream,
         calls,

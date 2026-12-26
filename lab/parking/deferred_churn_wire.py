@@ -1,10 +1,14 @@
 """Bounded signed reload and deferred-call churn, in Docker --network none.
 
 Usage: deferred_churn_wire.py KSIP_BINARY typed-fork-allow.wasm
-Synthetic loopback fixture only. Retirement logs and quota reuse are observable
-proxies, not a complete inventory of timers, owners, or media resources.
+Pass --drain before the test executable to require native owner accounting.
+The release executable exposes no test counters. This profile has no media relay.
 """
 import hashlib
+import json
+from pathlib import Path
+import sys
+import tempfile
 import os
 import secrets
 import signal
@@ -16,7 +20,27 @@ base = shared.base
 gate = shared.gate
 
 
-def scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
+def require_drained(logpath, process):
+    # Match the order in ParkHost::test_resource_counts. Verify positive
+    # observations before accepting a zero sample so startup cannot pass.
+    marker = "KSIP_TEST_PARK_COUNTS "
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        assert process.poll() is None, "test server exited before settlement"
+        samples = [json.loads(line.split(marker, 1)[1])
+                   for line in logpath.read_text(errors="replace").splitlines()
+                   if marker in line]
+        assert samples and all(len(sample) == 9 for sample in samples)
+        if samples[-1] == [0] * 9:
+            assert any(s[4] and s[6] and s[7] and s[8] for s in samples), "no active wait observed"
+            assert any(s[4] and s[6] and not s[7] for s in samples), "no retained transaction observed"
+            print("PASS deferred owner settled with all nine resource counts zero", flush=True)
+            return
+        time.sleep(.1)
+    raise AssertionError(f"retained deferred resources: {samples[-1]}")
+
+
+def scenario(root, key, process, logpath, udp, ws_port, pbx, clients, *, drain=False):
     target = (gate.HOST, udp)
     calls = []
     generation = 1
@@ -109,6 +133,11 @@ def scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
     pbx.sendto(base.pbx_reply(bye, 200), peer)
     assert ws.recv().startswith("SIP/2.0 200 ")
     gate.wait_event("cancel", call_id)
+    if drain:
+        old = generation
+        reload()
+        retired(old)
+        require_drained(logpath, process)
     time.sleep(.5)
     for call_id in calls:
         assert len(gate.events("invite", call_id)) == 1, "duplicate wake"
@@ -118,4 +147,19 @@ def scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
 
 
 if __name__ == "__main__":
-    shared.main(scenario, ("typed-fork-allow.wasm",))
+    if sys.argv[1:2] == ["--drain"]:
+        del sys.argv[1]
+        with tempfile.TemporaryDirectory(prefix="ksip-drain-") as tmp:
+            adapter = Path(tmp) / "server"
+            adapter.write_text("""#!/bin/sh
+set -eu
+test "$1" = --config
+export KSIP_RACE_SERVER_CONFIG="$2"
+exec "$KSIP_RACE_TEST_BINARY" --exact access_server::registration_admission_race --ignored --nocapture
+""")
+            adapter.chmod(0o700)
+            os.environ["KSIP_RACE_TEST_BINARY"] = str(Path(sys.argv[1]).resolve())
+            sys.argv[1] = str(adapter)
+            shared.main(lambda *args: scenario(*args, drain=True), ("typed-fork-allow.wasm",))
+    else:
+        shared.main(scenario, ("typed-fork-allow.wasm",))

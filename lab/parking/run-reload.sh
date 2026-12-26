@@ -54,6 +54,8 @@ docker run --rm --network none \
         --exact access::policy::tests::live_fork_requires_both_grants_and_preserves_exports --ignored
       forge test --offline --locked -p ksip --bin ksip --all-features -- \
         --exact access_server::registration_admission_race --ignored --nocapture
+      timeout 270 forge test --offline --locked -p ksip --bin ksip --all-features -- \
+        --exact access_server::deferred_churn_drain --ignored --nocapture
       timeout 210 python3 -Bu lab/parking/late_fork_wire.py /cache/forge-target/debug/ksip \
         "$dir/typed-allow.wasm" "$dir/typed-fork-allow.wasm" \
         "$dir/typed-fork-deny.wasm" "$dir/typed-fork-trap.wasm"
