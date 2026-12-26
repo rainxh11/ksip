@@ -1,0 +1,85 @@
+services:
+  relay:
+    image: ksip-rtpengine:mr26.1.1.9
+    command: ["--foreground", "--log-stderr", "--table=-1", "--interface=172.29.105.13", "--listen-ng=172.29.105.13:2223", "--port-min=30000", "--port-max=30100", "--delete-delay=0", "--num-threads=2", "--media-num-threads=2"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    networks: {lab: {ipv4_address: 172.29.105.13}}
+  ksip:
+    image: ${KSIP_MEDIA_FAULT_SERVER_IMAGE:-ksip:ack-85625ff}
+    command: ["--config", "/lab/server.toml"]
+    environment: {NO_COLOR: "1"}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ./server.toml:/lab/server.toml:ro
+      - ${KSIP_MEDIA_FAULT_COMPONENT:-../../artifacts/proxy.wasm}:/lab/router.wasm:ro
+    networks: {lab: {ipv4_address: 172.29.105.10}}
+  forwarder:
+    image: ksip-dev:0.2.2
+    user: "${KSIP_MEDIA_FAULT_UID:-10001}:${KSIP_MEDIA_FAULT_GID:-10001}"
+    entrypoint: ["python3", "/lab/forwarder.py"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes: [".:/lab:ro", "${KSIP_MEDIA_FAULT_ARTIFACTS:?Set the per-run artifact directory}:/artifacts"]
+    networks: {lab: {ipv4_address: 172.29.105.12}}
+  peer:
+    image: ksip-dev:0.2.2
+    user: "10001:10001"
+    entrypoint: ["python3", "/lab/peer.py"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes: [".:/lab:ro"]
+    networks: {lab: {ipv4_address: 172.29.105.11}}
+  capture-relay:
+    image: ksip-dev:0.2.2
+    user: "0:${KSIP_MEDIA_FAULT_GID:-10001}"
+    entrypoint: ["python3", "/lab/capture.py", "relay"]
+    network_mode: service:relay
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt: [no-new-privileges:true]
+    volumes: [".:/lab:ro", "${KSIP_MEDIA_FAULT_ARTIFACTS:?Set the per-run artifact directory}:/artifacts"]
+    depends_on: [relay]
+  capture-forwarder:
+    image: ksip-dev:0.2.2
+    user: "0:${KSIP_MEDIA_FAULT_GID:-10001}"
+    entrypoint: ["python3", "/lab/capture.py", "forwarder"]
+    network_mode: service:forwarder
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt: [no-new-privileges:true]
+    volumes: [".:/lab:ro", "${KSIP_MEDIA_FAULT_ARTIFACTS:?Set the per-run artifact directory}:/artifacts"]
+    depends_on: [forwarder]
+  capture-peer:
+    image: ksip-dev:0.2.2
+    user: "0:${KSIP_MEDIA_FAULT_GID:-10001}"
+    entrypoint: ["python3", "/lab/capture.py", "peer"]
+    network_mode: service:peer
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt: [no-new-privileges:true]
+    volumes: [".:/lab:ro", "${KSIP_MEDIA_FAULT_ARTIFACTS:?Set the per-run artifact directory}:/artifacts"]
+    depends_on: [peer]
+  probe:
+    image: ksip-dev:0.2.2
+    user: "${KSIP_MEDIA_FAULT_UID:-10001}:${KSIP_MEDIA_FAULT_GID:-10001}"
+    entrypoint: ["python3", "/lab/probe.py"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes: [".:/lab:ro", "${KSIP_MEDIA_FAULT_ARTIFACTS:?Set the per-run artifact directory}:/artifacts"]
+    depends_on: [relay, forwarder, peer, ksip, capture-relay, capture-forwarder, capture-peer]
+    networks: {lab: {ipv4_address: 172.29.105.20}}
+networks:
+  lab:
+    internal: true
+    ipam: {config: [{subnet: 172.29.105.0/24}]}
