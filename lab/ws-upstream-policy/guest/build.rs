@@ -1,6 +1,13 @@
 use std::net::{IpAddr, SocketAddr};
 fn main() {
     println!("cargo:rerun-if-env-changed=KSIP_WS_POLICY_TARGET");
+    println!("cargo:rerun-if-env-changed=KSIP_WS_DEFERRED");
+    println!("cargo:rustc-check-cfg=cfg(deferred_policy)");
+    match std::env::var("KSIP_WS_DEFERRED").as_deref() {
+        Ok("1") => println!("cargo:rustc-cfg=deferred_policy"),
+        Ok("0") | Err(std::env::VarError::NotPresent) => {},
+        _ => panic!("KSIP_WS_DEFERRED must be 0 or 1"),
+    }
     let value = std::env::var("KSIP_WS_POLICY_TARGET").unwrap_or_else(|_| "127.0.0.1:5090".into());
     let target: SocketAddr = value
         .parse()
