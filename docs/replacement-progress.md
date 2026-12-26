@@ -23,6 +23,47 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Cancellation capacity and offline audit
+
+At one free journal entry the previous image accepted a wake but had no
+room to record cancellation. The new test exited 1 with an unexpected
+480 on `4e05a8b`. The wire owner added `53f755d` and the orchestrator
+seeded the synthetic journal in `461ea80`. The journal owner protected
+matching cancellation IDs in `6d8f3cd`. The orchestrator released unused
+holds on definitive non-send in `d508e2b`. No persisted ID is removed.
+The operations owner added the [audit](../scripts/push_journal_audit.py)
+in `fa8cd1e`. The orchestrator added checks and the
+[operator procedure](push-journal.md) in `c880df5`.
+
+| Orchestrator verification in Linux Docker, 0xtlt Forge v0.2.2 | Result |
+|---|---|
+| Same format, strict Clippy, workspace test and browser-edge build commands as the push handling release below | Exit 0, 687 ordinary tests including the new capacity, interleaving, duplicate, restart and non-send cases. The focused push run passed 33/33 and overlaps this count. |
+| Same ignored access and WS fixtures, plus both RTPengine test commands | I first ran the access checks with bridge networking. Two fixtures refused to start and Forge exited 101. With `--network none` all 11 passed, including the 12-call churn check with nine settled counters. RTPengine passed 2/2 and 3/3 on its isolated networks. Total 703 Rust test executions. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:slots-d508e2b .` | Exit 0. Alpine user 10001:10001, 40,461,239 bytes, `sha256:8e17ad6316829013f07f1c337edfaa3fa0c14bd898dea3163aad1fa489b69939`. |
+| [Gateway outcomes](../lab/parking/push_outcome_wire.py) on the extracted binary with the access and typed live components | Exit 0, 9/9 per guest. With one record left the caller received a replayable 503 and the gateway saw no call events. With two records left the caller got 180 then 480 and the last two entries matched the wake and cancellation. With three records left a competing wake received 503 after a lost reply on the first call. Its original caller could still cancel. The real Rust lock check passed. |
+| `python3 -B lab/parking/test_journal_audit.py -v` and `sh -n lab/parking/run-reload.sh` | Exit 0, six tests. The non-root read-only Docker command also reported 4,095 free records on a one-entry synthetic volume. |
+| Device, live fork, late fork and typed wire tests plus access, topology and parking scripts | Exit 0, 10, 10, 10 and 16 checks plus 23, 24 and 13 scenarios respectively. |
+| `KSIP_SERVICES_IMAGE=ksip:slots-d508e2b sh lab/services/run.sh` | Exit 0, 12/12. REST and both SQL adapters passed allow and denial. Database write denial, outage and recovery passed. |
+| [Reference comparison](../lab/reference/README.md) | Both probes, transaction reconstruction and provisional checks exited 0. Maximum 180 relay delay was 0.228 ms. Strict comparison exited 1 with the same early-CANCEL 180 difference, 3/4 traces matching. |
+
+After checking that Asterisk was idle, the orchestrator switched only
+the Saylo edge to `ksip:slots-d508e2b`. The active and rollback policy
+hashes matched the previous release below. Keep `ksip:wake-4e05a8b`.
+The first private `Invoke-KsipCalls.ps1 -Scenario all` exited 1.
+Browser audio, unattended and attended transfer and push rejection
+passed, with both REFERs accepted. During push acceptance the phone
+logged a background disconnect, a new INVITE, 100, 180 and native call
+presentation. Its local emulator-to-host HTTP request to `/pushAccept`
+aborted before answer. A secondary SIP rejection failed while the
+client reconnected. The test stopped before both foreground cases.
+The edge had zero restarts and Asterisk had zero active calls or
+channels. The logs do not establish the cause of the abort.
+
+This reservation protects against journal record exhaustion. It cannot
+guarantee queue availability, successful disk writes, gateway delivery
+or provider reconciliation. No automated journal retirement is enabled.
+The lab scores remain unchanged.
+
 ### Push outcomes after ringing
 
 The previous release kept ringing until the parking deadline when
@@ -268,7 +309,7 @@ establish their combined behavior in production.
 | DEF-04, 05, 06 | [Held policy decisions](../lab/parking/registration_race_wire.py) and [queued push cancellation](../crates/ksip/src/push/worker.rs). An accepted network send cannot be recalled. |
 | DEF-07, 08, 09, 10 | [Late registration](../lab/parking/late_fork_wire.py) and [native preflight](../crates/ksip/src/access_server/park_path.rs). Two WS branches at most. No arbitrary dispatcher fork extension. |
 | DEF-11, 12, 13 | [Retransmission](../lab/parking/deferred_churn_wire.py), [reload and traps](../lab/parking/typed_wire.py). Original generations drain under native retention timers. |
-| DEF-14, 20 | [Durable reservation](../crates/ksip/src/push/publication.rs), [restart checks](../crates/ksip/src/push/journal.rs) and [real process loss](#push-outcomes-after-ringing). Six gateway cases passed per guest. No automatic replay after an uncertain send. Provider reconciliation and journal retention are open. |
+| DEF-14, 20 | [Durable reservation](../crates/ksip/src/push/publication.rs), [cancellation capacity](#cancellation-capacity-and-offline-audit) and [real process loss](#push-outcomes-after-ringing). Nine gateway cases passed per guest. No automatic replay after an uncertain send. Provider reconciliation and journal retirement are open. |
 | DEF-15 | [Two registrar processes](../lab/cluster-sip/README.md) exercised UDP ownership on one host. Cross-host WS push delivery remains open. |
 | DEF-16, 17 | [Quota tests](../crates/transaction/src/deferred.rs), [parking lab](../scripts/parking_wire.py) and an unrelated WS call during admission. No production capacity inference. |
 | DEF-18 | [Named services probe](../lab/services/probe.py) checks cancellation and late results on the services profile. Combining remote lookup with a live mobile wake is separate work. |

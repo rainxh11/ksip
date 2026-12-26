@@ -13,8 +13,15 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
-- The Saylo lab runs `ksip:wake-4e05a8b`. Keep `ksip:wake-4e05a8b` and
-  `ksip:eligible-ecb7735` with the matching policy for rollback. A gateway
+- The Saylo lab runs `ksip:slots-d508e2b`. Keep `ksip:slots-d508e2b` and
+  `ksip:wake-4e05a8b` with the matching policy for rollback. A new wake
+  now requires space for the corresponding cancellation. The orchestrator
+  verified 703 Rust test executions, nine push scenarios per guest, six
+  offline audit cases, 60 access, topology and parking cases and twelve
+  service checks in Linux Docker. Strict SIPp comparison remains 3/4.
+  See [capacity evidence](docs/replacement-progress.md#cancellation-capacity-and-offline-audit)
+  and the [operator procedure](docs/push-journal.md).
+- The previous release `ksip:wake-4e05a8b` changed push handling. A gateway
   reporting no targets now ends ringing with 480. A failed journal write
   returns 503. An uncertain push is never retried. Six gateway checks passed
   with each of two guests, including a process kill and restart. The
