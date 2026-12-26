@@ -1,0 +1,28 @@
+// Scoped routing contract. The 0.1.0 router remains independently supported.
+package ksip:scoped@0.3.0;
+
+interface model {
+    enum error-code { invalid, denied, stale, limit-exceeded }
+    record header { name: string, value: list<u8> }
+    record request-event { method: string, revision: u64 }
+    variant event { incoming-request(request-event) }
+    record target { uri: string }
+    record reply { status: u16, reason: option<string> }
+    variant decision { relay(target), respond(reply), drop }
+}
+
+interface host {
+    use model.{error-code, header};
+    resource context {
+        request-uri: func() -> result<string, error-code>;
+        set-request-uri: func(uri: string) -> result<_, error-code>;
+        append-header: func(value: header) -> result<_, error-code>;
+    }
+}
+
+world scoped-router {
+    import host;
+    use host.{context};
+    use model.{event, decision};
+    export handle: func(ctx: borrow<context>, ev: event) -> decision;
+}

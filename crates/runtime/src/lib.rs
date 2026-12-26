@@ -7,7 +7,7 @@ use wasmtime::{Config, Engine, ResourceLimiter, Store};
 use wasmtime::{Result, bail};
 
 mod scoped;
-pub use scoped::ScopedRuntime;
+pub use scoped::{ScopedGrants, ScopedRuntime};
 
 mod bindings {
     wasmtime::component::bindgen!({

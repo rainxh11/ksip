@@ -13,8 +13,20 @@ mod bindings {
 use bindings::ScopedRouter;
 use bindings::ksip::scoped::{host, model};
 
-impl model::Host for State {}
-impl host::Host for State {}
+/// Per-invocation capabilities. The default grants nothing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScopedGrants {
+    pub read_request_uri: bool,
+    pub rewrite_request_uri: bool,
+    pub append_header: bool,
+    pub relay: bool,
+}
+struct ScopedState {
+    inner: State,
+    grants: ScopedGrants,
+}
+impl model::Host for ScopedState {}
+impl host::Host for ScopedState {}
 
 fn scoped_error(error: HostError) -> model::ErrorCode {
     match error.code {
@@ -25,10 +37,15 @@ fn scoped_error(error: HostError) -> model::ErrorCode {
     }
 }
 
-impl host::HostContext for State {
+impl host::HostContext for ScopedState {
     fn request_uri(&mut self, ctx: Resource<Context>) -> Result<Result<String, model::ErrorCode>> {
         use super::host::HostContext;
-        self.request_metadata(ctx)
+        if !self.grants.read_request_uri {
+            self.inner.check(ctx)?;
+            return Ok(Err(model::ErrorCode::Denied));
+        }
+        self.inner
+            .request_metadata(ctx)
             .map(|r| r.map(|m| m.request_uri).map_err(scoped_error))
     }
 
@@ -37,7 +54,14 @@ impl host::HostContext for State {
         ctx: Resource<Context>,
         uri: String,
     ) -> Result<Result<(), model::ErrorCode>> {
-        super::host::HostContext::set_request_uri(self, ctx, uri).map(|r| r.map_err(scoped_error))
+        if !self.grants.rewrite_request_uri {
+            self.inner.check(ctx)?;
+            self.inner.bytes(uri.len())?;
+            self.inner.edit_rejected = true;
+            return Ok(Err(model::ErrorCode::Denied));
+        }
+        super::host::HostContext::set_request_uri(&mut self.inner, ctx, uri)
+            .map(|r| r.map_err(scoped_error))
     }
 
     fn append_header(
@@ -45,8 +69,15 @@ impl host::HostContext for State {
         ctx: Resource<Context>,
         header: model::Header,
     ) -> Result<Result<(), model::ErrorCode>> {
+        if !self.grants.append_header {
+            self.inner.check(ctx)?;
+            self.inner
+                .bytes(header.name.len().saturating_add(header.value.len()))?;
+            self.inner.edit_rejected = true;
+            return Ok(Err(model::ErrorCode::Denied));
+        }
         super::host::HostContext::append_header(
-            self,
+            &mut self.inner,
             ctx,
             Header {
                 name: header.name,
@@ -64,7 +95,7 @@ impl host::HostContext for State {
 /// A compiled 0.2 component with an invocation-scoped event context.
 pub struct ScopedRuntime {
     engine: Engine,
-    pre: bindings::ScopedRouterPre<State>,
+    pre: bindings::ScopedRouterPre<ScopedState>,
     _ticker: Ticker,
 }
 
@@ -82,7 +113,7 @@ impl ScopedRuntime {
         let mut linker = Linker::new(&engine);
         ScopedRouter::add_to_linker::<_, wasmtime::component::HasSelf<_>>(
             &mut linker,
-            |s: &mut State| s,
+            |s: &mut ScopedState| s,
         )?;
         let pre = bindings::ScopedRouterPre::new(linker.instantiate_pre(&component)?)?;
         let ticker = Ticker::start(engine.clone())?;
@@ -93,10 +124,30 @@ impl ScopedRuntime {
         })
     }
 
-    /// Produce an authorized, staged relay; the native caller retains commit ownership.
+    /// Compatibility API: grants URI reads, safe edits and relay. New callers
+    /// should use `propose_relay_with_grants` and supply an explicit policy.
     pub fn propose_relay(
         &self,
         request: Request,
+        authorize: impl FnOnce(&str, &Target) -> bool,
+    ) -> Result<Result<(Target, Request), HostError>> {
+        self.propose_relay_with_grants(
+            request,
+            ScopedGrants {
+                read_request_uri: true,
+                rewrite_request_uri: true,
+                append_header: true,
+                relay: true,
+            },
+            authorize,
+        )
+    }
+
+    /// Evaluate with per-call host grants. The caller retains commit ownership.
+    pub fn propose_relay_with_grants(
+        &self,
+        request: Request,
+        grants: ScopedGrants,
         authorize: impl FnOnce(&str, &Target) -> bool,
     ) -> Result<Result<(Target, Request), HostError>> {
         if request.headers.len() > 256 || request_size(&request) > MAX_INPUT {
@@ -108,33 +159,39 @@ impl ScopedRuntime {
         });
         let mut store = Store::new(
             &self.engine,
-            State {
-                limits: Limits {
-                    max_memory: MAX_MEMORY,
-                    ..Limits::default()
+            ScopedState {
+                inner: State {
+                    limits: Limits {
+                        max_memory: MAX_MEMORY,
+                        ..Limits::default()
+                    },
+                    request,
+                    calls: 0,
+                    copied: 0,
+                    edits: true,
+                    edit_rejected: false,
+                    active: false,
+                    clock_origin: Instant::now(),
                 },
-                request,
-                calls: 0,
-                copied: 0,
-                edits: true,
-                edit_rejected: false,
-                active: false,
-                clock_origin: Instant::now(),
+                grants,
             },
         );
-        store.limiter(|s| &mut s.limits);
+        store.limiter(|s| &mut s.inner.limits);
         store.set_fuel(FUEL)?;
         store.set_epoch_deadline(DEADLINE_TICKS);
         let router = self.pre.instantiate(&mut store)?;
-        store.data_mut().active = true;
+        store.data_mut().inner.active = true;
         let decision = router.call_handle(&mut store, Resource::new_borrow(0), &event)?;
-        store.data_mut().active = false;
-        let state = store.into_data();
+        store.data_mut().inner.active = false;
+        let state = store.into_data().inner;
         if state.edit_rejected {
             return Ok(Err(host_error(ErrorCode::InvalidInput)));
         }
         match decision {
             model::Decision::Relay(target) => {
+                if !grants.relay {
+                    return Ok(Err(host_error(ErrorCode::Unauthorized)));
+                }
                 let target = Target {
                     uri: target.uri,
                     listener: None,
