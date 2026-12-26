@@ -23,6 +23,64 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Durable relay ownership after a crash
+
+The orchestrator reviewed and integrated Sol 6.1 work on the [strict
+read-only query](../crates/media/src/lib.rs) in `b892155`, [private journal](../crates/ksip/src/media/recovery.rs)
+and server configuration in `fb099e3`, [abrupt worker loss](../crates/ksip/tests/media_crash.rs)
+in `58e402d`, [restart and storage failure tests](../crates/ksip/tests/media_restart.rs)
+in `3a10787` and the [live restart lab](../lab/media-restart/README.md)
+in `a295848`. The orchestrator added clean reopen verification and the
+[combined reload profile](../lab/media-reload/README.md) in `6b633d3`.
+The [operator notes](adr/rtpengine.md#durable-relay-reservations) describe
+the opt-in directory, single-owner assumption and capacity limit.
+
+The previous image `ksip:reload-0ffb868` rejected the new configuration,
+exit 1. The first Clippy run found one nested condition, exit 101.
+It was collapsed before the passing runs. A controlled UDP peer withheld
+an offer reply while the parent killed the child that sent the packet.
+The reopened journal retained the reservation. Neither the original tag
+nor a fresh tag sent another packet. Separate tests covered checkpoint
+interruption, exclusive locking, mutation, bounded history, uncertain
+results and storage failure after a real UDP dispatch. A post-send failure
+stayed indeterminate and emitted a single failure notification.
+
+| Orchestrator check in Linux Docker | Evidence |
+|---|---|
+| Forge v0.2.2 `fmt --all -- --check`, `clippy --offline --locked --workspace --all-features --all-targets -- -D warnings`, `test --offline --locked --workspace --all-features --quiet`, `build --offline --locked -p ksip --bin ksip --features browser-edge` | Exit 0. 838 regular Rust tests passed including 17 new recovery cases. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:restart-fb099e3 .` | Exit 0. Alpine 10001:10001, 40,724,309 bytes, image ID `sha256:0662cbcf3891eeba33473923a32ef9b26d300bfa9aaa92819269d7c6b088ce25`. |
+| `sh lab/media-restart/run.sh` | Exit 0. 9/9 checks on both runs. The final runner verified a clean reopen as well. Startup slot counts were 0, 1 and 0 on the same volume. |
+| `KSIP_MEDIA_RELOAD_RECOVERY=1 KSIP_MEDIA_RELOAD_SERVER_IMAGE=ksip:restart-fb099e3 KSIP_MEDIA_RELOAD_SKIP_BUILD=1 sh lab/media-reload/run.sh` | Exit 0. NG smoke, 8/8 Asterisk checks, ordered retirement and no journal errors. Fresh audio returned at 35.605 seconds after generation 2 retired. |
+| `KSIP_MEDIA_FAULT_SERVER_IMAGE=ksip:restart-fb099e3 sh lab/media-fault/run.sh` | Exit 0, 8/8 on the original profile. A disposable copy with the restart lab's `[media_recovery]` and a private `/var/lib/ksip/media` tmpfs (uid and gid 10001, mode 0700) passed 8/8 as well. Only the restart lab tested a persistent volume across process loss. |
+
+The [isolated Rust profiles](#lost-confirmation-of-a-successful-relay-delete)
+added 12 loopback host and WebSocket tests and six real relay tests,
+all exit 0. The total was 856 distinct Rust tests. The first loopback
+run stopped in the late-fork fixture with `access endpoints overlap`,
+exit 101. The fixture had allowed UDP and TCP to select the same numeric
+port. The exact pair from the failed temporary directory was unavailable.
+The orchestrator fixed the allocator in `8af5ec7` without changing server
+validation. In Linux Docker, `python3 -B lab/parking/test_listener_ports.py`
+passed two deterministic collision and exhaustion checks and
+`sh -n lab/parking/run-reload.sh` exited 0. The full loopback rerun
+passed including the five late-fork and five held live approval cases.
+
+The crash lab killed KSIP with SIGKILL and observed exit 137 without an
+OOM event. The synthetic peer, caller and real RTPengine stayed up.
+Captures verified ten native commands, including exactly two read-only
+recovery queries and no automatic replay. The caller received 500 on the
+same-tag retry and a distinct-tag attempt against a live session. All
+four media legs retained their original ports across six audio checks.
+An unrelated call succeeded. The probe removed only its original relay
+session to simulate expiry. KSIP required a matching absence response
+before admitting a replacement with a different caller tag. Both new
+calls completed BYE and cleanup. The lab verified zero remaining sessions.
+
+This protects relay ownership in one fixed UDP profile. SIP transaction
+and dialog recovery, automatic orphan expiry, loss of the full store
+and distributed failover remain outside this evidence. The local release
+was not deployed to the Saylo edge. Strict reference replay remains 3/4.
+
 ### Signed routing reload on a live media dialog
 
 Sol 6.1 supplied the [transaction races](../crates/transaction/tests/media_reload.rs)

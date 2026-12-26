@@ -13,19 +13,30 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- Sol 6.1 and the orchestrator verified [durable relay ownership after
+  a crash](docs/replacement-progress.md#durable-relay-ownership-after-a-crash)
+  on local Alpine `ksip:restart-fb099e3`. All 856 Rust tests passed,
+  including 18 isolated tests. All nine live restart checks,
+  eight combined reload checks and eight relay fault checks passed.
+  Startup counted zero, one and zero retained slots across the initial
+  process, SIGKILL recovery and clean reopen. An unrelated call succeeded
+  while the original relay still carried audio. A fresh owner required
+  confirmed absence. This opt-in profile preserves allocation ownership.
+  It cannot restore SIP dialogs or survive complete loss of the store.
+
 - Sol 6.1 and the orchestrator verified [signed routing reload on an
   active media dialog](docs/replacement-progress.md#signed-routing-reload-on-a-live-media-dialog)
   with local Alpine image `ksip:reload-0ffb868`. All 839 Rust tests and
   eight live checks passed. A generation 1 call retained audio after
   generation 2 retired. Both successful calls released their relays.
-  The change covers fixed plain UDP media. Recovery across process loss
-  and the early-CANCEL decision remain open.
+  This earlier release covered fixed plain UDP media during live reload.
+  The early-CANCEL decision remains open.
 
 - Local `ksip:ng-06141a5` checks for confirmed relay absence after a
   lost delete reply. The [Sol 6.1 implementation and Docker results](docs/replacement-progress.md#lost-confirmation-of-a-successful-relay-delete)
   cover 828 Rust tests (810 regular and 18 isolated), eight NG fault
   checks, eight Asterisk checks and three fork scenarios. Ambiguous results
-  still reserve their keys. Recovery after process loss remains open.
+  still reserve their keys. Those reservations were process-local.
   The strict SIP reference comparison remains 3/4.
 
 - Sol 6.1 and the orchestrator verified native expiry and NG reply
