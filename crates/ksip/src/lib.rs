@@ -9,6 +9,7 @@ pub mod generation;
 pub mod introspection;
 pub mod logging;
 pub mod media;
+pub mod outbox;
 pub mod proxy;
 pub mod push;
 pub mod registration;
