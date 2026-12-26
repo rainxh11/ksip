@@ -14,6 +14,14 @@ From the repository root, on a Linux Docker host:
 KSIP_MEDIA_RELOAD_SERVER_IMAGE=ksip:reviewed-candidate sh lab/media-reload/run.sh
 ```
 
+Set `KSIP_MEDIA_RELOAD_RECOVERY=1` to repeat these checks with the
+[durable relay journal](../../docs/adr/rtpengine.md#durable-relay-reservations)
+enabled. The overlay creates an empty private volume owned by the non-root
+server. The runner requires a startup audit showing zero retained reservations,
+checks that the snapshot exists, and fails on a journal error. The server
+must keep the same process throughout the call. For an actual process
+restart use the [separate crash lab](../media-restart/README.md).
+
 The runner never builds or retags the server. It builds only the existing pinned
 media/signer tool Dockerfiles unless `KSIP_MEDIA_RELOAD_SKIP_BUILD=1`. Prebuilt
 tools can be selected explicitly for an offline run:

@@ -7,7 +7,13 @@ project=${KSIP_MEDIA_RELOAD_PROJECT:-ksip-media-reload-lab}
 mkdir -p artifacts/media-reload
 artifact_dir=$(mktemp -d "artifacts/media-reload/run-XXXXXXXXXX")
 export KSIP_MEDIA_RELOAD_ARTIFACTS="$PWD/$artifact_dir"
+recovery=${KSIP_MEDIA_RELOAD_RECOVERY:-0}
 compose() {
+  case "$recovery" in
+    0) ;;
+    1) set -- -f lab/media-reload/recovery.yml "$@" ;;
+    *) echo 'KSIP_MEDIA_RELOAD_RECOVERY must be 0 or 1' >&2; return 2 ;;
+  esac
   docker compose -p "$project" -f lab/media-reload/compose.yml "$@"
 }
 compose config -q
@@ -103,6 +109,9 @@ compose up -d --no-build --pull never signer rtpengine asterisk capture-relay ca
 server_id=$(compose ps -q ksip)
 test -n "$server_id"
 server_started=$(docker inspect --format '{{.State.StartedAt}}' "$server_id")
+if [ "$recovery" = 1 ]; then
+  wait_audit recovery 'Media recovery journal opened.*retained=0([^0-9]|$)' 15
+fi
 compose exec -T signer python3 /lab/control.py initial
 compose run --rm --no-deps --pull never --entrypoint python3 probe /base-media/ng_smoke.py \
   > "$artifact_dir/ng-smoke.log" 2>&1
@@ -150,6 +159,11 @@ test "$probe_exit" = 0
 wait_audit retirement-1 'Routing generation retired.*generation[=: ]+1([^0-9]|$)' 75
 test "$(docker inspect --format '{{.State.StartedAt}}' "$server_id")" = "$server_started"
 test "$(docker inspect --format '{{.RestartCount}}' "$server_id")" = 0
+if [ "$recovery" = 1 ]; then
+  docker logs "$server_id" > "$artifact_dir/recovery-server.log" 2>&1
+  if grep -q 'Media recovery journal failed' "$artifact_dir/recovery-server.log"; then exit 1; fi
+  docker exec "$server_id" test -s /var/lib/ksip/media/relay-recovery.json
+fi
 compose exec -T asterisk asterisk -rx 'core show channels' > "$artifact_dir/final-channels.log"
 grep -Eq '^0 active channels[[:space:]]*$' "$artifact_dir/final-channels.log"
 printf '%s\n' 'PASS real media across signed deny activation, invalid rejection, rollback and generation drain without server restart' \

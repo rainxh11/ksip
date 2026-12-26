@@ -34,6 +34,66 @@ work is stopped rather than starting new cleanup; RTPengine's external expiry
 is needed for any allocations that remain. Any delete that remains ambiguous
 after the checks below stays in the in-memory journal until process restart.
 
+## Durable relay reservations
+
+For the fixed single-peer UDP profile, enable recovery in addition to
+`[media]` by adding the following host-only section. It also works with
+the signed routing-only profile below. Existing configurations continue
+to use process-local reservations.
+
+```toml
+[media_recovery]
+directory = "/var/lib/ksip/media"
+```
+
+Provision a persistent Linux directory owned by the KSIP user, mode
+`0700`, on a local filesystem with reliable file locking, atomic rename
+and file and directory sync. Give one proxy exclusive control of the
+relay Call-ID namespace. Preserve the same directory and relay address
+across restarts. This profile rejects listener overrides, delayed offers,
+branch groups, streams, WebRTC bridging, guest edits and trap fallback.
+The guest cannot read the path or the journal.
+
+At startup KSIP locks the store and checks the endpoint, relay address,
+port range, capacity, sequence and snapshot digest. The startup log
+reports retained slots. The worker stores domain-separated digests of
+Call-IDs and caller tags. The store contains no raw SIP, SDP or guest
+state. Treat the digests as sensitive. The bound is 256 slots, including
+previous caller tags retained for the same Call-ID.
+
+1. Before an offer, the worker persists a pending reservation. It checks
+   for cancellation again after disk work. A definitely unsent offer
+   restores any preceding reservation. Only a successful offer reply
+   followed by a durable update marks the offer confirmed.
+2. After a crash the host has no authority to answer or delete an old
+   allocation. Startup does no NG work. A pending offer blocks reuse
+   even with a new caller tag. A confirmed offer blocks the original
+   tag and all previous tags in its history.
+3. A fresh validated offer with a different tag for a confirmed orphan
+   can issue one read-only query to the same relay. Its cookie is the
+   new job cookie prefixed with `r`. Only the exact absence reply described
+   below permits a new durable reservation. A live relay or any ambiguity
+   leaves the old call untouched. Cancellation is rechecked before send.
+4. A confirmed delete by the current owner releases the reservation and
+   its history. A failure to persist after an effect was sent reports
+   an indeterminate result. It cannot turn the effect into an unsent one.
+
+The worker syncs a temporary snapshot, renames it, syncs its directory,
+then syncs the checkpoint on the exclusively locked file. A missing or
+mismatched file, interrupted stage or invalid checkpoint prevents startup.
+A detected runtime storage error emits `Media recovery journal failed`
+and stops further journaled effects. Preserve the files for diagnosis.
+Before provisioning a replacement store, isolate the proxy and reconcile
+outstanding allocations at the trusted relay. Never discard reservations
+while an old caller or delayed offer might still affect that namespace.
+
+The [restart lab](../../lab/media-restart/README.md) exercises SIGKILL and
+a clean reopen on one persistent volume. A complete rollback or loss of
+both files is undetectable without an external authority. This protocol
+assumes a single owner and a trusted, consistent relay. It cannot migrate
+SIP dialogs or recover an in-memory routing generation. A surviving
+session still needs relay-side expiry or authorized external cleanup.
+
 ## Signed routing reload with plain media
 
 The [combined profile](../../lab/media-reload/server.toml) permits a signed

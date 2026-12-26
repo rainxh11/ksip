@@ -1,0 +1,17 @@
+services:
+  recovery-init:
+    image: ${KSIP_MEDIA_RELOAD_TOOL_IMAGE:-ksip-media-reload-tools:0.2.2}
+    entrypoint: ["sh", "-ec", "test -z \"$$(ls -A /recovery)\"; chmod 0700 /recovery; chown 10001:10001 /recovery"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    volumes: ["recovery:/recovery:nocopy"]
+  signer:
+    environment: {KSIP_MEDIA_RELOAD_RECOVERY: "1"}
+  ksip:
+    depends_on: {recovery-init: {condition: service_completed_successfully}}
+    volumes: ["recovery:/var/lib/ksip/media:nocopy"]
+volumes:
+  recovery:
