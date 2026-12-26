@@ -1,5 +1,16 @@
 # Reference signaling lab
 
+## Cancellation window recheck at `9021549`
+
+After bounding downstream CANCEL lifetimes, both SIPp probes passed
+5/5 and the transaction and provisional gates passed. The observed
+forwarding delay for 180 was 0.212 ms. The strict comparison still
+exited 1 with three matching traces out of four. The reference suppressed
+the 180 between its CANCEL 200 and INVITE 487. The timeout probe saw
+one branch with seven KSIP INVITEs and eleven reference INVITEs.
+This differential covers a different failure mode from the
+[missing INVITE final](../../docs/adr/transaction.md#downstream-cancellation-lifetime).
+
 ## Clean comparison at `26a155c`
 
 The individual Linux Docker build, Compose and validation commands ran

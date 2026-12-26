@@ -27,8 +27,39 @@ TCP/TLS, general route-set grammar, durable transactions and arbitrary topology
 remain out of scope. Timer C starts on the first provisional, resets on 101–199,
 and is 181 seconds; its expiry sends CANCEL and allows a final-response grace
 period. Matched late 2xx is forwarded while the transaction remains retained.
-Dialogs expire after an hour in this lab. CANCEL recovery and exhaustive RFC
-6026 accepted-state behavior still require independent interoperability evidence.
+Dialogs expire after an hour in this lab. Exhaustive RFC 6026 accepted-state
+behavior still requires independent interoperability evidence.
+
+## Downstream cancellation lifetime
+
+An early caller CANCEL gets its own local response. The proxy waits for
+a provisional response on each pending branch before sending that branch's
+CANCEL. A non-100 provisional still goes to the caller until the INVITE
+server transaction has a final response. A 200 to CANCEL cannot close the
+INVITE. See [RFC 3261 §9.1](https://www.rfc-editor.org/rfc/rfc3261.html#section-9.1)
+and [§16.7](https://www.rfc-editor.org/rfc/rfc3261.html#section-16.7).
+
+Each first downstream CANCEL starts a 64 × T1 window (32 seconds in this
+profile). The pending INVITE keeps any tighter existing deadline. Later
+provisionals cannot extend that bound. Timer C expiry starts the same
+grace window. A final response to CANCEL stops its UDP retries, which
+otherwise cease by the end of the window even if the INVITE finished first.
+Reliable transports do not retransmit. A missing INVITE final results in
+a branch timeout. A winning sibling retains its 2xx and its dialog. The
+completed group's response cache expires after a separate 64 × T1.
+
+Run the real-time check inside a network-disabled Linux Docker container
+with Python 3, the Alpine release binary and the validated Rust proxy guest.
+
+```sh
+python3 -Bu scripts/cancel_window_wire.py /tmp/ksip /fixtures/proxy.wasm
+```
+
+The peer sends 180, acknowledges CANCEL and emits 183 at 1, 16 and
+30 seconds. The caller must receive all three, then a single 408 near
+32 seconds. The proxy must ACK a late 487 without returning it to the
+caller. Deterministic transaction tests check the exact millisecond
+boundary and independently timed fork branches.
 
 Registered endpoint routing uses the same engine through explicit host admission.
 The host verifies the source binding and identity before dispatch and resolves
