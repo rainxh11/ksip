@@ -23,6 +23,34 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### CANCEL timers and the reference trace
+
+The transaction and regression owners delivered `c4c3d42` and `403c94f`.
+The orchestrator checked replay and cleanup at the updated fork boundary
+in `da29c8a` and added the real-time [UDP test](../scripts/cancel_window_wire.py)
+in `9021549`. See the [timer semantics](adr/transaction.md#downstream-cancellation-lifetime).
+The strict reference difference is still visible.
+
+| Linux Docker command or gate | Result |
+|---|---|
+| `forge test --offline --locked -p ksip-transaction --no-fail-fast` with the four new tests on the previous transaction code | Exit 101. All four new tests failed, including independent fork deadlines and CANCEL retransmission expiry. |
+| Same command on the revised code | The first run failed the old cache expectation at 282,001 ms. The revised test checks that the winning 200 is still replayed at 32,019, 32,020 and 64,019 ms. At 64,020 ms both transactions and the group are gone and the winning dialog remains. Exit 0, 165/165. |
+| Clean archive `9021549`, Linux Docker Forge v0.2.2 checks below | Format, strict Clippy, workspace tests and browser-edge build exited 0. All 653 regular tests and all 13 separate fixtures passed (8 Wasm, 2 relay and 3 RTP flow), 666 total. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:cancel-9021549 .` | Exit 0, Alpine runtime UID/GID 10001, image `sha256:648f8e0c6b8f067bf57fa048e31450b1869f9cbb578a908f520eed4d8da5af27`. |
+| `python3 -Bu scripts/cancel_window_wire.py /tmp/ksip /fixtures/proxy.wasm` in network-disabled Docker | Using the extracted Alpine binaries, `43af689` timed out waiting for the 408 (exit 1). `9021549` forwarded 180 and three 183s, returned 408 at 32.013 s, ACKed a late 487 and sent no extra final (exit 0). |
+| [Reference Compose lab](../lab/reference/README.md), individual commands with the same validated Rust proxy guest as `26a155c` | 23/23 fixture tests passed. KSIP and Kamailio 6.0.1 each passed 5/5. Both transaction reconstruction and KSIP provisional checks exited 0. Strict `compare.py` exited 1 with 3/4 matches. KSIP forwarded 180 in 0.212 ms after receipt, between 200 CANCEL and 487 INVITE. Kamailio suppressed it. |
+| [C# proxy lab](../lab/csharp/README.md) repeated with the updated Alpine binary | Individual Compose commands exited 0. Both PBXs passed 7/7 each, serial 4/4, forks 6/6, denied calls 2/2. |
+| `python3 -Bu scripts/access_server_wire.py` and `python3 -Bu scripts/topology_wire.py` with the extracted Alpine binary and existing access-server policy | Both exited 0 in network-disabled Docker. Access passed 22/22 and topology 23/23, including crossed BYEs, cancellation, non-2xx ACK and dialog routing after INVITE transaction expiry. |
+| [RTPengine fork lab](../lab/media-fork/README.md), individual `docker compose up --no-build --pull never --abort-on-container-exit --exit-code-from probe --attach probe` runs with the validated Rust proxy guest | Exit 0 for `caller-cancel`, `early-loser`, `late-200`, `overlap`, `early` and `baseline`. The cancelled early stream stopped while the surviving branch kept exchanging PCMU. |
+
+The orchestrator also ran the `d4d38cb` probe with
+`KSIP_MEDIA_FORK_SCENARIO=cancel-timeout` against the same `9021549`
+release. Both peers acknowledged CANCEL and sent a later 180 but withheld
+their INVITE finals. The caller got one aggregate 408 at 32.005 s and
+sent ACK. Both branches had exactly one offer and one untagged delete.
+RTPengine reported both sessions absent after the retention window.
+The probe exited 0. The private VPS stayed on its earlier build.
+
 ### C# proxy acceptance
 
 The C# guest, configuration and lab owners delivered `5fec131`, `c51413d`

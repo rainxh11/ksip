@@ -13,6 +13,17 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- The transaction owners and orchestrator bounded the wait for a
+  missing INVITE final after CANCEL. Clean `9021549` passed 666 tests,
+  strict Clippy, format and the Alpine build with Docker Forge v0.2.2.
+  The single-branch call timed out at 32.013 s. With two real RTPengine
+  branches, the `d4d38cb` probe got one 408 at 32.005 s and confirmed
+  both relay sessions disappeared. All seven fork media scenarios passed.
+  The [current results](docs/replacement-progress.md#cancel-timers-and-the-reference-trace)
+  include access 22/22, topology 23/23, C# proxy 26/26 and both SIPp
+  suites 5/5. Strict comparison remains 3/4, exit 1. The early-CANCEL
+  180 was forwarded within 0.212 ms by KSIP and suppressed by Kamailio.
+  The private Saylo VPS was not updated for this run.
 - The C# SDK now supports a separate opt-in UDP proxy profile. The
   orchestrator verified clean `43af689` with Linux Docker and Forge
   v0.2.2. Formatting, strict Clippy, 662 tests and the multistage
