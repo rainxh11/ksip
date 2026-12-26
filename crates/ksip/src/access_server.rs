@@ -156,25 +156,20 @@ fn journal_pressure_tracks_both_capacity_limits_and_write_failure() {
     assert!(JournalPressure::measure(usage) == Failed);
 }
 
-const HANDSHAKE_LOG_INTERVAL: Duration = Duration::from_secs(15);
+const COUNTER_LOG_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
-struct HandshakeLogState {
-    last: ksip_ws_edge::native::HandshakeSnapshot,
+struct SnapshotLogState<T> {
+    last: T,
     last_at: Option<Duration>,
 }
-impl HandshakeLogState {
-    fn changed(
-        &mut self,
-        current: ksip_ws_edge::native::HandshakeSnapshot,
-        now: Duration,
-        final_snapshot: bool,
-    ) -> bool {
+impl<T: Copy + PartialEq> SnapshotLogState<T> {
+    fn changed(&mut self, current: T, now: Duration, final_snapshot: bool) -> bool {
         if current == self.last
             || (!final_snapshot
                 && self
                     .last_at
-                    .is_some_and(|last| now.saturating_sub(last) < HANDSHAKE_LOG_INTERVAL))
+                    .is_some_and(|last| now.saturating_sub(last) < COUNTER_LOG_INTERVAL))
         {
             return false;
         }
@@ -185,19 +180,71 @@ impl HandshakeLogState {
 }
 
 #[derive(Default)]
+struct FlowCloseReporter {
+    ws: SnapshotLogState<ksip_ws_edge::native::CloseSnapshot>,
+    wss: SnapshotLogState<ksip_ws_edge::native::CloseSnapshot>,
+}
+impl FlowCloseReporter {
+    fn report(
+        &mut self,
+        logger: &Logger,
+        kind: ListenerKind,
+        snapshot: ksip_ws_edge::native::CloseSnapshot,
+        now: Duration,
+        final_snapshot: bool,
+    ) {
+        let (state, label) = match kind {
+            ListenerKind::Ws => (&mut self.ws, "WS"),
+            ListenerKind::Wss => (&mut self.wss, "WSS"),
+        };
+        if !state.changed(snapshot, now, final_snapshot) {
+            return;
+        }
+        logger.emit(
+            Level::Info,
+            "SIPWS",
+            Some(label),
+            if final_snapshot {
+                "Flow close counters final"
+            } else {
+                "Flow close counters"
+            },
+            &[
+                ("peer_normal", snapshot.peer_normal.into()),
+                ("peer_protocol", snapshot.peer_protocol.into()),
+                ("peer_other", snapshot.peer_other.into()),
+                ("abrupt", snapshot.abrupt.into()),
+                ("read_io", snapshot.read_io.into()),
+                ("write_io", snapshot.write_io.into()),
+                ("protocol", snapshot.protocol.into()),
+                ("capacity", snapshot.capacity.into()),
+                ("invalid_sip", snapshot.invalid_sip.into()),
+                ("event_queue", snapshot.event_queue.into()),
+                ("output_closed", snapshot.output_closed.into()),
+                ("rate_limit", snapshot.rate_limit.into()),
+                ("shutdown", snapshot.shutdown.into()),
+                ("other", snapshot.other.into()),
+            ],
+        );
+    }
+}
+
+#[derive(Default)]
 struct HandshakeReporter {
-    ws: HandshakeLogState,
-    wss: HandshakeLogState,
+    ws: SnapshotLogState<ksip_ws_edge::native::HandshakeSnapshot>,
+    wss: SnapshotLogState<ksip_ws_edge::native::HandshakeSnapshot>,
 }
 impl HandshakeReporter {
     fn report(
         &mut self,
         logger: &Logger,
         kind: ListenerKind,
-        snapshot: ksip_ws_edge::native::HandshakeSnapshot,
+        mut snapshot: ksip_ws_edge::native::HandshakeSnapshot,
         now: Duration,
         final_snapshot: bool,
     ) {
+        // Flow closures have their own change detection and coalescing clock.
+        snapshot.closed = Default::default();
         let (state, label) = match kind {
             ListenerKind::Ws => (&mut self.ws, "WS"),
             ListenerKind::Wss => (&mut self.wss, "WSS"),
@@ -293,6 +340,199 @@ fn handshake_reports_are_per_listener_rate_limited_and_final_only_on_change() {
             .ws
             .changed(reason_only, Duration::from_secs(31), false)
     );
+}
+
+#[test]
+fn flow_close_reports_keep_listener_clocks_independent() {
+    use ksip_ws_edge::native::CloseSnapshot;
+    let mut closes = FlowCloseReporter::default();
+    let mut snapshot = CloseSnapshot::default();
+    assert!(!closes.ws.changed(snapshot, Duration::ZERO, false));
+    snapshot.peer_normal = 1;
+    assert!(closes.ws.changed(snapshot, Duration::from_secs(1), false));
+    snapshot.abrupt = 1;
+    assert!(
+        !closes
+            .ws
+            .changed(snapshot, Duration::from_millis(15_999), false)
+    );
+    assert!(closes.wss.changed(snapshot, Duration::from_secs(2), false));
+    assert!(closes.ws.changed(snapshot, Duration::from_secs(16), false));
+    assert!(!closes.ws.changed(snapshot, Duration::from_secs(31), false));
+    snapshot.shutdown = 1;
+    assert!(!closes.ws.changed(snapshot, Duration::from_secs(17), false));
+    assert!(closes.ws.changed(snapshot, Duration::from_secs(17), true));
+    assert!(!closes.ws.changed(snapshot, Duration::from_secs(17), true));
+    assert_eq!(
+        closes.wss.last,
+        CloseSnapshot {
+            peer_normal: 1,
+            abrupt: 1,
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
+fn flow_close_reports_emit_independent_coalesced_and_final_logs() {
+    use ksip_ws_edge::native::{CloseSnapshot, HandshakeSnapshot};
+    const CHILD: &str = "KSIP_TEST_FLOW_CLOSE_LOG_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let logger = Logger::from_env().expect("synthetic logger configuration");
+        let mut handshakes = HandshakeReporter::default();
+        let mut closes = FlowCloseReporter::default();
+        let mut snapshot = HandshakeSnapshot {
+            accepted: 1,
+            closed: CloseSnapshot {
+                peer_normal: 1,
+                peer_protocol: 2,
+                peer_other: 3,
+                abrupt: 4,
+                read_io: 5,
+                write_io: 6,
+                protocol: 7,
+                capacity: 8,
+                invalid_sip: 9,
+                event_queue: 10,
+                output_closed: 11,
+                rate_limit: 12,
+                shutdown: 13,
+                other: 14,
+            },
+            ..Default::default()
+        };
+        for kind in [ListenerKind::Ws, ListenerKind::Wss] {
+            closes.report(
+                &logger,
+                kind,
+                CloseSnapshot::default(),
+                Duration::ZERO,
+                false,
+            );
+            handshakes.report(&logger, kind, snapshot, Duration::ZERO, false);
+            closes.report(&logger, kind, snapshot.closed, Duration::ZERO, false);
+        }
+        snapshot.closed.abrupt = 15;
+        handshakes.report(
+            &logger,
+            ListenerKind::Ws,
+            snapshot,
+            Duration::from_secs(15),
+            false,
+        );
+        closes.report(
+            &logger,
+            ListenerKind::Ws,
+            snapshot.closed,
+            Duration::from_millis(14_999),
+            false,
+        );
+        closes.report(
+            &logger,
+            ListenerKind::Ws,
+            snapshot.closed,
+            Duration::from_secs(15),
+            false,
+        );
+        snapshot.accepted = 2;
+        handshakes.report(
+            &logger,
+            ListenerKind::Ws,
+            snapshot,
+            Duration::from_secs(15),
+            false,
+        );
+        snapshot.closed.shutdown = 16;
+        for _ in 0..2 {
+            handshakes.report(
+                &logger,
+                ListenerKind::Ws,
+                snapshot,
+                Duration::from_secs(16),
+                true,
+            );
+            closes.report(
+                &logger,
+                ListenerKind::Ws,
+                snapshot.closed,
+                Duration::from_secs(16),
+                true,
+            );
+        }
+        return;
+    }
+    // Capture a separate test process so global logger environment and stderr
+    // cannot interfere with other concurrently executing native tests.
+    let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "flow_close_reports_emit_independent_coalesced_and_final_logs",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .env("NO_COLOR", "1")
+        .env("KSIP_LOG_COLOR", "never")
+        .env("CONSOLE_LOG_SHOW_EXTRA_FIELDS", "false")
+        .output()
+        .expect("run synthetic log fixture");
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    let stderr = String::from_utf8(output.stderr).expect("UTF-8 aggregate output");
+    let lines: Vec<_> = stderr.lines().collect();
+    assert_eq!(lines.len(), 7, "{stderr}");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.contains("Handshake counters"))
+            .count(),
+        3
+    );
+    let close_lines: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains("Flow close counters"))
+        .collect();
+    assert_eq!(close_lines.len(), 4, "{stderr}");
+    assert_eq!(
+        close_lines
+            .iter()
+            .filter(|line| line.contains("| WS Flow close counters"))
+            .count(),
+        3
+    );
+    assert_eq!(
+        close_lines
+            .iter()
+            .filter(|line| line.contains("| WSS Flow close counters"))
+            .count(),
+        1
+    );
+    let final_lines: Vec<_> = close_lines
+        .iter()
+        .filter(|line| line.contains("Flow close counters final"))
+        .collect();
+    assert_eq!(final_lines.len(), 1);
+    for field in [
+        "peer_normal=1",
+        "peer_protocol=2",
+        "peer_other=3",
+        "abrupt=15",
+        "read_io=5",
+        "write_io=6",
+        "protocol=7",
+        "capacity=8",
+        "invalid_sip=9",
+        "event_queue=10",
+        "output_closed=11",
+        "rate_limit=12",
+        "shutdown=16",
+        "other=14",
+    ] {
+        assert!(
+            final_lines[0].split_whitespace().any(|word| word == field),
+            "missing {field}: {stderr}"
+        );
+    }
+    assert!(!stderr.contains("[redacted]"));
+    assert!(!stderr.contains('\u{1b}'));
 }
 
 fn wall_time() -> Result<u64, Failure> {
@@ -970,6 +1210,7 @@ pub fn run(
     );
     let start = Instant::now();
     let mut handshakes = HandshakeReporter::default();
+    let mut flow_closes = FlowCloseReporter::default();
     let mut journal_peak = None;
     let result = loop {
         if stopping.load(Ordering::Acquire) {
@@ -983,6 +1224,7 @@ pub fn run(
         }
         for (kind, snapshot) in listeners.handshake_snapshots() {
             handshakes.report(logger, kind, snapshot, start.elapsed(), false);
+            flow_closes.report(logger, kind, snapshot.closed, start.elapsed(), false);
         }
         std::thread::sleep(Duration::from_millis(5));
     };
@@ -990,6 +1232,7 @@ pub fn run(
     for (kind, snapshot) in listeners.join_with_snapshots() {
         if let Some(snapshot) = snapshot {
             handshakes.report(logger, kind, snapshot, start.elapsed(), true);
+            flow_closes.report(logger, kind, snapshot.closed, start.elapsed(), true);
         } else {
             let label = match kind {
                 ListenerKind::Ws => "WS",
