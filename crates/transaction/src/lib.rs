@@ -23,6 +23,7 @@ mod fork_media_tests;
 mod media_update;
 pub mod parked_native;
 pub mod parking;
+mod prack;
 mod stream_routes;
 use fork::ForkGroup;
 
@@ -432,6 +433,7 @@ pub struct Engine {
     trusted_uri_users: Vec<String>,
     cluster_hop: Option<cluster_hop::State>,
     stream_routes: Option<stream_routes::Config>,
+    prack: prack::State,
 }
 
 fn user_for<'a>(uri: &'a str, domain: &str, aliases: &[String]) -> Option<&'a str> {
@@ -703,6 +705,7 @@ impl Engine {
             trusted_uri_users: Vec::new(),
             cluster_hop: None,
             stream_routes: None,
+            prack: prack::State::default(),
         }
     }
     /// Enable host-admitted REFER and refer-event NOTIFY on established dialogs.
@@ -1825,6 +1828,7 @@ impl Engine {
                         && self
                             .access_update_route(message, &key, peer, 0)
                             .is_some_and(|route| route.target == *uri))
+                    || (method == "PRACK" && self.prack_route(message, &key, peer, 0).is_some())
                     || ((matches!(method.as_str(), "ACK" | "BYE" | "INVITE")
                         || (self.transfer_enabled
                             && matches!(method.as_str(), "REFER" | "NOTIFY")))
@@ -2086,6 +2090,33 @@ impl Engine {
         admission: Option<RegisteredAdmission>,
         received_proof: Option<ReceivedUdpProof>,
     ) -> Outcome {
+        let prack_route = if method == "PRACK" {
+            if let Some(existing) = self
+                .transactions
+                .iter()
+                .find(|tx| tx.source == peer && tx.key == key)
+            {
+                return handled(if existing.original == message && now < existing.deadline {
+                    existing
+                        .cached
+                        .as_ref()
+                        .map(|bytes| Action::Send {
+                            peer,
+                            bytes: bytes.clone(),
+                        })
+                        .into_iter()
+                        .collect()
+                } else {
+                    vec![]
+                });
+            }
+            let Some(route) = self.prack_route(&message, &key, peer, now) else {
+                return handled(vec![]);
+            };
+            Some(route)
+        } else {
+            None
+        };
         if self.delayed_enabled
             && method == "ACK"
             && let Some(index) = self.delayed_dialog(&key, &message, peer, uri)
@@ -2355,6 +2386,11 @@ impl Engine {
         let dialog_destination = access_route
             .as_ref()
             .map(|route| (route.destination, route.generation))
+            .or_else(|| {
+                prack_route
+                    .as_ref()
+                    .map(|route| (route.destination, route.generation))
+            })
             .or_else(|| self.dialog_destination(&key, tag, peer, uri, now));
         let in_dialog = (matches!(method, "BYE" | "INVITE")
             || (self.transfer_enabled && matches!(method, "REFER" | "NOTIFY"))
@@ -2364,10 +2400,11 @@ impl Engine {
                     .is_some_and(|route| route.initial.is_none())))
             && dialog_destination.is_some()
             && !is_initial;
-        let early_update = access_route
+        let early_request = access_route
             .as_ref()
-            .is_some_and(|route| route.initial.is_some());
-        if !is_initial && !in_dialog && !early_update {
+            .is_some_and(|route| route.initial.is_some())
+            || prack_route.is_some();
+        if !is_initial && !in_dialog && !early_request {
             if method == "INVITE" && tag.is_some() {
                 return handled(vec![]);
             }
@@ -2808,6 +2845,18 @@ impl Engine {
                 return handled(vec![]);
             }
         };
+        if let Some(route) = prack_route {
+            self.prack.commit(route.invite, tx.key.cseq);
+            for dialog in self
+                .dialogs
+                .iter_mut()
+                .filter(|dialog| dialog.media_id == route.invite)
+            {
+                if let Some(high_water) = self.prack.high_water(route.invite, &dialog.callee_tag) {
+                    dialog.caller_request_cseq = dialog.caller_request_cseq.max(high_water);
+                }
+            }
+        }
         self.transactions.push(tx);
         handled(actions)
     }
@@ -3085,6 +3134,9 @@ impl Engine {
             return handled(vec![]);
         }
         if tx.forwarded.is_none() {
+            return handled(vec![]);
+        }
+        if tx.key.method == "PRACK" && !prack::response_matches(tx, &message, status) {
             return handled(vec![]);
         }
         if let Some(update) = &tx.access_update {
@@ -3517,6 +3569,17 @@ impl Engine {
             bytes: bytes.clone(),
         }];
         actions.extend(early_cleanups);
+        if !self.media_enabled
+            && !self.delayed_enabled
+            && self.config.alternate.is_none()
+            && self.cluster_hop.is_none()
+            && Some(tx.source) == self.config.trusted_ingress
+            && tx.destination == self.config.upstream
+            && !self.forks.iter().any(|group| group.contains(tx.id))
+        {
+            self.prack
+                .observe(tx, &message, status, now, self.config.max_transactions);
+        }
         if self.access_update_pbx.is_some()
             && tx.key.method == "INVITE"
             && tx.refresh.is_none()
@@ -3682,7 +3745,9 @@ impl Engine {
                     caller_request_cseq: if Some(tx.source) == self.access_update_pbx {
                         tx.key.cseq.max(tx.early_access_update_cseq)
                     } else {
-                        tx.key.cseq
+                        self.prack
+                            .high_water(tx.id, to)
+                            .map_or(tx.key.cseq, |n| n.max(tx.key.cseq))
                     },
                     caller_cseq_offset: u32::from(tx.digest.is_some()),
                     callee_cseq: 0,
@@ -4037,6 +4102,7 @@ impl Engine {
             let live: std::collections::HashSet<_> =
                 self.transactions.iter().map(|t| t.id).collect();
             self.forks.retain(|g| live.contains(&g.primary));
+            self.prack.retain(&live);
         }
         self.ticket_fork_cleanups(&mut actions);
         actions

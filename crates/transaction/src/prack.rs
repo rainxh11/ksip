@@ -1,0 +1,252 @@
+//! Bounded native early-dialog PRACK correlation for the fixed UDP proxy.
+//! PRACK has its own ordinary non-INVITE transaction; no guest is invoked.
+use super::{Engine, Key, Transaction, TransactionId, contact_target, flow, refresh_authority};
+use ksip_sip::{Message, StartLine};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+};
+
+struct Early {
+    tag: Option<String>,
+    contact: Option<String>,
+    rseq: Option<u32>,
+    response: Option<Message>,
+    prack_sent: bool,
+    caller_cseq: u32,
+    blocked: bool,
+}
+
+#[derive(Default)]
+pub(super) struct State {
+    early: HashMap<TransactionId, Early>,
+}
+
+pub(super) struct Route {
+    pub(super) invite: TransactionId,
+    pub(super) destination: SocketAddr,
+    pub(super) generation: u64,
+}
+
+impl State {
+    pub(super) fn retain(&mut self, live: &HashSet<TransactionId>) {
+        self.early.retain(|invite, _| live.contains(invite));
+    }
+
+    pub(super) fn high_water(&self, invite: TransactionId, tag: &str) -> Option<u32> {
+        self.early
+            .get(&invite)
+            .filter(|early| early.tag.as_deref() == Some(tag))
+            .map(|early| early.caller_cseq)
+    }
+
+    pub(super) fn commit(&mut self, invite: TransactionId, cseq: u32) {
+        if let Some(early) = self.early.get_mut(&invite) {
+            early.prack_sent = true;
+            early.caller_cseq = cseq;
+        }
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        tx: &Transaction,
+        response: &Message,
+        status: u16,
+        now: u64,
+        limit: usize,
+    ) {
+        if tx.key.method != "INVITE"
+            || tx.key.transport != "UDP"
+            || tx.key.from_tag.is_none()
+            || tx.refresh.is_some()
+            || tx.admission.is_some()
+            || tx.received_proof.is_some()
+            || tx.digest.is_some()
+            || tx.source_endpoint != flow::Endpoint::Udp(tx.source)
+            || tx.destination_endpoint != tx.destination.map(flow::Endpoint::Udp)
+            || tx.last_status.is_some_and(|status| status >= 200)
+            || tx.cancel_pending
+            || tx.cancel_sent
+            || tx.timed_out
+            || now >= tx.deadline
+            || !(101..200).contains(&status)
+            || !matches!(
+                (tx.original.supports_100rel(), tx.original.requires_100rel()),
+                (Ok(supported), Ok(required)) if supported || required
+            )
+        {
+            return;
+        }
+        let Some(fields) = response.transaction_fields().ok() else {
+            return;
+        };
+        if self.early.len() >= limit && !self.early.contains_key(&tx.id) {
+            return;
+        }
+        let early = self.early.entry(tx.id).or_insert_with(|| Early {
+            tag: fields.to_tag.map(str::to_owned),
+            contact: None,
+            rseq: None,
+            response: None,
+            prack_sent: false,
+            caller_cseq: tx.key.cseq,
+            blocked: false,
+        });
+        if early.blocked {
+            return;
+        }
+        if let Some(tag) = fields.to_tag {
+            if early.tag.as_deref().is_some_and(|known| known != tag) {
+                early.blocked = true;
+                return;
+            }
+            if early.tag.is_none() {
+                early.tag = Some(tag.to_owned());
+            }
+        }
+        let (Ok(required), Ok(rseq)) = (response.requires_100rel(), response.rseq()) else {
+            early.blocked = true;
+            return;
+        };
+        if !required && rseq.is_none() {
+            return;
+        }
+        let Some(rseq) = rseq.filter(|_| required && fields.to_tag.is_some()) else {
+            early.blocked = true;
+            return;
+        };
+        let Some(contact) = contact_target(response).filter(|contact| {
+            refresh_authority(contact)
+                .is_some_and(|(_, transport)| transport.eq_ignore_ascii_case("udp"))
+        }) else {
+            early.blocked = true;
+            return;
+        };
+        if early
+            .contact
+            .as_deref()
+            .is_some_and(|known| known != contact)
+        {
+            early.blocked = true;
+            return;
+        }
+        // An earlier reliable response can cross a newer one in the network.
+        // It cannot authorize a new PRACK or retire the current outstanding one.
+        if early.rseq.is_some_and(|known| rseq < known) {
+            return;
+        }
+        if early.rseq == Some(rseq) {
+            if early.response.as_ref() != Some(response) {
+                early.blocked = true;
+            }
+            return;
+        }
+        if match early.rseq {
+            None => rseq > i32::MAX as u32,
+            Some(previous) => !early.prack_sent || previous.checked_add(1) != Some(rseq),
+        } {
+            early.blocked = true;
+            return;
+        }
+        early.contact = Some(contact);
+        early.rseq = Some(rseq);
+        early.response = Some(response.clone());
+        early.prack_sent = false;
+    }
+}
+
+pub(super) fn response_matches(tx: &Transaction, message: &Message, status: u16) -> bool {
+    let expected = tx
+        .original
+        .transaction_fields()
+        .ok()
+        .and_then(|fields| fields.to_tag);
+    let actual = message
+        .transaction_fields()
+        .ok()
+        .and_then(|fields| fields.to_tag);
+    expected.is_some() && (actual == expected || (status == 100 && actual.is_none()))
+}
+
+impl Engine {
+    pub(super) fn prack_route(
+        &self,
+        message: &Message,
+        key: &Key,
+        peer: SocketAddr,
+        now: u64,
+    ) -> Option<Route> {
+        let max_forwards = message.max_forwards().ok()?;
+        if self.media_enabled
+            || self.delayed_enabled
+            || self.config.alternate.is_some()
+            || self.cluster_hop.is_some()
+            || Some(peer) != self.config.trusted_ingress
+            || self.endpoint_for_peer(peer) != flow::Endpoint::Udp(peer)
+            || key.method != "PRACK"
+            || key.transport != "UDP"
+            || max_forwards == Some(0)
+        {
+            return None;
+        }
+        let rack = message.rack().ok()??;
+        if rack.method != "INVITE" {
+            return None;
+        }
+        // Signaling only. Preserve opaque bodies exactly, but require
+        // unambiguous content metadata before admitting a new transaction.
+        let mut types = message.header_values("content-type");
+        let kind = types.next();
+        if types.next().is_some()
+            || (!message.body().is_empty() && kind.is_none_or(|s| s.trim().is_empty()))
+        {
+            return None;
+        }
+        let from_tag = key.from_tag.as_deref()?;
+        let to_tag = message.transaction_fields().ok()?.to_tag?;
+        let StartLine::Request { uri, .. } = message.start_line() else {
+            return None;
+        };
+        let invite = self.transactions.iter().find(|invite| {
+            invite.source == peer
+                && invite.key.method == "INVITE"
+                && invite.refresh.is_none()
+                && invite.key.call_id == key.call_id
+                && invite.key.from_tag.as_deref() == Some(from_tag)
+                && invite.key.cseq == rack.cseq
+        })?;
+        let early = self.prack.early.get(&invite.id)?;
+        let destination = invite.destination?;
+        if early.blocked
+            || early.prack_sent
+            || early.rseq != Some(rack.rseq)
+            || early.tag.as_deref() != Some(to_tag)
+            || early.contact.as_deref() != Some(uri.as_str())
+            || key.cseq <= early.caller_cseq
+            || invite.timed_out
+            || now >= invite.deadline
+            || invite.digest.is_some()
+            || invite.destination_endpoint != Some(flow::Endpoint::Udp(destination))
+            || self.endpoint_for_peer(destination) != flow::Endpoint::Udp(destination)
+            || invite.destination != self.config.upstream
+            || self.forks.iter().any(|group| group.contains(invite.id))
+            || self.dialogs.iter().any(|dialog| {
+                dialog.media_id == invite.id
+                    && dialog.callee_tag == to_tag
+                    && key.cseq <= dialog.caller_request_cseq
+            })
+        {
+            return None;
+        }
+        self.consume_dialog_routes(
+            message,
+            (flow::Endpoint::Udp(peer), flow::Endpoint::Udp(destination)),
+            None,
+        )?;
+        Some(Route {
+            invite: invite.id,
+            destination,
+            generation: invite.generation,
+        })
+    }
+}
