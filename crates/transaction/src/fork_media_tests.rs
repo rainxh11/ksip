@@ -855,6 +855,153 @@ fn same_branch_fixture() -> (Engine, Message, SocketAddr, SocketAddr, Message) {
     (engine, invite, ingress, *peer, request)
 }
 
+#[test]
+fn delayed_wake_expires_dialog_and_branch_without_replaying_uncertain_cleanup() {
+    for delete_succeeds in [true, false] {
+        let (mut engine, _, _, peer, request) = same_branch_fixture();
+        let primary = engine.forks[0].primary;
+        let before = engine.quiescence_snapshot();
+        assert!(engine.dispatch_first_send_failed(primary, 2).is_empty());
+        assert_eq!(engine.quiescence_snapshot(), before);
+        assert!(
+            engine
+                .transactions
+                .iter()
+                .find(|tx| tx.id == primary)
+                .unwrap()
+                .last_status
+                .is_none()
+        );
+        let staged = engine.receive(tagged_answer(&request, "expiry", 200), peer, 3);
+        let answer = staged
+            .actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Media(work) if work.phase == MediaPhase::Answer => Some(work.clone()),
+                _ => None,
+            })
+            .expect("staged answer");
+        let completed = engine.complete_media(
+            answer.id,
+            answer.revision,
+            answer.generation,
+            answer.phase,
+            Ok(body("10.2.0.12")),
+            4,
+        );
+        // The accepted branch fences the sibling's still-pending offer.
+        for work in completed.iter().filter_map(|action| match action {
+            Action::Media(work) if work.phase == MediaPhase::Delete => Some(work),
+            _ => None,
+        }) {
+            assert!(engine.fork_media_cleanup_current(work));
+            assert!(
+                engine
+                    .complete_media(
+                        work.id,
+                        work.revision,
+                        work.generation,
+                        work.phase,
+                        Ok(Vec::new()),
+                        5,
+                    )
+                    .is_empty()
+            );
+        }
+        assert_eq!(engine.dialogs.len(), 1);
+        let expires = engine.dialogs[0].expires;
+        assert!(
+            expires
+                > engine
+                    .transactions
+                    .iter()
+                    .map(|tx| tx.deadline)
+                    .max()
+                    .unwrap()
+        );
+        let due = engine.tick(expires);
+        assert!(engine.dialogs.is_empty());
+        assert!(engine.transactions.is_empty());
+        let deletes: Vec<_> = due
+            .into_iter()
+            .filter_map(|action| match action {
+                Action::Media(work) if work.phase == MediaPhase::Delete => Some(work),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deletes.len(), 1);
+        let tagged = &deletes[0];
+        assert_eq!(tagged.to_tag.as_deref(), Some("expiry"));
+        assert_eq!(tagged.relay_branch, answer.relay_branch);
+        assert!(engine.fork_media_cleanup_current(tagged));
+        assert!(engine.tick(expires + 1).is_empty());
+        assert!(
+            engine
+                .complete_media(
+                    answer.id,
+                    answer.revision,
+                    answer.generation,
+                    answer.phase,
+                    Ok(body("10.2.0.12")),
+                    expires + 1,
+                )
+                .is_empty()
+        );
+        let followup = engine.complete_media(
+            tagged.id,
+            tagged.revision,
+            tagged.generation,
+            tagged.phase,
+            if delete_succeeds {
+                Ok(Vec::new())
+            } else {
+                Err(())
+            },
+            expires + 2,
+        );
+        assert!(!engine.fork_media_cleanup_current(tagged));
+        if delete_succeeds {
+            let [Action::Media(base)] = followup.as_slice() else {
+                panic!("confirmed tagged deletion must release sealed base cleanup")
+            };
+            assert_eq!(base.phase, MediaPhase::Delete);
+            assert!(base.to_tag.is_none());
+            assert_eq!(base.relay_branch, tagged.relay_branch);
+            assert!(engine.fork_media_cleanup_current(base));
+            assert!(
+                engine
+                    .complete_media(
+                        base.id,
+                        base.revision,
+                        base.generation,
+                        base.phase,
+                        Ok(Vec::new()),
+                        expires + 3,
+                    )
+                    .is_empty()
+            );
+            assert!(engine.quiescence_snapshot().is_quiescent());
+        } else {
+            assert!(followup.is_empty());
+            assert_eq!(engine.quiescence_snapshot().fork_media_reservations, 1);
+            assert!(
+                engine
+                    .complete_media(
+                        tagged.id,
+                        tagged.revision,
+                        tagged.generation,
+                        tagged.phase,
+                        Ok(Vec::new()),
+                        expires + 3,
+                    )
+                    .is_empty()
+            );
+            assert_eq!(engine.quiescence_snapshot().fork_media_reservations, 1);
+        }
+        assert!(engine.tick(expires + LIFETIME).is_empty());
+    }
+}
+
 fn tagged_answer(request: &Message, tag: &str, status: u16) -> Message {
     let wire = String::from_utf8(request.local_response(status, "OK").unwrap()).unwrap();
     let old = parse(&wire)

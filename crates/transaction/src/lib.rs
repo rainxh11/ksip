@@ -1184,7 +1184,11 @@ impl Engine {
     }
     /// Fail the first locally rejected send. Do not use after any successful
     /// send: delivery is then uncertain and normal transaction timers apply.
+    /// Grouped branches require their own final-response aggregation.
     pub fn dispatch_first_send_failed(&mut self, id: TransactionId, now: u64) -> Vec<Action> {
+        if self.forks.iter().any(|group| group.contains(id)) {
+            return Vec::new();
+        }
         let Some(tx) = self
             .transactions
             .iter_mut()
@@ -1200,6 +1204,11 @@ impl Engine {
         tx.cached = Some(bytes.clone());
         tx.last_status = Some(503);
         tx.deadline = now.saturating_add(LIFETIME);
+        if tx.media_offered && tx.media_to_tag.is_none() {
+            // The relay offer already allocated even though the first SIP
+            // send was rejected. Retain its identity through the late window.
+            tx.media_cleanup_at = Some(tx.deadline);
+        }
         tx.retransmit = None;
         tx.revision = tx.revision.saturating_add(1);
         if tx.key.method == "INVITE" && !tx.source_reliable {
@@ -3736,9 +3745,7 @@ impl Engine {
     }
     /// Advance timers. The caller must supply nondecreasing monotonic milliseconds.
     pub fn tick(&mut self, now: u64) -> Vec<Action> {
-        if self.next_deadline().is_none_or(|deadline| deadline > now)
-            && self.dialogs.iter().all(|dialog| dialog.expires > now)
-        {
+        if self.next_deadline().is_none_or(|deadline| deadline > now) {
             return Vec::new();
         }
         let mut actions = self.expire_dialogs(now);
@@ -4055,6 +4062,7 @@ impl Engine {
             })
             .flatten()
             .chain(self.forks.iter().filter(|g| !g.complete).map(|g| g.expires))
+            .chain(self.dialogs.iter().map(|dialog| dialog.expires))
             .min()
     }
 }
