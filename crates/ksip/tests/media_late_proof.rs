@@ -61,6 +61,15 @@ fn wait_result(owner: &mut ksip::media::Coordinator) -> ksip_media::Completion {
 
 #[test]
 fn late_answer_crosses_fence_only_with_current_native_work() {
+    exercise_late_answer(true);
+}
+
+#[test]
+fn ordinary_relay_in_a_fork_profile_keeps_its_plain_session() {
+    exercise_late_answer(false);
+}
+
+fn exercise_late_answer(fork: bool) {
     let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
     probe.connect("10.255.255.1:9").unwrap();
     let ip = probe.local_addr().unwrap().ip();
@@ -79,7 +88,14 @@ fn late_answer_crosses_fence_only_with_current_native_work() {
                 .unwrap();
             let packet: serde_json::Value = serde_json::from_str(body).unwrap();
             assert_eq!(packet["command"], expected);
-            assert!(packet["via-branch"].as_str().is_some());
+            if fork {
+                let branch = packet["via-branch"].as_str().unwrap();
+                assert!(branch.starts_with("z9hG4bK-ksip-"));
+                assert_eq!(packet["call-id"], format!("ksip-fork-{branch}"));
+            } else {
+                assert!(packet.get("via-branch").is_none());
+                assert_eq!(packet["call-id"], "late-proof");
+            }
             let reply = serde_json::json!({"result":"ok", "sdp":String::from_utf8(sdp(ip, 30000)).unwrap()});
             daemon
                 .send_to(format!("{cookie} {reply}").as_bytes(), peer)
@@ -92,12 +108,12 @@ fn late_answer_crosses_fence_only_with_current_native_work() {
         advertised: SocketAddr::new(ip, 5060),
         trusted_ingress: ingress,
         upstream,
-        alternate: None,
+        alternate: Some(SocketAddr::new(ip, 5071)),
         domain: "sip.lab.invalid".into(),
         target_domain: "asterisk-a.invalid".into(),
         max_transactions: 8,
     });
-    assert!(engine.enable_media());
+    assert!(engine.enable_fork_media());
     let invite = message(
         "INVITE sip:111@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-late\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:111@sip.lab.invalid>\r\nCall-ID: late-proof\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:a@client.invalid>\r\nContent-Length: 0\r\n\r\n",
     );
@@ -111,15 +127,16 @@ fn late_answer_crosses_fence_only_with_current_native_work() {
             _ => None,
         })
         .unwrap();
-    let offer = match &engine.complete_route(
-        id,
-        revision,
-        RouteDecision::Relay {
-            uri: "sip:111@asterisk-a.invalid".into(),
-        },
-        1,
-    )[..]
-    {
+    let uri = "sip:111@asterisk-a.invalid".into();
+    let route = if fork {
+        RouteDecision::Fork {
+            uri,
+            parallel: false,
+        }
+    } else {
+        RouteDecision::Relay { uri }
+    };
+    let offer = match &engine.complete_route(id, revision, route, 1)[..] {
         [Action::Media(work)] => work.clone(),
         _ => panic!("expected offer"),
     };
@@ -169,7 +186,10 @@ fn late_answer_crosses_fence_only_with_current_native_work() {
         [Action::Media(work)] => work.clone(),
         _ => panic!("expected late answer"),
     };
-    assert!(owner.fence_branch(&answer.call_id, &answer.from_tag, &answer.relay_branch));
+    assert_eq!(
+        owner.fence_branch(&answer.call_id, &answer.from_tag, &answer.relay_branch),
+        fork
+    );
     assert!(
         owner
             .begin_branch(&answer.relay_branch, request(&answer))
