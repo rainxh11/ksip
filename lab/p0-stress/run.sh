@@ -3,6 +3,9 @@
 set -eu
 root=$(git rev-parse --show-toplevel)
 revision=$(git rev-parse HEAD)
+case $(uname -s) in
+  MINGW*|MSYS*) root=$(cygpath -m "$root"); export MSYS_NO_PATHCONV=1 ;;
+esac
 printf 'source_revision=%s\n' "$revision"
 docker run --rm --network none --cpus 2 --memory 2g \
   -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_BUILD_JOBS=3 \
