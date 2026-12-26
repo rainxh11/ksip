@@ -83,8 +83,10 @@ The runner invokes the following checks with networking disabled.
    handsets before either disconnects. If one remains live, it requires
    delivery on that flow through ACK and BYE with no push. A second
    live phone omitting INVITE from its methods must remain silent.
-   When both
-   disconnect, it checks reverse disconnect order,
+   When no active phone accepts INVITE, the PBX receives 480. A refresh
+   admitting INVITE must preserve that final on retransmission while a
+   fresh call succeeds. When both disconnect, the suite checks reverse
+   disconnect order,
    a stale wake, a tokenless refresh that reverses priority, an older
    device's decline followed by the selected device's wake, and a valid
    decline. Each offline case requires one gateway invite and cancellation, exact

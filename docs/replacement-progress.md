@@ -64,6 +64,15 @@ and the test reported no SIP rejection. The suite exited 1 before it
 could run the remaining scenarios. Asterisk again showed zero calls
 and channels. The deployed image had no restarts or logged panic.
 
+A subsequent run with temporary control timing in the ignored peer
+script exited 0. The tests still required native controls and a real
+decline. The test observed both buttons at 5.862 seconds and a caller
+rejection at 8.468 seconds. The phone sent 486. Browser audio and all
+six Android cases passed, including two REFER 202s and five media and
+mute checks. Asterisk ended idle. SignalR errors and an UPDATE 403
+remained. A single passing run does not resolve the earlier intermittent
+failure. The orchestrator restored the peer script and verified its hash.
+
 #### Contact preferences and settled resource checks
 
 The registration owner implemented `6ed2a0e`. The older Alpine release
@@ -103,6 +112,29 @@ the settlement gate in `c2bcfa5`.
   The 12-call test has no media relay. Independent RTPengine results
   do not establish leak freedom under combined media and reload load.
   The individual gates and shell syntax were checked separately.
+
+#### No eligible mobile destination
+
+When all connected phones excluded INVITE, the preference release
+returned no SIP response in the new [device test](../lab/parking/offline_devices_wire.py).
+The orchestrator added native final response retention in `ecb7735`.
+The first corrected run received 480 but let it retransmit while
+the harness waited on an idle socket. The harness now acknowledges the
+first response before the next REGISTER. It requires the exact cached 480
+after a refresh enables INVITE, no push or WS delivery for that request,
+and a successful new call through ACK and BYE.
+
+The orchestrator repeated the workspace quality commands above, exit 0
+with 677 ordinary tests. `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:eligible-ecb7735 .`
+exited 0. The extracted non-root Alpine binary passed 10/10 device cases
+with each of two policies, 10/10 live fork cases, 10/10 late fork cases
+and 16/16 typed policy checks, all exit 0. The isolated Saylo lab
+verified the archive digest, zero Asterisk channels and the matching
+access policy before replacing the KSIP edge only. The deployed image
+`sha256:6a03762903f7db06ced07cfd1abf0e0c6293438fcf2c38fc937299b992ac9f1e`
+runs as 10001. Rollback uses `ksip:live-45b7cf4` and the unchanged
+component. The multi-phone cases use synthetic WS clients. The Android
+suite uses one phone.
 
 ### Choosing one offline phone
 

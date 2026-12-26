@@ -181,7 +181,12 @@ from the upstream REGISTER before policy and Digest processing.
 An otherwise current binding that excludes INVITE may still identify
 its sender. It cannot receive an initial INVITE, even if it is the only
 live device. The same rule applies to an authenticated wake and is
-checked again after the policy decision. A decline applies to the wait,
+checked again after the policy decision. For a known mobile parking
+alias with active registrations that all exclude INVITE, the trusted
+PBX gets a native 480 without a push or policy dispatch. A subsequent
+refresh cannot cause a retransmission of that transaction to ring a
+phone during response retention. A new request can use the refresh.
+A decline applies to the wait,
 so it does not require the ability to receive an INVITE. Previously
 unsupported Contact parameters now affect selection. An older host
 may reject such registrations during rollback.

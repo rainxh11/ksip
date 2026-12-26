@@ -13,6 +13,12 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- The Saylo lab runs `ksip:eligible-ecb7735`. Keep `ksip:live-45b7cf4`
+  and the matching policy for rollback. After reproducing a silent
+  timeout when every mobile Contact excluded INVITE, the orchestrator
+  added a transaction-bound 480. The new Docker release passed 677
+  ordinary tests, ten device cases each with two guests, ten live
+  and ten late fork cases and sixteen typed checks.
 - The orchestrator verified `ksip:prefs-2fe4bee` locally in Linux
   Docker. The registration owner and orchestrator preserved q values
   and method restrictions from WS ingress through branch commit.
@@ -22,14 +28,14 @@ owners, commands, exit codes and previous failures.
   Two policy builds each passed ten live and nine device cases. Access,
   topology and parking passed 60/60. The services probe passed 12/12.
   Strict comparison matched 3/4. See [evidence and limits](docs/replacement-progress.md#contact-preferences-and-settled-resource-checks).
-- The Saylo lab runs `ksip:live-45b7cf4` with live and late two-phone
-  authorization enabled. Preserve `ksip:offline-baf136b` and its matching
-  guest for rollback. The orchestrator passed 674 ordinary Docker Forge
+- The previous Saylo lab ran `ksip:live-45b7cf4` with live and late two-phone
+  authorization enabled. The orchestrator passed 674 ordinary Docker Forge
   tests and 15 separate fixtures. Both guest builds passed eight live
   fork cases, including crossed answers and a three-phone limit. The
   first private run passed browser audio and five of six Android cases.
-  Push rejection timed out. Asterisk drained to zero calls. The strict
-  SIPp comparator still matches three of four traces.
+  Push rejection timed out. A later run with timing diagnostics passed
+  all six cases and five audio and mute checks. Asterisk drained to zero
+  calls. The strict SIPp comparator still matches three of four traces.
 - The previous Saylo lab ran `ksip:offline-baf136b` with the unchanged access
   component. The device owner and orchestrator pinned one offline phone
   by the latest confirmed registration, independent of disconnect order.
@@ -45,7 +51,6 @@ owners, commands, exit codes and previous failures.
   parking gates passed 60/60. SignalR errors remain. The strict SIPp
   comparison still matches 3/4 traces. See
   [release evidence and open requirements](docs/replacement-progress.md#choosing-one-offline-phone).
-  Keep `ksip:late-a4962e4` and the matching guest for rollback.
 - Previous browser-edge release candidate `ksip:late-a4962e4` supports
   a second authenticated mobile device while the first branch rings.
   The optional policy must grant the branch. The Docker release passed
