@@ -74,10 +74,20 @@ fn check_case(color: Option<&str>, no_color: Option<&str>, expect_ansi: bool) {
         thread::sleep(Duration::from_millis(20));
     };
     assert!(status.success(), "ksip exited {status}");
+    let admission = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("admission counters");
+    assert_eq!(admission.contains('\x1b'), expect_ansi, "{admission:?}");
+    let counters = strip_ansi(&admission);
+    assert!(counters.contains("UDP admission counters"), "{counters:?}");
+    for key in ["admitted", "correlated", "source_limited", "table_full"] {
+        assert!(counters.contains(&format!("{key}=0")), "{counters:?}");
+    }
     let stopped = rx
         .recv_timeout(Duration::from_secs(2))
         .expect("final counters");
     assert!(stopped.contains("UDP listener stopped"), "{stopped:?}");
+    assert_eq!(stopped.contains('\x1b'), expect_ansi, "{stopped:?}");
     assert!(stopped.contains("received="), "{stopped:?}");
     assert!(!stopped.contains("UDP receive failed"));
     reader.join().expect("stderr reader");
