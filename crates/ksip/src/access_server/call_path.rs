@@ -254,6 +254,19 @@ fn contact_uri(message: &Message) -> Option<String> {
     SipUri::parse(uri).ok()?;
     Some(uri.to_owned())
 }
+fn tagged_early_contact(message: &Message) -> bool {
+    matches!(
+        message.start_line(),
+        StartLine::Response {
+            status: 101..=199,
+            ..
+        }
+    ) && message
+        .transaction_fields()
+        .is_ok_and(|fields| fields.to_tag.is_some())
+        && contact_uri(message).is_some()
+}
+
 fn commit_refresh_alias(
     aliases: &mut BTreeMap<DialogKey, DialogAlias>,
     key: &RefreshKey,
@@ -343,6 +356,39 @@ fn rewrite_contact(message: &Message, uri: &str) -> Result<Message, &'static str
     bytes.extend_from_slice(message.body());
     parse(&bytes)
 }
+/// Keep the already-correlated UPDATE transaction private on the opposite wire.
+fn rewrite_update_contact(message: &Message, alias: &str) -> Result<Message, &'static str> {
+    if SipUri::parse(alias).is_err()
+        || !message
+            .transaction_fields()
+            .is_ok_and(|fields| fields.cseq_method == "UPDATE")
+        || !matches!(message.start_line(), StartLine::Request { method, .. } if method == "UPDATE")
+            && !matches!(message.start_line(), StartLine::Response { .. })
+        || contact_uri(message).is_none()
+    {
+        return Err("invalid UPDATE contact");
+    }
+    let raw = message.serialize();
+    let end = raw
+        .windows(2)
+        .position(|part| part == b"\r\n")
+        .ok_or("invalid UPDATE")?;
+    let mut bytes = raw[..end + 2].to_vec();
+    for (name, value) in message.headers() {
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.extend_from_slice(b": ");
+        if name.eq_ignore_ascii_case("contact") || name.eq_ignore_ascii_case("m") {
+            bytes.extend_from_slice(format!("<{alias}>").as_bytes());
+        } else {
+            bytes.extend_from_slice(value.as_bytes());
+        }
+        bytes.extend_from_slice(b"\r\n");
+    }
+    bytes.extend_from_slice(b"\r\n");
+    bytes.extend_from_slice(message.body());
+    parse(&bytes)
+}
+
 fn endpoint(flow: &calls::Flow) -> Endpoint {
     Endpoint::Reliable {
         peer: flow.peer,
@@ -541,15 +587,15 @@ impl CallPath {
         message: &Message,
         now_ms: u64,
     ) -> Result<(), &'static str> {
-        if !matches!(
-            message.start_line(),
+        let lifetime = match message.start_line() {
             StartLine::Response {
-                status: 200..=299,
-                ..
-            }
-        ) {
-            return Ok(());
-        }
+                status: 101..=199, ..
+            } if tagged_early_contact(message) => ORIGINAL_TTL_MS,
+            StartLine::Response {
+                status: 200..=299, ..
+            } => DIALOG_TTL_MS,
+            _ => return Ok(()),
+        };
         let key = dialog_key(flow, direction, message).ok_or("invalid dialog response")?;
         let uri = contact_uri(message).ok_or("missing dialog contact")?;
         self.dialog_aliases
@@ -561,7 +607,7 @@ impl CallPath {
             key,
             DialogAlias {
                 uri,
-                expires_ms: now_ms.saturating_add(DIALOG_TTL_MS),
+                expires_ms: now_ms.saturating_add(lifetime),
             },
         );
         Ok(())
@@ -573,15 +619,15 @@ impl CallPath {
         response: &Message,
         now_ms: u64,
     ) -> Result<(), &'static str> {
-        if !matches!(
-            response.start_line(),
+        let lifetime = match response.start_line() {
             StartLine::Response {
-                status: 200..=299,
-                ..
-            }
-        ) {
-            return Ok(());
-        }
+                status: 101..=199, ..
+            } if tagged_early_contact(response) => ORIGINAL_TTL_MS,
+            StartLine::Response {
+                status: 200..=299, ..
+            } => DIALOG_TTL_MS,
+            _ => return Ok(()),
+        };
         let fields = response
             .transaction_fields()
             .map_err(|_| "invalid dialog response")?;
@@ -600,10 +646,41 @@ impl CallPath {
             key,
             DialogAlias {
                 uri: format!("sip:{user}@{}", self.advertised),
-                expires_ms: now_ms.saturating_add(DIALOG_TTL_MS),
+                expires_ms: now_ms.saturating_add(lifetime),
             },
         );
         Ok(())
+    }
+    fn remember_provisional_aliases(
+        &mut self,
+        flow: NonZeroU64,
+        direction: Direction,
+        response: &Message,
+        now_ms: u64,
+    ) -> Result<(), &'static str> {
+        if !tagged_early_contact(response) || !self.proofs.contains_key(&flow) {
+            return Err("invalid early dialog");
+        }
+        let forward = dialog_key(flow, direction, response).ok_or("invalid early dialog")?;
+        let reverse = DialogKey {
+            flow,
+            direction,
+            call_id: forward.call_id.clone(),
+            from_tag: forward.to_tag.clone(),
+            to_tag: forward.from_tag.clone(),
+        };
+        if forward == reverse {
+            return Err("ambiguous early dialog");
+        }
+        self.dialog_aliases
+            .retain(|_, alias| alias.expires_ms > now_ms);
+        let needed = usize::from(!self.dialog_aliases.contains_key(&forward))
+            + usize::from(!self.dialog_aliases.contains_key(&reverse));
+        if self.dialog_aliases.len().saturating_add(needed) > MAX_ORIGINALS {
+            return Err("dialog capacity");
+        }
+        self.remember_alias(flow, direction, response, now_ms)?;
+        self.remember_initial_caller_alias(flow, direction, response, now_ms)
     }
     fn restore_target(
         &self,
@@ -1051,6 +1128,18 @@ impl CallPath {
                             return Err("closed websocket flow");
                         }
                         let mut message = parse(&bytes)?;
+                        if matches!(message.start_line(), StartLine::Request { method, .. } if method == "UPDATE")
+                            && message.headers().any(|(name, _)| {
+                                name.eq_ignore_ascii_case("contact")
+                                    || name.eq_ignore_ascii_case("m")
+                            })
+                        {
+                            let user = &self.proofs.get(&flow).ok_or("missing flow")?.sip_user;
+                            message = rewrite_update_contact(
+                                &message,
+                                &format!("sip:{user}@{}", self.advertised),
+                            )?;
+                        }
                         let refresh_key = transaction.map(|id| RefreshKey {
                             flow,
                             direction,
@@ -1110,6 +1199,11 @@ impl CallPath {
                                 &self.advertised.to_string(),
                             )
                             .map_err(|_| "invalid response")?;
+                            if refresh.is_none() && tagged_early_contact(&message) {
+                                self.remember_provisional_aliases(
+                                    flow, direction, &message, now_ms,
+                                )?;
+                            }
                         }
                         if message.header_values("record-route").next().is_some() {
                             let secure = self.proofs.get(&flow).ok_or("missing flow")?.flow.secure;
@@ -1159,6 +1253,21 @@ impl CallPath {
                             return Err("invalid PBX destination");
                         }
                         let mut message = parse(&bytes)?;
+                        if matches!(message.start_line(), StartLine::Response { .. })
+                            && message
+                                .transaction_fields()
+                                .is_ok_and(|fields| fields.cseq_method == "UPDATE")
+                            && message.headers().any(|(name, _)| {
+                                name.eq_ignore_ascii_case("contact")
+                                    || name.eq_ignore_ascii_case("m")
+                            })
+                        {
+                            let user = &self.proofs.get(&flow).ok_or("missing flow")?.sip_user;
+                            message = rewrite_update_contact(
+                                &message,
+                                &format!("sip:{user}@{}", self.advertised),
+                            )?;
+                        }
                         let refresh_key = transaction.map(|id| RefreshKey {
                             flow,
                             direction,
@@ -1219,8 +1328,8 @@ impl CallPath {
                                 })
                                 .collect();
                             if refresh_original.is_some() || matches.len() == 1 {
-                                let original = if let Some(original) = refresh_original {
-                                    original
+                                let original = if let Some(original) = &refresh_original {
+                                    original.clone()
                                 } else {
                                     matches[0].1.message.clone()
                                 };
@@ -1240,6 +1349,11 @@ impl CallPath {
                                     &self.advertised.to_string(),
                                 )
                                 .map_err(|_| "invalid PBX response")?;
+                                if refresh_original.is_none() && tagged_early_contact(&message) {
+                                    self.remember_provisional_aliases(
+                                        flow, direction, &message, now_ms,
+                                    )?;
+                                }
                                 if matches!(
                                     message.start_line(),
                                     StartLine::Response {
@@ -1657,6 +1771,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn early_alias_requires_tag_and_single_contact() {
+        let base = "SIP/2.0 180 Ringing\r\nVia: SIP/2.0/UDP peer.invalid;branch=z9hG4bK-a\r\nFrom: <sip:a@local.sip>;tag=from\r\nTo: <sip:b@local.sip>;tag=to\r\nCall-ID: one\r\nCSeq: 1 INVITE\r\nContact: <sip:b@peer.invalid>\r\nContent-Length: 0\r\n\r\n";
+        assert!(tagged_early_contact(&parse(base.as_bytes()).unwrap()));
+        for invalid in [
+            base.replace(";tag=to", ""),
+            base.replace("180 Ringing", "100 Trying"),
+            base.replace("Contact: <sip:b@peer.invalid>\r\n", ""),
+            base.replace(
+                "Content-Length:",
+                "Contact: <sip:c@peer.invalid>\r\nContent-Length:",
+            ),
+        ] {
+            assert!(!tagged_early_contact(&parse(invalid.as_bytes()).unwrap()));
+        }
+    }
     #[test]
     fn native_initial_contacts_remain_private_and_outbound_invites_use_aliases() {
         for (original, native) in [

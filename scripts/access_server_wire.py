@@ -106,7 +106,8 @@ def fields(text, key):
 
 
 def pbx_reply(message, code, extras="", body=""):
-    out = f"SIP/2.0 {code} {'OK' if code == 200 else 'Unauthorized'}\r\n"
+    reason = {180: "Ringing", 200: "OK", 202: "Accepted", 401: "Unauthorized", 488: "Not Acceptable Here"}.get(code, "Response")
+    out = f"SIP/2.0 {code} {reason}\r\n"
     for name in ("Via", "From", "To", "Call-ID", "CSeq"):
         values = fields(message, name)
         assert values, "missing transaction field"
@@ -227,12 +228,24 @@ def call(ws, pbx, label="allowed INVITE, 2xx ACK and BYE across WS and UDP", hol
     rr = fields(forwarded, "Record-Route")
     assert len(rr) == 1
     private_contact = f"sip:opaque-pbx@{HOST}:{PBX_PORT};transport=udp"
+    if hold:
+        pbx.sendto(pbx_reply(forwarded, 180, f"Record-Route: {rr[0]}\r\nContact: <{private_contact}>\r\n"), peer)
+        for _ in range(4):
+            provisional = ws.recv()
+            if provisional.startswith("SIP/2.0 180 "):
+                break
+            assert provisional.startswith("SIP/2.0 100 ")
+        else:
+            raise AssertionError("no tagged provisional response")
+        update_from_pbx(ws, pbx, peer, forwarded, provisional, call_id, private_contact, 10, early=True)
     pbx.sendto(pbx_reply(forwarded, 200, f"Record-Route: {rr[0]}\r\nContact: <{private_contact}>\r\nContent-Type: application/sdp\r\n", offer), peer)
     final = receive_final(ws)
     assert TOKEN not in final and PASSWORD not in final
     ws.send(dialog_request("ACK", 3, final, call_id))
     ack, ack_peer = pbx.recvfrom(65535)
     assert ack_peer == peer and ack.startswith(b"ACK ")
+    if hold:
+        update_from_pbx(ws, pbx, peer, forwarded, final, call_id, private_contact, 20, early=False)
     bye_cseq = 4
     failed_refresh = None
     if hold:
@@ -249,6 +262,128 @@ def call(ws, pbx, label="allowed INVITE, 2xx ACK and BYE across WS and UDP", hol
     check(label)
 
 
+
+
+def update_from_pbx(ws, pbx, peer, initial_forwarded, answer, call_id, private_contact, seq, early):
+    target = fields(initial_forwarded, "Contact")[0].split("<", 1)[1].split(">", 1)[0]
+    route = fields(initial_forwarded, "Record-Route")[0]
+    from_header, to_header = fields(answer, "To")[0], fields(answer, "From")[0]
+    def make(branch, cseq, body=""):
+        content_type = "Content-Type: application/sdp\r\n" if body else ""
+        contact = f"Contact: <{private_contact}>\r\n" if early else ""
+        return (f"UPDATE {target} SIP/2.0\r\nVia: SIP/2.0/UDP {HOST}:{PBX_PORT};branch={branch}\r\n"
+                f"From: {from_header}\r\nTo: {to_header}\r\nCall-ID: {call_id}\r\nCSeq: {cseq} UPDATE\r\n"
+                f"Max-Forwards: 70\r\nRoute: {route}\r\n{contact}{content_type}Content-Length: {len(body.encode())}\r\n\r\n{body}")
+    if early:
+        # A packet from any UDP peer other than the configured PBX is ignored.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stranger:
+            stranger.bind((HOST, 0))
+            stranger.sendto(make("z9hG4bK-untrusted-update", seq - 1).encode(), peer)
+        ws.sock.settimeout(0.4)
+        try:
+            ws.recv()
+            raise AssertionError("untrusted UPDATE reached WS")
+        except socket.timeout:
+            pass
+        finally:
+            ws.sock.settimeout(4)
+        # No SDP, alternate request target, or Contact-based retargeting is admitted.
+        invalid_updates = [
+            make("z9hG4bK-invalid-sdp", seq - 1, "v=0\r\n"),
+            make("z9hG4bK-invalid-target", seq - 1).replace(target, "sip:other@evil.invalid"),
+            make("z9hG4bK-invalid-contact", seq - 1).replace(private_contact, "sip:other@evil.invalid"),
+        ]
+        for invalid in invalid_updates:
+            pbx.sendto(invalid.encode(), peer)
+            ws.sock.settimeout(0.4)
+            try:
+                ws.recv()
+                raise AssertionError("invalid UPDATE reached WS")
+            except socket.timeout:
+                pass
+            finally:
+                ws.sock.settimeout(4)
+            pbx.settimeout(0.4)
+            try:
+                rejected, source = pbx.recvfrom(65535)
+                assert source == peer and rejected.startswith(b"SIP/2.0 4")
+            except socket.timeout:
+                pass
+            finally:
+                pbx.settimeout(4)
+    if not early:
+        pbx.sendto(make("z9hG4bK-stale-update", 10).encode(), peer)
+        ws.sock.settimeout(0.4)
+        try:
+            ws.recv()
+            raise AssertionError("stale early-dialog CSeq reached WS")
+        except socket.timeout:
+            pass
+        finally:
+            ws.sock.settimeout(4)
+        pbx.settimeout(0.4)
+        try:
+            rejected, source = pbx.recvfrom(65535)
+            assert source == peer and rejected.startswith(b"SIP/2.0 4")
+        except socket.timeout:
+            pass
+        finally:
+            pbx.settimeout(4)
+    request = make(f"z9hG4bK-pbx-update-{seq}", seq)
+    pbx.sendto(request.encode(), peer)
+    update = ws.recv()
+    assert update.startswith("UPDATE sip:m-alice@browser.invalid;transport=ws SIP/2.0\r\n")
+    assert fields(update, "CSeq") == [f"{seq} UPDATE"]
+    assert fields(update, "From") == [from_header] and fields(update, "To") == [to_header]
+    assert update.split("\r\n\r\n", 1)[1] == ""
+    if early:
+        assert private_contact not in " ".join(fields(update, "Contact"))
+    ws.send(pbx_reply(update, 200, "Contact: <sip:m-alice@browser.invalid;transport=ws>\r\n").decode())
+    response, source = pbx.recvfrom(65535)
+    assert source == peer and response.startswith(b"SIP/2.0 200 ")
+    assert "browser.invalid" not in " ".join(fields(response.decode(), "Contact"))
+    assert fields(response.decode(), "CSeq") == [f"{seq} UPDATE"]
+    pbx.sendto(request.encode(), peer)
+    duplicate, source = pbx.recvfrom(65535)
+    assert source == peer and duplicate == response
+    ws.sock.settimeout(0.4)
+    try:
+        ws.recv()
+        raise AssertionError("duplicate UPDATE reached WS")
+    except socket.timeout:
+        pass
+    finally:
+        ws.sock.settimeout(4)
+    changed = request.replace("Max-Forwards: 70", "Max-Forwards: 69")
+    pbx.sendto(changed.encode(), peer)
+    ws.sock.settimeout(0.4)
+    try:
+        ws.recv()
+        raise AssertionError("altered duplicate UPDATE reached WS")
+    except socket.timeout:
+        pass
+    finally:
+        ws.sock.settimeout(4)
+    pbx.settimeout(0.4)
+    try:
+        rejected, source = pbx.recvfrom(65535)
+        assert source == peer and rejected.startswith(b"SIP/2.0 4")
+    except socket.timeout:
+        pass
+    finally:
+        pbx.settimeout(4)
+    if not early:
+        ws.send(dialog_request("UPDATE", 99, answer, call_id))
+        no_pbx(pbx)
+        ws.sock.settimeout(0.4)
+        try:
+            denied = ws.recv()
+            assert denied.startswith("SIP/2.0 4")
+        except socket.timeout:
+            pass
+        finally:
+            ws.sock.settimeout(4)
+    check(("early" if early else "confirmed") + " bodyless PBX UPDATE on pinned WS dialog")
 
 def hold_resume(ws, pbx, peer, initial, initial_forwarded, call_id, private_contact):
     offer = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=synthetic\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=sendonly\r\n"

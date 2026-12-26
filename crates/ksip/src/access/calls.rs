@@ -505,6 +505,9 @@ impl Owner {
         if self.transfer_tenant.is_some() {
             engine.enable_dialog_transfer();
         }
+        if !engine.enable_access_bodyless_update(self.config.pbx) {
+            return Err(Error::Invalid);
+        }
         if direction == Direction::WsToPbx
             && self
                 .config
