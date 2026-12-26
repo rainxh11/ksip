@@ -31,9 +31,12 @@ port**; ordinary clients using arbitrary ephemeral ports will be denied. It
 uses one fixed next hop, and disallows proxy groups, registrar, media, reload,
 dispatcher, WebSocket and service integrations with outbound streams. A closed stream's peer tuple remains
 reserved until native transactions and dialogs no longer reference it. Sends
-to a disconnected stream are dropped, not retried or redirected. The reverse
-BYE probe uses an explicit synthetic Route and the already established flow;
-mixed-transport Record-Route interoperability has not been established.
+to a disconnected stream are dropped. For successful dialogs the downstream
+peer echoes the received Record-Route fields. The caller reverses those
+fields for its ACK. The peer uses the original order for its reverse BYE.
+Both sides assert that no local Route reaches the other endpoint. See the
+[route policy](../../docs/adr/transaction.md#fixed-proxy-stream-route-sets)
+for the exact combinations and limitations.
 WS/WSS proxying, flow-aware registrar bindings, and migrating an active call to
 a replacement connection are not supported. A disconnected outbound flow is
 reconnected only after all native references drain; new work receives 503 in

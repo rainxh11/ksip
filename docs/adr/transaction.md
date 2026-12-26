@@ -82,6 +82,41 @@ matching. No configuration or ABI change is required.
 The [fork lab](../../lab/faults/README.md) covers these cases. General
 redirect Contact aggregation remains open.
 
+## Fixed proxy stream route sets
+
+The fixed proxy uses the double Record-Route procedure in
+[RFC 5658 sections 5 and 6.2](https://www.rfc-editor.org/rfc/rfc5658.html#section-6.2)
+when the ingress and egress transports differ. It inserts the egress
+identity first and the ingress identity second. A matching transport
+uses one entry. This keeps the destination-facing route first for a
+callee and the source-facing route first when the caller reverses the
+response's route set.
+
+| Leg | URI emitted by the fixed proxy |
+|---|---|
+| UDP in a mixed pair | `sip:IP:port;transport=udp;lr` |
+| TCP | `sip:IP:port;transport=tcp;lr` |
+| Mutual TLS | `sips:IP:port;transport=tcp;lr` |
+| UDP on both legs | `sip:IP:port;lr` |
+
+The IP is the configured advertised proxy IP. UDP uses its advertised
+port. TCP and TLS use the corresponding listener port if present. A
+pinned outbound-only flow uses the advertised port for its route
+identity. The peer must reuse that established connection. A route
+identity alone neither opens a listener nor authorizes a new socket.
+This profile assumes directly reachable listener ports and prearranged
+mutual TLS identities. It does not provide arbitrary NAT port mapping,
+connection migration or SIPS guarantees across a cleartext hop.
+
+Native dialog handling matches the target, tags and originating peer,
+then validates the recorded endpoints and strips exactly the expected
+local loose routes. A partial, reordered or additional hop cannot change
+dialog state or select another destination. Invalid ACKs are dropped.
+Repeated headers and comma-separated values are supported for the
+canonical route syntax. General URI equivalence and arbitrary proxy
+chains are outside this profile. The two-branch UDP profile and the
+WebSocket access service retain their existing policies.
+
 ## Upstream service unavailability
 
 A downstream destination cannot establish that the entire proxy is
