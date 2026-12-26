@@ -20,12 +20,12 @@ DEVICE_B = "synthetic-device-2"
 CONTACT_B = "m-alice@browser-b.invalid"
 
 
-def register_b(ws, pbx, seq):
+def register_other(ws, pbx, seq, *, device=DEVICE_B, contact=CONTACT_B, refresh=False):
     # A tokenless refresh must never bootstrap an unknown device.
-    request = gate.mobile_register(seq, full=seq == 3, device=DEVICE_B).replace("m-alice@browser.invalid", CONTACT_B)
-    request = request.replace(gate.PUSH_TOKEN, gate.PUSH_TOKEN + "-second")
-    assert CONTACT_B in base.fields(request, "Contact")[0]
-    assert DEVICE_B in base.fields(request, "Contact")[0]
+    request = gate.mobile_register(seq, full=not refresh, device=device).replace("m-alice@browser.invalid", contact)
+    request = request.replace(gate.PUSH_TOKEN, gate.PUSH_TOKEN + "-" + device)
+    assert contact in base.fields(request, "Contact")[0]
+    assert device in base.fields(request, "Contact")[0]
     ws.send(request)
     raw, peer = pbx.recvfrom(65535)
     first = raw.decode()
@@ -118,7 +118,7 @@ def scenario(mode):
         gate.register(a, pbx, 2, wake=hashlib.sha256(call_id.encode()).hexdigest())
         if overlap:
             b = new_ws(ws_port, clients)
-            register_b(b, pbx, 3)
+            register_other(b, pbx, 3)
             assert time.monotonic() - started < 2, "first authorization expired"
             hold.unlink()
         first = branch_on(a, call_id)
@@ -138,7 +138,7 @@ def scenario(mode):
             hold.touch(exist_ok=False)
             b = new_ws(ws_port, clients)
             started = time.monotonic()
-            register_b(b, pbx, 3)
+            register_other(b, pbx, 3)
             while not (root / "late-approved").exists():
                 assert process.poll() is None and time.monotonic() - started < 1.8, "no queued late grant"
                 time.sleep(.01)
@@ -170,14 +170,20 @@ def scenario(mode):
             hold.unlink()
         elif not overlap:
             b = new_ws(ws_port, clients)
-            register_b(b, pbx, 3)
+            register_other(b, pbx, 3)
         assert a.sock.getsockname() != b.sock.getsockname()
-        if mode in ("winner-a", "winner-b", "two-successes", "pinned", "first-pending"):
+        if mode in ("winner-a", "winner-b", "two-successes", "pinned", "first-pending", "branch-limit"):
             second = branch_on(b, call_id)
+            assert second.startswith(f"INVITE sip:{CONTACT_B};transport=ws SIP/2.0\r\n")
             assert base.fields(first, "Via")[0] != base.fields(second, "Via")[0]
             b.send(base.pbx_reply(second, 180).decode().replace(";tag=pbx", ";tag=device-b"))
             gate.recv_pbx(pbx, gate.status_for(180, "INVITE", call_id))
-            register_b(b, pbx, 4)
+            register_other(b, pbx, 4, refresh=True)
+            if mode == "branch-limit":
+                third = new_ws(ws_port, clients)
+                register_other(third, pbx, 5, device="synthetic-device-3",
+                               contact="m-alice@browser-c.invalid")
+                gate.ws_expect_no_invite(third)
             gate.ws_expect_no_invite(a)
             gate.ws_expect_no_invite(b)
             winner, winning, contact, loser, losing = (
@@ -212,6 +218,8 @@ def scenario(mode):
                 ack_and_bye(a, first, ok, pbx, udp, call_id)
         gate.ws_expect_no_invite(a)
         gate.ws_expect_no_invite(b)
+        if mode == "branch-limit":
+            gate.ws_expect_no_invite(third)
         assert len(gate.events("invite", call_id)) == 1
         assert len(gate.events("cancel", call_id)) == 1
         assert process.poll() is None
@@ -232,6 +240,7 @@ def main():
             (names[1], "two-successes"), (names[1], "after-success"),
             (names[1], "after-cancel"), (names[0], "legacy"),
             (names[2], "deny"), (names[3], "trap"), (names[1], "pinned"),
+            (names[1], "branch-limit"),
         ):
             with gate.Gateway.lock:
                 gate.Gateway.requests.clear()
