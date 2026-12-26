@@ -23,6 +23,88 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Upstream 503 handling
+
+The [transaction decision](adr/transaction.md#upstream-service-unavailability)
+covers the P0 relay behavior and the [fault lab](../lab/faults/README.md)
+has the reproduction commands. The SIP owner added a correlated local
+response builder in `a54bd1f`. The transaction owner added failover and
+replay handling in `a393156` and `483df00`. The engine, UDP and SIPp test
+owners added `1437fdd`, `32dfd31`, `23be47e`, `1b86374` and `8ea586b`.
+The orchestrator shared the existing response serializer in `d887a6e`
+and fixed a late media race in `9cbde41`. A late 200 missing a delayed
+offer had erased the information needed to ACK a repeated 503.
+The new engine regression failed with zero ACKs before the correction
+and passed with one after.
+
+| Check run by the orchestrator in Linux Docker | Result |
+|---|---|
+| Old `ksip:history-6e86f04` with the new UDP and Compose probes | Both exited 1. The single destination exposed 503, Retry-After and Contact. The SIPp serial trace exposed 503 and branch-only fields after both attempts failed. |
+| `forge test --offline --locked -p ksip-transaction --test upstream_unavailable` | 5/5, exit 0. An early fixture incorrectly expected a routed OPTIONS. That fixture caused the first workspace run to exit 101. An established dialog and BYE now exercise the actual non-INVITE relay path. TCP ingress did not receive timer retries. |
+| Same Forge 0.2.2 format, Clippy, workspace and browser-edge build commands as the [journal release](#bounded-push-journal-recovery) | All exited 0. 708 regular tests. The five focused tests are included in that count. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:unavailable-9cbde41 .` | Exit 0. Non-root Alpine, UID and GID 10001. Docker reported 40,480,763 bytes. |
+| [Compose fork suite](../lab/faults/fork-compose.yml) with this image | Exit 0, 8/8 including both SIPp UACs. The new serial scenario received one tagged 500 after separate ACKs for both 503s. No branch retry fields reached the caller. |
+| Network-disabled Docker with extracted Alpine binary and validated proxy and access guests | Exit 0, eight upstream-unavailable, seven fork-challenge and seventeen push and journal cases passed. |
+| [SIPp reference lab](../lab/reference/README.md) | 23/23 validator fixtures and 5/5 probes per side. The first candidate launch used an invalid image tag. The corrected launch used the exact local image with pulls disabled. Both CANCEL checks and the provisional gate passed. Maximum observed 180 delay was 0.254 ms. Strict comparison exited 1, 3/4 traces matched. KSIP forwarded the intervening 180 while the pinned Kamailio suppressed it. |
+
+The stream owner added `bb0d437` for [TCP and mTLS ingress](../lab/stream-proxy/README.md).
+The earlier binary failed on TCP and exposed the 503 with its private
+marker and Retry-After. The orchestrator ran the Compose sequence from
+`lab/stream-proxy/run.sh` using a dedicated disposable target volume
+holding the extracted release binary. All 23 probe assertions passed,
+exit 0. Both ingress transports returned 500 on the same connection and
+sent no additional response while the caller held its ACK for 800 ms.
+The disconnect, certificate mismatch and separate mTLS leg cases passed.
+Compose removed the lab network and certificate volumes.
+
+The isolated Forge command and RTPengine checks listed under the
+[journal release](#bounded-push-journal-recovery) also exited 0.
+Eleven isolated tests and five real relay and media tests passed for
+724 Rust test executions across these suites. The isolated owner
+reported zero in all nine resource counters after churn.
+
+The orchestrator checked the image digest and idle Asterisk, preserved
+`ksip:history-6e86f04` and the matching policy, and recreated only
+the Saylo edge. All 363 existing journal IDs reopened at the same limit.
+The attended-transfer trace shows the handset sending a 403 to an
+UPDATE between 180 and 200 on the consultation leg. It sent another
+403 to an incoming BYE after initiating two local BYEs. Both outgoing
+BYEs received 200. The private mobile SIP session source matched the
+original file by SHA-256. Its UPDATE handler accepts confirmed sessions
+only. Its BYE handler accepts confirmed or incoming INVITE sessions.
+Both have a 403 fallback. The observed order is consistent with those
+guards, though the capture does not prove the precise internal state.
+No mobile changes or proxy-generated successes were used to mask them.
+
+The first `Invoke-KsipCalls.ps1 -Scenario all` exited 1. Browser audio,
+both transfers and push rejection passed. The push acceptance case
+logged Android background disconnection followed by INVITE, 100 and
+180. The emulator's HTTP connection to the local `/pushAccept` controller
+aborted before an answer. The log includes two SignalR connection
+failures during reconnection. The chat server had completed the topic
+subscription. No edge restart or panic was observed, all 19 services
+were running and Asterisk had zero active channels or calls. The cause
+of the HTTP interruption remains unresolved.
+
+The audit test owner added synthetic call order cases in `644d43e`.
+The orchestrator added matching validation in `e8df407` and included
+explicit SignalR connection failures. The Linux Docker command
+`python3 -B scripts/test_call_suite_audit.py -v` passed 6/6. The
+interrupted run returned audit exit 2 with three of six complete cases.
+The earlier clean run still returned 0, and the older run with 69
+SignalR errors still returned 2.
+
+After checking idle Asterisk and that the previous controller had
+exited, the unchanged full suite ran again on the same binary and guest.
+The runner and independent Docker audit both exited 0. Browser audio,
+6/6 headless Android cases, 4/4 incoming sequences, both background
+disconnect checks, both REFER/202 matches and all five audio and mute
+checks passed. The retry had zero SignalR error lines. The early UPDATE
+and crossed BYE still each received one 403. The edge and chat service
+reported zero restarts, all 19 containers were running and Asterisk
+finished with no active calls or channels. This retry does not establish
+the reliability of the emulator control channel. Group scores are unchanged.
+
 ### Mobile call evidence and SignalR recovery
 
 The call runner can exit 0 even when the Android client repeatedly
@@ -30,8 +112,14 @@ loses its real-time chat connection. The [aggregate audit](../scripts/call_suite
 checks the captured UTF-8 output of a full private run. It requires
 browser audio, six distinct start and pass pairs, five role-specific
 audio and mute checks, two matching REFER and 202 sequences, the final
-success marker and no explicit failures or lines mentioning both
-SignalR and an error. UPDATE and BYE 403 counts are reported separately
+success marker and no explicit failures or SignalR errors, including
+the client's connection failure message. Both push cases must show
+background disconnection before dialing. In each incoming case the lab
+checks INVITE, 100, 180, the expected 200 or 486 and ACK in order with
+a matching sequence number. Accepted calls must then show the caller
+audio and mute check and a BYE with matching 200. This is specific to
+the synthetic client's markers and one incoming call per case. It is
+not a general SIP parser. UPDATE and BYE 403 counts are reported separately
 because crossed requests require inspection of both directions.
 The audit cannot establish provider delivery or inspect media itself.
 

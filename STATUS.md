@@ -13,16 +13,29 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
-- The [full call run and its independent audit](docs/replacement-progress.md#mobile-call-evidence-and-signalr-recovery)
-  now both exit 0. The orchestrator corrected a stale Firebase credential
+- The Saylo lab runs `ksip:unavailable-9cbde41`. Keep this image and
+  `ksip:history-6e86f04` with the matching policy for rollback. Both
+  use the same 65,536-ID journal and configuration. Preserve the current
+  journal. The orchestrator verified 724 Rust test executions in Linux
+  Docker, eight Compose fork checks, 32 UDP wire cases and 23 reliable
+  transport checks. An isolated upstream 503 now produces a clean local
+  500 while preserving serial failover and branch ACKs. The strict
+  Kamailio comparison remains 3/4. See the
+  [release evidence](docs/replacement-progress.md#upstream-503-handling).
+  The first phone run stopped at an emulator HTTP abort on push acceptance.
+  The unchanged retry and expanded audit passed all six Android cases,
+  four incoming sequences and five audio and mute checks. No SignalR errors
+  appeared on retry. The phone returned 403 to an early UPDATE and a
+  crossed BYE on both runs. Asterisk finished idle.
+- In the [earlier chat recovery run](docs/replacement-progress.md#mobile-call-evidence-and-signalr-recovery),
+  the orchestrator corrected a stale Firebase credential
   mount in the private chat service. The same six Android cases passed
   with zero SignalR error lines, down from 69. The two transfers had
   matching REFER and 202 pairs. The repeat had no UPDATE or BYE 403.
   Five synthetic audit tests passed in Linux Docker. The original chat
   image is healthy and the temporary diagnostic image was removed.
-- The Saylo lab runs `ksip:history-6e86f04` with a 65,536-ID push journal.
-  Keep this release and `ksip:challenge-98ca22e` with its configuration and
-  policy for rollback. Preserve the current journal. The orchestrator
+- The previous release `ksip:history-6e86f04` raised the lab push journal
+  limit from 4,096 to 65,536 reservations. The orchestrator
   verified 715 Rust test executions, 17 push wire cases, ten offline checks
   and recovery of 1,048,574 IDs. Browser audio, six headless Android calls
   and five audio and mute checks passed. Asterisk ended idle. Automatic
