@@ -152,6 +152,7 @@ impl Engine {
             admission: None,
             branch,
             forwarded: parallel.then_some(alternate_message.clone()),
+            digest: None,
             cached: None,
             last_status: None,
             deadline: now.saturating_add(LIFETIME),

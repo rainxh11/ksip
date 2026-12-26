@@ -4,6 +4,7 @@ use ksip_sip::{Message, ParseLimits, StartLine};
 use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
 pub mod deferred;
+pub mod digest_retry;
 pub mod flow;
 mod fork;
 pub mod parking;
@@ -48,7 +49,7 @@ impl std::fmt::Display for TransactionId {
         self.0.fmt(f)
     }
 }
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Action {
     Send {
         peer: SocketAddr,
@@ -67,6 +68,36 @@ pub enum Action {
         revision: u64,
         phase: MediaPhase,
     },
+}
+impl std::fmt::Debug for Action {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Send { peer, bytes } => f
+                .debug_struct("Send")
+                .field("peer", peer)
+                .field("bytes_len", &bytes.len())
+                .finish(),
+            Self::Route {
+                id, revision, peer, ..
+            } => f
+                .debug_struct("Route")
+                .field("id", id)
+                .field("revision", revision)
+                .field("peer", peer)
+                .finish_non_exhaustive(),
+            Self::Media(work) => f.debug_tuple("Media").field(work).finish(),
+            Self::MediaFailure {
+                id,
+                revision,
+                phase,
+            } => f
+                .debug_struct("MediaFailure")
+                .field("id", id)
+                .field("revision", revision)
+                .field("phase", phase)
+                .finish(),
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MediaPhase {
@@ -166,6 +197,7 @@ struct Dialog {
     peer_endpoint: flow::Endpoint,
     expires: u64,
     caller_cseq: u32,
+    caller_cseq_offset: u32,
     callee_cseq: u32,
     terminating: bool,
     generation: u64,
@@ -199,6 +231,7 @@ struct Transaction {
     admission: Option<RegisteredAdmission>,
     branch: String,
     forwarded: Option<Message>,
+    digest: Option<digest_retry::DigestState>,
     cached: Option<Vec<u8>>,
     last_status: Option<u16>,
     deadline: u64,
@@ -946,11 +979,15 @@ impl Engine {
         }
         match message.start_line() {
             StartLine::Response { .. } => self.transactions.iter().any(|t| {
-                t.destination == Some(peer)
-                    && t.branch == key.branch
-                    && t.key.call_id == key.call_id
-                    && t.key.cseq == key.cseq
-                    && t.key.from_tag == key.from_tag
+                t.destination_endpoint == Some(endpoint)
+                    && (t.digest.as_ref().is_some_and(|d| d.challenge == *message)
+                        || (t.branch == key.branch
+                            && t.key.call_id == key.call_id
+                            && t.forwarded
+                                .as_ref()
+                                .and_then(|m| m.transaction_fields().ok())
+                                .is_some_and(|f| f.cseq_number == key.cseq)
+                            && t.key.from_tag == key.from_tag))
             }),
             StartLine::Request { method, uri } => {
                 self.transactions.iter().any(|t| {
@@ -1125,6 +1162,14 @@ impl Engine {
         match message.start_line() {
             StartLine::Response { status, .. } => {
                 let status = *status;
+                if let Some(tx) = self.transactions.iter().find(|t| {
+                    t.destination == Some(peer)
+                        && now < t.deadline
+                        && t.digest.as_ref().is_some_and(|d| d.challenge == message)
+                }) {
+                    let digest = tx.digest.as_ref().expect("checked above");
+                    return handled(vec![send(peer, &digest.ack)]);
+                }
                 let branch_id = self
                     .transactions
                     .iter()
@@ -1132,7 +1177,10 @@ impl Engine {
                         t.destination == Some(peer)
                             && t.branch == key.branch
                             && t.key.call_id == key.call_id
-                            && t.key.cseq == key.cseq
+                            && t.forwarded
+                                .as_ref()
+                                .and_then(|m| m.transaction_fields().ok())
+                                .is_some_and(|f| f.cseq_number == key.cseq)
                             && t.key.from_tag == key.from_tag
                     })
                     .map(|t| t.id);
@@ -1334,6 +1382,28 @@ impl Engine {
                 if route.header_values("route").next().is_some() {
                     return handled(vec![]);
                 }
+                let offset = self
+                    .dialogs
+                    .iter()
+                    .find(|d| {
+                        d.call_id == key.call_id
+                            && d.caller == peer
+                            && key.from_tag.as_deref() == Some(d.caller_tag.as_str())
+                            && tag == Some(d.callee_tag.as_str())
+                    })
+                    .map_or(0, |d| d.caller_cseq_offset);
+                let route = if offset == 0 {
+                    route
+                } else {
+                    let Some(route) = key
+                        .cseq
+                        .checked_add(offset)
+                        .and_then(|n| digest_retry::cseq(&route, n))
+                    else {
+                        return handled(vec![]);
+                    };
+                    route
+                };
                 let matching_refresh = self.transactions.iter().position(|tx| {
                     tx.source == peer
                         && tx.key.cseq == key.cseq
@@ -1589,6 +1659,19 @@ impl Engine {
             });
         let source_endpoint = self.endpoint_for_peer(peer);
         let destination_endpoint = destination.map(|address| self.endpoint_for_peer(address));
+        let caller_cseq_offset = if in_dialog {
+            self.dialogs
+                .iter()
+                .find(|d| {
+                    d.call_id == key.call_id
+                        && d.caller == peer
+                        && key.from_tag.as_deref() == Some(d.caller_tag.as_str())
+                        && tag == Some(d.callee_tag.as_str())
+                })
+                .map_or(0, |d| d.caller_cseq_offset)
+        } else {
+            0
+        };
         let mut tx = Transaction {
             id,
             generation,
@@ -1603,6 +1686,7 @@ impl Engine {
             admission: admission.clone(),
             branch,
             forwarded: None,
+            digest: None,
             cached: None,
             last_status: None,
             deadline: now.saturating_add(LIFETIME),
@@ -1649,6 +1733,11 @@ impl Engine {
                 .consume_loose_route(&self.proxy_uri())
                 .ok()
                 .and_then(|m| {
+                    let m = if caller_cseq_offset == 0 {
+                        m
+                    } else {
+                        digest_retry::cseq(&m, tx.key.cseq.checked_add(caller_cseq_offset)?)?
+                    };
                     if m.header_values("route").next().is_some() {
                         None
                     } else {
@@ -1831,7 +1920,10 @@ impl Engine {
                 && t.branch == key.branch
                 && key.sent_by == self.config.advertised.to_string().to_ascii_lowercase()
                 && t.key.call_id == key.call_id
-                && t.key.cseq == key.cseq
+                && t.forwarded
+                    .as_ref()
+                    .and_then(|m| m.transaction_fields().ok())
+                    .is_some_and(|f| f.cseq_number == key.cseq)
                 && t.key.from_tag == key.from_tag
                 && (t.key.method == key.method
                     || (t.key.method == "INVITE" && key.method == "CANCEL"))
@@ -1984,6 +2076,14 @@ impl Engine {
         let Some(forwarded_response) = message.remove_top_via().ok() else {
             return handled(vec![]);
         };
+        let forwarded_response = if key.cseq == tx.key.cseq {
+            forwarded_response
+        } else {
+            let Some(message) = digest_retry::cseq(&forwarded_response, tx.key.cseq) else {
+                return handled(vec![]);
+            };
+            message
+        };
         if self.media_enabled
             && tx.media_offered
             && tx.key.method == "INVITE"
@@ -2037,6 +2137,7 @@ impl Engine {
                     peer_endpoint: tx.destination_endpoint.unwrap_or(flow::Endpoint::Udp(peer)),
                     expires: now.saturating_add(DIALOG_LIFETIME),
                     caller_cseq: tx.key.cseq,
+                    caller_cseq_offset: 0,
                     callee_cseq: 0,
                     terminating: false,
                     generation: tx.generation,
@@ -2161,6 +2262,7 @@ impl Engine {
                     peer_endpoint: tx.destination_endpoint.unwrap_or(flow::Endpoint::Udp(peer)),
                     expires: now.saturating_add(DIALOG_LIFETIME),
                     caller_cseq: tx.key.cseq,
+                    caller_cseq_offset: u32::from(tx.digest.is_some()),
                     callee_cseq: 0,
                     terminating: false,
                     generation: tx.generation,
