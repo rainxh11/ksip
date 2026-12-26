@@ -11,6 +11,26 @@ use std::{
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 const BASE: &str = "[server]\nlisten='0.0.0.0:5060'\nworkers=2\nqueue_capacity=16\n[routing]\ncomponent='router.wasm'\n[application]\ndomain='sip.lab.invalid'\n[proxy]\nadvertised='172.29.83.10:5060'\ntrusted_ingress='172.29.83.20:5061'\nupstream='172.29.83.11:5060'\ntarget_domain='asterisk-a.invalid'\n";
 const RELOAD: &str = "[reload]\npublic_key='signing.pub'\nmanifest='candidate.toml'\n";
+const ACCESS: &str = "[server]\nlisten='127.0.0.1:5060'\nworkers=1\nqueue_capacity=16\n[routing]\ncomponent='router.wasm'\n[application]\ndomain='sip.lab.invalid'\n[websocket]\nws_listen='127.0.0.1:8080'\n[access]\ndial_users=['11']\nws_advertised='127.0.0.1:8080'\nadvertised='127.0.0.1:5060'\nupstream='127.0.0.1:5062'\nallowed_sip_domain='sip.lab.invalid'\nupstream_realm='pbx.lab.invalid'\ncredential_snapshot='digest.json'\ncredential_max_age_seconds=60\npending_capacity=64\nregistration_timeout_ms=3000\n[[access.accounts]]\nsip_user='alice'\nidentity_name='alice'\ntenant_code='tenant1'\nupstream_username='alice.tenant1'\n[access.introspection]\nendpoint='127.0.0.1:8081'\npath='/connect/introspect'\ntenant_header='tenant1'\nbasic_secret_ref='env:KSIP_AUTH_KEY'\nissuer='https://identity.lab.invalid'\naudience='api-client'\ntimeout_ms=2000\ntrusted_isolated_network=true\n";
+
+#[test]
+fn access_reload_accepts_legacy_only_without_fallback_or_fence() {
+    let lab = Lab::new();
+    assert!(lab.config(&format!("{ACCESS}{RELOAD}")).is_ok());
+    assert!(
+        lab.config(&format!("{ACCESS}{RELOAD}fallback_on_trap=true\n"))
+            .is_err()
+    );
+    assert!(
+        lab.config(&format!("{ACCESS}{RELOAD}fence='fence.toml'\n"))
+            .is_err()
+    );
+    let scoped = ACCESS.replace(
+        "component='router.wasm'",
+        "component='router.wasm'\nprofile='scoped-v02'\n[routing.scoped_grants]\nrelay=true",
+    );
+    assert!(lab.config(&format!("{scoped}{RELOAD}")).is_err());
+}
 
 struct Lab {
     dir: PathBuf,

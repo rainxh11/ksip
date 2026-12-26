@@ -931,7 +931,10 @@ impl Config {
                 || raw.proxy.is_some()
                 || raw.stream.is_some()
                 || raw.outbound.is_some()
-                || raw.reload.is_some()
+                || raw
+                    .reload
+                    .as_ref()
+                    .is_some_and(|reload| reload.fallback_on_trap)
                 || raw.services.is_some()
                 || raw.media.is_some()
                 || raw.dispatcher.is_some()
@@ -1048,7 +1051,7 @@ impl Config {
                 || (raw.registrar.is_none() && raw.access.is_none())
                 || raw.proxy.is_some()
                 || raw.dispatcher.is_some()
-                || raw.reload.is_some()
+                || (raw.reload.is_some() && raw.access.is_none())
                 || raw.services.is_some()
                 || raw.media.is_some())
         {
@@ -1070,7 +1073,8 @@ impl Config {
             && (raw.registrar.is_some()
                 || csharp_clock
                 || (raw.routing.allow_edits && !scoped_profile)
-                || raw.proxy.as_ref().is_none_or(|proxy| proxy.group.is_some()))
+                || (raw.access.is_none()
+                    && raw.proxy.as_ref().is_none_or(|proxy| proxy.group.is_some())))
         {
             return Err(ConfigError("incompatible reload configuration"));
         }
