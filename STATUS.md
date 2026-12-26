@@ -13,6 +13,15 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- The local `ksip:routes-3b39a59` release uses learned routes for
+  mixed UDP, TCP and TLS dialogs. The orchestrator verified 769
+  regular and 17 isolated Rust tests, 33 proxy checks, seven SIPp
+  and Asterisk checks per PBX, and four real calls in the new
+  [Asterisk lab](lab/stream-asterisk/README.md). Each call echoed
+  three distinct PCMU payloads. All four dialogs cleared. The
+  [evidence and limits](docs/replacement-progress.md#learned-routes-across-transports)
+  include the earlier fixture failures and unchanged replay gap.
+
 - Sol 6.1 fixed premature TCP and mutual TLS closure in `dc00145`
   and bounded partial upstream responses in `220b72c`. The orchestrator
   reproduced the old failure on both transports. On local verification

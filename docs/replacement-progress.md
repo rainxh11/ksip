@@ -23,6 +23,53 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Learned routes across transports
+
+The [fixed proxy policy](adr/transaction.md#fixed-proxy-stream-route-sets)
+now generates route sets for each leg of a dialog. Sol 6.1 implemented
+checked header insertion in `aeff420`, native route handling in `d8c68be`,
+the matrix in `8ac06a1` and server startup in `3b39a59`. The independent
+peers in `df75f09` and `d9a356d` no longer supply a synthetic Route.
+The orchestrator verified the old Alpine executable from `ksip:idle-ea2cf64`
+failed the new TCP test, exit 1. Its forwarded INVITE carried only one
+generic identity. The two legs required separate UDP and TCP routes.
+
+The orchestrator reviewed the code and ran these Linux Docker gates.
+A focused build during the route helper refactor exited 101 because
+the call sites still had the old signature. The completed refactor
+passed the focused and full runs.
+
+| Verification | Observed result |
+|---|---|
+| Forge v0.2.2 `fmt --all -- --check`, `clippy --locked --offline --workspace --all-features --all-targets -- -D warnings`, `test --offline --locked --workspace --all-features --quiet` and `build --offline --locked -p ksip --bin ksip --features browser-edge` | Exit 0. 769 passed, 17 ignored on the default run. Six SIP and five transaction tests are included once. The latter exercise 36 IPv4/IPv6 route combinations, 39 invalid route lists and nine attempts to replace or downgrade flows. |
+| `forge test --locked --offline -p ksip -p ksip-ws-edge --all-features -- --ignored --test-threads=1 --nocapture` with the isolated guest fixtures and the two `ksip-media` ignored profiles with live RTPengine | Exit 0. 12 isolated tests and five media tests passed. Total across the three profiles was 786 passes. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:routes-3b39a59 .` | Exit 0. Alpine 10001:10001, 40,518,933 bytes. Image ID `sha256:8b9e64cef423dc79c513b923251c090286f87fe55d66c606ad0155075f21b356`. |
+| [Stream proxy](../lab/stream-proxy/README.md) Compose sequence with the extracted release binary in an isolated target volume | Exit 0. 33 checks including TCP and TLS to UDP, UDP to TCP and TLS, and two distinct mTLS legs. Reverse BYE and ACK used the received route sets. Both replacement connection attempts exercised the stale-flow guard. |
+| [SIPp and Asterisk](../lab/asterisk/README.md) Compose sequence with release image and independent outputs | Exit 0. Seven checks per configured PBX, including answer, busy, CANCEL, PCMU echo and upstream selection. |
+| [Mixed transport Asterisk](../lab/stream-asterisk/README.md) Compose sequence with release image, `artifacts/proxy.wasm` and isolated captures | Exit 0. Seven checks, including four real calls, validated signaling captures and no orphan channels. |
+| `scripts/ws_close_wire.py`, `scripts/upstream_unavailable_wire.py`, `scripts/fork_challenge_wire.py`, `lab/parking/push_outcome_wire.py`, `lab/parking/journal_capacity_wire.py` with large journal and `scripts/redirect_wire.py` with the opt-in guest | Exit 0. 19 WS/WSS outcomes, 32 UDP and journal cases, 15 redirect cases. |
+
+The [Asterisk fixture](../lab/stream-asterisk/README.md) in `6984b9f`
+first tried to replace a still-reserved TCP connection between calls,
+exit 1. The next setup attempted to mount TLS configuration under a
+read-only volume, exit 1. The corrected fixture stages configuration
+during initialization and keeps one persistent stream per transport,
+using separate KSIP instances for the two trusted endpoint leases.
+The same Asterisk 20.22.0 instance answered all four calls with
+Contact rewriting disabled. Each call had one logical INVITE branch,
+one matched ACK, three distinct echoed PCMU payloads and a complete
+BYE transaction. Asterisk sent BYE after 8.019 seconds on TCP and
+8.032 seconds on mTLS. The caller initiated the other two hangups.
+Capture inspection found no unconsumed local Route. Asterisk reported
+four calls processed and zero active calls or channels.
+
+This lab uses direct media and sequential calls. Arbitrary proxy
+chains, transport migration, new connections to outbound-only route
+identities and general URI equivalence remain outside its evidence.
+The private Saylo deployment and strict early-CANCEL replay are
+unchanged. The 32-group score does not increase for additional
+checks inside already accepted groups.
+
 ### Reliable proxy flow deadlines
 
 Sol 6.1 delivered the ingress and polling fix in `dc00145`, outbound
