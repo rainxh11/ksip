@@ -28,11 +28,40 @@ A failed initial INVITE schedules deletion after transaction retention so that a
 crossed late 2xx can still be handled. No media effect is blindly retried.
 
 The media profile is mutually exclusive with registrar, guest
-edits, named services and signed reload. Queued work invalidated by CANCEL or
+edits and named services. Queued work invalidated by CANCEL or
 timeout must be suppressed before the worker sends it. During shutdown, queued
 work is stopped rather than starting new cleanup; RTPengine's external expiry
 is needed for any allocations that remain. Any delete that remains ambiguous
 after the checks below stays in the in-memory journal until process restart.
+
+## Signed routing reload with plain media
+
+The [combined profile](../../lab/media-reload/server.toml) permits a signed
+routing component swap on the fixed single-peer UDP proxy. The listener,
+upstream, relay endpoint, permitted RTP ports and SDP checks remain fixed
+at startup. The existing routing world and application digest are unchanged.
+A candidate cannot select an endpoint, provide a service profile, request
+fallback, or change host configuration. Listener overrides, DNS pinning,
+delayed offers, groups, WebRTC and streams remain excluded. Bootstrap
+fallback is disabled. Rollback uses a new signed generation.
+
+Only new calls take the active generation. The ingress owner snapshots
+the generations of live SIP transactions and dialogs and extends that set
+with the generations in the plain media journal and any unconsumed proof
+of a definitely unsent offer. It takes the snapshot only when retirement
+is due. No lock spans a network operation. The relay coordinator can hold
+a generation after the last transaction and dialog disappear. Confirmed
+cleanup or consumption of the corresponding unsent proof releases that
+reservation. Duplicate IDs for multiple operations have no effect on
+retirement.
+
+An uncertain delete can pin a generation until process exit. At the
+four-generation limit, activation fails and the current policy stays
+active. Operators must account for relay reservations before deploying
+more updates. Restart does not restore the in-memory journal or live calls.
+The [wire test](../../lab/media-reload/README.md) demonstrates a successful
+swap, rejection, rollback and ordered retirement. Ambiguous cleanup is
+covered separately by coordinator tests with a controlled UDP peer.
 
 ## Lost confirmation of a delete
 

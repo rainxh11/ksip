@@ -23,6 +23,47 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Signed routing reload on a live media dialog
+
+Sol 6.1 supplied the [transaction races](../crates/transaction/tests/media_reload.rs)
+in `80bcc65`, journal generation tracking in `4842048`, fixed-profile
+configuration and signed-candidate tests in `0ffb868`, and the live
+[media reload lab](../lab/media-reload/README.md) in `f9fd0f0`.
+The orchestrator integrated retirement checks and the listener restriction
+in `91c8654`, added reconciliation assertions, and extended the live test
+to keep the call up until generation 2 retired. See the
+[ownership and configuration limits](adr/rtpengine.md#signed-routing-reload-with-plain-media).
+
+The old `d0953b5` archive with the new reload tests passed 12/14 and
+failed both positive media configuration loads, exit 101. The first
+shared-target rerun retained that error. A package-specific
+`forge clean -p ksip-config` followed by recompilation passed all 14.
+The private UDP fixtures failed with network unreachable under
+`--network none` and passed on a Docker bridge. Two coordinator
+assertions initially expected one generation entry per session.
+The journal holds one per operation. The corrected assertions require
+the exact generation for offer, answer and delete. The original Compose
+runner used an unsupported `run --no-build` flag, exit 1. The corrected
+runner passed, then passed again with the longer dialog check below.
+
+| Orchestrator verification in Linux Docker | Outcome |
+|---|---|
+| Forge v0.2.2 `fmt --all -- --check`, `clippy --locked --offline --workspace --all-features --all-targets -- -D warnings`, `test --offline --locked --workspace --all-features --quiet`, `build --offline --locked -p ksip --bin ksip --features browser-edge` | Exit 0. 821 regular tests passed. Includes four configuration, four transaction and three journal tests added here. |
+| [Split isolated profiles](#lost-confirmation-of-a-successful-relay-delete) using the same commands and component fixtures | Exit 0. 12 host and WebSocket tests on loopback only, plus six real RTPengine tests on private networks. 839 Rust tests total. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:reload-0ffb868 .` | Exit 0. Alpine user 10001:10001, 40,567,579 bytes, image ID `sha256:d44d4d283d2e06d9c7707f19cab58a9f62cf1b7c4f55e25e987923737f232a39`. With the combined profile and `--listen 127.0.0.1:55060` the process rejected the override, exit 1 as required. |
+| `KSIP_MEDIA_RELOAD_SKIP_BUILD=1 KSIP_MEDIA_RELOAD_SERVER_IMAGE=ksip:reload-0ffb868 sh lab/media-reload/run.sh` with prebuilt lab tools | Exit 0. NG smoke and 8/8 checks passed. Two successful calls, one INVITE and one offer/answer/delete sequence per call. Both denied calls received 403, with no Asterisk or NG effects. Zero active channels and calls, zero server restarts. |
+
+Generation 1 retained its original dialog across signed denial, rejection
+of a correctly signed invalid component and signed rollback to generation 3.
+The caller replayed the original INVITE at 0.836, 1.912 and 2.846 seconds.
+Generation 2 retired first. At 35.430 seconds the caller proved fresh audio
+after the original INVITE retention window. Capture checks found all four
+RTP legs on unchanged ports across seven phases. Generation 1 retired
+after BYE and relay cleanup. The separate controlled UDP test covers
+unconfirmed deletes. The real signed reload run used a responsive relay.
+This is a local fixed UDP release. The Saylo deployment and strict
+early-CANCEL comparison remain unchanged.
+
 ### Lost confirmation of a successful relay delete
 
 Sol 6.1 implemented the [restricted reconciliation rule](adr/rtpengine.md#lost-confirmation-of-a-delete)

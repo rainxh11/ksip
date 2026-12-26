@@ -13,6 +13,14 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- Sol 6.1 and the orchestrator verified [signed routing reload on an
+  active media dialog](docs/replacement-progress.md#signed-routing-reload-on-a-live-media-dialog)
+  with local Alpine image `ksip:reload-0ffb868`. All 839 Rust tests and
+  eight live checks passed. A generation 1 call retained audio after
+  generation 2 retired. Both successful calls released their relays.
+  The change covers fixed plain UDP media. Recovery across process loss
+  and the early-CANCEL decision remain open.
+
 - Local `ksip:ng-06141a5` checks for confirmed relay absence after a
   lost delete reply. The [Sol 6.1 implementation and Docker results](docs/replacement-progress.md#lost-confirmation-of-a-successful-relay-delete)
   cover 828 Rust tests (810 regular and 18 isolated), eight NG fault
