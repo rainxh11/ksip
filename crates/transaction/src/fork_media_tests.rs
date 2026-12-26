@@ -295,6 +295,102 @@ fn timed_out_and_failed_offers_are_fenced_and_aggregated() {
 }
 
 #[test]
+fn accepted_branch_fences_a_sibling_whose_offer_has_not_completed() {
+    let ingress = addr("127.0.0.1:5061");
+    let mut engine = Engine::new(Config {
+        advertised: addr("127.0.0.1:5060"),
+        trusted_ingress: ingress,
+        upstream: addr("127.0.0.1:5070"),
+        alternate: Some(addr("127.0.0.1:5071")),
+        domain: "sip.lab.invalid".into(),
+        target_domain: "asterisk-a.invalid".into(),
+        max_transactions: 8,
+    });
+    let invite = parse(
+        "INVITE sip:111@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-winner\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:111@sip.lab.invalid>\r\nCall-ID: media-winner\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:a@client.invalid>\r\nContent-Length: 0\r\n\r\n",
+    );
+    let incoming = engine.receive(with_body(invite, &body("10.2.0.4")), ingress, 0);
+    let (id, revision) = incoming
+        .actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Route { id, revision, .. } => Some((*id, *revision)),
+            _ => None,
+        })
+        .unwrap();
+    engine.media_enabled = true;
+    let staged =
+        engine.fork_start_admitted(id, revision, "sip:111@asterisk-a.invalid".into(), true, 1);
+    let offers: Vec<_> = staged
+        .iter()
+        .filter_map(|action| match action {
+            Action::Media(work) => Some(work.clone()),
+            _ => None,
+        })
+        .collect();
+    let winner = &offers[0];
+    let loser = &offers[1];
+    let sent = engine.complete_media(
+        winner.id,
+        winner.revision,
+        winner.generation,
+        winner.phase,
+        Ok(body("10.2.0.12")),
+        2,
+    );
+    let [Action::Send { peer, bytes }] = &sent[..] else {
+        panic!("expected winner INVITE")
+    };
+    let destination = *peer;
+    let request = Message::parse_datagram(bytes, &ksip_sip::ParseLimits::default()).unwrap();
+    let wire = String::from_utf8(request.local_response(200, "OK").unwrap())
+        .unwrap()
+        .replace(
+            "Content-Length:",
+            "Contact: <sip:111@winner.invalid>\r\nContent-Length:",
+        );
+    let outcome = engine.receive(with_body(parse(&wire), &body("10.2.0.11")), destination, 3);
+    let [Action::Media(answer)] = &outcome.actions[..] else {
+        panic!("expected answer")
+    };
+    let result = engine.complete_media(
+        answer.id,
+        answer.revision,
+        answer.generation,
+        answer.phase,
+        Ok(body("10.2.0.12")),
+        4,
+    );
+    assert!(
+        result
+            .iter()
+            .any(|action| matches!(action, Action::Send { peer, .. } if *peer == ingress))
+    );
+    let cleanup = result
+        .iter()
+        .find_map(|action| match action {
+            Action::Media(work) if work.phase == MediaPhase::Delete => Some(work),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(cleanup.relay_branch, loser.relay_branch);
+    assert!(cleanup.seal_branch && engine.media_unsent_fork_cleanup_current(cleanup));
+    assert!(!engine.media_work_current(loser, 4));
+    assert!(
+        engine
+            .complete_media(
+                loser.id,
+                loser.revision,
+                loser.generation,
+                loser.phase,
+                Ok(body("10.2.0.12")),
+                5
+            )
+            .is_empty()
+    );
+}
+
+#[test]
 fn distinct_branches_complete_answers_without_staling_each_other() {
     let ingress = addr("127.0.0.1:5061");
     let mut engine = Engine::new(Config {
