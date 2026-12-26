@@ -629,7 +629,7 @@ fn target_account<'a>(
     }
     let target = SipUri::parse(uri).ok()?;
     if target.scheme != "sip"
-        || !target.host.eq_ignore_ascii_case(&parking_host)
+        || !target.host.eq_ignore_ascii_case(parking_host)
         || target.port != Some(advertised.port())
         || target.query.is_some()
         || target.parameters().next().is_some()
@@ -647,7 +647,7 @@ fn target_account<'a>(
     let to = SipUri::parse(to).ok()?;
     if to.scheme != "sip"
         || to.user != Some(user)
-        || (!to.host.eq_ignore_ascii_case(&parking_host)
+        || (!to.host.eq_ignore_ascii_case(parking_host)
             && to.host != domain
             && to.host != advertised.ip().to_string())
         || to.port.is_some_and(|port| port != advertised.port())
