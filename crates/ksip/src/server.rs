@@ -83,6 +83,9 @@ pub(crate) fn run_with_args(
     {
         return Err("media reload forbids listener overrides".into());
     }
+    if listen.is_some() && config.as_ref().is_some_and(|c| c.media_recovery.is_some()) {
+        return Err("media recovery forbids listener overrides".into());
+    }
     if listen.is_some() && config.as_ref().is_some_and(|c| c.cdr.is_some()) {
         return Err("CDR profile forbids listener overrides".into());
     }
@@ -374,27 +377,42 @@ pub(crate) fn run_with_args(
         .as_ref()
         .and_then(|c| c.media)
         .map(|settings| {
-            let coordinator = if let Some(bridge) = config.as_ref().and_then(|c| c.media_webrtc) {
-                let proxy = config
-                    .as_ref()
-                    .and_then(|c| c.proxy.as_ref())
-                    .ok_or("WebRTC media requires proxy")?;
-                ksip::media::Coordinator::new_webrtc(
-                    settings,
-                    proxy.trusted_ingress.ip(),
-                    bridge.browser_ip,
-                    bridge.pbx_ip,
-                )
-            } else if fork_media {
-                ksip::media::Coordinator::new_fork(settings)
-            } else {
-                ksip::media::Coordinator::new(settings)
-            };
+            let coordinator =
+                if let Some(recovery) = config.as_ref().and_then(|c| c.media_recovery.as_ref()) {
+                    ksip::media::Coordinator::new_durable(settings, &recovery.directory)
+                } else if let Some(bridge) = config.as_ref().and_then(|c| c.media_webrtc) {
+                    let proxy = config
+                        .as_ref()
+                        .and_then(|c| c.proxy.as_ref())
+                        .ok_or("WebRTC media requires proxy")?;
+                    ksip::media::Coordinator::new_webrtc(
+                        settings,
+                        proxy.trusted_ingress.ip(),
+                        bridge.browser_ip,
+                        bridge.pbx_ip,
+                    )
+                } else if fork_media {
+                    ksip::media::Coordinator::new_fork(settings)
+                } else {
+                    ksip::media::Coordinator::new(settings)
+                };
             coordinator
                 .map(RefCell::new)
                 .map_err(|_| "media initialization failed")
         })
         .transpose()?;
+    if let Some(slots) = media
+        .as_ref()
+        .and_then(|owner| owner.borrow().recovered_slots())
+    {
+        logger.emit(
+            Level::Info,
+            "SIP",
+            None,
+            "Media recovery journal opened",
+            &[("retained", (slots as u64).into())],
+        );
+    }
     if media.is_some()
         && !engine.as_mut().is_some_and(|engine| {
             if fork_media {
@@ -1186,6 +1204,15 @@ fn service_media(state: &mut LoopState) {
         Ok(completions) => completions,
         Err(_) => return,
     };
+    if media.borrow_mut().take_recovery_failure() {
+        state.logger.emit(
+            Level::Error,
+            "SIP",
+            None,
+            "Media recovery journal failed",
+            &[],
+        );
+    }
     let now = elapsed_ms(state.clock_start);
     let dispatch = Dispatch {
         cluster_routes: None,

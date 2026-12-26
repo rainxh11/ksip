@@ -12,7 +12,7 @@ use std::{
     fs::{File, OpenOptions},
     io::Read,
     net::{IpAddr, SocketAddr},
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
 };
 use zeroize::Zeroizing;
 
@@ -51,6 +51,8 @@ pub struct Config {
     pub services: Option<Services>,
     /// Fixed RTPengine endpoint and approved relay address, unavailable to guests.
     pub media: Option<MediaConfig>,
+    /// Existing private native recovery journal directory, unavailable to guests.
+    pub media_recovery: Option<MediaRecoveryConfig>,
     /// Explicit private browser and PBX media addresses for the standalone UDP bridge.
     pub media_webrtc: Option<MediaWebRtc>,
     /// Optional strictly pinned two-member UDP dispatcher.
@@ -122,6 +124,17 @@ pub struct MediaConfig {
 impl fmt::Debug for MediaConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("MediaConfig { [redacted] }")
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaRecoveryConfig {
+    pub directory: PathBuf,
+}
+impl fmt::Debug for MediaRecoveryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("MediaRecoveryConfig { [redacted] }")
     }
 }
 
@@ -314,13 +327,14 @@ struct RawConfig {
     reload: Option<reload::RawReload>,
     services: Option<Services>,
     media: Option<MediaConfig>,
+    media_recovery: Option<MediaRecoveryConfig>,
     media_webrtc: Option<MediaWebRtc>,
     dispatcher: Option<DispatcherConfig>,
     cdr: Option<CdrConfig>,
     maintenance: Option<MaintenanceConfig>,
 }
 
-fn valid_cdr_path(path: &Path) -> bool {
+fn valid_state_directory_path(path: &Path) -> bool {
     path.is_absolute()
         && path.as_os_str().len() <= 256
         && !path.as_os_str().as_encoded_bytes().contains(&0)
@@ -1128,8 +1142,8 @@ impl Config {
                 || raw.routing.allow_edits
                 || csharp_clock
                 || scoped_grants.is_some()
-                || !valid_cdr_path(&cdr.producer_dir)
-                || !valid_cdr_path(&cdr.consumer_dir)
+                || !valid_state_directory_path(&cdr.producer_dir)
+                || !valid_state_directory_path(&cdr.consumer_dir)
                 || cdr.producer_dir == cdr.consumer_dir
                 || !(2..=4096).contains(&cdr.records)
                 || !(2304..=4 * 1024 * 1024).contains(&cdr.bytes)
@@ -1261,9 +1275,9 @@ impl Config {
         {
             return Err(ConfigError("incompatible reload configuration"));
         }
-        if raw.media.is_some()
-            && raw.reload.is_some()
-            && (raw.proxy.as_ref().is_none_or(|proxy| proxy.group.is_some())
+        if ((raw.media.is_some() && raw.reload.is_some()) || raw.media_recovery.is_some())
+            && (raw.media.is_none()
+                || raw.proxy.as_ref().is_none_or(|proxy| proxy.group.is_some())
                 || raw.media.is_some_and(|media| media.delayed_offer)
                 || raw.media_webrtc.is_some()
                 || raw.stream.is_some()
@@ -1283,7 +1297,19 @@ impl Config {
                     .as_ref()
                     .is_some_and(|reload| reload.fallback_on_trap))
         {
-            return Err(ConfigError("incompatible media reload configuration"));
+            return Err(ConfigError(
+                "incompatible media recovery or reload configuration",
+            ));
+        }
+        if let Some(recovery) = &raw.media_recovery {
+            let path = &recovery.directory;
+            let bytes = path.as_os_str().as_encoded_bytes();
+            if !valid_state_directory_path(path)
+                || bytes.ends_with(b"/")
+                || bytes.windows(2).any(|part| part == b"//")
+            {
+                return Err(ConfigError("invalid media recovery directory"));
+            }
         }
         if raw.services.is_some()
             && (raw.registrar.is_some()
@@ -1480,6 +1506,7 @@ impl Config {
                 reload,
                 services,
                 media,
+                media_recovery: raw.media_recovery,
                 media_webrtc,
                 dispatcher: raw.dispatcher,
                 cdr: raw.cdr,

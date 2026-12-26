@@ -1,4 +1,5 @@
 //! Bounded RTPengine control worker. All session decisions stay on ingress.
+mod recovery;
 mod webrtc_bridge;
 use ksip_media::{
     Action, Begin, BranchSessions, Client, Completion, Config, Error, Job, Request, Sessions,
@@ -6,6 +7,7 @@ use ksip_media::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -42,16 +44,42 @@ pub struct Coordinator {
 
 impl Coordinator {
     pub fn new(settings: ksip_config::MediaConfig) -> Result<Self, Error> {
-        Self::with_mode(settings, false)
+        Self::with_mode(settings, false, None)
+    }
+
+    /// The directory must be a private persistent volume exclusive to this proxy.
+    /// Reopening it never sends cleanup commands for calls owned by a prior process.
+    pub fn new_durable(
+        settings: ksip_config::MediaConfig,
+        directory: &Path,
+    ) -> Result<Self, Error> {
+        if settings.delayed_offer {
+            return Err(Error::Invalid);
+        }
+        Self::with_mode(settings, false, Some(directory))
+    }
+
+    /// The count includes historical caller tags still occupying recovery slots.
+    pub fn recovered_slots(&self) -> Option<usize> {
+        self.worker.recovered_slots
+    }
+
+    /// Report the transition to a failed journal once, without exposing paths or SIP data.
+    pub fn take_recovery_failure(&mut self) -> bool {
+        std::mem::take(&mut self.worker.recovery_failure)
     }
 
     /// Use the same bounded worker and capacity, with per-To-tag fork journals.
     /// Native owners must retain each branch until its late-response window ends.
     pub fn new_fork(settings: ksip_config::MediaConfig) -> Result<Self, Error> {
-        Self::with_mode(settings, true)
+        Self::with_mode(settings, true, None)
     }
 
-    fn with_mode(settings: ksip_config::MediaConfig, fork_mode: bool) -> Result<Self, Error> {
+    fn with_mode(
+        settings: ksip_config::MediaConfig,
+        fork_mode: bool,
+        directory: Option<&Path>,
+    ) -> Result<Self, Error> {
         let config = Config {
             endpoint: settings.endpoint,
             relay_ip: settings.relay_ip,
@@ -67,7 +95,7 @@ impl Coordinator {
             } else {
                 BranchSessions::new(config)?
             },
-            worker: Worker::new(config)?,
+            worker: Worker::with_recovery(config, directory)?,
             identities: HashMap::new(),
             pending: HashMap::new(),
             fenced: HashSet::new(),
@@ -94,7 +122,7 @@ impl Coordinator {
             return Err(Error::Invalid);
         }
         let bridge = webrtc_bridge::Bridge::new(ingress, browser, pbx)?;
-        let mut coordinator = Self::with_mode(settings, false)?;
+        let mut coordinator = Self::with_mode(settings, false, None)?;
         coordinator.webrtc = Some(bridge);
         Ok(coordinator)
     }
@@ -553,15 +581,30 @@ const CAPACITY: usize = 32;
 
 pub struct Worker {
     sender: Option<SyncSender<(Job, Arc<AtomicBool>)>>,
-    receiver: Receiver<(Completion, bool)>,
+    receiver: Receiver<WorkerResult>,
+    recovered_slots: Option<usize>,
+    recovery_failure: bool,
     thread: Option<JoinHandle<()>>,
     outstanding: usize,
     stopping: Arc<AtomicBool>,
 }
 
+struct WorkerResult {
+    completion: Completion,
+    recovery_failed: bool,
+}
+
 impl Worker {
     pub fn new(config: Config) -> Result<Self, ksip_media::Error> {
+        Self::with_recovery(config, None)
+    }
+
+    fn with_recovery(config: Config, directory: Option<&Path>) -> Result<Self, Error> {
         let client = Client::new(config)?;
+        let mut journal = directory
+            .map(|path| recovery::Journal::open(path, config))
+            .transpose()?;
+        let recovered_slots = journal.as_ref().map(recovery::Journal::retained);
         let (sender, jobs) = mpsc::sync_channel::<(Job, Arc<AtomicBool>)>(CAPACITY);
         let (results, receiver) = mpsc::sync_channel(CAPACITY);
         let stopping = Arc::new(AtomicBool::new(false));
@@ -571,19 +614,31 @@ impl Worker {
                 if worker_stopping.load(Ordering::Relaxed) {
                     break;
                 }
-                let unsent = cancel.load(Ordering::Acquire);
-                let completion = if unsent {
+                let mut recovery_failed = false;
+                let completion = if cancel.load(Ordering::Acquire) {
                     Client::fail_unsent(job)
+                } else if let Some(journal) = &mut journal {
+                    let was_failed = journal.failed();
+                    let completion = journal.execute(&client, job, &cancel);
+                    recovery_failed = !was_failed && journal.failed();
+                    completion
                 } else {
                     client.execute(job)
                 };
-                let unsent = completion.is_unsent();
-                if results.send((completion, unsent)).is_err() {
+                if results
+                    .send(WorkerResult {
+                        completion,
+                        recovery_failed,
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
         });
         Ok(Self {
+            recovered_slots,
+            recovery_failure: false,
             sender: Some(sender),
             receiver,
             thread: Some(thread),
@@ -617,7 +672,9 @@ impl Worker {
         match self.receiver.try_recv() {
             Ok(result) => {
                 self.outstanding -= 1;
-                Ok(Some(result))
+                self.recovery_failure |= result.recovery_failed;
+                let unsent = result.completion.is_unsent();
+                Ok(Some((result.completion, unsent)))
             }
             Err(TryRecvError::Empty) => Ok(None),
             Err(error) => Err(error),
