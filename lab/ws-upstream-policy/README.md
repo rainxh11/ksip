@@ -1,7 +1,9 @@
 # WS upstream REGISTER and INVITE policy fixture
 
 This test-only 0.1 router accepts sanitized `REGISTER sip:local.sip` and
-`INVITE sip:<user>@local.sip` metadata and proposes one fixed UDP PBX socket. It is not an SDK and does not send traffic.
+`INVITE sip:<user>@local.sip` metadata. For browser-originated requests it proposes
+one fixed UDP PBX socket; for the `pbx-inbound` listener it proposes only the
+local Request-URI. The owner selects and revalidates the actual WS flow. It is not an SDK and does not send traffic.
 The builder validates that `KSIP_WS_POLICY_TARGET` is a private or loopback IP
 socket with a nonzero port; the default is `127.0.0.1:5090`. Set it explicitly
 to the isolated lab's PBX address. The policy worker must be configured with the
@@ -21,3 +23,9 @@ This unit-level conformance test does not establish a live registration, a SIP
 send, durable recovery, or end-to-end WebSocket acceptance. The native
 coordinator must recheck revision, liveness and deadline before applying the
 result and must deny immediately on worker submission failure.
+
+To keep a running lab's existing artifact untouched, set
+`KSIP_WS_POLICY_OUTPUT=artifacts/ws-upstream-policy-reverse.wasm` when invoking
+`build.sh` and use that path for `KSIP_WS_POLICY_COMPONENT`. The fixture uses
+revision `u64::MAX` to propose an intentionally incorrect inbound target in
+the negative test. No generated WASM is checked in.

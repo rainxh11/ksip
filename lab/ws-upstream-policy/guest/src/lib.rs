@@ -20,7 +20,10 @@ impl Guest for Fixture {
                     }));
         if !allowed_request
             || !m.source_address.is_empty()
-            || !m.listener.is_empty()
+            || !(m.listener.is_empty() || (m.listener == "pbx-inbound" && m.method == "INVITE"))
+            || (m.listener == "pbx-inbound"
+                && !matches!(m.protocol, ksip::routing::types::Transport::Udp))
+            || (m.listener.is_empty() && !matches!(m.protocol, ksip::routing::types::Transport::Ws))
             || m.transaction_id.is_some()
             || !ctx.body()?.is_empty()
             || !ctx.headers("X-Authorization-JWT")?.is_empty()
@@ -29,7 +32,11 @@ impl Guest for Fixture {
             return Ok(Decision::Drop);
         }
         Ok(Decision::Relay(Target {
-            uri: format!("sip:{}", env!("KSIP_WS_POLICY_TARGET")),
+            uri: if m.listener == "pbx-inbound" && m.revision != u64::MAX {
+                m.request_uri
+            } else {
+                format!("sip:{}", env!("KSIP_WS_POLICY_TARGET"))
+            },
             listener: None,
         }))
     }

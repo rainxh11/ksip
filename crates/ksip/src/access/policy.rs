@@ -45,6 +45,7 @@ struct Job {
     deadline: Instant,
     method: &'static str,
     uri: String,
+    inbound: bool,
 }
 struct ResultItem {
     completion: Completion,
@@ -63,6 +64,7 @@ pub struct PolicyWorker {
     pending: Mutex<HashSet<u64>>,
     capacity: usize,
     domain: String,
+    upstream: SocketAddr,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -171,6 +173,7 @@ impl PolicyWorker {
             pending: Mutex::new(HashSet::new()),
             capacity: config.capacity,
             domain,
+            upstream: config.upstream,
             stop,
             threads,
         })
@@ -222,6 +225,76 @@ impl PolicyWorker {
             }
             _ => return Err(SubmitError::Invalid),
         };
+        self.enqueue(Job {
+            id,
+            revision,
+            deadline,
+            method,
+            uri,
+            inbound: false,
+        })
+    }
+
+    /// Submit an inbound INVITE after native authentication and exact registered
+    /// contact matching; request must already be canonicalized to the configured
+    /// application domain and `active_user` must be the selected configured alias.
+    /// The owner must recheck authentication and the registered flow at commit.
+    #[allow(clippy::too_many_arguments)] // Keep distinct native trust, flow and timing inputs explicit.
+    pub fn submit_inbound(
+        &self,
+        id: u64,
+        revision: u64,
+        request: &Message,
+        peer: SocketAddr,
+        authenticated: bool,
+        active_user: Option<&str>,
+        deadline: Instant,
+    ) -> Result<(), SubmitError> {
+        let now = Instant::now();
+        if deadline <= now {
+            return Err(SubmitError::Expired);
+        }
+        if deadline.saturating_duration_since(now) > Duration::from_secs(32)
+            || id == 0
+            || revision == 0
+            || peer != self.upstream
+            || !authenticated
+        {
+            return Err(SubmitError::Invalid);
+        }
+        let StartLine::Request { method, uri } = request.start_line() else {
+            return Err(SubmitError::Invalid);
+        };
+        if method != "INVITE" {
+            return Err(SubmitError::Invalid);
+        }
+        let parsed = SipUri::parse(uri).map_err(|_| SubmitError::Invalid)?;
+        let user = parsed.user.ok_or(SubmitError::Invalid)?;
+        if parsed.scheme != "sip"
+            || !parsed.host.eq_ignore_ascii_case(&self.domain)
+            || parsed.port.is_some()
+            || parsed.query.is_some()
+            || parsed.parameters().next().is_some()
+            || user.is_empty()
+            || user.len() > 128
+            || !user
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+            || active_user != Some(user)
+        {
+            return Err(SubmitError::Invalid);
+        }
+        self.enqueue(Job {
+            id,
+            revision,
+            deadline,
+            method: "INVITE",
+            uri: format!("sip:{user}@{}", self.domain),
+            inbound: true,
+        })
+    }
+    fn enqueue(&self, job: Job) -> Result<(), SubmitError> {
+        let id = job.id;
         let mut pending = self.pending.try_lock().map_err(|_| SubmitError::Busy)?;
         if pending.contains(&id) {
             return Err(SubmitError::Duplicate);
@@ -230,13 +303,6 @@ impl PolicyWorker {
             return Err(SubmitError::Busy);
         }
         pending.insert(id);
-        let job = Job {
-            id,
-            revision,
-            deadline,
-            method,
-            uri,
-        };
         match self
             .sender
             .as_ref()
@@ -279,15 +345,28 @@ fn evaluate(policy: &Policy, job: &Job) -> bool {
             method: job.method.into(),
             request_uri: job.uri.clone(),
             source_address: String::new(),
-            listener: String::new(),
-            protocol: Transport::Ws,
+            listener: if job.inbound {
+                "pbx-inbound".into()
+            } else {
+                String::new()
+            },
+            protocol: if job.inbound {
+                Transport::Udp
+            } else {
+                Transport::Ws
+            },
             transaction_id: None,
             revision: job.revision,
         },
         headers: vec![],
         body: vec![],
     };
-    matches!(policy.runtime.invoke_for_proxy(&policy.initialization, request), Ok(Ok(Decision::Relay(target))) if target.uri == policy.target && target.listener.is_none())
+    let expected = if job.inbound {
+        &job.uri
+    } else {
+        &policy.target
+    };
+    matches!(policy.runtime.invoke_for_proxy(&policy.initialization, request), Ok(Ok(Decision::Relay(target))) if target.uri == *expected && target.listener.is_none())
 }
 
 #[cfg(test)]
@@ -408,6 +487,85 @@ mod tests {
             worker.submit(7, 12, &message("BYE", "sip:1002@local.sip"), deadline()),
             Err(SubmitError::Invalid)
         );
+        worker
+            .submit_inbound(10, 15, &invite, target, true, Some("1002"), deadline())
+            .unwrap();
+        assert_eq!(
+            output(&worker),
+            Completion {
+                id: 10,
+                revision: 15,
+                allow: true
+            }
+        );
+        for (id, alias) in [(20, "e2e.target"), (21, "m-e2e.mobile")] {
+            let request = message("INVITE", &format!("sip:{alias}@local.sip"));
+            worker
+                .submit_inbound(id, 15, &request, target, true, Some(alias), deadline())
+                .unwrap();
+            assert!(output(&worker).allow);
+        }
+        let other_peer =
+            SocketAddr::new(target.ip(), if target.port() == 5091 { 5092 } else { 5091 });
+        assert_eq!(
+            worker.submit_inbound(11, 15, &invite, other_peer, true, Some("1002"), deadline()),
+            Err(SubmitError::Invalid)
+        );
+        assert_eq!(
+            worker.submit_inbound(11, 15, &invite, target, false, Some("1002"), deadline()),
+            Err(SubmitError::Invalid)
+        );
+        assert_eq!(
+            worker.submit_inbound(11, 15, &invite, target, true, None, deadline()),
+            Err(SubmitError::Invalid)
+        );
+        assert_eq!(
+            worker.submit_inbound(11, 15, &invite, target, true, Some("1003"), deadline()),
+            Err(SubmitError::Invalid)
+        );
+        assert_eq!(
+            worker.submit_inbound(
+                11,
+                15,
+                &message("INVITE", "sip:alice@local.sip"),
+                target,
+                true,
+                Some("other"),
+                deadline()
+            ),
+            Err(SubmitError::Invalid)
+        );
+        assert_eq!(
+            worker.submit_inbound(
+                11,
+                15,
+                &message("INVITE", "sip:1002@other.invalid"),
+                target,
+                true,
+                Some("1002"),
+                deadline()
+            ),
+            Err(SubmitError::Invalid)
+        );
+        assert_eq!(
+            worker.submit_inbound(11, 15, &input, target, true, Some("1002"), deadline()),
+            Err(SubmitError::Invalid)
+        );
+        worker
+            .submit_inbound(
+                12,
+                u64::MAX,
+                &invite,
+                target,
+                true,
+                Some("1002"),
+                deadline(),
+            )
+            .unwrap();
+        assert!(
+            !output(&worker).allow,
+            "guest's unrelated network target must be denied"
+        );
         let wrong_target =
             SocketAddr::new(target.ip(), if target.port() == 5091 { 5092 } else { 5091 });
         let denied = make(wrong_target, true);
@@ -419,6 +577,10 @@ mod tests {
         denied.submit(5, 10, &input, deadline()).unwrap();
         assert!(!output(&denied).allow);
         denied.submit(9, 14, &invite, deadline()).unwrap();
+        assert!(!output(&denied).allow);
+        denied
+            .submit_inbound(13, 16, &invite, target, true, Some("1002"), deadline())
+            .unwrap();
         assert!(!output(&denied).allow);
     }
 }
