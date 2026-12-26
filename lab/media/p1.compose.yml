@@ -1,0 +1,55 @@
+services:
+  relay:
+    build: {context: ../.., dockerfile: lab/media/Dockerfile.rtpengine}
+    image: ksip-p1-sip-relay:mr26.1.1.9
+    command: ["--foreground", "--log-stderr", "--table=-1", "--interface=172.30.96.12", "--listen-ng=172.30.96.12:2223", "--port-min=30000", "--port-max=30100", "--delete-delay=0", "--num-threads=2", "--media-num-threads=2"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    networks: {lab: {ipv4_address: 172.30.96.12}}
+  asterisk:
+    build: {context: ., dockerfile: p1-asterisk.Dockerfile}
+    image: ksip-p1-sip-asterisk:20.22.0
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'core show uptime' | grep -q 'System uptime'"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks: {lab: {ipv4_address: 172.30.96.11}}
+  ksip:
+    image: ksip-p1-sip-server:83d3d71
+    command: ["--config", "/lab/server.toml"]
+    environment: {NO_COLOR: "1"}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks: {lab: {ipv4_address: 172.30.96.10}}
+  capture:
+    image: ksip-p1-sip-probe:83d3d71
+    user: "0:0"
+    entrypoint: ["python3", "/lab/capture.py"]
+    network_mode: service:asterisk
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      asterisk: {condition: service_healthy}
+  probe:
+    build: {context: ., dockerfile: p1-probe.Dockerfile}
+    image: ksip-p1-sip-probe:83d3d71
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    depends_on:
+      asterisk: {condition: service_healthy}
+      capture: {condition: service_started}
+    networks: {lab: {ipv4_address: 172.30.96.20}}
+networks:
+  lab:
+    internal: true
+    ipam:
+      config: [{subnet: 172.30.96.0/24}]
