@@ -53,6 +53,15 @@ struct Pending {
     deadline_ms: u64,
     waiting: bool,
 }
+/// The policy worker holds the immutable generation. The owner holds only
+/// the exact binding proof to recheck, never a guest resource or socket.
+struct PendingResume {
+    parked: u64,
+    revision: u64,
+    deadline_ms: u64,
+    wake: CommittedWake,
+    endpoint: Endpoint,
+}
 struct Call {
     tenant: String,
     aor: String,
@@ -72,6 +81,7 @@ pub struct ParkHost {
     accounts: Vec<Account>,
     devices: BTreeMap<u64, DeviceEvent>,
     pending: BTreeMap<u64, Pending>,
+    resumes: BTreeMap<u64, PendingResume>,
     calls: BTreeMap<u64, Call>,
     cancel_effects: BTreeSet<String>,
     next: u64,
@@ -126,6 +136,7 @@ impl ParkHost {
                 .collect(),
             devices: BTreeMap::new(),
             pending: BTreeMap::new(),
+            resumes: BTreeMap::new(),
             calls: BTreeMap::new(),
             cancel_effects: BTreeSet::new(),
             next: 1,
@@ -487,18 +498,126 @@ impl ParkHost {
         &mut self,
         ctx: &mut Context<'_>,
         wake: CommittedWake,
+        start: Instant,
+        now_ms: u64,
+    ) -> Result<(), &'static str> {
+        let endpoint = wake_endpoint(ctx, &wake).ok_or("closed flow")?;
+        if wake.decline {
+            return self.commit_wake(ctx, wake, endpoint, now_ms);
+        }
+        let marker = ksip::push::contact::Wake {
+            fingerprint: wake.fingerprint.clone(),
+            decline: false,
+        };
+        let resume = self
+            .path
+            .preflight(
+                &marker,
+                &wake.device,
+                endpoint,
+                now_ms,
+                ctx.devices,
+                ctx.registrar,
+                |id| ctx.flows.is_live(id),
+            )
+            .map_err(|_| "park preflight rejected")?;
+        // Never enqueue the same proof twice. A newer authenticated refresh
+        // invalidates the old revision, even on the same socket.
+        if self
+            .resumes
+            .values()
+            .any(|job| job.parked == resume.id && job.wake.device.revision >= wake.device.revision)
+        {
+            return Ok(());
+        }
+        self.resumes.retain(|_, job| job.parked != resume.id);
+        if self.resumes.len() >= self.max || self.next == u64::MAX {
+            return self.reject_resume(ctx, resume.id, now_ms);
+        }
+        let job = self.next;
+        self.next += 1;
+        let deadline_ms = resume.deadline_ms.min(now_ms.saturating_add(2_000));
+        // Reuse the existing inbound grant. The guest sees a canonical
+        // INVITE with the wait's revision, never an address or push token.
+        if self
+            .policy
+            .submit_inbound_with_generation(
+                job,
+                resume.revision,
+                &resume.request,
+                self.pbx,
+                true,
+                Some(&resume.user),
+                start + Duration::from_millis(deadline_ms),
+                resume.generation,
+            )
+            .is_err()
+        {
+            return self.reject_resume(ctx, resume.id, now_ms);
+        }
+        self.resumes.insert(
+            job,
+            PendingResume {
+                parked: resume.id,
+                revision: resume.revision,
+                deadline_ms,
+                wake,
+                endpoint,
+            },
+        );
+        Ok(())
+    }
+    fn reject_resume(
+        &mut self,
+        ctx: &mut Context<'_>,
+        id: u64,
+        now_ms: u64,
+    ) -> Result<(), &'static str> {
+        if !self.path.is_waiting(id, now_ms) {
+            return Ok(());
+        }
+        let actions = self
+            .path
+            .abort_staged(id, now_ms)
+            .map_err(|_| "resume abort failed")?;
+        self.send_path(ctx, id, actions)?;
+        self.cancel(ctx, id)
+    }
+    fn finish_resume(
+        &mut self,
+        ctx: &mut Context<'_>,
+        job: PendingResume,
+        allowed: bool,
+        now_ms: u64,
+    ) -> Result<(), &'static str> {
+        if !self.path.is_waiting(job.parked, now_ms)
+            || wake_endpoint(ctx, &job.wake) != Some(job.endpoint)
+        {
+            return Ok(());
+        }
+        // A policy failure must not terminate a newer registration's wait.
+        if !allowed || now_ms >= job.deadline_ms {
+            if ctx
+                .devices
+                .recheck(now_ms / 1000, &job.wake.device, ctx.registrar, |flow| {
+                    flow == job.wake.flow && ctx.flows.is_live(flow)
+                })
+                .is_ok()
+            {
+                return self.reject_resume(ctx, job.parked, now_ms);
+            }
+            return Ok(());
+        }
+        self.commit_wake(ctx, job.wake, job.endpoint, now_ms)
+    }
+    fn commit_wake(
+        &mut self,
+        ctx: &mut Context<'_>,
+        wake: CommittedWake,
+        endpoint: Endpoint,
         now_ms: u64,
     ) -> Result<(), &'static str> {
         let flow = ctx.flows.flow(wake.flow).ok_or("closed flow")?;
-        let endpoint = Endpoint::Reliable {
-            peer: flow.peer,
-            transport: if flow.secure {
-                ReliableTransport::Wss
-            } else {
-                ReliableTransport::Ws
-            },
-            id: FlowId::new(flow.id.get()).ok_or("invalid flow")?,
-        };
         let advertised = if wake.decline {
             None
         } else {
@@ -599,6 +718,11 @@ impl ParkHost {
             }
         });
         while let Some(done) = self.policy.try_recv() {
+            if let Some(job) = self.resumes.remove(&done.id) {
+                let allowed = done.revision == job.revision && done.allow;
+                self.finish_resume(ctx, job, allowed, now_ms)?;
+                continue;
+            }
             let Some(mut p) = self.pending.remove(&done.id) else {
                 continue;
             };
@@ -691,6 +815,19 @@ impl ParkHost {
                 }
             }
         }
+        let expired: Vec<_> = self
+            .resumes
+            .iter()
+            .filter_map(|(key, job)| {
+                (now_ms >= job.deadline_ms || !self.path.is_waiting(job.parked, now_ms))
+                    .then_some(*key)
+            })
+            .collect();
+        for key in expired {
+            if let Some(job) = self.resumes.remove(&key) {
+                self.finish_resume(ctx, job, false, now_ms)?;
+            }
+        }
         for p in self.pending.values_mut() {
             let actions = p.engine.tick(now_ms);
             Self::send_pbx(ctx, actions)?;
@@ -725,6 +862,18 @@ impl ParkHost {
         self.calls.retain(|id, _| self.path.contains_id(*id));
         Ok(())
     }
+}
+fn wake_endpoint(ctx: &Context<'_>, wake: &CommittedWake) -> Option<Endpoint> {
+    let flow = ctx.flows.flow(wake.flow)?;
+    Some(Endpoint::Reliable {
+        peer: flow.peer,
+        transport: if flow.secure {
+            ReliableTransport::Wss
+        } else {
+            ReliableTransport::Ws
+        },
+        id: FlowId::new(flow.id.get())?,
+    })
 }
 enum ParkingTarget<'a> {
     Known(&'a Account),

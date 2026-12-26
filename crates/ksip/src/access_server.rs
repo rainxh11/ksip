@@ -594,7 +594,7 @@ impl Owner {
                 ) {
                     Ok(Some(wake)) => {
                         self.with_parking(logger, |park, ctx| {
-                            park.wake(ctx, wake, now).map(|_| true)
+                            park.wake(ctx, wake, start, now).map(|_| true)
                         });
                     }
                     Ok(None) => {}
