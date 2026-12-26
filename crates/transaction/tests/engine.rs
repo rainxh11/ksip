@@ -1795,6 +1795,10 @@ fn media_offer_and_answer_are_staged_before_sip_and_bye_cleans_up() {
     assert_eq!(sent_invite.len(), 1);
     let fwd = sent(&sent_invite[0]).1;
     assert_eq!(fwd.body(), relay);
+    assert_eq!(
+        fwd.transaction_fields().unwrap().via.branch,
+        offer.relay_branch
+    );
     assert!(
         e.complete_media(
             offer.id,
@@ -1819,6 +1823,7 @@ fn media_offer_and_answer_are_staged_before_sip_and_bye_cleans_up() {
         _ => panic!("expected staged answer"),
     };
     assert_eq!(answer.phase, MediaPhase::Answer);
+    assert_eq!(answer.relay_branch, offer.relay_branch);
     assert!(
         e.receive(response.clone(), addr("127.0.0.1:5070"), 504)
             .actions
@@ -1869,11 +1874,8 @@ fn media_offer_and_answer_are_staged_before_sip_and_bye_cleans_up() {
         addr("127.0.0.1:5070"),
         510,
     );
-    assert!(
-        done.actions
-            .iter()
-            .any(|a| matches!(a,Action::Media(w) if w.phase==MediaPhase::Delete))
-    );
+    assert!(done.actions.iter().any(|a| matches!(a,Action::Media(w)
+        if w.phase==MediaPhase::Delete && w.relay_branch == offer.relay_branch)));
 }
 #[test]
 fn media_cancel_before_offer_send_invalidates_and_schedules_one_delete() {
@@ -1893,6 +1895,8 @@ fn media_cancel_before_offer_send_invalidates_and_schedules_one_delete() {
             .count(),
         1
     );
+    assert!(out.actions.iter().any(|a| matches!(a,Action::Media(w)
+        if w.phase==MediaPhase::Delete && w.relay_branch == offer.relay_branch)));
     assert!(out.actions.iter().any(|a| matches!(a,Action::Send{bytes,..} if Message::parse_datagram(bytes,&ParseLimits::default()).unwrap().start_line()==&ksip_sip::StartLine::Response{status:487,reason:"Request Terminated".into()})));
     assert!(!e.media_pending(offer.id, offer.revision, offer.generation, offer.phase));
     assert!(

@@ -119,6 +119,9 @@ pub struct MediaWork {
     pub phase: MediaPhase,
     pub call_id: String,
     pub from_tag: String,
+    /// Native generated Via branch identifying the relay reservation. The
+    /// host chooses whether to use branch-scoped or ordinary media handling.
+    pub relay_branch: String,
     pub to_tag: Option<String>,
     pub sdp: Vec<u8>,
     pub source_ip: std::net::IpAddr,
@@ -230,6 +233,7 @@ struct Dialog {
     event: Option<dialog_events::ActiveDialog>,
     media_id: TransactionId,
     media_revision: u64,
+    media_branch: String,
 }
 #[derive(Clone)]
 struct Refresh {
@@ -474,6 +478,7 @@ fn media_work(
         phase,
         call_id: tx.key.call_id.clone(),
         from_tag: tx.key.from_tag.clone()?,
+        relay_branch: tx.branch.clone(),
         to_tag: fields.to_tag.map(str::to_owned),
         sdp: if phase == MediaPhase::Delete {
             Vec::new()
@@ -491,6 +496,7 @@ fn dialog_delete(d: &Dialog) -> Action {
         phase: MediaPhase::Delete,
         call_id: d.call_id.clone(),
         from_tag: d.caller_tag.clone(),
+        relay_branch: d.media_branch.clone(),
         to_tag: Some(d.callee_tag.clone()),
         sdp: Vec::new(),
         source_ip: d.caller.ip(),
@@ -2532,6 +2538,7 @@ impl Engine {
                     event: None,
                     media_id: tx.id,
                     media_revision: tx.revision,
+                    media_branch: tx.branch.clone(),
                 });
             } else {
                 tx.media_failed = true;
@@ -2748,6 +2755,7 @@ impl Engine {
                     event: None,
                     media_id: tx.id,
                     media_revision: tx.revision,
+                    media_branch: tx.branch.clone(),
                 });
                 if let (Some(stream), Some(dialog)) =
                     (self.dialog_events.as_mut(), self.dialogs.last_mut())
