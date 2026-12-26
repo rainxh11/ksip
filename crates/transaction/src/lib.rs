@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 pub mod deferred;
 mod dialog_target;
 pub mod digest_retry;
+mod emission;
 pub mod flow;
 mod fork;
 pub mod parked_native;
@@ -318,7 +319,7 @@ fn contact_target(message: &Message) -> Option<String> {
     Some(uri.to_owned())
 }
 // A refresh can change its user part but cannot select a new authority or transport.
-fn refresh_authority(uri: &str) -> Option<&str> {
+fn refresh_authority(uri: &str) -> Option<(&str, &str)> {
     let rest = uri.strip_prefix("sip:")?;
     if rest.contains('?') {
         return None;
@@ -326,9 +327,20 @@ fn refresh_authority(uri: &str) -> Option<&str> {
     let (authority, params) = rest
         .split_once(';')
         .map_or((rest, None), |(a, p)| (a, Some(p)));
-    if params.is_some_and(|p| !p.eq_ignore_ascii_case("transport=udp")) {
-        return None;
-    }
+    let transport = match params {
+        None => "udp",
+        Some(param) => {
+            let (name, value) = param.split_once('=')?;
+            if !name.eq_ignore_ascii_case("transport")
+                || !["udp", "tcp", "tls", "ws", "wss"]
+                    .iter()
+                    .any(|v| value.eq_ignore_ascii_case(v))
+            {
+                return None;
+            }
+            value
+        }
+    };
     let hostport = match authority.rsplit_once('@') {
         Some((user, hostport)) if !user.is_empty() => hostport,
         Some(_) => return None,
@@ -337,12 +349,14 @@ fn refresh_authority(uri: &str) -> Option<&str> {
     if hostport.is_empty() || !ksip_sip::valid_uri(uri, "INVITE") {
         return None;
     }
-    Some(hostport)
+    Some((hostport, transport))
 }
 fn same_refresh_authority(previous: &str, proposed: &str) -> bool {
     refresh_authority(previous)
         .zip(refresh_authority(proposed))
-        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+        .is_some_and(|((host_a, transport_a), (host_b, transport_b))| {
+            host_a.eq_ignore_ascii_case(host_b) && transport_a.eq_ignore_ascii_case(transport_b)
+        })
 }
 impl Refresh {
     fn matches(&self, dialog: &Dialog) -> bool {

@@ -3,6 +3,22 @@
 use super::{Engine, Key, Message, StartLine, flow};
 
 impl Engine {
+    /// Resolve only after the request URI exactly matches a host-saved alias.
+    /// `exposed_uri` must come from trusted per-dialog state, not the request.
+    pub fn resolve_exposed_dialog_target(
+        &self,
+        message: &Message,
+        endpoint: flow::Endpoint,
+        exposed_uri: &str,
+        now: u64,
+    ) -> Option<String> {
+        if exposed_uri.len() > 2048
+            || !matches!(message.start_line(), StartLine::Request { uri, .. } if uri == exposed_uri)
+        {
+            return None;
+        }
+        self.pinned_dialog_target(message, endpoint, now)
+    }
     /// Resolve one existing dialog for an already admitted endpoint. The caller
     /// must separately verify that the request URI equals its host-issued alias.
     /// The returned value is native state, never derived from that request URI.
