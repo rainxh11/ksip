@@ -26,6 +26,7 @@ mod media_update;
 pub mod parked_native;
 pub mod parking;
 mod prack;
+mod registered_ws;
 mod stream_routes;
 use fork::ForkGroup;
 
@@ -436,6 +437,7 @@ pub struct Engine {
     cluster_hop: Option<cluster_hop::State>,
     stream_routes: Option<stream_routes::Config>,
     prack: prack::State,
+    registered_web: Option<registered_ws::Listeners>,
 }
 
 fn user_for<'a>(uri: &'a str, domain: &str, aliases: &[String]) -> Option<&'a str> {
@@ -708,6 +710,7 @@ impl Engine {
             cluster_hop: None,
             stream_routes: None,
             prack: prack::State::default(),
+            registered_web: None,
         }
     }
     /// Enable host-admitted REFER and refer-event NOTIFY on established dialogs.
@@ -822,6 +825,9 @@ impl Engine {
         proof: Option<ReceivedUdpProof>,
         now: u64,
     ) -> Outcome {
+        if self.endpoint_for_peer(peer) != flow::Endpoint::Udp(peer) {
+            return handled(vec![]);
+        }
         if self
             .cluster_hop
             .as_ref()
@@ -940,6 +946,12 @@ impl Engine {
         }) else {
             return vec![];
         };
+        if self.transactions[index].source_endpoint
+            != flow::Endpoint::Udp(self.transactions[index].source)
+            || self.endpoint_for_peer(destination_peer) != flow::Endpoint::Udp(destination_peer)
+        {
+            return vec![];
+        }
         if self.transactions[index].admission.as_ref() != Some(current_admission)
             || self.transactions[index].received_proof.as_ref() != proof
             || proof.is_some_and(|proof| {
@@ -2321,7 +2333,7 @@ impl Engine {
                 let routes = self
                     .stream_routes
                     .and_then(|config| config.for_endpoints(endpoints.0, endpoints.1));
-                let route = self.consume_dialog_routes(&message, endpoints, routes);
+                let route = self.consume_native_dialog_routes(&message, endpoints, routes);
                 let Some(route) = route else {
                     return handled(vec![]);
                 };
@@ -2362,7 +2374,12 @@ impl Engine {
                 let branch = self.branch(TransactionId(self.next_id));
                 self.next_id += 1;
                 let Ok(forwarded) = route.forward_request_on(
-                    &self.config.advertised.to_string(),
+                    &registered_ws::via_address(
+                        self.registered_web,
+                        self.config.advertised,
+                        Some(endpoints.1),
+                    )
+                    .to_string(),
                     &branch,
                     None,
                     None,
@@ -2426,13 +2443,13 @@ impl Engine {
                 return handled(vec![]);
             };
             let endpoints = dialog.endpoints_from(peer);
-            if let Some(routes) = self
+            let routes = self
                 .stream_routes
-                .and_then(|config| config.for_endpoints(endpoints.0, endpoints.1))
-            {
+                .and_then(|config| config.for_endpoints(endpoints.0, endpoints.1));
+            if routes.is_some() || self.registered_web_dialog(endpoints) {
                 // Reject the complete route set before IDs, CSeq or refresh
                 // state can change. No partial route fallback is permitted.
-                let Some(route) = self.consume_dialog_routes(&message, endpoints, Some(routes))
+                let Some(route) = self.consume_native_dialog_routes(&message, endpoints, routes)
                 else {
                     return handled(vec![]);
                 };
@@ -2611,7 +2628,12 @@ impl Engine {
                     v.split_ascii_whitespace()
                         .nth(1)
                         .and_then(|s| s.split(';').next())
-                        .is_some_and(|s| s.eq_ignore_ascii_case(&own_via))
+                        .is_some_and(|s| {
+                            s.eq_ignore_ascii_case(&own_via)
+                                || self.registered_web.is_some_and(|listeners| {
+                                    listeners.owns(self.config.advertised, s)
+                                })
+                        })
                 })
             {
                 return handled(
@@ -2755,7 +2777,7 @@ impl Engine {
         } else {
             let request = dialog_route
                 .or_else(|| {
-                    self.consume_dialog_routes(
+                    self.consume_native_dialog_routes(
                         &message,
                         (tx.source_endpoint, tx.destination_endpoint?),
                         None,
@@ -2768,7 +2790,12 @@ impl Engine {
                         digest_retry::cseq(&m, tx.key.cseq.checked_add(caller_cseq_offset)?)?
                     };
                     m.forward_request_on(
-                        &self.config.advertised.to_string(),
+                        &registered_ws::via_address(
+                            self.registered_web,
+                            self.config.advertised,
+                            tx.destination_endpoint,
+                        )
+                        .to_string(),
                         &tx.branch,
                         None,
                         None,
@@ -3050,6 +3077,7 @@ impl Engine {
         }
     }
     fn response(&mut self, message: Message, key: Key, peer: SocketAddr, now: u64) -> Outcome {
+        let registered_web = self.registered_web;
         let status = match message.start_line() {
             StartLine::Response { status, .. } => *status,
             _ => return unhandled(),
@@ -3068,7 +3096,14 @@ impl Engine {
         let Some(tx) = self.transactions.iter_mut().find(|t| {
             t.destination == Some(peer)
                 && t.branch == key.branch
-                && key.sent_by == self.config.advertised.to_string().to_ascii_lowercase()
+                && key.sent_by
+                    == registered_ws::via_address(
+                        registered_web,
+                        self.config.advertised,
+                        t.destination_endpoint,
+                    )
+                    .to_string()
+                    .to_ascii_lowercase()
                 && t.key.call_id == key.call_id
                 && t.forwarded
                     .as_ref()
@@ -3080,6 +3115,9 @@ impl Engine {
         }) else {
             return handled(vec![]);
         };
+        if !registered_ws::response_allowed(registered_web, tx, &message, status) {
+            return handled(vec![]);
+        }
         // Only a matched redirect transaction can consume a 3xx body locally.
         if self.media_enabled
             && !message.body().is_empty()
