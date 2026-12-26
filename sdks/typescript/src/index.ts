@@ -20,6 +20,10 @@ export type Decision =
   | { kind: "continue-native" };
 
 export function respond(status: number, reason: string): Decision {
+  if (!Number.isInteger(status) || status < 100 || status > 699 ||
+      !reason.length || reason.length > 128 || /[^ -~]/.test(reason)) {
+    throw new RangeError("invalid SIP response");
+  }
   return { kind: "respond", status, reason };
 }
 

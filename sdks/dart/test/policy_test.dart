@@ -58,6 +58,8 @@ void main() {
   rejects(() => request('OPTIONS', transactionId: 'bad\r\n'));
   rejects(() => request('OPTIONS', stateSchema: -1));
   rejects(() => Respond(700, 'bad'));
+  rejects(() => Respond(200, 'x' * 129));
+  rejects(() => Respond(200, 'café'));
   rejects(() => Respond(200, 'OK\r\nInjected'));
   rejects(() => Relay('https://example.invalid'));
   print('Dart policy tests passed');

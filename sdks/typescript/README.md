@@ -16,4 +16,15 @@ The output is `/out/policy.js`, an IIFE with no Node or ESM runtime dependency. 
 docker run --rm --network none --entrypoint node -v "${PWD}/sdks/typescript:/src:ro" ksip-typescript-sdk:0.1.0 --test /src/tests/policy.test.cjs
 ```
 
-This compiler emits JavaScript only; it does not package a Wasm component or validate the WIT ABI. Component packaging, sandboxing, quotas, and enforcement of allowed imports require the host adapter and runtime. Native tests alone are not component conformance or production acceptance.
+## Build a loadable component
+
+The commands above produce intermediate JavaScript. To compile your local changes all the way to `policy.wasm`, stage a fresh directory from the repository root using Linux Docker and PowerShell.
+
+```powershell
+docker build --target dev -t ksip-dev:0.2.2 .
+New-Item -ItemType Directory .cache/stage-typescript -ErrorAction Stop | Out-Null
+docker run --rm --network none -v "${PWD}:/repo:ro" -v "${PWD}/.cache/stage-typescript:/out" ksip-dev:0.2.2 sh /repo/sdks/js-component/stage.sh /repo /out typescript
+docker build --output type=local,dest=artifacts/typescript .cache/stage-typescript
+```
+
+The [routing CLI](../../tools/ksip-routing/README.md) bundles the same starter. Use `artifacts/typescript/policy.wasm` with the strict host and retain the accompanying QuickJS license. The [guest adapter](../../docs/adr/js-routing.md) supports synchronous request metadata and decisions. It has no host network, file or timer access. The sample addresses are synthetic. Update policy tests together with any routing changes.

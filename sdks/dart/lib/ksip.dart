@@ -58,7 +58,10 @@ final class Respond extends Decision {
   Respond(this.status, this.reason) {
     if (status < 100 || status > 699)
       throw const FormatException('invalid status');
-    _text(reason, 'reason', 256);
+    _text(reason, 'reason', 128);
+    if (reason.codeUnits.any((c) => c > 126)) {
+      throw const FormatException('invalid reason');
+    }
   }
   final int status;
   final String reason;

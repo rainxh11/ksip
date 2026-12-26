@@ -40,4 +40,6 @@ test('SDK helpers return the expected plain decisions', () => {
   assert.deepEqual(sdk.relay('sip:100@asterisk-a.invalid'), { kind: 'relay', uri: 'sip:100@asterisk-a.invalid' });
   assert.deepEqual(sdk.drop(), { kind: 'drop' });
   assert.deepEqual(sdk.continueNative(), { kind: 'continue-native' });
+  for (const status of [99, 200.5, 700, NaN]) assert.throws(() => sdk.respond(status, 'OK'));
+  for (const reason of ['', 'x'.repeat(129), 'OK\r\nInjected', 'café']) assert.throws(() => sdk.respond(200, reason));
 });

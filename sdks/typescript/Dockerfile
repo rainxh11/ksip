@@ -3,4 +3,5 @@ WORKDIR /opt/ksip
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts && npm rebuild esbuild
 COPY compile.sh /usr/local/bin/ksip-typescript-compile
+RUN sed -i 's/\r$//' /usr/local/bin/ksip-typescript-compile
 ENTRYPOINT ["sh", "/usr/local/bin/ksip-typescript-compile"]
