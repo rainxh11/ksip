@@ -1,4 +1,6 @@
 //! Fixed-grant dispatcher coordinator. All DNS and probe I/O runs off the SIP loop.
+#[cfg(target_os = "linux")]
+mod control;
 use ksip_config::DispatcherConfig;
 use ksip_transport::{
     dispatcher::{self, Load, Member, Registry},
@@ -17,6 +19,8 @@ pub struct Controller {
     stop: mpsc::Sender<()>,
     thread: Option<JoinHandle<()>>,
     started: Instant,
+    #[cfg(target_os = "linux")]
+    _control: Option<control::Control>,
 }
 #[derive(Debug)]
 pub struct Reservation {
@@ -53,6 +57,16 @@ impl Controller {
             Registry::new(members, config.failures, config.successes)
                 .map_err(|_| "invalid dispatcher")?,
         ));
+        #[cfg(target_os = "linux")]
+        let control = config
+            .control_dir
+            .as_deref()
+            .map(|path| control::Control::start(path, Arc::clone(&registry)))
+            .transpose()?;
+        #[cfg(not(target_os = "linux"))]
+        if config.control_dir.is_some() {
+            return Err("dispatcher control requires Linux");
+        }
         let (stop, rx) = mpsc::channel();
         let shared = Arc::clone(&registry);
         let interval = Duration::from_millis(config.interval_ms);
@@ -127,6 +141,8 @@ impl Controller {
             stop,
             thread: Some(thread),
             started,
+            #[cfg(target_os = "linux")]
+            _control: control,
         })
     }
     /// Select and reserve in one critical section; branch ownership belongs to caller.

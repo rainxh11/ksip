@@ -58,6 +58,8 @@ pub struct DispatcherConfig {
     pub timeout_ms: u64,
     pub failures: u16,
     pub successes: u16,
+    /// Optional existing private operator directory containing dispatcher.sock.
+    pub control_dir: Option<std::path::PathBuf>,
     pub members: Vec<DispatcherMember>,
 }
 
@@ -219,6 +221,21 @@ fn validate_dispatcher(
         || config.members[0].expected != proxy.upstream
     {
         return Err(ConfigError("invalid dispatcher configuration"));
+    }
+    if config.control_dir.as_ref().is_some_and(|path| {
+        !path.is_absolute()
+            || path.as_os_str().len() > 256
+            || path.as_os_str().as_encoded_bytes().contains(&0)
+            || path
+                .as_os_str()
+                .as_encoded_bytes()
+                .split(|c| *c == b'/')
+                .any(|part| part == b"." || part == b"..")
+            || path
+                .components()
+                .any(|component| !matches!(component, Component::RootDir | Component::Normal(_)))
+    }) {
+        return Err(ConfigError("invalid dispatcher control directory"));
     }
     for member in &config.members {
         if member.id.is_empty()

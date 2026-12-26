@@ -203,6 +203,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 target_domain: proxy.target_domain.clone(),
                 group: proxy.group.clone(),
                 services: config.services.is_some(),
+                allow_edits: config.allow_edits,
                 workers: config.workers,
                 capacity: config.queue_capacity,
             });
@@ -222,6 +223,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 target_domain: String::new(),
                 group: None,
                 services: false,
+                allow_edits: false,
                 workers: config.workers,
                 capacity: config.queue_capacity,
             });
@@ -640,6 +642,22 @@ fn service_denial(revoked: bool) -> ksip_transaction::RouteDecision {
         ksip_transaction::RouteDecision::Failed
     }
 }
+#[cfg(feature = "dns-pin")]
+fn is_guarded_relay(decision: &ksip_transaction::RouteDecision) -> bool {
+    matches!(
+        decision,
+        ksip_transaction::RouteDecision::Relay { .. }
+            | ksip_transaction::RouteDecision::EditedRelay { .. }
+    )
+}
+#[cfg(feature = "dns-pin")]
+fn dns_relay_denied(
+    decision: &ksip_transaction::RouteDecision,
+    expiry: Option<Instant>,
+    now: Instant,
+) -> bool {
+    is_guarded_relay(decision) && expiry.is_some_and(|end| now >= end)
+}
 fn service_media(state: &mut LoopState) {
     let (Some(engine), Some(workers), Some(generations), Some(media)) = (
         state.engine.as_mut(),
@@ -973,10 +991,10 @@ fn service_worker_completions(state: &mut LoopState) {
                 } else {
                     match result.decision {
                         #[cfg(feature = "dns-pin")]
-                        proxy::WorkDecision::Native(ksip_transaction::RouteDecision::Relay {
-                            ..
-                        }) if dns_expiry.is_some_and(|end| Instant::now() >= end) => engine
-                            .complete_route(
+                        proxy::WorkDecision::Native(ref decision)
+                            if dns_relay_denied(decision, dns_expiry, Instant::now()) =>
+                        {
+                            engine.complete_route(
                                 result.id,
                                 result.revision,
                                 ksip_transaction::RouteDecision::Reply {
@@ -984,14 +1002,12 @@ fn service_worker_completions(state: &mut LoopState) {
                                     reason: "Service Unavailable".into(),
                                 },
                                 now,
-                            ),
+                            )
+                        }
                         proxy::WorkDecision::Native(decision) => {
                             #[cfg(feature = "dns-pin")]
                             if let Some(dispatcher) = dispatcher.as_ref()
-                                && matches!(
-                                    &decision,
-                                    ksip_transaction::RouteDecision::Relay { .. }
-                                )
+                                && is_guarded_relay(&decision)
                             {
                                 let Some(reservation) = dispatcher.reserve() else {
                                     let actions = engine.complete_route(
@@ -2146,5 +2162,37 @@ fn drive_actions(
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "dns-pin"))]
+mod dispatcher_guard_tests {
+    use super::*;
+    #[test]
+    fn edited_relay_uses_dns_and_dispatcher_guards() {
+        let message = ksip_sip::Message::parse_datagram(
+            b"INVITE sip:100@lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-test\r\nFrom: <sip:a@lab.invalid>;tag=a\r\nTo: <sip:100@lab.invalid>\r\nCall-ID: lab\r\nCSeq: 1 INVITE\r\nContent-Length: 0\r\n\r\n",
+            &ParseLimits::default(),
+        ).unwrap();
+        let edited = ksip_transaction::RouteDecision::EditedRelay {
+            uri: "sip:100@asterisk.invalid".into(),
+            edited: ksip_transaction::edited_relay::StagedRequest(message),
+            generation: 1,
+        };
+        let now = Instant::now();
+        assert!(is_guarded_relay(&edited));
+        assert!(dns_relay_denied(&edited, Some(now), now));
+        assert!(!dns_relay_denied(
+            &edited,
+            Some(now + Duration::from_secs(1)),
+            now
+        ));
+        assert!(!dns_relay_denied(&edited, None, now));
+        let denial = ksip_transaction::RouteDecision::Reply {
+            status: 403,
+            reason: "Forbidden".into(),
+        };
+        assert!(!is_guarded_relay(&denial));
+        assert!(!dns_relay_denied(&denial, Some(now), now));
     }
 }

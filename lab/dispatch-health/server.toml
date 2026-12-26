@@ -16,6 +16,7 @@ interval_ms = 500
 timeout_ms = 150
 failures = 2
 successes = 2
+control_dir = "/control/operator"
 [[dispatcher.members]]
 id = "a"
 nameserver = "172.29.94.53:5353"
