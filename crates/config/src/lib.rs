@@ -548,6 +548,10 @@ fn validate_media(
                 || matches!(listener.ip(), IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some_and(|mapped| IpAddr::V4(mapped) == media.endpoint.ip())))
     };
     if [proxy.advertised, proxy.trusted_ingress, proxy.upstream].contains(&media.endpoint)
+        || proxy
+            .group
+            .as_ref()
+            .is_some_and(|group| group.alternate == media.endpoint)
         || overlaps(listen)
         || stream.is_some_and(|s| {
             s.tcp_listen.is_some_and(overlaps)
@@ -1236,7 +1240,12 @@ impl Config {
                 || raw.services.is_some()
                 || csharp_clock
                 || raw.routing.allow_edits
-                || raw.proxy.as_ref().is_none_or(|proxy| proxy.group.is_some()))
+                || raw.proxy.as_ref().is_none_or(|proxy| {
+                    proxy
+                        .group
+                        .as_ref()
+                        .is_some_and(|group| !group.media_single_dialog)
+                }))
         {
             return Err(ConfigError("incompatible media configuration"));
         }

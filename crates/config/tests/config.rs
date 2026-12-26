@@ -176,6 +176,13 @@ fn media_is_host_only_and_restricted_to_fixed_proxy() {
         lab.load(&format!(
             "{VALID}{PROXY}{GROUP}media_single_dialog = true\n{media}"
         ))
+        .is_ok()
+    );
+    assert!(
+        lab.load(&format!(
+            "{VALID}{PROXY}{GROUP}media_single_dialog = true\n{}",
+            media.replace("172.29.83.14:2223", "172.29.83.13:5060")
+        ))
         .is_err()
     );
     assert!(lab.load(&format!("{VALID}{PROXY}{media}[services]\nrest='172.29.83.20:80'\npostgres='172.29.83.21:80'\nmariadb='172.29.83.22:80'\n")).is_err());

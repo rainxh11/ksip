@@ -65,6 +65,27 @@ pub struct Completion {
     token: u64,
     unsent: bool,
 }
+impl Completion {
+    /// Whether this operation is known not to have reached the relay.
+    pub fn is_unsent(&self) -> bool {
+        self.unsent
+    }
+    /// Create a no-op delete only after the host proves there was no relay effect.
+    pub fn proven_unsent_delete(request: &Request) -> Result<Self, Error> {
+        if request.action != Action::Delete || !request.sdp.is_empty() {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            id: request.id,
+            revision: request.revision,
+            generation: request.generation,
+            action: Action::Delete,
+            result: Ok(None),
+            token: 0,
+            unsent: true,
+        })
+    }
+}
 /// Opaque one-shot worker item; it is deliberately not Clone.
 pub struct Job {
     request: Box<Request>,
@@ -72,6 +93,7 @@ pub struct Job {
     cookie: String,
     config: Config,
     via_branch: Option<String>,
+    wire_call_id: Option<String>,
     policy: Option<Policy>,
 }
 pub enum Begin {
@@ -355,6 +377,7 @@ impl Sessions {
                 cookie: format!("k{:016x}{token:016x}", self.nonce),
                 config: self.config,
                 via_branch: None,
+                wire_call_id: None,
                 policy,
             }))
         }
@@ -401,6 +424,7 @@ impl Sessions {
                 cookie: format!("k{:016x}{:016x}", self.nonce, record.token),
                 config: self.config,
                 via_branch: None,
+                wire_call_id: None,
                 policy: record.policy.clone(),
             });
         }
@@ -526,6 +550,9 @@ impl BranchSessions {
             let mut result = session.begin_with_policy(request, policy)?;
             if let Begin::Dispatch(job) = &mut result {
                 job.via_branch = Some(branch.to_owned());
+                if self.fork_mode {
+                    job.wire_call_id = Some(format!("ksip-fork-{branch}"));
+                }
             }
             self.branches.insert(key, session);
             return Ok(result);
@@ -537,6 +564,9 @@ impl BranchSessions {
             .begin_with_policy(request, policy)?;
         if let Begin::Dispatch(job) = &mut result {
             job.via_branch = Some(branch.to_owned());
+            if self.fork_mode {
+                job.wire_call_id = Some(format!("ksip-fork-{branch}"));
+            }
         }
         Ok(result)
     }
@@ -547,6 +577,9 @@ impl BranchSessions {
             if let Some(mut finished) = session.finish(completion.clone()) {
                 if let Some(job) = &mut finished.next {
                     job.via_branch = Some(key.branch.clone());
+                    if self.fork_mode {
+                        job.wire_call_id = Some(format!("ksip-fork-{}", key.branch));
+                    }
                 }
                 return Some(finished);
             }
@@ -582,6 +615,30 @@ impl BranchSessions {
             from_tag: from_tag.to_owned(),
             branch: branch.to_owned(),
         })
+    }
+
+    /// Whether any answer for this exact branch and tag has been reserved.
+    pub fn has_answer(&self, call_id: &str, from_tag: &str, branch: &str, tag: &str) -> bool {
+        self.branches
+            .get(&BranchKey {
+                call_id: call_id.to_owned(),
+                from_tag: from_tag.to_owned(),
+                branch: branch.to_owned(),
+            })
+            .is_some_and(|sessions| {
+                sessions
+                    .sessions
+                    .get(&SessionKey {
+                        call_id: call_id.to_owned(),
+                        from_tag: from_tag.to_owned(),
+                    })
+                    .is_some_and(|session| {
+                        session.records.iter().any(|record| {
+                            record.request.action == Action::Answer
+                                && record.request.to_tag.as_deref() == Some(tag)
+                        })
+                    })
+            })
     }
 
     /// Close admission of additional tags only when the native transaction's
@@ -695,7 +752,7 @@ impl Client {
         };
         let body = serde_json::to_vec(&NgRequest {
             command,
-            call_id: &job.request.call_id,
+            call_id: job.wire_call_id.as_deref().unwrap_or(&job.request.call_id),
             from_tag: &job.request.from_tag,
             to_tag: job.request.to_tag.as_deref(),
             via_branch: job.via_branch.as_deref(),
@@ -1037,7 +1094,9 @@ mod tests {
         else {
             panic!()
         };
+        assert_eq!(offer.wire_call_id.as_deref(), Some("ksip-fork-branch"));
         branches.finish(successful(offer)).unwrap();
+        assert!(!branches.has_answer("call-1", "caller", "branch", "a"));
         let mut answer_a = request(Action::Answer, 2, source);
         answer_a.to_tag = Some("a".into());
         let mut answer_b = request(Action::Answer, 3, source);
@@ -1045,9 +1104,13 @@ mod tests {
         let Begin::Dispatch(a) = branches.begin("branch", answer_a.clone()).unwrap() else {
             panic!()
         };
+        assert_eq!(a.wire_call_id.as_deref(), Some("ksip-fork-branch"));
         let Begin::Dispatch(b) = branches.begin("branch", answer_b).unwrap() else {
             panic!()
         };
+        assert!(branches.has_answer("call-1", "caller", "branch", "a"));
+        assert!(!branches.has_answer("call-1", "caller", "other", "a"));
+        assert!(!branches.has_answer("call-1", "caller", "branch", "unknown"));
         assert!(matches!(
             branches.begin("branch", answer_a.clone()),
             Ok(Begin::Pending)
@@ -1069,6 +1132,7 @@ mod tests {
         ));
         let next = branches.finish(successful(b)).unwrap().next.unwrap();
         assert_eq!(next.via_branch.as_deref(), Some("branch"));
+        assert_eq!(next.wire_call_id.as_deref(), Some("ksip-fork-branch"));
         branches.finish(successful(next)).unwrap();
         assert!(!branches.forget("call-1", "caller", "branch"));
         assert!(branches.seal_branch("call-1", "caller", "branch"));

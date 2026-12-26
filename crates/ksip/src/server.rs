@@ -322,6 +322,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Err("cluster transaction engine configuration failed".into());
         }
     }
+    let fork_media = config
+        .as_ref()
+        .and_then(|c| c.proxy.as_ref())
+        .and_then(|proxy| proxy.group.as_ref())
+        .is_some_and(|group| group.media_single_dialog)
+        && config.as_ref().is_some_and(|c| c.media.is_some());
     let media = config
         .as_ref()
         .and_then(|c| c.media)
@@ -337,6 +343,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     bridge.browser_ip,
                     bridge.pbx_ip,
                 )
+            } else if fork_media {
+                ksip::media::Coordinator::new_fork(settings)
             } else {
                 ksip::media::Coordinator::new(settings)
             };
@@ -345,7 +353,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|_| "media initialization failed")
         })
         .transpose()?;
-    if media.is_some() && !engine.as_mut().is_some_and(|engine| engine.enable_media()) {
+    if media.is_some()
+        && !engine.as_mut().is_some_and(|engine| {
+            if fork_media {
+                engine.enable_fork_media()
+            } else {
+                engine.enable_media()
+            }
+        })
+    {
         return Err("media requires a fresh proxy engine".into());
     }
     let generations = if engine.is_some() {

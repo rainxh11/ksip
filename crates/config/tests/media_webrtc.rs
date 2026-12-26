@@ -38,6 +38,8 @@ fn bridge_is_explicit_private_and_hidden_from_guest_config() {
     let lab = Lab::new();
     let baseline = lab.load(BASE).unwrap();
     assert!(baseline.media_webrtc.is_none());
+    let group = "[proxy.group]\nalternate='172.30.97.13:5060'\nserial_domain='serial.lab.invalid'\nparallel_domain='parallel.lab.invalid'\nmedia_single_dialog=true\n";
+    assert!(lab.load(&format!("{BASE}{group}{BRIDGE}")).is_err());
     let enabled = lab.load(&format!("{BASE}{BRIDGE}")).unwrap();
     let bridge = enabled.media_webrtc.unwrap();
     assert_eq!(bridge.browser_ip.to_string(), "172.30.97.20");

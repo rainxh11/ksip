@@ -33,6 +33,7 @@ pub struct Coordinator {
     pending: HashMap<Identity, Arc<AtomicBool>>,
     fenced: HashSet<Branch>,
     unsent_branches: HashMap<Branch, (u64, u64)>,
+    rejected_answers: HashSet<(Branch, String, u64, u64)>,
     max_sessions: usize,
     fork_mode: bool,
     webrtc: Option<webrtc_bridge::Bridge>,
@@ -70,6 +71,7 @@ impl Coordinator {
             pending: HashMap::new(),
             fenced: HashSet::new(),
             unsent_branches: HashMap::new(),
+            rejected_answers: HashSet::new(),
             max_sessions: config.max_sessions,
             fork_mode,
             webrtc: None,
@@ -96,6 +98,9 @@ impl Coordinator {
     }
 
     pub fn begin(&mut self, request: Request) -> Result<Vec<Completion>, Error> {
+        if self.fork_mode && request.call_id.starts_with("ksip-fork-") {
+            return Err(Error::Conflict);
+        }
         let policy = self
             .webrtc
             .as_ref()
@@ -132,8 +137,12 @@ impl Coordinator {
             sdp: work.sdp.clone(),
             source_ip: work.source_ip,
         };
-        if !self.fork_mode {
-            if work.seal_branch {
+        if !self.fork_mode || !engine.fork_media_work(work) {
+            if work.seal_branch
+                || (self.fork_mode
+                    && work.phase != ksip_transaction::MediaPhase::Delete
+                    && !engine.media_work_current(work, now))
+            {
                 return Err(Error::Conflict);
             }
             return self.begin(request);
@@ -143,7 +152,27 @@ impl Coordinator {
                 self.begin_branch(&work.relay_branch, request)
             }
             ksip_transaction::MediaPhase::Answer => {
-                self.begin_fenced_answer(engine, work, request, now)
+                let result = self.begin_fenced_answer(engine, work, request, now);
+                if let (Some(tag), Some(parent)) = (&work.to_tag, engine.fork_media_parent(work)) {
+                    let branch = (
+                        work.call_id.clone(),
+                        work.from_tag.clone(),
+                        work.relay_branch.clone(),
+                    );
+                    let key = (branch.clone(), tag.clone(), work.generation, parent.0);
+                    if self
+                        .branches
+                        .has_answer(&branch.0, &branch.1, &branch.2, tag)
+                    {
+                        self.rejected_answers.remove(&key);
+                    } else if matches!(result, Err(Error::Invalid))
+                        && engine.media_work_current(work, now)
+                        && self.rejected_answers.len() < self.max_sessions * 8
+                    {
+                        self.rejected_answers.insert(key);
+                    }
+                }
+                result
             }
             ksip_transaction::MediaPhase::Delete if work.seal_branch => {
                 self.begin_sealed_cleanup(engine, work, request, now)
@@ -151,7 +180,22 @@ impl Coordinator {
             ksip_transaction::MediaPhase::Delete
                 if work.to_tag.is_some() && engine.fork_media_cleanup_current(work) =>
             {
-                self.begin_branch(&work.relay_branch, request)
+                let branch = (
+                    work.call_id.clone(),
+                    work.from_tag.clone(),
+                    work.relay_branch.clone(),
+                );
+                let key = (
+                    branch,
+                    work.to_tag.clone().expect("tag checked"),
+                    work.generation,
+                    engine.fork_media_parent(work).ok_or(Error::Conflict)?.0,
+                );
+                if self.rejected_answers.remove(&key) {
+                    Ok(vec![Completion::proven_unsent_delete(&request)?])
+                } else {
+                    self.begin_branch(&work.relay_branch, request)
+                }
             }
             _ => Err(Error::Conflict),
         }
@@ -245,7 +289,7 @@ impl Coordinator {
         engine: &mut ksip_transaction::Engine,
         work: &ksip_transaction::MediaWork,
         request: Request,
-        now: u64,
+        _now: u64,
     ) -> Result<Vec<Completion>, Error> {
         if request.action != Action::Delete
             || request.id != work.id.0
@@ -271,15 +315,7 @@ impl Coordinator {
                 return Err(Error::Conflict);
             }
             self.unsent_branches.remove(&key);
-            engine.complete_media(
-                work.id,
-                work.revision,
-                work.generation,
-                work.phase,
-                Ok(Vec::new()),
-                now,
-            );
-            return Ok(Vec::new());
+            return Ok(vec![Completion::proven_unsent_delete(&request)?]);
         }
         if !self.seal_branch(&work.call_id, &work.from_tag, &work.relay_branch) {
             return Err(Error::Invalid);
@@ -492,6 +528,7 @@ impl Worker {
                 } else {
                     client.execute(job)
                 };
+                let unsent = completion.is_unsent();
                 if results.send((completion, unsent)).is_err() {
                     break;
                 }
@@ -962,6 +999,15 @@ mod tests {
         };
         assert!(coordinator.begin(request).is_err());
         assert!(coordinator.poll().unwrap().is_empty());
+    }
+
+    #[test]
+    fn fork_profile_reserves_wire_call_id_namespace() {
+        let mut coordinator = Coordinator::new_fork(settings()).unwrap();
+        assert!(matches!(
+            coordinator.begin(offer(1, "ksip-fork-branch")),
+            Err(Error::Conflict)
+        ));
     }
 
     #[test]

@@ -47,7 +47,7 @@ serial_domain = "serial.lab.invalid"
 parallel_domain = "parallel.lab.invalid"
 ```
 
-The alternate uses the same unicast and nonzero-port checks and must differ from all other proxy endpoints and a specific local listener. The serial and parallel domains must be distinct lowercase DNS names, different from the primary target and local application domain. The primary target must also differ from the local domain. The alternate shares the primary target domain; group settings remain host-only and do not themselves enable forwarding.
+The alternate uses the same unicast and nonzero-port checks and must differ from all other proxy endpoints and a specific local listener. The serial and parallel domains must be distinct lowercase DNS names, different from the primary target and local application domain. The primary target must also differ from the local domain. The alternate shares the primary target domain; group settings remain host-only and do not themselves enable forwarding. To use `[media]` with a group, set `media_single_dialog = true` in `[proxy.group]` only when both direct endpoints are known to create at most one dialog per branch. This is an operator assertion, not a property KSIP can verify. The RTPengine control endpoint must differ from the alternate and all other SIP endpoints. The WebRTC media bridge cannot be combined with a group. In this profile KSIP uses a host-derived `ksip-fork-` Call-ID for each RTPengine branch; ordinary SIP Call-IDs beginning with that prefix are rejected by media admission to prevent collisions.
 
 An optional `[registrar]` table enables the restricted native REGISTER fixture:
 
