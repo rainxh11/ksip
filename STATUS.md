@@ -12,11 +12,10 @@ The orchestrator's latest [replacement ledger](docs/replacement-progress.md)
 credits 28 of 32 source groups (87.5%) and 23 integrated groups (71.875%).
 The optional typed 0.2 profile passed its real-component and process gates
 for a single trusted UDP proxy. The existing 0.1 profile remains the default.
-The orchestrator's clean Docker Forge gate at `a550e52` passed formatting,
-strict Clippy and 558 tests with 11 ignored, exit 0. The CDR process gate
+The orchestrator's clean Docker Forge gate at `ea57d95` passed formatting,
+strict Clippy and 576 tests with 12 ignored, exit 0. The CDR process gate
 passed clean restart and blocked startup after a crash during a call.
-The received-UDP
-registrar and SIPp call gate passed on the non-root Alpine image built
+The received-UDP registrar and SIPp call gate passed on the non-root Alpine image built
 from `546da83`. Strict reference replay still differs on the 180 sent
 after caller cancellation. The preceding combined revision `5457664`
 passed 19 access scenarios, 13 parking scenarios and the isolated UDP CDR
@@ -34,7 +33,9 @@ removed the dynamic contact on a same-second expiry update. With matched
 rows enabled in the private Asterisk DSN, the same build passed browser
 audio and all six Android scenarios in one run. Both wake scenarios
 registered twice in a single second, with zero registration errors.
-Production reproducibility on an unmodified client remains an open gate.
+Both wakes passed again on repeat. The repeat suite finished 5/6 because
+Android had no inbound audio statistics during the attended-transfer call.
+Reproducibility on an unmodified client remains an open gate.
 
 ## Initial lab release (historical)
 

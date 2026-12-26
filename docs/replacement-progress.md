@@ -23,6 +23,41 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+- Orchestrator, repeat of the matched-row `c6f7c66` deployment. Browser
+  audio and five of six Android scenarios passed, exit 1. Both wake cases
+  passed again with two accepted FCM invites, two accepted cancels, zero
+  registration warnings and zero Asterisk contact-update errors. Push
+  accept received 95, zero and 96 packets. The first leg of the attended
+  transfer established 200 and ACK but Android lacked inbound audio stats
+  at the original two-second check. The PBX logged two DTLS packets before
+  ICE completion. The log does not prove the cause. The call terminated
+  cleanly and Asterisk ended with zero active channels. The earlier 6/6
+  is a scenario coverage result, not a repeatability guarantee.
+- Host owner and orchestrator, clean `93b0e90` with the existing host
+  target volumes. The [typed conformance lab](../lab/typed-conformance/README.md)
+  exited 0 with four process/ABI gates, 34 focused tests, strict Clippy
+  and formatting. Restart loads the explicitly fenced signed generation
+  or fails closed. A crash after the external checkpoint advances recovers
+  the authorized generation on startup. Lock failures and stale sequences
+  were rejected. An independent trusted publisher must maintain the
+  monotonic counter and the documented locking and sync protocol.
+- Cluster owner, `aeb7c8d`. Five coordinator and three two-process
+  [cluster tests](../lab/cluster/README.md) passed with strict Clippy.
+  Acknowledging a pending checkpoint after revocation, owner loss or an
+  epoch change cannot republish the staged partition. The owner used a
+  real registrar. The storage adapter and transport were test fixtures.
+  This is not a verified route between two live KSIP servers. Orchestrator
+  clean all-feature workspace checks at this revision passed 571 tests
+  with 11 ignored, exit 0.
+- Media and transaction owners, `3390074`, `37f65cd`, `af151e7`,
+  `396a9c0` and `ea57d95`. The orchestrator ran the clean formatting,
+  strict Clippy and all-feature Docker Forge gates, exit 0, 576 passed
+  and 12 ignored. The optional WebRTC bridge pins trusted UDP ingress,
+  browser and PBX addresses. Independent fork offers, staged answers
+  and cancellation of unsent offers have native test coverage. The
+  combined fork/media mode remains disabled. These checks alone provide
+  no browser audio or relay cleanup credit.
+
 - Orchestrator, same private `c6f7c66` release after changing only the
   dedicated Asterisk ODBC fixture to matched rows. The verified non-root
   VPS image was `sha256:e1ed6dd366d51527c34a1b3fc950dc1356e775bc98b9a80c0dbc617fe4c59cba`.
