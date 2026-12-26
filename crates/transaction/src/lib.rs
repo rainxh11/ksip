@@ -4,6 +4,7 @@ use ksip_sip::{Message, ParseLimits, StartLine};
 use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
 mod access_update;
+pub mod cluster_hop;
 pub mod deferred;
 pub mod dialog_events;
 mod dialog_target;
@@ -381,6 +382,7 @@ pub struct Engine {
     reliable_endpoints: Vec<flow::Endpoint>,
     disconnected_endpoints: Vec<flow::Endpoint>,
     trusted_uri_users: Vec<String>,
+    cluster_hop: Option<cluster_hop::State>,
 }
 
 fn user_for<'a>(uri: &'a str, domain: &str, aliases: &[String]) -> Option<&'a str> {
@@ -631,6 +633,7 @@ impl Engine {
             reliable_endpoints: Vec::new(),
             disconnected_endpoints: Vec::new(),
             trusted_uri_users: Vec::new(),
+            cluster_hop: None,
         }
     }
     /// Enable host-admitted REFER and refer-event NOTIFY on established dialogs.
@@ -745,6 +748,13 @@ impl Engine {
         proof: Option<ReceivedUdpProof>,
         now: u64,
     ) -> Outcome {
+        if self
+            .cluster_hop
+            .as_ref()
+            .is_some_and(|state| state.reject_raw(peer))
+        {
+            return handled(vec![]);
+        }
         if self.media_enabled {
             return handled(vec![]);
         }
@@ -1573,6 +1583,13 @@ impl Engine {
         self.receive_transport(message, peer, now)
     }
     fn receive_transport(&mut self, message: Message, peer: SocketAddr, now: u64) -> Outcome {
+        if self
+            .cluster_hop
+            .as_ref()
+            .is_some_and(|state| state.reject_raw(peer))
+        {
+            return unhandled();
+        }
         let mut due = self.expire_dialogs(now);
         let mut outcome = self.receive_inner(message, peer, now);
         due.append(&mut outcome.actions);
@@ -1871,7 +1888,12 @@ impl Engine {
                 let Some(route) = route else {
                     return handled(vec![]);
                 };
-                if route.header_values("route").next().is_some() {
+                if route.header_values("route").next().is_some()
+                    && !self
+                        .cluster_hop
+                        .as_ref()
+                        .is_some_and(|state| state.allows_route(&route, destination))
+                {
                     return handled(vec![]);
                 }
                 let offset = self
@@ -2300,7 +2322,12 @@ impl Engine {
                     } else {
                         digest_retry::cseq(&m, tx.key.cseq.checked_add(caller_cseq_offset)?)?
                     };
-                    if m.header_values("route").next().is_some() {
+                    if m.header_values("route").next().is_some()
+                        && !self.cluster_hop.as_ref().is_some_and(|state| {
+                            tx.destination
+                                .is_some_and(|destination| state.allows_route(&m, destination))
+                        })
+                    {
                         None
                     } else {
                         m.forward_request_on(
