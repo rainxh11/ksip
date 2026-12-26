@@ -630,6 +630,7 @@ mod tests {
             alternate: "192.0.2.11:5060".parse().unwrap(),
             serial_domain: "serial.invalid".into(),
             parallel_domain: "parallel.invalid".into(),
+            media_single_dialog: false,
         };
         let relay = |uri: &str, listener: Option<String>| {
             Decision::Relay(Target {

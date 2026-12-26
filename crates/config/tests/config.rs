@@ -172,6 +172,12 @@ fn media_is_host_only_and_restricted_to_fixed_proxy() {
     );
     assert!(lab.load(&format!("{edited}{PROXY}{media}")).is_err());
     assert!(lab.load(&format!("{VALID}{PROXY}{GROUP}{media}")).is_err());
+    assert!(
+        lab.load(&format!(
+            "{VALID}{PROXY}{GROUP}media_single_dialog = true\n{media}"
+        ))
+        .is_err()
+    );
     assert!(lab.load(&format!("{VALID}{PROXY}{media}[services]\nrest='172.29.83.20:80'\npostgres='172.29.83.21:80'\nmariadb='172.29.83.22:80'\n")).is_err());
 }
 
@@ -274,6 +280,18 @@ fn proxy_group_is_strict_and_host_only() {
     assert_eq!(group.alternate.to_string(), "172.29.83.13:5060");
     assert_eq!(group.serial_domain, "serial.lab.invalid");
     assert_eq!(group.parallel_domain, "parallel.lab.invalid");
+    assert!(!group.media_single_dialog);
+    assert!(
+        lab.load(&format!(
+            "{VALID}{PROXY}{GROUP}media_single_dialog = true\n"
+        ))
+        .unwrap()
+        .proxy
+        .unwrap()
+        .group
+        .unwrap()
+        .media_single_dialog
+    );
     assert_eq!(config.config_json, base.config_json);
     assert_eq!(config.config_digest, base.config_digest);
     let normalized = GROUP.replace("172.29.83.13:5060", "[::ffff:172.29.83.13]:5060");
@@ -296,6 +314,7 @@ fn rejects_invalid_proxy_group() {
     for bad in [
         GROUP.replace("parallel_domain = 'parallel.lab.invalid'\n", ""),
         format!("{GROUP}extra = 'bad'\n"),
+        format!("{GROUP}media_single_dialog = 'yes'\n"),
         GROUP.replace("172.29.83.13:5060", "172.29.83.10:5060"),
         GROUP.replace("172.29.83.13:5060", "172.29.83.11:5060"),
         GROUP.replace("172.29.83.13:5060", "172.29.83.12:5060"),

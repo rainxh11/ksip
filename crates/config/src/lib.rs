@@ -251,6 +251,9 @@ pub struct Group {
     pub alternate: SocketAddr,
     pub serial_domain: String,
     pub parallel_domain: String,
+    /// Operator assertion: both direct peers create at most one dialog per branch.
+    #[serde(default)]
+    pub media_single_dialog: bool,
 }
 
 // Avoid accidentally logging deployment data or component bytes.
