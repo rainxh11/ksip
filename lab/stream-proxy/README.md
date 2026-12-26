@@ -39,12 +39,30 @@ a replacement connection are not supported. A disconnected outbound flow is
 reconnected only after all native references drain; new work receives 503 in
 the meantime. SIP messages are never replayed after an uncertain write.
 
-The inbound connection owner closes a flow after a five-second absolute read
-deadline without a complete message or keepalive, and after 256 SIP messages.
-This is not a long-lived dialog guarantee: a later reverse-leg request cannot
-recover or replace a closed flow. Each listener admits at most 64 connections;
-each connection has bounded frame input and a 16-message output queue. Read,
-write, and TLS handshake operations have five-second deadlines; outbound reads
-have a 300-second absolute deadline. A failed write is never replayed
-automatically. The proxy event queue is bounded to 256
-events and rejects work on saturation.
+## Reliable flow deadlines
+
+The proxy allows five seconds for the first accepted SIP message after
+TCP setup or a verified TLS handshake. CRLF alone cannot extend admission.
+After local handling or delivery to the native input queue, the connection
+can wait up to 300 seconds between inbound frames. An authorized outbound
+flow starts with that idle budget after connecting or completing TLS.
+An incomplete SIP frame has a five-second absolute budget. Additional
+fragments cannot renew it. Outgoing writes do not extend read deadlines.
+Each write and TLS handshake keeps its own five-second budget.
+
+The inbound worker stops after 256 SIP messages. Each listener admits at
+most 64 connections. The per-flow write queue holds 16 messages and the
+shared proxy queue holds 256 events. Saturation rejects work. An idle
+timeout can still end a silent call, and a later BYE cannot recover a
+closed connection. Standalone health listeners retain their original
+read deadline.
+
+Run the admission probe before the dialog probe. Both bind the same
+trusted port. The first probe checks closure during CRLF-only admission
+and during incomplete input after a successful local OPTIONS. The
+second verifies a reverse BYE six seconds after ACK and CANCEL after
+more than five seconds of silent ringing on both TCP and mutual TLS.
+The two-leg TLS probe also holds ringing for 5.6 seconds, then checks
+that an incomplete upstream response closes the outbound connection
+despite repeated bytes. It checks for replay and requires a 503 for a
+new request while native references still reserve that endpoint.
