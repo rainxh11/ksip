@@ -23,6 +23,85 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Lost confirmation of a successful relay delete
+
+Sol 6.1 implemented the [restricted reconciliation rule](adr/rtpengine.md#lost-confirmation-of-a-delete)
+integrated by the orchestrator in `06141a5`. It adds a single read-only
+query for an uncertain delete on a confirmed independent session. The
+query carries only the command and original Call-ID. Its cookie has a
+separate prefix and keeps the session nonce and unique job identifier.
+A reply must match the cookie and contain only the two required fields
+of the relay's exact absence response. Branch-specific sessions, unresolved
+negotiations and errors before dispatch are excluded. This does not
+recover uncertain state across process restarts.
+
+The orchestrator ran the new [coordinator tests](../crates/ksip/tests/media_delete_reconciliation.rs)
+from `2790837` on a separate target directory against the `709c3c5`
+archive. Both failed, exit 101, because there was no query. The updated
+coordinator passed both tests on a private Docker interface. It rejected
+same-key reuse while the query was pending. Only confirmed absence
+allowed a new owner and generation. Live, unanswered and ambiguous
+responses kept the reservation. Repeating those failed operations sent
+no new effect or query. These checks use a test UDP peer.
+
+The [real NG lab](../lab/media-fault/README.md) is separate. The initial
+negative run reproduced the missing query, but a concurrent capture read
+also failed with `ENODATA`. Sol added a retry for that filesystem error
+within the existing deadlines. The orchestrator reran the final executable
+fixture from `c1ad7a0` on both images and checked the candidate's file
+hashes against the tested copy.
+
+| Linux Docker verification | Observed result |
+|---|---|
+| Forge v0.2.2 `fmt --all -- --check`, `clippy --locked --offline --workspace --all-features --all-targets -- -D warnings`, `test --offline --locked --workspace --all-features --quiet` and `build --offline --locked -p ksip --bin ksip --features browser-edge` | Exit 0. 810 passed, 18 isolated. Includes nine new media tests and two coordinator tests. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:ng-06141a5 .` | Exit 0. Alpine 10001:10001, 40,554,834 bytes. Image ID `sha256:9f85ee96d5f22062e057febbeead48f880539b0a24f0992b5620e0eb2c37c98e`. |
+| `sh lab/media-fault/run.sh` using `KSIP_MEDIA_FAULT_SERVER_IMAGE` and `artifacts/proxy.wasm` | `ksip:media-a27b76d` exited 1, passing the original six and failing both new query checks. `ksip:ng-06141a5` passed 8/8, exit 0. The native query followed the successful delete by 1.022758 s. Independent captures showed one offer, answer, delete and query, and the matching absence response. The unavailable case issued no query. |
+| [RTPengine expiry](adr/rtpengine.md#expiry-and-definite-non-delivery), `ksip-media --lib` and `ksip-media --test rtp_flow` with `--ignored --test-threads=1 --nocapture` | Exit 0. All six isolated relay tests passed. The no-BYE gate observed ten packets in each direction both before and just short of virtual expiry and none after deletion. |
+| [Asterisk media](../lab/media/README.md) and [fork lab](../lab/media-fork/README.md) with `ksip:ng-06141a5` | Exit 0. NG smoke and 8/8 Asterisk checks passed. Three additional fork reruns passed for late 200, overlapping answers and cancellation after early media. No sibling lost audio after cleanup. |
+
+The orchestrator verified 828 distinct Rust tests. The loopback-only
+command below passed all 12 tests, exit 0. The churn fixture ended with
+all nine resource counts at zero. The WebSocket ringing flow survived
+keepalives beyond 20 seconds and then declined successfully.
+
+The isolated tests require **two network profiles**. The first attempt to
+run every ignored test in the two host packages on Docker `--network none`
+exited 101 after nine passes because the new expiry test lacked an NG
+endpoint. Moving the entire set to the relay network exited 101 because
+the churn and admission fixtures correctly rejected a network interface.
+The [expiry command](adr/rtpengine.md#expiry-and-definite-non-delivery)
+with `-p ksip --all-features --test media_expiry` passed on the private
+relay network. It is counted once in the six relay tests above.
+
+For the other twelve, use `ksip-dev:0.2.2` with `--network none` and the
+repository mounted at `/workspace`. The shell below runs inside the
+container. Set `g` to the [built parking generations](../lab/parking/build-generations.sh),
+`legacy` to the [default WS policy](../lab/ws-upstream-policy/build.sh)
+and `fork` to the WS policy built with `KSIP_WS_DEFERRED=1` and
+`KSIP_WS_LATE_FORK=1`. Both policies use the default loopback target.
+The Rust SDK and host conformance components must be built first.
+
+```sh
+cd /workspace
+export KSIP_ARTIFACTS=/workspace/artifacts
+export KSIP_TEST_COMPONENT=$KSIP_ARTIFACTS/rust.wasm
+export KSIP_HOST_CONFORMANCE_COMPONENT=$KSIP_ARTIFACTS/host-conformance/guest.wasm
+export KSIP_WS_POLICY_COMPONENT="$legacy" KSIP_RACE_FORK_COMPONENT="$fork"
+export KSIP_PARKING_GENERATION_OUTPUT="$g"
+export KSIP_PARK_ALLOW_COMPONENT=$g/allow.wasm KSIP_PARK_DENY_COMPONENT=$g/deny.wasm
+export KSIP_RACE_COMPONENT=$g/typed-registration-only.wasm
+export KSIP_RACE_WAKE_COMPONENT=$g/typed-allow.wasm
+export KSIP_RACE_LIVE_COMPONENT=$g/typed-live-allow.wasm
+forge test --locked --offline -p ksip -p ksip-ws-edge --all-features -- \
+  --ignored --skip real_relay_is_deleted_on_native_dialog_expiry_without_bye \
+  --test-threads=1 --nocapture
+```
+
+The launcher now defaults to the verified release in `40a9ec8`.
+The orchestrator repeated the eight real NG checks with no environment
+overrides, exit 0. This local media profile is independent of the Saylo
+access deployment. The VPS remains on the separately verified ACK image.
+
 ### Media session expiry and lost control replies
 
 Sol 6.1 added [lifetime regressions](../crates/transaction/tests/media_lifetime.rs)
