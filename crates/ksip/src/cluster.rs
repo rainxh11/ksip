@@ -3,8 +3,13 @@
 use ksip_sip::SipUri;
 use std::{collections::BTreeMap, num::NonZeroU64};
 #[cfg(target_os = "linux")]
+pub mod delivery;
+#[cfg(target_os = "linux")]
 pub mod host;
+pub mod publisher;
 pub mod reconcile;
+#[cfg(target_os = "linux")]
+pub mod session;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Owner {

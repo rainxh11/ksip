@@ -550,6 +550,63 @@ impl Server {
             })
         })
     }
+    /// Read committed authenticated UDP bindings for the guarded owner bridge.
+    /// No Contact-provided address is accepted as an observed peer.
+    #[cfg(target_os = "linux")]
+    pub fn cluster_snapshot(
+        &mut self,
+        aor: &str,
+        now: u64,
+    ) -> Result<(u64, Vec<crate::cluster::publisher::Binding>), &'static str> {
+        if self.received_udp || self.durable_udp.is_some() || !self.flows.is_empty() {
+            return Err("cluster requires strict volatile authenticated UDP");
+        }
+        let snapshot = self
+            .registrar
+            .snapshot(now, aor, None)
+            .map_err(|_| "invalid cluster scope")?;
+        let mut bindings = Vec::with_capacity(snapshot.bindings.len());
+        for item in snapshot.bindings {
+            let peer = item
+                .binding
+                .flow
+                .as_deref()
+                .and_then(|flow| flow.parse().ok())
+                .ok_or("unproven cluster flow")?;
+            bindings.push(crate::cluster::publisher::Binding {
+                uri: item.binding.uri,
+                peer,
+                expires_at: item.binding.expires_at,
+            });
+        }
+        Ok((snapshot.revision, bindings))
+    }
+    /// Exact native revision and observed tuple recheck for owner-side delivery.
+    #[cfg(target_os = "linux")]
+    pub fn cluster_recheck(
+        &mut self,
+        aor: &str,
+        contact: &str,
+        peer: SocketAddr,
+        revision: u64,
+        now: u64,
+    ) -> bool {
+        if self.received_udp || self.durable_udp.is_some() || !self.flows.is_empty() {
+            return false;
+        }
+        self.registrar
+            .recheck(now, aor, revision, None)
+            .is_ok_and(|snapshot| {
+                snapshot.bindings.iter().any(|b| {
+                    b.binding.uri == contact
+                        && b.binding
+                            .flow
+                            .as_deref()
+                            .and_then(|flow| flow.parse::<SocketAddr>().ok())
+                            == Some(peer)
+                })
+            })
+    }
     /// Resolve the highest-priority live host-validated flow for a local AoR.
     pub fn resolve(&mut self, aor: &str, now: u64) -> Option<Resolved> {
         let allowed = self.durable_udp.clone();

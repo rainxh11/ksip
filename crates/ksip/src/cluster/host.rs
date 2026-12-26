@@ -62,8 +62,13 @@ impl PrivateDir {
         }
         Ok(Self(file))
     }
-    fn socket_path(&self) -> String {
-        format!("/proc/self/fd/{}/cluster.sock", self.0.as_raw_fd())
+    fn socket_path(&self, delivery: bool) -> String {
+        let name = if delivery {
+            "delivery.sock"
+        } else {
+            "cluster.sock"
+        };
+        format!("/proc/self/fd/{}/{name}", self.0.as_raw_fd())
     }
     fn open_file(&self, name: &CStr, flags: i32) -> io::Result<File> {
         // SAFETY: fd is a live owned directory descriptor and name is a static NUL-terminated basename.
@@ -130,10 +135,22 @@ pub struct VerifiedStream {
     stream: UnixStream,
     peer: Peer,
 }
+impl VerifiedStream {
+    pub(crate) fn into_parts(self) -> (UnixStream, Peer) {
+        (self.stream, self.peer)
+    }
+}
 
 /// The listener never unlinks an existing path; stale sockets require operator cleanup.
 pub fn bind(dir: &PrivateDir) -> io::Result<UnixListener> {
-    let listener = UnixListener::bind(dir.socket_path())?;
+    bind_socket(dir, false)
+}
+/// Separate fixed-name socket for owner-mediated delivery.
+pub fn bind_delivery(dir: &PrivateDir) -> io::Result<UnixListener> {
+    bind_socket(dir, true)
+}
+fn bind_socket(dir: &PrivateDir, delivery: bool) -> io::Result<UnixListener> {
+    let listener = UnixListener::bind(dir.socket_path(delivery))?;
     listener.set_nonblocking(true)?;
     Ok(listener)
 }
@@ -147,7 +164,14 @@ pub fn accept(listener: &UnixListener, peer: Peer) -> io::Result<VerifiedStream>
 /// Bounded nonblocking connect. Call from startup or a worker, never from the
 /// SIP packet loop; an unavailable peer is not retried automatically.
 pub fn connect(dir: &PrivateDir, peer: Peer) -> io::Result<VerifiedStream> {
-    let path = dir.socket_path();
+    connect_socket(dir, peer, false)
+}
+/// Connect to the separate delivery socket using identical peer verification.
+pub fn connect_delivery(dir: &PrivateDir, peer: Peer) -> io::Result<VerifiedStream> {
+    connect_socket(dir, peer, true)
+}
+fn connect_socket(dir: &PrivateDir, peer: Peer, delivery: bool) -> io::Result<VerifiedStream> {
+    let path = dir.socket_path(delivery);
     let bytes = path.as_bytes();
     // SAFETY: sockaddr_un is a plain C structure for which all-zero is valid.
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };

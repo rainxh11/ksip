@@ -183,6 +183,25 @@ pub struct RegistrarConfig {
     pub persistence: Option<RegistrarPersistence>,
     /// Direct authenticated UDP only; source flow is never persisted.
     pub received_udp: bool,
+    pub cluster: Option<RegistrarCluster>,
+}
+
+/// Fixed same-host peer identities are supplied and fenced by the supervisor.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrarCluster {
+    pub role: String,
+    pub node: u64,
+    pub epoch: u64,
+    pub peer_node: u64,
+    pub peer_epoch: u64,
+    pub peer_uid: u32,
+    pub peer_pid: u32,
+    pub peer_sip: SocketAddr,
+    pub socket_dir: String,
+    pub checkpoint_dir: Option<String>,
+    pub tenant: String,
+    pub aors: Vec<String>,
 }
 
 /// Host-only snapshot settings. Generation is an independent trusted boot fence.
@@ -409,6 +428,7 @@ struct RawRegistrar {
     persistence: Option<RegistrarPersistence>,
     #[serde(default)]
     received_udp: bool,
+    cluster: Option<RegistrarCluster>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -636,6 +656,66 @@ fn load_registrar(
         )?;
         let credentials = ksip_registrar::auth::Credentials::parse(&bytes, realm)
             .map_err(|_| ConfigError("invalid registrar credentials"))?;
+        if let Some(c) = &setting.cluster {
+            let valid_path = |s: &str| {
+                let p = Path::new(s);
+                s.len() <= 1024
+                    && p.is_absolute()
+                    && !p
+                        .components()
+                        .any(|v| matches!(v, Component::CurDir | Component::ParentDir))
+            };
+            let aors = credentials.aors();
+            let mut seen = std::collections::BTreeSet::new();
+            if setting.received_udp
+                || setting.persistence.is_some()
+                || !matches!(c.role.as_str(), "owner" | "replica")
+                || c.node == 0
+                || c.epoch == 0
+                || c.peer_node == 0
+                || c.peer_epoch == 0
+                || c.node == c.peer_node
+                || c.peer_pid == 0
+                || c.peer_pid > i32::MAX as u32
+                || c.peer_uid == u32::MAX
+                || c.peer_sip.ip().is_unspecified()
+                || c.peer_sip.ip().is_multicast()
+                || c.peer_sip.port() == 0
+                || matches!(c.peer_sip, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.ip().to_ipv4_mapped().is_some())
+                || matches!(c.peer_sip.ip(), IpAddr::V4(ip) if ip.is_broadcast())
+                || c.peer_sip == advertised
+                || !valid_path(&c.socket_dir)
+                || (c.role == "replica"
+                    && c.checkpoint_dir.as_deref().is_none_or(|s| !valid_path(s)))
+                || (c.role == "owner" && c.checkpoint_dir.is_some())
+                || c.tenant.is_empty()
+                || c.tenant.len() > 128
+                || !c
+                    .tenant
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                || c.aors.is_empty()
+                || c.aors.len() > 64
+                || c.aors.iter().any(|a| {
+                    let user = a
+                        .strip_prefix("sip:")
+                        .and_then(|s| s.strip_suffix(realm))
+                        .and_then(|s| s.strip_suffix('@'));
+                    !seen.insert(a)
+                        || (c.role == "owner" && !aors.contains(a))
+                        || (c.role == "replica" && aors.contains(a))
+                        || a.len() > 512
+                        || user.is_none_or(|u| {
+                            u.is_empty()
+                                || !u
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                        })
+                })
+            {
+                return Err(ConfigError("invalid registrar cluster configuration"));
+            }
+        }
         if let Some(p) = &setting.persistence {
             let path = Path::new(&p.directory);
             let key = p
@@ -678,6 +758,7 @@ fn load_registrar(
             advertised,
             persistence: setting.persistence,
             received_udp: setting.received_udp,
+            cluster: setting.cluster,
         })
     }
 }
@@ -1032,6 +1113,25 @@ impl Config {
         if raw.registrar.is_some() && (raw.proxy.is_some() || csharp_clock) {
             return Err(ConfigError("incompatible registrar configuration"));
         }
+        if let Some(cluster) = raw.registrar.as_ref().and_then(|r| r.cluster.as_ref())
+            && ((cluster.peer_sip.port() == raw.server.listen.port()
+                && (raw.server.listen.ip().is_unspecified()
+                    || cluster.peer_sip.ip() == raw.server.listen.ip()))
+                || raw.websocket.is_some()
+                || raw.stream.is_some()
+                || raw.outbound.is_some()
+                || raw.access.is_some()
+                || raw.reload.is_some()
+                || raw.services.is_some()
+                || raw.media.is_some()
+                || raw.media_webrtc.is_some()
+                || raw.dispatcher.is_some()
+                || raw.cdr.is_some()
+                || raw.maintenance.is_some()
+                || raw.routing.allow_edits)
+        {
+            return Err(ConfigError("incompatible registrar cluster configuration"));
+        }
         if raw.registrar.as_ref().is_some_and(|r| r.received_udp)
             && (raw
                 .registrar
@@ -1340,6 +1440,35 @@ mod outbound_tests {
 #[cfg(test)]
 mod durable_config_tests {
     use super::*;
+    #[test]
+    fn cluster_requires_fenced_strict_isolated_udp() {
+        let dir = std::env::temp_dir().join(format!("ksip-cluster-config-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("users.ha1"), "alice:sip.lab.invalid:3ebb10d34efb8026740b4762f71a19367e06e4a78bafc98ffe2db7a640aef5fc\n").unwrap();
+        std::fs::write(dir.join("router.wasm"), b"synthetic component").unwrap();
+        let base = "[server]\nlisten='127.0.0.1:5060'\nworkers=1\nqueue_capacity=8\n[routing]\ncomponent='router.wasm'\n[application]\ndomain='sip.lab.invalid'\n[registrar]\ncredentials='users.ha1'\nnonce_ttl_seconds=30\nadvertised='127.0.0.1:5060'\n[registrar.cluster]\nrole='replica'\nnode=1\nepoch=1\npeer_node=2\npeer_epoch=1\npeer_uid=1000\npeer_pid=42\npeer_sip='127.0.0.1:5061'\nsocket_dir='/tmp/socket'\ncheckpoint_dir='/tmp/checkpoint'\ntenant='test'\naors=['sip:bob@sip.lab.invalid']\n";
+        let path = dir.join("server.toml");
+        std::fs::write(&path, base).unwrap();
+        assert!(Config::load(&path).is_ok());
+        for bad in [
+            base.replace("sip:bob@sip.lab.invalid", "sip:alice@sip.lab.invalid"),
+            base.replace("sip:bob@sip.lab.invalid", "sip:bob@other.invalid"),
+            base.replace("peer_pid=42", "peer_pid=0"),
+            base.replace("peer_node=2", "peer_node=1"),
+            base.replace("127.0.0.1:5061", "127.0.0.1:5060"),
+            base.replace("127.0.0.1:5061", "224.0.0.1:5061"),
+            base.replace("checkpoint_dir='/tmp/checkpoint'", ""),
+            base.replace(
+                "[registrar.cluster]",
+                "received_udp=true\n[registrar.cluster]",
+            ),
+            format!("{base}\n[websocket]\nws_listen='127.0.0.1:8080'\n"),
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(Config::load(&path).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn received_udp_is_opt_in_and_rejects_mixed_profiles() {
         let dir = std::env::temp_dir().join(format!("ksip-received-config-{}", std::process::id()));
