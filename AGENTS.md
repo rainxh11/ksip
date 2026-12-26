@@ -45,6 +45,11 @@ described by the plan. Never count scaffolding as an accepted feature.
   Check references including stopped containers and skip active builds,
   current and rollback releases, required toolchains, persistent data and
   unrelated projects. Report space recovered. Do not overlap cleanup runs.
+- Reuse the shared `ksip-cache` for compatible sequential Forge jobs.
+  When isolation requires a new target volume or a one-off lab image,
+  release it after the last dependent check. Keep offline dependency
+  stores available. A name in a build script alone does not make a
+  regenerable target volume active.
 - Run the plan's quality gates through Forge and the relevant SDK tools.
   Validate real components in Wasmtime. Exercise negative cases, quotas,
   concurrency and failure recovery. Keep labs isolated with synthetic data.
