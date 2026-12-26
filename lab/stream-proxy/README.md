@@ -8,7 +8,14 @@ INVITE/ACK followed by reverse BYE/200 on the same flow, rejection of an
 untrusted source port and a same-tuple reconnect while state remains. It also
 checks outbound TCP/mTLS, a wrong TLS server name with no UDP fallback, failure
 after a send without replay, and distinct inbound/outbound mTLS flows. The
-TLS reconnect check may instead be blocked by the operating system's TCP
+[unavailable destination](../../docs/adr/transaction.md#upstream-service-unavailability)
+case also checks that a UDP peer's 503 becomes a clean, tagged 500 on
+both TCP and mutual TLS ingress. It checks the downstream ACK, waits
+800 ms before sending the caller ACK, then uses the same connection
+for a separate CANCEL case. The client fails on an extra response, an
+early close or exposure of the downstream Retry-After or marker.
+
+The TLS reconnect check may instead be blocked by the operating system's TCP
 TIME_WAIT; this is reported separately and does not prove server-side TLS flow
 reuse handling. Certificates are synthetic and generated in disposable volumes.
 
