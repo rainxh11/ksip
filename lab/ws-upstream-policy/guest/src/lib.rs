@@ -18,10 +18,18 @@ impl Guest for Fixture {
                                 .bytes()
                                 .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
                     }));
+        let offline_mobile = m.listener != "pbx-offline"
+            || m.request_uri
+                .strip_prefix("sip:m-")
+                .and_then(|uri| uri.strip_suffix("@local.sip"))
+                .is_some_and(|user| user.contains('.'));
         if !allowed_request
+            || !offline_mobile
             || !m.source_address.is_empty()
-            || !(m.listener.is_empty() || (m.listener == "pbx-inbound" && m.method == "INVITE"))
-            || (m.listener == "pbx-inbound"
+            || !(m.listener.is_empty()
+                || (matches!(m.listener.as_str(), "pbx-inbound" | "pbx-offline")
+                    && m.method == "INVITE"))
+            || (matches!(m.listener.as_str(), "pbx-inbound" | "pbx-offline")
                 && !matches!(m.protocol, ksip::routing::types::Transport::Udp))
             || (m.listener.is_empty() && !matches!(m.protocol, ksip::routing::types::Transport::Ws))
             || m.transaction_id.is_some()
@@ -32,7 +40,9 @@ impl Guest for Fixture {
             return Ok(Decision::Drop);
         }
         Ok(Decision::Relay(Target {
-            uri: if m.listener == "pbx-inbound" && m.revision != u64::MAX {
+            uri: if matches!(m.listener.as_str(), "pbx-inbound" | "pbx-offline")
+                && m.revision != u64::MAX
+            {
                 m.request_uri
             } else {
                 format!("sip:{}", env!("KSIP_WS_POLICY_TARGET"))

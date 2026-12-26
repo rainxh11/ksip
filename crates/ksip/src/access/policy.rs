@@ -39,6 +39,12 @@ pub struct Completion {
     pub revision: u64,
     pub allow: bool,
 }
+/// Native attestation of one configured mobile alias with no live flow.
+/// `sip_user` is the full configured upstream username, including `.tenant`.
+pub struct OfflineMobile<'a> {
+    pub sip_user: &'a str,
+    pub tenant: &'a str,
+}
 struct Job {
     id: u64,
     revision: u64,
@@ -46,6 +52,7 @@ struct Job {
     method: &'static str,
     uri: String,
     inbound: bool,
+    offline: bool,
 }
 struct ResultItem {
     completion: Completion,
@@ -232,6 +239,7 @@ impl PolicyWorker {
             method,
             uri,
             inbound: false,
+            offline: false,
         })
     }
 
@@ -291,6 +299,68 @@ impl PolicyWorker {
             method: "INVITE",
             uri: format!("sip:{user}@{}", self.domain),
             inbound: true,
+            offline: false,
+        })
+    }
+    /// Submit only after native authentication and an unambiguous configured
+    /// mobile/device lookup has established there is no live WS flow. The
+    /// caller rechecks the exact user, tenant, inactivity and transaction at commit.
+    #[allow(clippy::too_many_arguments)] // Keep native identity and trust attestations explicit.
+    pub fn submit_offline_inbound(
+        &self,
+        id: u64,
+        revision: u64,
+        request: &Message,
+        peer: SocketAddr,
+        authenticated: bool,
+        offline: Option<OfflineMobile<'_>>,
+        deadline: Instant,
+    ) -> Result<(), SubmitError> {
+        let now = Instant::now();
+        if deadline <= now {
+            return Err(SubmitError::Expired);
+        }
+        if deadline.saturating_duration_since(now) > Duration::from_secs(32)
+            || id == 0
+            || revision == 0
+            || peer != self.upstream
+            || !authenticated
+        {
+            return Err(SubmitError::Invalid);
+        }
+        let mobile = offline.ok_or(SubmitError::Invalid)?;
+        let tenant = mobile.tenant;
+        let user = mobile.sip_user;
+        if tenant.is_empty()
+            || tenant.len() > 128
+            || !tenant
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            || user.len() > 128
+            || !user
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+            || user
+                .strip_prefix("m-")
+                .and_then(|s| s.strip_suffix(&format!(".{tenant}")))
+                .is_none_or(str::is_empty)
+        {
+            return Err(SubmitError::Invalid);
+        }
+        let StartLine::Request { method, uri } = request.start_line() else {
+            return Err(SubmitError::Invalid);
+        };
+        if method != "INVITE" || uri != &format!("sip:{user}@{}", self.domain) {
+            return Err(SubmitError::Invalid);
+        }
+        self.enqueue(Job {
+            id,
+            revision,
+            deadline,
+            method: "INVITE",
+            uri: uri.clone(),
+            inbound: true,
+            offline: true,
         })
     }
     fn enqueue(&self, job: Job) -> Result<(), SubmitError> {
@@ -345,7 +415,9 @@ fn evaluate(policy: &Policy, job: &Job) -> bool {
             method: job.method.into(),
             request_uri: job.uri.clone(),
             source_address: String::new(),
-            listener: if job.inbound {
+            listener: if job.offline {
+                "pbx-offline".into()
+            } else if job.inbound {
                 "pbx-inbound".into()
             } else {
                 String::new()
@@ -566,6 +638,130 @@ mod tests {
             !output(&worker).allow,
             "guest's unrelated network target must be denied"
         );
+        let offline_request = message("INVITE", "sip:m-e2e.mobile.2251399624@local.sip");
+        let proof = || {
+            Some(OfflineMobile {
+                sip_user: "m-e2e.mobile.2251399624",
+                tenant: "2251399624",
+            })
+        };
+        worker
+            .submit_offline_inbound(30, 17, &offline_request, target, true, proof(), deadline())
+            .unwrap();
+        assert_eq!(
+            output(&worker),
+            Completion {
+                id: 30,
+                revision: 17,
+                allow: true
+            }
+        );
+        assert_eq!(
+            worker.submit_offline_inbound(
+                31,
+                17,
+                &offline_request,
+                other_peer,
+                true,
+                proof(),
+                deadline()
+            ),
+            Err(SubmitError::Invalid)
+        );
+        assert_eq!(
+            worker.submit_offline_inbound(
+                31,
+                17,
+                &offline_request,
+                target,
+                false,
+                proof(),
+                deadline()
+            ),
+            Err(SubmitError::Invalid)
+        );
+        assert_eq!(
+            worker.submit_offline_inbound(31, 17, &offline_request, target, true, None, deadline()),
+            Err(SubmitError::Invalid)
+        );
+        let wrong_tenant = Some(OfflineMobile {
+            sip_user: "m-e2e.mobile.2251399624",
+            tenant: "other",
+        });
+        assert_eq!(
+            worker.submit_offline_inbound(
+                31,
+                17,
+                &offline_request,
+                target,
+                true,
+                wrong_tenant,
+                deadline()
+            ),
+            Err(SubmitError::Invalid)
+        );
+        let wrong_alias = Some(OfflineMobile {
+            sip_user: "m-other.2251399624",
+            tenant: "2251399624",
+        });
+        assert_eq!(
+            worker.submit_offline_inbound(
+                31,
+                17,
+                &offline_request,
+                target,
+                true,
+                wrong_alias,
+                deadline()
+            ),
+            Err(SubmitError::Invalid)
+        );
+        let desktop = message("INVITE", "sip:d-e2e.mobile.2251399624@local.sip");
+        let desktop_proof = Some(OfflineMobile {
+            sip_user: "d-e2e.mobile.2251399624",
+            tenant: "2251399624",
+        });
+        assert_eq!(
+            worker.submit_offline_inbound(
+                31,
+                17,
+                &desktop,
+                target,
+                true,
+                desktop_proof,
+                deadline()
+            ),
+            Err(SubmitError::Invalid)
+        );
+        let foreign = message("INVITE", "sip:m-e2e.mobile.2251399624@other.invalid");
+        assert_eq!(
+            worker.submit_offline_inbound(31, 17, &foreign, target, true, proof(), deadline()),
+            Err(SubmitError::Invalid)
+        );
+        assert_eq!(
+            worker.submit_offline_inbound(
+                31,
+                17,
+                &offline_request,
+                target,
+                true,
+                proof(),
+                Instant::now()
+            ),
+            Err(SubmitError::Expired)
+        );
+        worker
+            .submit_offline_inbound(
+                32,
+                u64::MAX,
+                &offline_request,
+                target,
+                true,
+                proof(),
+                deadline(),
+            )
+            .unwrap();
+        assert!(!output(&worker).allow);
         let wrong_target =
             SocketAddr::new(target.ip(), if target.port() == 5091 { 5092 } else { 5091 });
         let denied = make(wrong_target, true);
@@ -580,6 +776,10 @@ mod tests {
         assert!(!output(&denied).allow);
         denied
             .submit_inbound(13, 16, &invite, target, true, Some("1002"), deadline())
+            .unwrap();
+        assert!(!output(&denied).allow);
+        denied
+            .submit_offline_inbound(33, 18, &offline_request, target, true, proof(), deadline())
             .unwrap();
         assert!(!output(&denied).allow);
     }
