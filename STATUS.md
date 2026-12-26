@@ -7,24 +7,37 @@ selected groups of laboratory checks across multiple releases. It did
 not measure the complete module catalog, every Saylo route or a single
 deployable release. There is no defensible whole-project percentage yet.
 
-| Scope | Reviewed source | Acceptance |
+| Candidate lab scope | Reviewed source | Acceptance |
 |---|---:|---:|
-| Named P0–P4 and Saylo lab groups across builds | 32/32 (100%) | 32/32 (100%) |
-| Unified runner profiles named in the plan | 1/5 (20%) | 1/5 (20%) |
-| Private Android suite on the ACK release | 6/6 (100%) | 6/6 (100%) |
-| Private browser suite on the ACK release | 10/10 (100%) | 10/10 (100%) |
+| Five planned runner profiles | 5/5 (100%) | 5/5 (100%) |
+| Fault, services and low-rate traffic profiles | 3/3 (100%) | 3/3 (100%) |
+| Private Android scenarios | 6/6 (100%) | 6/6 (100%) |
+| Private browser scenarios | 10/10 (100%) | 10/10 (100%) |
+| **Total for these profiles and scenarios** | **24/24 (100%)** | **24/24 (100%)** |
 | **Total production migration** | **Unmeasured** | **Open** |
 
-Rows overlap and cannot be added. The unified entry point runs basic SIP.
-Media, deferred calls, cluster and reference currently have separate
-commands. Fault injection also uses dedicated commands. The next release
-gate is to validate one image and policy set across the required Saylo
-flows and reconcile the phone's 403 during a crossed BYE. Compare the
-deployment's remaining routes and external effects, including any
-required presence or feature subscriptions, against the private reference.
-Record the security review, sustained capacity and recovery evidence,
-artifact provenance, shadow decisions and rollback drill before seeking
-approval for a canary. P5 specialist services are deployment-dependent.
+Each row counts its named test profiles or client scenarios once. The
+[full evidence](docs/replacement-progress.md#one-candidate-across-the-public-and-private-labs)
+records the candidate from `8cbb8dd`, commands, owners and failures.
+The [runner](deploy/lab/README.md) passed all six serial gates plus
+the two opt-in suites. Strict comparison remains **3/4, exit 1**.
+Migration acceptance is **4/4, exit 0** with only the approved 180.
+The two load runs completed 360 calls at one call per second.
+
+Both private suites passed on the candidate with the original access
+policy and real push gateway. The first Android run lost connectivity to
+its test controller. A loopback retry passed. The phone returned 403 to
+an early UPDATE in both runs and a crossed BYE in the first. The
+[wire regressions](docs/replacement-progress.md#additional-candidate-checks)
+verified the proxy preserved both responses. The previous VPS edge was
+restored and verified idle.
+
+Open work includes handset compatibility, private reference comparisons,
+desk-phone subscription requirements, sustained capacity, a long soak,
+deployment [security review](docs/security-boundaries.md), trusted
+release provenance and production recovery procedures. Review shadow
+decisions and obtain operational approval before a canary. The laboratory
+rollback exercised a drained edge and restart-based recovery.
 
 ## Candidate validation on 2026-12-26
 
@@ -33,8 +46,8 @@ and dual-device validation](docs/replacement-progress.md#register-replay-capacit
 The linked evidence includes commands, exit codes and the original 502.
 The candidate returned 503 locally at capacity and was tested on the
 VPS using a simulated push receiver. The ACK release and original push
-gateway were restored. The complete Android and browser suites still
-need to run together on the chosen release.
+gateway were restored. The subsequent candidate run above used the
+original push gateway.
 
 | Candidate checks | Source | Acceptance |
 |---|---:|---:|
@@ -45,7 +58,8 @@ need to run together on the chosen release.
 
 Forge v0.2.2 formatting, Clippy and 921 Rust tests passed in Linux Docker,
 including 18 tests run separately. All 54 evidence audit tests passed.
-The 19:33 local Docker review recovered zero bytes.
+The 19:33 and 20:04 local Docker reviews recovered zero bytes. The
+second review preserved the active suite and shared fixtures.
 
 ## Module replacement and Saylo migration
 
@@ -61,9 +75,8 @@ See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
 - The [basic Compose suite](docs/replacement-progress.md#basic-compose-entry-point)
-  passed 14/14 checks in two isolated Asterisk assignments. The unified
-  command currently covers only the basic profile. The table below
-  measures this verification work separately from the roadmap.
+  passed 14/14 checks in two isolated Asterisk assignments. The table
+  below records the earlier basic and transfer checks separately.
 
 | Verified area | Source | Acceptance |
 |---|---:|---:|

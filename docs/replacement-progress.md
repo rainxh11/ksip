@@ -28,6 +28,104 @@ production approval or claim of complete Kamailio equivalence.
 
 ## Evidence and boundaries
 
+### One candidate across the public and private labs
+
+On 2026-12-26 Terra 6.1 and the orchestrator integrated the
+[Linux runner](../deploy/lab/README.md). The orchestrator ran the
+following checks with the Forge 0.2.2 browser-edge release from
+`8cbb8dd`, tagged `ksip:replay-admission`. Its Docker image ID was
+`sha256:8ee3b6e19c641e83bc137449e61fc3a3fa34efcf801067603d0e94df1c5daf1d`.
+This identifies the server. The public SIP labs use their own Wasm
+fixtures. The private lab retained the same deployed access policy,
+signed push path and journal throughout the candidate run.
+
+| Gate | Evidence and exit |
+|---|---|
+| Runner | Linux Docker `sh -n` on the driver and suites and `sh deploy/lab/test-runner-contract.sh` exited 0. Fixtures check input rejection, order, isolation, failure propagation and image drift. |
+| Public suites | `sh deploy/lab/run-tests.sh --suite all` with the inputs in the README exited 0. All six result rows and final cleanup passed in `artifacts/plan-all-XXfKNEFh`. |
+| Basic and media | Asterisk A and B passed 7/7 each and drained. RTPengine NG lifecycle passed, followed by 8/8 media checks including bidirectional RTP and isolation after a rejected refresh. |
+| Deferred and cluster | Ten process gates passed, including live branches, offline devices, journal capacity and repeated churn. Both cluster gates passed against the candidate and older `ksip:outbound-f882fe3`. The restart upgrade and rollback lose live calls on process death. |
+| Reference and faults | 84/84 validator tests. Strict 3/4, exit 1. Only early CANCEL differed. Kamailio 6.0.1 sent CANCEL 200 and INVITE 487. KSIP forwarded one INVITE 180 between them. The [approved decision](adr/early-cancel.md) and independent checks passed 4/4, exit 0. All five fault checks passed, including a single branch across seven timeout INVITEs. |
+| Private web | The private forwarding runner exited 0 in all ten modes. Two direct calls, four forwarding conditions, original answer, two DND cases and two-way mute passed. Settings were restored, temporary rules removed and Asterisk idle after each case. |
+| Private mobile | Headless `Invoke-KsipCalls.ps1 -Scenario all` exited 0 on the loopback run. Both transfers and all four push and foreground answer/reject cases passed. The three [signaling and media audits](transfer-media.md) exited 0. Two REFERs, five NOTIFY transactions, five audio/mute checks, both background checks and 12/12 post-handoff receiver windows passed. |
+| VPS rollback | Recreated only the idle edge on the original release. Verified the original image, unchanged policy and journal mount, UID/GID 10001, zero restarts, 19 lab containers, five contacts and zero calls and channels. Removed the temporary VPS tag, both transfer archives and test tunnels. |
+| Packaging and overload | The [runtime and inventory checks](release-inventory.md) exited 0 with 16 Alpine packages and five inventory tests. The Docker loopback `python3 scripts/p0_stress.py /tmp/ksip` run exited 0 with 64 malformed inputs and 20/20 recovery probes. Sampled RSS rose from 5376 to 5384 KiB. |
+
+**Retries and unresolved behavior.** An earlier standalone deferred run
+finished its checks but the driver exited 2 after an edit during execution.
+Running reference and faults concurrently also collided on a fixed subnet.
+The complete serial run above used unchanged scripts and unique projects.
+The first Android attempt exited 1 after three successful cases when the
+emulator lost its controller connection during push accept. The retry
+used a fresh suite and a reverse loopback mapping for the test controller.
+The private wrapper now manages this mapping. Its cleanup was syntax
+checked after the run. The passing run used a manually managed mapping.
+The original application checkout was untouched.
+
+The attended transfer received an UPDATE between consultation ringing
+and final answer. The phone returned 403 in both runs. The first run
+also recorded a crossed BYE with a handset 403 and two successful local
+BYEs during attended teardown. The passing run used a remote BYE with
+200 followed by a local BYE with 200. A different order does not resolve
+the earlier rejection. The first run logged two SignalR errors, the
+second zero. The marker audits cannot prove dialog identity or uninterrupted
+audio during intentional hold.
+
+**Deployment scope.** Review of the private web and Flutter clients found
+REFER notifications and application presence through chat/SignalR. It
+found no active SIP SUBSCRIBE or PUBLISH calls in those clients. The legacy
+phone configuration separately supports feature keys (`as-feature-event`
+for forwarding and DND) and conditional `dialog` and `presence` relay for
+registered desk phones. Those routes and their event service have no
+equivalence evidence here. Do not enable unrestricted subscription relay
+or treat a successful web DND call as a desk-phone synchronization test.
+The public reference scenarios do not compare the full private deployment.
+
+### Additional candidate checks
+
+Terra 6.1 provided the initial crossed-call and traffic probes and the
+[security matrix](security-boundaries.md). The orchestrator added reverse
+response ordering, timing measurement, assertions and the services profile
+and ran these Linux Docker checks on the same release.
+
+- `sh deploy/lab/run-tests.sh --suite services` exited 0. All 12 SIP
+  cases passed in `artifacts/plan-services-XXJloCKc`. REST and both SQL
+  adapters passed positive and negative fixtures. Both application users
+  were denied writes. Stopping the real databases produced HTTP 503 with
+  no completed SELECT on each adapter. The test restored the databases
+  before the SIPp run. It used fixed test adapters with scoped credentials.
+- [Crossed BYE](../lab/access-server/README.md#crossed-bye-and-pre-answer-update)
+  exited 0 under Docker with no external network. The test used the binary
+  extracted for the inventory and the existing access policy fixture.
+  All eight combinations of BYE arrival order, response order and handset
+  status preserved the original transactions. Eight other dialogs ended
+  independently. The early UPDATE rejection and cleanup checks passed,
+  for 18/18 checks. This tests delivery of 403, without changing it to 200.
+- The first direct load run and `sh deploy/lab/run-tests.sh --suite load`
+  each exited 0 with 180/180 SIPp calls and zero active channels or calls
+  on Asterisk A at the end. Both used three 60-call batches at one call
+  per second. The four timing parser tests passed with
+  `python3 -B -m unittest test_load_probe` in the mounted lab directory.
+  The final runner contract and shell syntax checks exited 0.
+- The security matrix was checked against 34 existing paths and 21 test
+  function names. It records a source review. Deployment controls and
+  independent security review remain open.
+
+| Run and batch | p50 ms | p95 ms | p99 ms | KSIP memory after batch |
+|---|---:|---:|---:|---:|
+| Direct 1 | 52.577 | 56.829 | 57.950 | 2.938 MiB |
+| Direct 2 | 52.712 | 56.912 | 58.154 | 2.938 MiB |
+| Direct 3 | 50.063 | 54.297 | 58.961 | 2.938 MiB |
+| Runner 1 | 50.067 | 55.284 | 58.538 | 3.168 MiB |
+| Runner 2 | 49.886 | 56.999 | 62.222 | 3.379 MiB |
+| Runner 3 | 49.621 | 53.444 | 57.975 | 2.934 MiB |
+
+The timing endpoints are the first outbound INVITE and first matching
+inbound 200 at SIPp. Each p99 is the maximum of 60 samples under the
+nearest-rank rule. Evidence is under `artifacts/load-XXnhghAc` and
+`artifacts/plan-load-XXHAoiAN`. Memory snapshots are from Docker stats.
+Production concurrency, peak resource use and a long soak remain unmeasured.
+
 ### REGISTER replay capacity and dual-device calls
 
 On 2026-12-26 Terra 6.1 implemented the private SIP.js peer, the public
