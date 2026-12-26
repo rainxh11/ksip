@@ -3,7 +3,7 @@ set -eu
 : "${CARGO_TARGET_DIR:?target directory required}"
 : "${KSIP_PARKING_GENERATION_OUTPUT:?output directory required}"
 mkdir -p "$KSIP_PARKING_GENERATION_OUTPUT"
-for mode in allow deny; do
+for mode in allow deny deny-inbound trap-inbound; do
   KSIP_PARKING_POLICY_MODE=$mode forge build --offline --locked \
     --manifest-path lab/parking/generation-guest/Cargo.toml \
     --target wasm32-unknown-unknown --release

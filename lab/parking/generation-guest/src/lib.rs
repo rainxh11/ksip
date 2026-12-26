@@ -15,6 +15,13 @@ impl Guest for Fixture {
         if m.listener == "pbx-offline" && env!("KSIP_PARKING_POLICY_MODE") == "deny" {
             return Ok(Decision::Drop);
         }
+        if m.listener == "pbx-inbound" {
+            match env!("KSIP_PARKING_POLICY_MODE") {
+                "deny-inbound" => return Ok(Decision::Drop),
+                "trap-inbound" => panic!("synthetic inbound policy trap"),
+                _ => {}
+            }
+        }
         if !matches!(m.listener.as_str(), "" | "pbx-inbound" | "pbx-offline") { return Ok(Decision::Drop); }
         Ok(Decision::Relay(Target {
             uri: if m.listener == "pbx-inbound" || m.listener == "pbx-offline" { m.request_uri }

@@ -36,3 +36,9 @@ This is synthetic signaling evidence. It does not test an actual browser, Asteri
 This gate checks the committed legacy policy decision across a wait; it does not invoke a new guest event on resume or claim typed WIT, real Asterisk, browser media, or restart recovery coverage.
 
 An isolated run on the shared working tree after access generation commits `10925e5`, `ed6e1d5`, `4c4585d` and `13787f5` passed **6 scenarios**. The built server SHA-256 was `70fa3c9fbb5e7ea82e200cc9cb12c9e238eec247149451bd899cfb7b69c2923b`; concurrent unrelated checkout edits mean this is not clean-commit acceptance evidence. The two guest components had SHA-256 digests `d80960a1b4999bc321c14b5ba35a015d8262863a2760595a7d5b2c5ec1ef7cf4` (allow) and `3fc4bd2ed3c4b93c4e5b05f289ee2bc43dd9f89cfc72c906f63a0f3018bb08ae` (deny).
+
+## Pinned resume authorization
+
+`sh lab/parking/run-resume.sh` builds the real server and four test policy components in the same isolated Docker images and volumes as the reload gate. It checks a parked allow generation while the active generation denies inbound routing, then waits pinned to denying and trapping generations after activation of an allowing generation. The latter cases require a native 503, no WebSocket INVITE, one push and one cancellation even after a duplicate INVITE, followed by a complete successful call. Temporary signing keys and synthetic credentials are removed on exit.
+
+Generated artifacts are `/cache/guest/parking-generations/{allow,deny,deny-inbound,trap-inbound}.wasm` in the configured guest volume and `/cache/forge-target/debug/ksip` in the configured target volume. This is synthetic process-level signaling coverage, not browser, media, Asterisk or production acceptance.
