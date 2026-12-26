@@ -72,6 +72,10 @@ class Transfer:
         else:
             self.failed = True
 
+    def ready_for_refer(self):
+        return (not self.failed and self.position < len(self.expected)
+                and self.expected[self.position] == ("out", "req", "REFER", "refer"))
+
     def observe(self, event):
         self.events += 1
         if self.events > MAX_EVENTS:
@@ -178,7 +182,8 @@ class Transfer:
                 and all(self.diagnostics.values()))
 
 
-def audit(stream):
+def audit(stream, *, observer=None):
+    """Optionally check extra evidence against the current pre-event phase."""
     counts = {"transfer_phases_started": 0, "transfer_phases_passed": 0,
               "incoming_sequences": 0, "outgoing_invite_sequences": 0,
               "refer_transactions": 0, "notify_transactions": 0,
@@ -201,6 +206,8 @@ def audit(stream):
             break
         text = SGR.sub("", line.rstrip("\r\n"))
         counts["explicit_failures"] += bool(FAILURE.search(text))
+        if observer is not None and not observer(text, active, transfer):
+            counts["invalid_evidence"] += 1
         if text.startswith("E2E START "):
             case = text[len("E2E START "):]
             if active is not None or case not in CASES or (case in TRANSFERS and case in started):
