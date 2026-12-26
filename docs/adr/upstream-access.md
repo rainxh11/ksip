@@ -48,6 +48,35 @@ binding. This can leave a PBX contact until its own expiry.
   journal fails closed. Gateway acceptance cannot prove handset delivery.
   Operators still need a reconciliation and retention procedure.
 
+## Authorization after a mobile wake
+
+The legacy access component must grant two requests for a parked call.
+The initial `pbx-offline` decision permits a push. After authenticated
+registration commits, KSIP asks the **same generation** for a
+`pbx-inbound` grant before sending the INVITE to the phone. A reload
+only changes policy for new calls. The second `on-request` carries the
+original canonical INVITE target and the native wait revision. Contact,
+push credentials, message bodies and the actual connection stay native.
+An authenticated decline ends the wait without requesting delivery.
+
+Checking the registration leaves the wait unclaimed. A bounded worker
+has at most two seconds and cannot extend the wait deadline. A newer
+registration supersedes a pending decision. Before delivery the owner
+rechecks the transaction, scope, device, registration revision and live
+flow. A late grant cannot reverse CANCEL, expiration or disconnection.
+If policy denies, traps, times out or cannot be queued while the same
+wait and proof remain current, the owner returns 503 and cancels the
+push. A retransmission replays the final response without another push.
+
+Before upgrading, check both grants with the deployed policy and the
+qualified mobile address. A policy allowing only offline admission will
+now fail at delivery. Drain active calls and waits before replacing the
+process, including on rollback. Keep the matching previous image and
+policy together. Rolling back to a host without this check also removes
+the second authorization. This profile handles one identified offline
+device. It does not add a typed continuation event or append branches
+to an arbitrary active fork.
+
 ## In-dialog requests
 
 The access owner retains each real Contact and exposes a proxy address

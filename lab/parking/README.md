@@ -31,13 +31,15 @@ This is synthetic signaling evidence. It does not test an actual browser, Asteri
 
 ## Signed reload during parked calls
 
-`sh lab/parking/run-reload.sh` builds the current server and two real legacy policy components using the same offline Docker images and configurable target and guest volumes. It starts a separate synthetic access fixture with a temporary signing key, then exercises signed generation changes while native INVITEs wait for registration. The fixture checks a deny generation, rejection of a stale candidate, a subsequent allow generation, retransmission, cancellation, reconnect and successful late branch teardown. It also waits for the old generation retirement records after native state drains. The test uses loopback only and deletes its temporary credentials and key on exit.
+`sh lab/parking/run-reload.sh` builds the current server and four real legacy policy components using the same offline Docker images and configurable target and guest volumes. The reload suite uses the allow and deny pair. It starts a separate synthetic access fixture with a temporary signing key, then exercises signed generation changes while native INVITEs wait for registration. The fixture checks a deny generation, rejection of a stale candidate, a subsequent allow generation, retransmission, cancellation, reconnect and successful late branch teardown. It also waits for the old generation retirement records after native state drains. The test uses loopback only and deletes its temporary credentials and key on exit.
 
-This gate checks the committed legacy policy decision across a wait; it does not invoke a new guest event on resume or claim typed WIT, real Asterisk, browser media, or restart recovery coverage.
+The current host makes a second legacy `on-request` call on resume. The [access decision](../../docs/adr/upstream-access.md#authorization-after-a-mobile-wake) describes the required grants. The separate resume gate distinguishes that check from simply remembering the initial offline decision.
 
 An isolated run on the shared working tree after access generation commits `10925e5`, `ed6e1d5`, `4c4585d` and `13787f5` passed **6 scenarios**. The built server SHA-256 was `70fa3c9fbb5e7ea82e200cc9cb12c9e238eec247149451bd899cfb7b69c2923b`; concurrent unrelated checkout edits mean this is not clean-commit acceptance evidence. The two guest components had SHA-256 digests `d80960a1b4999bc321c14b5ba35a015d8262863a2760595a7d5b2c5ec1ef7cf4` (allow) and `3fc4bd2ed3c4b93c4e5b05f289ee2bc43dd9f89cfc72c906f63a0f3018bb08ae` (deny).
 
 ## Pinned resume authorization
+
+The runner first executes `failure_conformance --parking` in Wasmtime. Each of the three resume components must grant offline admission, return the expected inbound outcome (relay, drop or guest trap) and accept a subsequent offline request. The network test alone cannot distinguish a trap from an explicit denial because both produce 503.
 
 `sh lab/parking/run-resume.sh` builds the real server and four test policy components in the same isolated Docker images and volumes as the reload gate. It checks a parked allow generation while the active generation denies inbound routing, then waits pinned to denying and trapping generations after activation of an allowing generation. The latter cases require a native 503, no WebSocket INVITE, one push and one cancellation even after a duplicate INVITE, followed by a complete successful call. Temporary signing keys and synthetic credentials are removed on exit.
 
