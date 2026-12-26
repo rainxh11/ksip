@@ -1,6 +1,6 @@
 # KSIP release acceptance
 
-The Linux host entry point runs one suite or runs all six sequentially.
+The Linux host entry point runs one suite or all six release gates sequentially.
 It gives each suite a new evidence directory and a 30-minute deadline.
 Each invocation records the release image ID, per-suite exit codes and
 a final status. A failing suite stops the run. Read the status file as
@@ -47,6 +47,20 @@ use loopback-only Docker containers with the real extracted server,
 while the other suites use Compose. This command does not exercise the
 private mobile application, production service failover across machines
 or the separate instrumented Forge race fixtures.
+
+## Low-rate SIPp baseline
+
+Run `sh deploy/lab/run-tests.sh --suite load` separately. The six release
+gates in `all` exclude this opt-in timing run. Supply the same proxy component
+and candidate as for basic and reserve the same subnet. SIPp places three
+batches of 60 answered calls at one call per second through KSIP to Asterisk A.
+Each batch must complete all calls. The PBX must process 180 calls and
+finish with no channels or calls. Per-batch JSON reports nearest-rank p50,
+p95 and p99 milliseconds between the first transmitted INVITE and first
+matching 200 at SIPp. The probe rejects missing pairs, foreign batch IDs
+and negative intervals. Compare like-for-like runs on an idle host.
+Resource snapshots before and after each batch do not measure peak usage.
+This short run does not establish maximum throughput or long-term stability.
 
 ## Basic Compose acceptance
 

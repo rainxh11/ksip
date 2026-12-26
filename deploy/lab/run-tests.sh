@@ -2,13 +2,13 @@
 # Run from a Linux Docker host. Each suite gets fresh evidence and a deadline.
 set -eu
 usage() {
-    echo 'usage: sh deploy/lab/run-tests.sh --suite basic|media|deferred|cluster|reference|fault|all' >&2
+    echo 'usage: sh deploy/lab/run-tests.sh --suite basic|media|deferred|cluster|reference|fault|load|all' >&2
     exit 2
 }
 [ "$#" = 2 ] && [ "$1" = --suite ] || usage
 case "$2" in
     all) suites='basic media deferred cluster reference fault' ;;
-    basic|media|deferred|cluster|reference|fault) suites=$2 ;;
+    basic|media|deferred|cluster|reference|fault|load) suites=$2 ;;
     *) usage ;;
 esac
 cd "$(dirname "$0")/../.."
