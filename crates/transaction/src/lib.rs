@@ -5,6 +5,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
 mod access_update;
 pub mod deferred;
+pub mod dialog_events;
 mod dialog_target;
 pub mod digest_retry;
 pub mod edited_relay;
@@ -226,6 +227,7 @@ struct Dialog {
     media: bool,
     media_ready: bool,
     access_update_eligible: bool,
+    event: Option<dialog_events::ActiveDialog>,
     media_id: TransactionId,
     media_revision: u64,
 }
@@ -309,7 +311,9 @@ pub struct Engine {
     media_enabled: bool,
     transfer_enabled: bool,
     access_update_pbx: Option<SocketAddr>,
+    dialog_events: Option<dialog_events::Stream>,
     reliable_endpoints: Vec<flow::Endpoint>,
+    disconnected_endpoints: Vec<flow::Endpoint>,
     trusted_uri_users: Vec<String>,
 }
 
@@ -553,7 +557,9 @@ impl Engine {
             media_enabled: false,
             transfer_enabled: false,
             access_update_pbx: None,
+            dialog_events: None,
             reliable_endpoints: Vec::new(),
+            disconnected_endpoints: Vec::new(),
             trusted_uri_users: Vec::new(),
         }
     }
@@ -614,9 +620,17 @@ impl Engine {
     }
     fn expire_dialogs(&mut self, now: u64) -> Vec<Action> {
         let mut actions = Vec::new();
+        let stream = &mut self.dialog_events;
         self.dialogs.retain(|d| {
             if now < d.expires {
                 return true;
+            }
+            if let (Some(stream), Some(event)) = (stream.as_mut(), d.event) {
+                stream.record(
+                    event,
+                    dialog_events::Kind::Ended(dialog_events::EndReason::Expired),
+                    now,
+                );
             }
             if d.media {
                 actions.push(dialog_delete(d));
@@ -900,6 +914,16 @@ impl Engine {
                         && Some(d.callee_tag.as_str()) == tx.media_to_tag.as_deref()
                 }) {
                     dialog.media_ready = true;
+                    if let Some(stream) = self.dialog_events.as_mut() {
+                        dialog.event = stream.confirm(
+                            tx.id,
+                            tx.generation,
+                            now,
+                            &dialog.call_id,
+                            &dialog.caller_tag,
+                            &dialog.callee_tag,
+                        );
+                    }
                 }
             } else {
                 return vec![];
@@ -1189,7 +1213,8 @@ impl Engine {
         let flow::Endpoint::Reliable { peer, id, .. } = endpoint else {
             return false;
         };
-        if self.config.alternate.is_some()
+        if self.disconnected_endpoints.contains(&endpoint)
+            || self.config.alternate.is_some()
             || (Some(peer) != self.config.trusted_ingress && Some(peer) != self.config.upstream)
             || self.reliable_endpoints.len() >= 128
         {
@@ -1215,6 +1240,8 @@ impl Engine {
             return false;
         };
         self.reliable_endpoints.swap_remove(index);
+        self.disconnected_endpoints
+            .retain(|closed| *closed != endpoint);
         true
     }
     pub fn endpoint_for_peer(&self, peer: SocketAddr) -> flow::Endpoint {
@@ -1247,7 +1274,9 @@ impl Engine {
         now: u64,
     ) -> Outcome {
         let peer = endpoint.peer();
-        if self.endpoint_for_peer(peer) != endpoint {
+        if self.endpoint_for_peer(peer) != endpoint
+            || self.disconnected_endpoints.contains(&endpoint)
+        {
             return unhandled();
         }
         if !message
@@ -1849,13 +1878,21 @@ impl Engine {
                 );
             }
         }
+        if is_initial && let Some(stream) = self.dialog_events.as_mut() {
+            stream.prune(&self.transactions, &self.dialogs);
+        }
         let reserved_dialogs = self.dialogs.len()
             + self
                 .transactions
                 .iter()
                 .filter(|t| t.key.method == "INVITE" && t.last_status.is_none_or(|s| s < 200))
                 .count();
-        if self.transactions.len() >= self.config.max_transactions
+        if (is_initial
+            && self
+                .dialog_events
+                .as_ref()
+                .is_some_and(dialog_events::Stream::blocked))
+            || self.transactions.len() >= self.config.max_transactions
             || self.next_id == u64::MAX
             || (is_initial && reserved_dialogs >= self.config.max_transactions)
         {
@@ -2462,6 +2499,10 @@ impl Engine {
                 contact_target(&tx.original),
                 contact_target(&message),
             ) && self.dialogs.len() < self.config.max_transactions
+                && !self.disconnected_endpoints.contains(&tx.source_endpoint)
+                && tx
+                    .destination_endpoint
+                    .is_none_or(|endpoint| !self.disconnected_endpoints.contains(&endpoint))
             {
                 self.dialogs.push(Dialog {
                     call_id: fields.call_id.into(),
@@ -2488,6 +2529,7 @@ impl Engine {
                     media: true,
                     media_ready: false,
                     access_update_eligible: false,
+                    event: None,
                     media_id: tx.id,
                     media_revision: tx.revision,
                 });
@@ -2610,14 +2652,47 @@ impl Engine {
             if tx.key.method == "INVITE"
                 && tx.refresh.is_none()
                 && (200..300).contains(&status)
+                && self.dialogs.len() >= self.config.max_transactions
+                && !self.disconnected_endpoints.contains(&tx.source_endpoint)
+                && tx
+                    .destination_endpoint
+                    .is_none_or(|endpoint| !self.disconnected_endpoints.contains(&endpoint))
+                && let Ok(fields) = message.transaction_fields()
+                && let (Some(from), Some(to)) = (fields.from_tag, fields.to_tag)
+                && contact_target(&tx.original).is_some()
+                && contact_target(&message).is_some()
+                && !self.dialogs.iter().any(|d| {
+                    d.call_id == fields.call_id && d.caller_tag == from && d.callee_tag == to
+                })
+                && !self
+                    .dialog_events
+                    .as_ref()
+                    .is_some_and(|stream| stream.seen(fields.call_id, from, to))
+                && let Some(stream) = self.dialog_events.as_mut()
+            {
+                // The valid 2xx must still pass through. Without native dialog
+                // space its lifecycle cannot be reconstructed, so fail closed.
+                stream.untracked_confirmation();
+            }
+            if tx.key.method == "INVITE"
+                && tx.refresh.is_none()
+                && (200..300).contains(&status)
                 && let Ok(fields) = message.transaction_fields()
                 && let (Some(from), Some(to)) = (fields.from_tag, fields.to_tag)
                 && let (Some(caller_target), Some(callee_target)) =
                     (contact_target(&tx.original), contact_target(&message))
                 && self.dialogs.len() < self.config.max_transactions
+                && !self.disconnected_endpoints.contains(&tx.source_endpoint)
+                && tx
+                    .destination_endpoint
+                    .is_none_or(|endpoint| !self.disconnected_endpoints.contains(&endpoint))
                 && !self.dialogs.iter().any(|d| {
                     d.call_id == fields.call_id && d.caller_tag == from && d.callee_tag == to
                 })
+                && !self
+                    .dialog_events
+                    .as_ref()
+                    .is_some_and(|stream| stream.seen(fields.call_id, from, to))
             {
                 let ambiguous_access = tx.early_access_ambiguous
                     || tx
@@ -2670,9 +2745,22 @@ impl Engine {
                     media: tx.media_offered,
                     media_ready: true,
                     access_update_eligible: !ambiguous_access,
+                    event: None,
                     media_id: tx.id,
                     media_revision: tx.revision,
                 });
+                if let (Some(stream), Some(dialog)) =
+                    (self.dialog_events.as_mut(), self.dialogs.last_mut())
+                {
+                    dialog.event = stream.confirm(
+                        tx.id,
+                        tx.generation,
+                        now,
+                        &dialog.call_id,
+                        &dialog.caller_tag,
+                        &dialog.callee_tag,
+                    );
+                }
             }
             if previous_final.is_none() && tx.key.method == "BYE" && (200..300).contains(&status) {
                 let tags = tx
@@ -2692,10 +2780,19 @@ impl Engine {
                             })
                             .map(dialog_delete),
                     );
+                    let stream = &mut self.dialog_events;
                     self.dialogs.retain(|d| {
-                        !(d.call_id == tx.key.call_id
+                        let matches = d.call_id == tx.key.call_id
                             && ((d.caller_tag == from && d.callee_tag == to)
-                                || (d.caller_tag == to && d.callee_tag == from)))
+                                || (d.caller_tag == to && d.callee_tag == from));
+                        if matches && let (Some(stream), Some(event)) = (stream.as_mut(), d.event) {
+                            stream.record(
+                                event,
+                                dialog_events::Kind::Ended(dialog_events::EndReason::Bye),
+                                now,
+                            );
+                        }
+                        !matches
                     });
                 }
             }
