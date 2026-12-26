@@ -3,3 +3,4 @@ RUN apt-get update && apt-get install -y --no-install-recommends sip-tester=1:3.
 WORKDIR /lab
 COPY lab/faults /lab
 COPY lab/reference/cancel.xml /lab/cancel.xml
+COPY lab/reference/probe.sh /lab/reference-probe.sh

@@ -28,7 +28,8 @@ services:
     depends_on: [upstream]
   probe:
     build: {context: ../.., dockerfile: lab/reference/probe.Dockerfile}
-    command: ["python3", "/lab/probe.py"]
+    command: ["sh", "/lab/reference-probe.sh"]
+    cap_add: [NET_RAW]
     volumes: ["${REFERENCE_OUTPUT}:/artifacts"]
     depends_on: [ksip, upstream, alternate, capture]
     networks:

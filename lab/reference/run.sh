@@ -14,6 +14,7 @@ mkdir -p "$out/kamailio" "$out/ksip"
 docker build -t ksip:reference-lab -f Dockerfile .
 docker build --target dev -t ksip-dev:0.2.2 -f Dockerfile .
 docker build -t ksip-rust-sdk:0.1.0 -f sdks/rust/Dockerfile .
+docker run --rm -v "$root/lab/reference:/lab-reference:ro" -w /lab-reference --entrypoint python3 ksip-rust-sdk:0.1.0 -B -m unittest -v test_cancel_gate
 docker run --rm -v "$root:/workspace:ro" -v "$out:/output" -w /workspace ksip-rust-sdk:0.1.0 sh -c '
   CARGO_TARGET_DIR=/tmp/proxy-target forge build --manifest-path sdks/rust/Cargo.toml --locked --release --target wasm32-unknown-unknown --features proxy-lab &&
   wasm-tools component new /tmp/proxy-target/wasm32-unknown-unknown/release/ksip_rust_router.wasm -o /output/proxy.wasm &&
@@ -29,6 +30,8 @@ candidate_exit=$?
 REFERENCE_OUTPUT="$out/ksip" docker compose -p "$project" -f "$base" down --remove-orphans
 docker run --rm -v "$out:/artifacts:ro" -v "$root/lab/reference/compare.py:/compare.py:ro" --entrypoint python3 "${project}-probe" /compare.py
 compare_exit=$?
+docker run --rm -v "$out:/artifacts:ro" -v "$root/lab/reference/cancel_gate.py:/cancel_gate.py:ro" --entrypoint python3 "${project}-probe" /cancel_gate.py
+cancel_exit=$?
 set -e
-printf 'reference=%s candidate=%s comparison=%s\nartifacts=%s\n' "$reference_exit" "$candidate_exit" "$compare_exit" "$out"
-[ "$reference_exit" -eq 0 ] && [ "$candidate_exit" -eq 0 ] && [ "$compare_exit" -eq 0 ]
+printf 'reference=%s candidate=%s comparison=%s cancel_gate=%s\nartifacts=%s\n' "$reference_exit" "$candidate_exit" "$compare_exit" "$cancel_exit" "$out"
+[ "$reference_exit" -eq 0 ] && [ "$candidate_exit" -eq 0 ] && [ "$compare_exit" -eq 0 ] && [ "$cancel_exit" -eq 0 ]
