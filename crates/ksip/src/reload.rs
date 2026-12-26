@@ -66,24 +66,12 @@ impl Controller {
             .then(|| self.fallback.as_ref().cloned())
             .flatten()
     }
-    /// Called only by the ingress owner, before receiving the next datagram.
-    pub fn poll(
-        &mut self,
-        manager: &mut Manager,
-        engine: &mut ksip_transaction::Engine,
-        logger: &Logger,
-    ) {
-        let live = engine.live_generations();
-        if let Some(id) = self.poll_with(manager, &live, logger) {
-            engine.set_active_generation(id);
-        }
-    }
-    /// Serialized owners may use this without a transaction Engine. Apply any
-    /// returned generation to the owner's native pin before processing events.
+    /// The serialized owner supplies a current snapshot only when retirement
+    /// is due. Apply any returned generation before processing further events.
     pub fn poll_with(
         &mut self,
         manager: &mut Manager,
-        live_generations: &[u64],
+        live_generations: impl FnOnce() -> Vec<u64>,
         logger: &Logger,
     ) -> Option<u64> {
         let mut activated = None;
@@ -190,7 +178,7 @@ impl Controller {
             }
         }
         if !self.draining.is_empty() && Instant::now() >= self.next_collect {
-            let retired = manager.collect(live_generations);
+            let retired = manager.collect(&live_generations());
             for id in &retired {
                 event(logger, "Routing generation retired", Some(*id));
             }

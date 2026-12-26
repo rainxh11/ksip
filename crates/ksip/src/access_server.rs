@@ -647,13 +647,14 @@ impl Owner {
         let Some(reload) = &mut self.reload else {
             return Ok(());
         };
-        let live = self
-            .parking
-            .as_ref()
-            .map_or_else(Vec::new, |owner| owner.live_generations());
+        let live = || {
+            self.parking
+                .as_ref()
+                .map_or_else(Vec::new, |owner| owner.live_generations())
+        };
         if reload
             .controller
-            .poll_with(&mut reload.manager, &live, logger)
+            .poll_with(&mut reload.manager, live, logger)
             .is_some()
         {
             let generation = reload.manager.active();

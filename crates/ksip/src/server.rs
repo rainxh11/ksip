@@ -76,6 +76,13 @@ pub(crate) fn run_with_args(
     if csharp_proxy && dns_pin.is_some() {
         return Err("C# proxy requires a fixed upstream".into());
     }
+    if listen.is_some()
+        && config
+            .as_ref()
+            .is_some_and(|c| c.reload.is_some() && c.media.is_some())
+    {
+        return Err("media reload forbids listener overrides".into());
+    }
     if listen.is_some() && config.as_ref().is_some_and(|c| c.cdr.is_some()) {
         return Err("CDR profile forbids listener overrides".into());
     }
@@ -1023,7 +1030,18 @@ fn service_reload(state: &mut LoopState) {
         state.generations.as_mut(),
         state.engine.as_mut(),
     ) {
-        reload.poll(generations, engine, &state.logger);
+        let live = || {
+            let mut ids = engine.live_generations();
+            // A pending or uncertain NG delete can outlive both the BYE
+            // transaction and its dialog. Only plain sessions allow reload.
+            if let Some(media) = &state.media {
+                ids.extend(media.borrow().plain_generations());
+            }
+            ids
+        };
+        if let Some(id) = reload.poll_with(generations, live, &state.logger) {
+            engine.set_active_generation(id);
+        }
     }
 }
 fn service_cdr(state: &mut LoopState) {
