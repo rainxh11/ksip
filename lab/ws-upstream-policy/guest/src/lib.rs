@@ -124,4 +124,15 @@ impl exports::ksip::deferred::late_fork::Guest for Fixture {
         <Self as exports::ksip::deferred::policy::Guest>::resume(input)
     }
 }
+#[cfg(live_fork)]
+impl exports::ksip::deferred::live_fork::Guest for Fixture {
+    fn authorize(input: Admission) -> Resolution {
+        let Some((generation, _)) = *INIT.lock().unwrap() else { return Resolution::Deny; };
+        if generation == 0 || generation != input.generation || input.revision == 0
+            || input.registration_revision == 0 || !mobile_uri(&input.request_uri) {
+            return Resolution::Deny;
+        }
+        Resolution::Append
+    }
+}
 export!(Fixture);

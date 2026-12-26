@@ -17,11 +17,13 @@ world combined {
     export policy;
 }
 WIT
-for mode in allow deny deny-inbound trap-inbound typed-allow typed-deny typed-trap typed-oversize typed-schema typed-reject typed-registration-only typed-fork-allow typed-fork-deny typed-fork-trap typed-mismatch; do
+for mode in allow deny deny-inbound trap-inbound typed-allow typed-deny typed-trap typed-oversize typed-schema typed-reject typed-registration-only typed-fork-allow typed-fork-deny typed-fork-trap typed-live-allow typed-live-deny typed-live-trap typed-mismatch; do
   case "$mode" in
     typed-fork-allow) sed -i '/world combined {/,/^}/ { /    export policy;/a\    export late-fork;
     }' "$stage/wit/deferred/policy.wit" ;;
-    typed-mismatch) sed -i '/world combined {/,/^}/ { /    export late-fork;/d; }' "$stage/wit/deferred/policy.wit" ;;
+    typed-live-allow) sed -i '/world combined {/,/^}/ { /    export late-fork;/a\    export live-fork;
+    }' "$stage/wit/deferred/policy.wit" ;;
+    typed-mismatch) sed -i '/world combined {/,/^}/ { /    export late-fork;/d; /    export live-fork;/d; }' "$stage/wit/deferred/policy.wit" ;;
   esac
   # This last, deliberately incompatible guest exports the expected names
   # but gives resume an extra result variant. Change only the temporary WIT.

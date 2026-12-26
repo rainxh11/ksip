@@ -90,4 +90,19 @@ impl exports::ksip::deferred::late_fork::Guest for Fixture {
         }
     }
 }
+#[cfg(live_fork)]
+impl exports::ksip::deferred::live_fork::Guest for Fixture {
+    fn authorize(input: Admission) -> Resolution {
+        let Some((generation, _)) = *INIT.lock().unwrap() else { return Resolution::Deny; };
+        if generation == 0 || input.generation != generation || input.revision == 0
+            || input.registration_revision == 0 || input.request_uri != "sip:m-alice.blue@local.sip" {
+            return Resolution::Deny;
+        }
+        match env!("KSIP_PARKING_POLICY_MODE") {
+            "typed-live-deny" => Resolution::Deny,
+            "typed-live-trap" => panic!("synthetic live fork trap"),
+            _ => Resolution::Append,
+        }
+    }
+}
 export!(Fixture);
