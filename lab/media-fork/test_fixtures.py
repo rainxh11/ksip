@@ -47,6 +47,22 @@ class FixtureTests(unittest.TestCase):
         self.assertIn(';tag=fork-a', peer.field(reply, 'To'))
         self.assertEqual(peer.field(reply, 'Content-Length'), '3')
 
+    def test_early_response_has_dialog_metadata_and_sdp(self):
+        packet = ('INVITE sip:111@parallel.invalid SIP/2.0\r\nVia: first\r\n'
+                  'From: <sip:a@example.invalid>;tag=x\r\nTo: <sip:b@example.invalid>\r\n'
+                  'Call-ID: test\r\nCSeq: 1 INVITE\r\n'
+                  'Record-Route: <sip:proxy.invalid;lr>\r\nContent-Length: 0\r\n\r\n')
+        reply = peer.response(packet, 183, 'abc').decode()
+        self.assertTrue(reply.startswith('SIP/2.0 183 Session Progress\r\n'))
+        self.assertEqual(peer.field(reply, 'To'), '<sip:b@example.invalid>;tag=fork-a')
+        self.assertEqual(peer.field(reply, 'Record-Route'), '<sip:proxy.invalid;lr>')
+        self.assertEqual(peer.field(reply, 'Content-Type'), 'application/sdp')
+        self.assertEqual(peer.field(reply, 'Content-Length'), '3')
+        lab = object.__new__(probe.Lab)
+        lab.responses = [reply]
+        self.assertEqual(lab.early_reply('a'), reply)
+        self.assertIsNone(lab.early_reply('b'))
+
 
 if __name__ == '__main__':
     unittest.main()

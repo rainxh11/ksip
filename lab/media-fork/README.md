@@ -4,7 +4,7 @@ This opt-in Docker lab uses one real KSIP proxy, the existing `proxy-lab` routin
 
 The gate requires two distinct actual downstream INVITE branches and relay offers; bodyless 180 responses; a winner 200 with relay SDP; an ACK to that dialog; and two-way PCMU packets through RTPengine. It then requires a CANCEL matching the losing Via branch, a deliberately delayed real 487, the transaction ACK, and a successful NG delete specifically for that branch. The losing endpoint sends packets to its deleted relay port while the winner continues transmitting and receiving. Finally the winner sends BYE, gets 200, and the test requires a successful winner branch NG delete and an unknown-call-id relay query. Neither the fixture nor the probe sends delete requests to RTPengine.
 
-The losing endpoint has no SDP answer in this scenario, so this gate cannot show previously established losing-branch media stopping. SDP-bearing provisional responses and early media, upstream caller CANCEL, serial routing, PCMA, WebRTC, NAT, Asterisk interoperability and production readiness require separate tests. No such result is claimed here. Gate failure, an unexecuted gate, and fixture unit tests alone are not acceptance.
+The losing endpoint has no SDP answer in this scenario, so this gate cannot show previously established losing-branch media stopping. Serial routing, PCMA, WebRTC, NAT, Asterisk interoperability and production readiness require separate tests. No such result is claimed here. Gate failure, an unexecuted gate, and fixture unit tests alone are not acceptance.
 
 On a Linux Docker host, provide a separately built server image containing the fork/media runtime and the validated `proxy-lab` WebAssembly component. The server profile uses the opt-in `[proxy.group] media_single_dialog = true` assertion and fixes the only permitted endpoints in `server.toml`; use the same committed source for the server and component. The runner does not build images or pull missing ones. It needs the existing `ksip-dev:0.2.2` and `ksip-p1-sip-relay:mr26.1.1.9` images, and a free `172.29.98.0/24` subnet.
 
@@ -65,3 +65,14 @@ at each endpoint and a transaction ACK at each endpoint for its 487.
 The caller receives one aggregate 487, sends the non-2xx ACK, and waits
 through retention. Neither leg may stage an answer. Both relay sessions
 must disappear after one final delete per branch.
+
+## Early media
+
+Run `KSIP_MEDIA_FORK_SCENARIO=early sh lab/media-fork/run.sh` with the same
+image and component variables. Peer A sends a tagged 183 with SDP and starts
+PCMU. The probe requires bidirectional relay media and the branch answer
+before requesting its final 200. The final must retain the same To tag and
+rewritten SDP, including the relay port. The normal ACK, sibling CANCEL/487,
+winner BYE and independent cleanup checks then apply. The complete observed
+relay operation sequence requires exactly one successful answer for A.
+This scenario requires a live run to establish acceptance.

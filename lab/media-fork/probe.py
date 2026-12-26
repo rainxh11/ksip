@@ -131,6 +131,12 @@ class Lab:
                    and ';tag=fork-' + name in field(text, 'To')]
         return matches[0] if matches else None
 
+    def early_reply(self, name):
+        matches = [text for text in self.responses if text.startswith('SIP/2.0 183 ')
+                   and field(text, 'CSeq') == '1 INVITE'
+                   and ';tag=fork-' + name in field(text, 'To')]
+        return matches[0] if matches else None
+
     def reply(self, code, method):
         for text in self.responses:
             if text.startswith(f'SIP/2.0 {code} ') and field(text, 'CSeq').endswith(' ' + method):
@@ -186,7 +192,7 @@ def main():
     control('a', '180'); control('b', '180')
     lab.wait(lambda: lab.reply(180, 'INVITE'), 'no provisional response')
     scenario = os.environ.get('KSIP_MEDIA_FORK_SCENARIO', 'baseline')
-    assert scenario in ('baseline', 'late-200', 'overlap', 'caller-cancel'), 'unknown scenario'
+    assert scenario in ('baseline', 'late-200', 'overlap', 'caller-cancel', 'early'), 'unknown scenario'
     if scenario == 'caller-cancel':
         lab.sip.sendto(request('CANCEL', call, branch, to, uri), KSIP)
         lab.wait(lambda: lab.reply(200, 'CANCEL'), 'caller CANCEL not acknowledged')
@@ -208,6 +214,18 @@ def main():
         assert len([r for r in lab.responses if r.startswith('SIP/2.0 487 ')]) == 1
         print('PASS caller CANCEL, two branch 487 ACKs, one aggregate 487 and independent relay cleanup', flush=True)
         return
+    early = None
+    if scenario == 'early':
+        control('a', '183')
+        lab.wait(lambda: lab.early_reply('a'), 'tagged early SDP missing')
+        early = lab.early_reply('a')
+        assert field(early, 'Call-ID') == call[0], 'early Call-ID mismatch'
+        lab.port = media_port(early)
+        lab.wait(lambda: lab.operation('answer', a['branch']), 'early NG answer missing')
+        lab.wait(lambda: lab.winner >= 10 and control('a')['received'] >= 10,
+                 'bidirectional early PCMU missing')
+        assert not lab.reply(200, 'INVITE'), 'final response arrived before early media'
+        assert 'sent-200' not in [e['event'] for e in control('a')['timeline']], 'peer sent final before early media'
     if scenario == 'overlap':
         # Both containers use the host monotonic clock. Release both finals
         # before the caller ACKs either one, independent of arrival order.
@@ -225,6 +243,10 @@ def main():
         lab.wait(lambda: lab.dialog_reply('a'), 'winner 200 SDP not received')
     final = lab.dialog_reply('a')
     assert ';tag=fork-a' in field(final, 'To'), 'wrong winner dialog'
+    if early is not None:
+        assert field(final, 'To') == field(early, 'To'), 'final dialog tag differs from early dialog'
+        assert final.split('\r\n\r\n', 1)[1] == early.split('\r\n\r\n', 1)[1], 'final relay SDP differs from early SDP'
+        assert media_port(final) == lab.port, 'final relay port differs from early media'
     lab.port = media_port(final)
     target = re.search(r'<(sip:[^>]+)>', field(final, 'Contact'))
     assert target and target.group(1) == 'sip:111@172.29.98.11:5060', 'wrong dialog contact'

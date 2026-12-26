@@ -37,7 +37,7 @@ def relay_port(sdp):
 
 
 def response(request, code, body=''):
-    reason = {180: 'Ringing', 200: 'OK', 487: 'Request Terminated'}[code]
+    reason = {180: 'Ringing', 183: 'Session Progress', 200: 'OK', 487: 'Request Terminated'}[code]
     lines = [f'SIP/2.0 {code} {reason}']
     for name in ('Via', 'From', 'To', 'Call-ID', 'CSeq'):
         values = fields(request, name)
@@ -47,7 +47,7 @@ def response(request, code, body=''):
             if name == 'To' and ';tag=' not in value:
                 value += f';tag=fork-{NAME}'
             lines.append(f'{name}: {value}')
-    if code in (180, 200) and field(request, 'CSeq').endswith(' INVITE'):
+    if code in (180, 183, 200) and field(request, 'CSeq').endswith(' INVITE'):
         lines.extend(f'Record-Route: {value}' for value in fields(request, 'Record-Route'))
         lines.append(f'Contact: <sip:111@{IP}:5060>')
     if body:
@@ -130,11 +130,11 @@ def main():
                         elif action == 'start-rtp' and invite:
                             sending = True
                             result = {'ok': True}
-                        elif action in ('180', '200', '487') and invite:
+                        elif action in ('180', '183', '200', '487') and invite:
                             if action == '487' and 'CANCEL' not in events:
                                 raise ValueError('487 before CANCEL')
                             sdp = ''
-                            if action == '200':
+                            if action in ('183', '200'):
                                 sdp = (f'v=0\r\no=uas 1 1 IN IP4 {IP}\r\ns=lab\r\nc=IN IP4 {IP}\r\nt=0 0\r\n'
                                        'm=audio 12000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n')
                                 sending = True
