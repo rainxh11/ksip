@@ -12,6 +12,8 @@ pub mod edited_relay;
 mod emission;
 pub mod flow;
 mod fork;
+#[cfg(test)]
+mod fork_media_tests;
 pub mod parked_native;
 pub mod parking;
 use fork::ForkGroup;
@@ -1059,6 +1061,10 @@ impl Engine {
             return vec![];
         }
         let pending = tx.media_pending.take().expect("checked pending media");
+        let response_status = match pending.message.start_line() {
+            StartLine::Response { status, .. } => Some(*status),
+            _ => None,
+        };
         tx.revision = tx.revision.saturating_add(1);
         let rewritten = result
             .ok()
@@ -1090,7 +1096,16 @@ impl Engine {
             } else {
                 return vec![];
             }
-            return vec![send(pending.peer, &message)];
+            let actions = vec![send(pending.peer, &message)];
+            if phase == MediaPhase::Answer
+                && let Some(status) = response_status
+                && self.forks.iter().any(|group| group.contains(id))
+            {
+                return self
+                    .fork_response(id, status, handled(actions), now)
+                    .actions;
+            }
+            return actions;
         }
         tx.media_failed = true;
         let mut actions = vec![Action::MediaFailure {
