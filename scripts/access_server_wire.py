@@ -21,8 +21,16 @@ from urllib.parse import parse_qs
 
 HOST = "127.0.0.1"
 PBX_PORT = 5090
-TOKEN = secrets.token_hex(24)
-BAD_TOKEN = secrets.token_hex(24)
+def synthetic_token():
+    def encode(value):
+        return base64.urlsafe_b64encode(value).rstrip(b"=").decode()
+    # The synthetic introspection fixture attests the exact token; this is not
+    # a signed JWT and is never accepted outside the isolated test.
+    return ".".join((encode(b'{"alg":"RS256","typ":"JWT"}'), encode(b'{"sub":"alice"}'), encode(secrets.token_bytes(32))))
+
+
+TOKEN = synthetic_token()
+BAD_TOKEN = synthetic_token()
 PASSWORD = secrets.token_hex(24)
 BASIC = base64.b64encode(secrets.token_bytes(24)).decode()
 PASSED = []
@@ -183,7 +191,55 @@ def register(ws, pbx, seq):
     assert TOKEN not in result and PASSWORD not in result and not fields(result, "Authorization")
 
 
+def dialog_request(method, seq, reply, call_id):
+    contact = fields(reply, "Contact")
+    route = fields(reply, "Record-Route")
+    assert len(contact) == 1 and len(route) == 1
+    target = contact[0].split("<", 1)[1].split(">", 1)[0]
+    from_field, to_field = fields(reply, "From"), fields(reply, "To")
+    assert len(from_field) == 1 and len(to_field) == 1 and ";tag=" in to_field[0]
+    return (f"{method} {target} SIP/2.0\r\nVia: SIP/2.0/WS browser.invalid;branch=z9hG4bK{secrets.token_hex(8)};rport\r\n"
+            f"From: {from_field[0]}\r\nTo: {to_field[0]}\r\nCall-ID: {call_id}\r\n"
+            f"CSeq: {seq} {method}\r\nMax-Forwards: 70\r\nRoute: {route[0]}\r\nContent-Length: 0\r\n\r\n")
+
+
+def receive_final(ws):
+    for _ in range(8):
+        value = ws.recv()
+        if value.startswith("SIP/2.0 200 "):
+            return value
+        assert value.startswith("SIP/2.0 1"), "unexpected call response"
+    raise AssertionError("no final response")
+
+
+def call(ws, pbx, label="allowed INVITE, 2xx ACK and BYE across WS and UDP"):
+    call_id = secrets.token_hex(8) + "@lab.invalid"
+    invite = request("INVITE", 3, target="sip:100@local.sip", call_id=call_id.removesuffix("@lab.invalid"))
+    ws.send(invite)
+    raw, peer = pbx.recvfrom(65535)
+    forwarded = raw.decode()
+    assert forwarded.startswith("INVITE sip:100@local.sip SIP/2.0\r\n")
+    assert all(value not in forwarded for value in (TOKEN, PASSWORD, BASIC)) and not fields(forwarded, "X-authorization-jwt")
+    rr = fields(forwarded, "Record-Route")
+    assert len(rr) == 1
+    pbx.sendto(pbx_reply(forwarded, 200, f"Record-Route: {rr[0]}\r\nContact: <sip:100@{HOST}:{PBX_PORT}>\r\n"), peer)
+    final = receive_final(ws)
+    assert TOKEN not in final and PASSWORD not in final
+    ws.send(dialog_request("ACK", 3, final, call_id))
+    ack, ack_peer = pbx.recvfrom(65535)
+    assert ack_peer == peer and ack.startswith(b"ACK ")
+    ws.send(dialog_request("BYE", 4, final, call_id))
+    bye, bye_peer = pbx.recvfrom(65535)
+    assert bye_peer == peer and bye.startswith(b"BYE ")
+    pbx.sendto(pbx_reply(bye.decode(), 200), peer)
+    bye_ok = receive_final(ws)
+    assert fields(bye_ok, "CSeq") == ["4 BYE"]
+    check(label)
+
+
 def main():
+    if not Path("/.dockerenv").is_file() or set(os.listdir("/sys/class/net")) != {"lo"}:
+        raise SystemExit("run this loopback fixture inside Docker with --network none")
     if len(sys.argv) != 3:
         raise SystemExit("usage: access_server_wire.py KSIP_BINARY POLICY_COMPONENT")
     with tempfile.TemporaryDirectory(prefix="ksip-access-server-") as tmp:
@@ -264,6 +320,7 @@ trusted_isolated_network = true
                 check("inactive token denied before PBX")
                 register(client, pbx, 2)
                 check("JWT, WASM, Digest retry and Contact-only expiry")
+                call(client, pbx)
                 client.send(request("INVITE", 3, target="sip:999@local.sip"))
                 # Some rejected requests are intentionally dropped; neither path may reach PBX.
                 no_pbx(pbx)
@@ -273,8 +330,12 @@ trusted_isolated_network = true
                 time.sleep(0.2)
                 other = Ws(ws_port)
                 clients.append(other)
-                register(other, pbx, 4)
+                other.send(request("INVITE", 4, target="sip:100@local.sip"))
+                no_pbx(pbx)
+                check("replacement flow denied before registration")
+                register(other, pbx, 5)
                 check("registration after flow disconnect")
+                call(other, pbx, "replacement flow can call after registration")
             finally:
                 for client in clients:
                     client.close()
@@ -292,6 +353,7 @@ trusted_isolated_network = true
                 log.seek(0)
                 output = log.read()
                 assert all(secret.encode() not in output for secret in (TOKEN, BAD_TOKEN, PASSWORD, BASIC)), "credential in server output"
+                assert b"destination denied" in output, "unknown target was not denied by call policy"
                 assert server.returncode in (0, -15), f"server exit {server.returncode}"
         check("server logs do not contain synthetic credentials")
         print(f"PASS {len(PASSED)} access-profile scenarios", flush=True)
