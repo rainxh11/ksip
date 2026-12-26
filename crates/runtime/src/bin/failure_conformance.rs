@@ -34,10 +34,43 @@ fn request(method: &str) -> Request {
         body: vec![],
     }
 }
+fn parking(directory: &std::ffi::OsStr) -> Result<()> {
+    let directory = std::path::Path::new(directory);
+    let uri = "sip:m-alice.blue@local.sip";
+    let input = |listener: &str| {
+        let mut event = request("INVITE");
+        event.metadata.request_uri = uri.into();
+        event.metadata.source_address.clear();
+        event.metadata.listener = listener.into();
+        event.metadata.revision = if listener == "pbx-offline" { 1 } else { 2 };
+        event
+    };
+    for name in ["allow", "deny-inbound", "trap-inbound"] {
+        let runtime = load(directory.join(format!("{name}.wasm")).as_os_str())?;
+        for phase in ["pbx-offline", "pbx-inbound", "pbx-offline"] {
+            let result = runtime.invoke_for_recovery_check(&init(1), input(phase));
+            let valid = match (name, phase) {
+                ("deny-inbound", "pbx-inbound") => matches!(result, Ok(Ok(Decision::Drop))),
+                ("trap-inbound", "pbx-inbound") => matches!(result, Err(ProxyFailure::GuestTrap)),
+                _ => {
+                    matches!(result, Ok(Ok(Decision::Relay(target))) if target.uri == uri && target.listener.is_none())
+                }
+            };
+            if !valid {
+                bail!("unexpected {phase} outcome from {name}");
+            }
+        }
+        println!("PASS {name}: offline admission, resume classification and recovery");
+    }
+    Ok(())
+}
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() != 2 {
-        bail!("usage: failure_conformance FAILURE_COMPONENT TEST_COMPONENT");
+        bail!("usage: failure_conformance FAILURE_COMPONENT TEST_COMPONENT | --parking DIRECTORY");
+    }
+    if args[0] == "--parking" {
+        return parking(&args[1]);
     }
     let failure = load(&args[0])?;
     let fixture = load(&args[1])?;

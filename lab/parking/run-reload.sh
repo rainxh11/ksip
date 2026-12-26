@@ -1,6 +1,10 @@
 #!/bin/sh
-# Build the real server and two policy generations, then exercise signed reloads.
+# Build the real server and policy generations, then exercise signed reloads.
 set -eu
+case "${1:-reload}" in
+  reload|resume) suite=${1:-reload} ;;
+  *) echo 'usage: run-reload.sh [reload|resume]' >&2; exit 2 ;;
+esac
 target_volume=${KSIP_PARKING_TARGET_VOLUME:-ksip-parking-target}
 guest_volume=${KSIP_PARKING_GUEST_VOLUME:-ksip-access-server-guest}
 workspace=$(pwd)
@@ -25,11 +29,19 @@ docker run --rm --network none \
 docker run --rm --network none \
   -v "$workspace:/work:ro" -v ksip-registry:/cache/cargo \
   -v "$target_volume:/cache/forge-target" -v "$guest_volume:/cache/guest:ro" \
+  -e KSIP_PARK_SUITE="$suite" \
   -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/cache/forge-target \
   -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_BUILD_JOBS=2 \
   -w /work ksip-dev:0.2.2 sh -ec '
     forge build --offline --locked -p ksip --features browser-edge --bin ksip
     sha256sum /cache/forge-target/debug/ksip /cache/guest/parking-generations/*.wasm
-    exec python3 lab/parking/reload_wire.py /cache/forge-target/debug/ksip \
+    if [ "$KSIP_PARK_SUITE" = resume ]; then
+      forge run --offline --locked -p ksip-runtime --bin failure_conformance -- \
+        --parking /cache/guest/parking-generations
+      exec timeout 120 python3 -Bu lab/parking/resume_wire.py /cache/forge-target/debug/ksip \
+        /cache/guest/parking-generations/allow.wasm /cache/guest/parking-generations/deny-inbound.wasm \
+        /cache/guest/parking-generations/trap-inbound.wasm
+    fi
+    exec timeout 120 python3 -Bu lab/parking/reload_wire.py /cache/forge-target/debug/ksip \
       /cache/guest/parking-generations/allow.wasm /cache/guest/parking-generations/deny.wasm
   '
