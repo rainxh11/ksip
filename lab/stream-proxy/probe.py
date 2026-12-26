@@ -80,6 +80,31 @@ def exercise(target, tls):
         assert events.recvfrom(65535)[0].startswith(b'CANCEL ')
         assert events.recvfrom(65535)[0].startswith(b'ACK ')
         print('PASS', 'mutual TLS' if tls else 'TCP', 'CANCEL and native ACK', flush=True)
+
+        call = 'dialog-' + uuid.uuid4().hex
+        client.sendall(request('TLS' if tls else 'TCP', call))
+        while True:
+            msg, buf = read_message(client, buf)
+            if msg.startswith(b'SIP/2.0 200 '):
+                break
+        assert events.recvfrom(65535)[0].startswith(b'INVITE ')
+        transport = 'TLS' if tls else 'TCP'
+        ack = (f'ACK sip:100@asterisk-a.invalid SIP/2.0\r\n'
+               f'Via: SIP/2.0/{transport} 172.29.87.20:5061;branch=z9hG4bK-ack-{call}\r\n'
+               'From: <sip:caller@sip.lab.invalid>;tag=caller\r\n'
+               'To: <sip:100@sip.lab.invalid>;tag=uas\r\n'
+               f'Call-ID: {call}\r\nCSeq: 1 ACK\r\nRoute: <sip:{target[0]}:5060;lr>\r\n'
+               'Max-Forwards: 70\r\nContent-Length: 0\r\n\r\n').encode()
+        client.sendall(ack)
+        assert events.recvfrom(65535)[0].startswith(b'ACK ')
+        bye, buf = read_message(client, buf)
+        assert bye.startswith(b'BYE '), bye
+        assert b'Via: SIP/2.0/' + transport.encode() in bye, bye
+        fields = [line for line in bye.split(b'\r\n')[1:] if line.lower().startswith((b'via:', b'from:', b'to:', b'call-id:', b'cseq:'))]
+        client.sendall(b'SIP/2.0 200 OK\r\n' + b'\r\n'.join(fields) + b'\r\nContent-Length: 0\r\n\r\n')
+        response, _ = events.recvfrom(65535)
+        assert response.startswith(b'SIP/2.0 200 '), response
+        print('PASS', 'mutual TLS' if tls else 'TCP', '200/ACK and reverse BYE/200', flush=True)
     # A replacement connection with the same tuple cannot inherit the closed flow.
     try:
         replacement = connect(target, tls)

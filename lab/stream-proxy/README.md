@@ -2,8 +2,9 @@
 
 This lab exercises a trusted TCP or mutually authenticated TLS client through
 the configured guest and native transaction engine to a synthetic UDP upstream.
-It checks INVITE/100/486, native downstream ACK, CANCEL/200/487, rejection of
-an untrusted source port and a TCP same-tuple reconnect while state remains. The
+It checks INVITE/100/486, native downstream ACK, CANCEL/200/487, a successful
+INVITE/ACK followed by reverse BYE/200 on the same flow, rejection of an
+untrusted source port and a same-tuple reconnect while state remains. The
 TLS reconnect check may instead be blocked by the operating system's TCP
 TIME_WAIT; this is reported separately and does not prove server-side TLS flow
 reuse handling. Certificates are synthetic and generated in disposable volumes.
@@ -20,9 +21,10 @@ port**; ordinary clients using arbitrary ephemeral ports will be denied. It
 uses a fixed UDP next hop, and disallows proxy groups, registrar, media and
 service integrations for stream routing. A closed stream's peer tuple remains
 reserved until native transactions and dialogs no longer reference it. Sends
-to a disconnected stream are dropped, not retried or redirected. Reverse-leg
-requests destined for a stream fail closed because outbound client transactions
-and stream Via serialization are not implemented. Outbound TCP/TLS, WS/WSS,
+to a disconnected stream are dropped, not retried or redirected. The reverse
+BYE probe uses an explicit synthetic Route and the already established flow;
+mixed-transport Record-Route interoperability has not been established.
+Outbound TCP/TLS, WS/WSS,
 flow-aware registrar bindings, and arbitrary reconnection or cross-transport
 call recovery are not supported by this slice.
 

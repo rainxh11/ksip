@@ -419,6 +419,20 @@ struct StreamFlow {
     output: std::sync::mpsc::SyncSender<Vec<u8>>,
     alive: Arc<AtomicBool>,
 }
+impl StreamFlow {
+    fn endpoint(&self, peer: SocketAddr) -> ksip_transaction::flow::Endpoint {
+        use ksip_transaction::flow::{Endpoint, FlowId, ReliableTransport};
+        Endpoint::Reliable {
+            peer,
+            transport: if self.tls {
+                ReliableTransport::Tls
+            } else {
+                ReliableTransport::Tcp
+            },
+            id: FlowId::new(self.id).expect("listener allocates nonzero flow IDs"),
+        }
+    }
+}
 fn service_reload(state: &mut LoopState) {
     if let (Some(reload), Some(generations), Some(engine)) = (
         state.reload.as_mut(),
@@ -1020,10 +1034,10 @@ fn service_streams(state: &mut LoopState) {
     ) else {
         return;
     };
-    state
-        .stream_flows
-        .borrow_mut()
-        .retain(|peer, flow| flow.alive.load(Ordering::Acquire) || engine.references_peer(*peer));
+    state.stream_flows.borrow_mut().retain(|peer, flow| {
+        flow.alive.load(Ordering::Acquire)
+            || !engine.release_reliable_endpoint(flow.endpoint(*peer))
+    });
     for _ in 0..32 {
         let Some(event) = input.try_recv() else {
             break;
@@ -1047,20 +1061,19 @@ fn service_streams(state: &mut LoopState) {
                     && state.services.is_none()
                     && state.registrar.is_none();
                 let mut flows = state.stream_flows.borrow_mut();
+                let flow = StreamFlow {
+                    id,
+                    tls,
+                    output,
+                    alive,
+                };
                 if allowed
                     && flows.len() < 128
                     && !flows.contains_key(&peer)
                     && !engine.references_peer(peer)
+                    && engine.bind_reliable_endpoint(flow.endpoint(peer))
                 {
-                    flows.insert(
-                        peer,
-                        StreamFlow {
-                            id,
-                            tls,
-                            output,
-                            alive,
-                        },
-                    );
+                    flows.insert(peer, flow);
                 }
             }
             ksip::stream::ProxyEvent::Message {
@@ -1076,7 +1089,13 @@ fn service_streams(state: &mut LoopState) {
                     continue;
                 }
                 let now = elapsed_ms(state.clock_start);
-                let outcome = engine.receive_stream(message, peer, now, tls);
+                let endpoint = state
+                    .stream_flows
+                    .borrow()
+                    .get(&peer)
+                    .expect("flow checked")
+                    .endpoint(peer);
+                let outcome = engine.receive_endpoint(message, endpoint, now);
                 let dispatch = Dispatch {
                     workers,
                     generations,
@@ -1775,19 +1794,17 @@ fn drive_actions(
             }
             ksip_transaction::Action::Send { peer, bytes } => {
                 let flows = dispatch.stream_flows.borrow();
-                let failed = if let Some(flow) = flows.get(&peer) {
-                    // Reverse-leg requests need a stream Via and transport-aware
-                    // client transaction. Until then, fail closed on that path.
-                    let is_response =
-                        ksip_sip::Message::parse_datagram(&bytes, &ParseLimits::default())
-                            .is_ok_and(|message| {
-                                matches!(message.start_line(), ksip_sip::StartLine::Response { .. })
-                            });
-                    !is_response
-                        || !flow.alive.load(Ordering::Acquire)
-                        || flow.output.try_send(bytes).is_err()
-                } else {
-                    socket.send_to(&bytes, peer).is_err()
+                let failed = match engine.resolve_send(peer, bytes) {
+                    ksip_transaction::flow::Send::Datagram { peer, bytes } => {
+                        socket.send_to(&bytes, peer).is_err()
+                    }
+                    ksip_transaction::flow::Send::Reliable { endpoint, bytes } => {
+                        flows.get(&peer).is_none_or(|flow| {
+                            flow.endpoint(peer) != endpoint
+                                || !flow.alive.load(Ordering::Acquire)
+                                || flow.output.try_send(bytes).is_err()
+                        })
+                    }
                 };
                 if failed {
                     *send_errors = send_errors.saturating_add(1);
