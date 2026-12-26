@@ -1,0 +1,142 @@
+"""Push outcome races against real KSIP over isolated Docker loopback.
+
+Usage: python3 -Bu lab/parking/push_outcome_wire.py KSIP_BINARY COMPONENT
+"""
+import hashlib
+import secrets
+import socket
+import sys
+import threading
+import time
+
+import reload_wire as shared
+
+base = shared.base
+gate = shared.gate
+ZERO = (202, b'{"accepted":true,"target_count":0}')
+ACCEPT = (202, b'{"accepted":true,"target_count":1}')
+
+
+def scenario(mode):
+    def run(root, key, process, logpath, udp, ws_port, pbx, clients):
+        entered = threading.Event()
+        release = threading.Event()
+        returned = threading.Event()
+        call_id = mode + "-" + secrets.token_hex(8) + "@parking.invalid"
+        address = (gate.HOST, udp)
+
+        def reply(payload):
+            if payload.get("call_id") != call_id or payload.get("event_type") != "invite":
+                return ACCEPT
+            entered.set()
+            try:
+                if mode in ("cancel", "branch"):
+                    assert release.wait(1.8), "gateway race barrier timed out"
+                return None if mode == "unknown" else ZERO
+            finally:
+                returned.set()
+
+        gate.Gateway.call_reply = staticmethod(reply)
+        invite = gate.pbx_invite(udp, call_id, "z9hG4bK-" + secrets.token_hex(8))
+        ws = None
+        try:
+            pbx.sendto(invite.encode(), address)
+            ringing, _ = gate.recv_pbx(pbx, gate.status_for(180, "INVITE", call_id))
+            assert ";tag=" in base.fields(ringing, "To")[0]
+            assert entered.wait(5), "gateway did not receive wake"
+
+            if mode == "zero":
+                final, peer = gate.recv_pbx(pbx, gate.status_for(480, "INVITE", call_id))
+                assert base.fields(final, "To") == base.fields(ringing, "To")
+                pbx.sendto(invite.encode(), address)
+                replay, source = gate.recv_pbx(pbx, gate.status_for(480, "INVITE", call_id))
+                assert replay == final and source == peer
+                pbx.sendto(gate.pbx_non2xx_ack(invite, final).encode(), peer)
+                gate.wait_event("cancel", call_id)
+                ws = base.Ws(ws_port); clients.append(ws)
+                gate.register(ws, pbx, 2, wake=hashlib.sha256(call_id.encode()).hexdigest())
+                gate.ws_expect_no_invite(ws)
+            elif mode == "cancel":
+                pbx.sendto(gate.pbx_cancel(invite).encode(), address)
+                gate.recv_pbx(pbx, gate.status_for(200, "CANCEL", call_id))
+                final, peer = gate.recv_pbx(pbx, gate.status_for(487, "INVITE", call_id))
+                pbx.sendto(gate.pbx_non2xx_ack(invite, final).encode(), peer)
+                release.set()
+                assert returned.wait(2)
+                gate.wait_event("cancel", call_id)
+                pbx.sendto(invite.encode(), address)
+                replay, _ = gate.recv_pbx(pbx, gate.status_for(487, "INVITE", call_id))
+                assert replay == final
+                pbx.sendto(gate.pbx_non2xx_ack(invite, replay).encode(), address)
+            else:
+                if mode == "unknown":
+                    assert returned.wait(2)
+                    pbx.sendto(invite.encode(), address)
+                    replay, _ = gate.recv_pbx(pbx, gate.status_for(180, "INVITE", call_id))
+                    assert replay == ringing
+                ws = base.Ws(ws_port); clients.append(ws)
+                gate.register(ws, pbx, 2, wake=hashlib.sha256(call_id.encode()).hexdigest())
+                branch = ws.recv()
+                assert branch.startswith("INVITE ") and base.fields(branch, "Call-ID") == [call_id]
+                rr = base.fields(branch, "Record-Route")
+                assert len(rr) == 1
+                accepted_ws = base.pbx_reply(branch, 200, f"Contact: <sip:m-alice@browser.invalid;transport=ws>\r\nRecord-Route: {rr[0]}\r\n").decode()
+                ws.send(accepted_ws)
+                accepted, _ = gate.recv_pbx(pbx, gate.status_for(200, "INVITE", call_id))
+                if mode == "branch":
+                    release.set()
+                    assert returned.wait(2)
+                pbx.sendto(gate.pbx_in_dialog("ACK", accepted, 1, pbx).encode(), address)
+                ack = ws.recv()
+                assert ack.startswith("ACK ") and base.fields(ack, "Call-ID") == [call_id]
+                ws.send(gate.ws_bye(branch, accepted_ws))
+                bye, peer = gate.recv_pbx(pbx, lambda m: m.startswith("BYE ") and base.fields(m, "Call-ID") == [call_id])
+                pbx.sendto(base.pbx_reply(bye, 200), peer)
+                assert ws.recv().startswith("SIP/2.0 200 ")
+                gate.wait_event("cancel", call_id)
+                gate.ws_expect_no_invite(ws)
+
+            # Detect a contradictory late INVITE final, while allowing ordinary retransmissions.
+            until = time.monotonic() + .5
+            expected = 480 if mode == "zero" else 487 if mode == "cancel" else 200
+            while time.monotonic() < until:
+                pbx.settimeout(max(.01, until - time.monotonic()))
+                try:
+                    packet, _ = pbx.recvfrom(65535)
+                except socket.timeout:
+                    break
+                message = packet.decode()
+                if base.fields(message, "Call-ID") == [call_id] and base.fields(message, "CSeq") == ["1 INVITE"] and message.startswith("SIP/2.0 "):
+                    status = int(message.split(" ", 2)[1])
+                    assert status < 200 or status == expected, f"contradictory final {status}"
+            pbx.settimeout(5)
+            assert len(gate.events("invite", call_id)) == 1, "duplicate wake"
+            assert len(gate.events("cancel", call_id)) == 1, "duplicate cancellation"
+            ids = (root / "push.journal").read_text().splitlines()
+            assert len(ids) == len(set(ids)), "duplicate effect reservation"
+            fingerprint = hashlib.sha256(call_id.encode()).hexdigest()
+            assert ids.count("wake:" + fingerprint) == 1
+            assert ids.count("cancel:" + fingerprint) == 1
+            assert process.poll() is None
+            print("PASS push outcome " + mode, flush=True)
+        finally:
+            release.set()
+            gate.Gateway.call_reply = None
+    return run
+
+
+def main():
+    if len(sys.argv) != 3:
+        raise SystemExit(__doc__)
+    try:
+        for mode in ("zero", "unknown", "cancel", "branch"):
+            with gate.Gateway.lock:
+                gate.Gateway.requests.clear()
+                gate.Gateway.error = None
+            shared.main(scenario(mode), ("allow.wasm",))
+    finally:
+        gate.Gateway.call_reply = None
+
+
+if __name__ == "__main__":
+    main()
