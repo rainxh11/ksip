@@ -13,15 +13,53 @@ P5 specialist services require a deployment-specific review before inclusion.
 |---|---:|---:|---|
 | P0 protocol | 100% | 75% | UDP admission, reference replay, inbound TCP and mTLS, outbound streams and dialog affinity |
 | P0 host | 100% | 100% | Staged relay edits, typed event ABI, deployment conformance, sustained overload and fuzzing |
-| P1 dispatch and operations | 50% | 50% | Registry and probes, live selection and drain, topology and dialog events, CDR and admin |
+| P1 dispatch and operations | 75% | 75% | Registry and probes, live selection and drain, topology and dialog events, CDR and admin |
 | P1 media | 75% | 25% | Branch reservations, WebRTC and codecs, early and late negotiation, real fork teardown and media |
 | P2 access | 100% | 75% | WS and WSS flow transport, revisioned bindings, authenticated registration and NAT, persistent state and disconnect recovery |
-| P3 deferred calls | 75% | 50% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
-| P4 operations | 50% | 0% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
+| P3 deferred calls | 75% | 75% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
+| P4 operations | 75% | 25% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
 | Saylo | 100% | 100% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
-| **Total** | **81.25%** | **59.375%** | **26 source groups, 19 integrated groups** |
+| **Total** | **87.5%** | **68.75%** | **28 source groups, 22 integrated groups** |
 
 ## Evidence and boundaries
+
+- Orchestrator, frozen `5457664`. Linux Docker with 0xtlt Forge 0.2.2
+  passed formatting, strict all-target Clippy and all-feature workspace tests
+  using the commands below, exit 0, 534 passed and 11 ignored. The same
+  gate on `c6f7c66` passed 525 with 11 ignored. The browser-edge build
+  and `python3 scripts/access_server_wire.py` on the newer archive passed
+  19/19, exit 0. This includes same-flow registration during an unanswered
+  call and redacted reason counters for failed upstream registrations.
+- Deferred owner and orchestrator, `3da49b5` and `5457664`.
+  `KSIP_PARKING_TARGET_VOLUME=ksip-gate-482fdcf sh lab/parking/run.sh`
+  built the guest and server from the combined archive. The isolated
+  [parking gate](../lab/parking/README.md) passed 13/13, exit 0. It used
+  real WS and UDP with a synthetic PBX and push service. Six sequential
+  cancellations released their slots. A fifth concurrent wait was denied
+  without a wake. Expiry, cancellation during authentication, late 200,
+  ACK and BYE passed. This gate does not exercise policy reload.
+- Accounting owner and orchestrator, `2df0bf5` integrated at `5457664`.
+  The [CDR lab](../lab/cdr/README.md) server and validated proxy component
+  were built from the same archive. The documented Compose probe, health
+  and upstream checks passed, exit 0. Duplicate INVITE, ACK and BYE
+  produced two distinct records for one dialog. Full storage rejected a
+  new INVITE with 503 and accepted the active call's BYE. This credits
+  the standalone synthetic UDP lifecycle integration and, separately,
+  the local outbox recovery and deduplication tests. No external billing
+  sink was tested. A crash between native lifecycle and enqueue can lose
+  an event. The gap flag in this revision is volatile.
+- Orchestrator, private `c6f7c66` diagnostic deployment. Browser audio
+  passed and Android passed 5/6, exit 1. During push decline two immediate
+  refreshes in the same second as their prior grant failed. Both times
+  Asterisk logged an expiry update error, removed the dynamic contact,
+  then sent 200 with only the parking contact. KSIP recorded an invalid
+  commit both times. The decline eventually passed after reconnect.
+  Push accept failed its idle-disconnect precondition. The PBX ended with
+  zero channels. A temporary MariaDB table via the actual Asterisk ODBC
+  driver returned row counts 0, 1, 0 for unchanged, changed and missing
+  targets. With [OPTION 2](https://mariadb.com/docs/connectors/mariadb-connector-odbc/mariadb-connector-odbc-guide)
+  those counts were 1, 1, 0. Only the ignored fixture and the dedicated
+  test Asterisk DSN use the override. KSIP still requires a dynamic grant.
 
 - Orchestrator, clean `3da49b5` archive. The browser-edge server build and
   the three Linux Docker Forge 0.2.2 gates below exited 0, 518 passed and

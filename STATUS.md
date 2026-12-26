@@ -9,11 +9,14 @@ over to the replacement roadmap. The current checkout no longer includes the
 CI workflow used for the earlier release.
 
 The orchestrator's latest [replacement ledger](docs/replacement-progress.md)
-credits 26 of 32 source groups (81.25%) and 19 integrated groups (59.375%).
+credits 28 of 32 source groups (87.5%) and 22 integrated groups (68.75%).
 The optional typed 0.2 profile passed its real-component and process gates
 for a single trusted UDP proxy. The existing 0.1 profile remains the default.
-The orchestrator's clean Docker Forge gate at `3da49b5` passed formatting,
-strict Clippy and 518 tests with 11 ignored, exit 0. Direct UDP registration
+The orchestrator's clean Docker Forge gate at `5457664` passed formatting,
+strict Clippy and 534 tests with 11 ignored, exit 0. The combined revision
+passed 19 access scenarios, 13 parking scenarios and the isolated UDP CDR
+process gate. The synthetic ledger cannot guarantee billing completeness.
+Direct UDP registration
 recovery requires a trusted external generation. Staged relay edits,
 two-Asterisk drain and native RTPengine branch cleanup have separate live
 lab evidence. The private Saylo browser peers decoded audio in both
@@ -23,7 +26,9 @@ all three observed PBX re-INVITEs. The ledger records the private fixture
 changes, invalid WebSocket key handling and client-side early UPDATE denial.
 After the private key-format correction, all seven upgrades succeeded but
 one of six scenarios failed on a second REGISTER. The focused push-accept
-rerun passed. Reproducible wake and re-registration remain release gates.
+rerun passed. The diagnostic build then recorded two refresh failures when
+Asterisk removed the dynamic contact on an unchanged expiry. Reproducible
+wake and re-registration remain release gates.
 
 ## Initial lab release (historical)
 
