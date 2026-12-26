@@ -25,3 +25,12 @@ requests destined for a stream fail closed because outbound client transactions
 and stream Via serialization are not implemented. Outbound TCP/TLS, WS/WSS,
 flow-aware registrar bindings, and arbitrary reconnection or cross-transport
 call recovery are not supported by this slice.
+
+The current connection owner closes a flow after a five-second absolute read
+deadline without a complete message or keepalive, and after 256 SIP messages.
+This is not a long-lived dialog guarantee: a later reverse-leg request cannot
+recover or replace a closed flow. Each listener admits at most 64 connections;
+each connection has bounded frame input and a 16-message output queue. Read,
+write, and TLS handshake operations have five-second deadlines, and a failed
+write is never replayed automatically. The proxy event queue is bounded to 256
+events and rejects work on saturation.

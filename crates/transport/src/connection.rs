@@ -45,7 +45,7 @@ impl Default for Limits {
     }
 }
 impl Limits {
-    fn validate(&self) -> io::Result<()> {
+    pub fn validate(&self) -> io::Result<()> {
         if self.max_connections == 0
             || self.max_connections > 4096
             || self.read_timeout.is_zero()
@@ -92,7 +92,8 @@ impl Admission {
     pub fn active(&self) -> usize {
         self.active.load(Ordering::Acquire)
     }
-    fn acquire(&self) -> io::Result<Permit> {
+    /// Reserve one connection slot before spawning or accepting work.
+    pub fn acquire(&self) -> io::Result<Permit> {
         self.active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < self.max).then_some(n + 1)
@@ -101,7 +102,8 @@ impl Admission {
         Ok(Permit(Arc::clone(&self.active)))
     }
 }
-struct Permit(Arc<AtomicUsize>);
+/// RAII admission reservation. Dropping it releases the connection slot.
+pub struct Permit(Arc<AtomicUsize>);
 impl Drop for Permit {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
@@ -275,8 +277,12 @@ impl Connection {
         })
     }
     pub fn connect(addr: SocketAddr, admission: &Admission, limits: Limits) -> io::Result<Self> {
-        limits.validate()?;
         let permit = admission.acquire()?;
+        Self::connect_reserved(addr, permit, limits)
+    }
+    /// Connect using a slot reserved before worker creation.
+    pub fn connect_reserved(addr: SocketAddr, permit: Permit, limits: Limits) -> io::Result<Self> {
+        limits.validate()?;
         let stream = TcpStream::connect_timeout(&addr, limits.handshake_timeout)?;
         Self::new(
             Io::Plain(DeadlineSocket::new(stream, limits)),
@@ -656,4 +662,38 @@ pub fn server_config_pem(
         roots.add(cert).map_err(security_error)?;
     }
     server_config(roots, certs, key)
+}
+
+/// Parse bounded PEM material for a client with an explicit server trust store.
+/// Server identity is still checked against the name supplied at connection time.
+pub fn client_config_pem(
+    certificate: &[u8],
+    private_key: &[u8],
+    server_ca: &[u8],
+) -> io::Result<VerifiedClientConfig> {
+    if [certificate, private_key, server_ca]
+        .iter()
+        .any(|v| v.is_empty() || v.len() > 64 * 1024)
+    {
+        return Err(invalid("invalid TLS material size"));
+    }
+    let certs = CertificateDer::pem_slice_iter(certificate)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(security_error)?;
+    let ca_certs = CertificateDer::pem_slice_iter(server_ca)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(security_error)?;
+    let mut keys = PrivateKeyDer::pem_slice_iter(private_key);
+    let key = keys
+        .next()
+        .ok_or_else(|| invalid("missing TLS private key"))?
+        .map_err(security_error)?;
+    if keys.next().is_some() {
+        return Err(invalid("multiple TLS private keys"));
+    }
+    let mut roots = RootCertStore::empty();
+    for cert in ca_certs {
+        roots.add(cert).map_err(security_error)?;
+    }
+    client_config(roots, certs, key)
 }

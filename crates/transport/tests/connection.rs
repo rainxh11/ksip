@@ -1,8 +1,9 @@
 use ksip_transport::connection::{
-    Admission, Connection, Limits, Listener, PollEvent, client_config, server_config,
-    server_config_pem,
+    Admission, Connection, Limits, Listener, PollEvent, client_config, client_config_pem,
+    server_config, server_config_pem,
 };
 use ksip_transport::framing::StreamEvent;
+use ksip_transport::outbound::{Event as OutboundEvent, Mode, OutboundFlow};
 use rustls::RootCertStore;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::fs;
@@ -160,6 +161,82 @@ fn accept(listener: &Listener) -> io::Result<Connection> {
 }
 fn addr() -> SocketAddr {
     "127.0.0.1:0".parse().unwrap()
+}
+
+#[test]
+fn outbound_tcp_owner_sends_once_and_reads_framed_response() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64},
+        mpsc,
+    };
+    let limits = Limits::default();
+    let listener = Listener::bind(addr(), limits).unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let mut conn = accept(&listener).unwrap();
+        assert!(matches!(
+            conn.read_event().unwrap(),
+            Some(StreamEvent::Message(_))
+        ));
+        conn.write_frame(REQUEST).unwrap();
+    });
+    let (sender, receiver) = mpsc::sync_channel(8);
+    let admission = Arc::new(Admission::new(1).unwrap());
+    let flow = OutboundFlow::start(
+        endpoint,
+        Mode::Tcp,
+        Arc::clone(&admission),
+        limits,
+        Arc::new(AtomicU64::new(1)),
+        sender,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    assert!(matches!(
+        receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
+        OutboundEvent::Opened { id: 1, .. }
+    ));
+    assert!(flow.try_send(vec![0; limits.max_write_bytes + 1]).is_err());
+    flow.try_send(REQUEST.to_vec()).unwrap();
+    assert!(matches!(
+        receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
+        OutboundEvent::Message { id: 1, .. }
+    ));
+    assert!(matches!(
+        receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
+        OutboundEvent::Closed { id: 1, .. }
+    ));
+    assert!(flow.try_send(REQUEST.to_vec()).is_err());
+    flow.join();
+    server.join().unwrap();
+    assert_eq!(admission.active(), 0);
+}
+
+#[test]
+fn outbound_admission_is_reserved_before_worker_start() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    };
+    let admission = Arc::new(Admission::new(1).unwrap());
+    let permit = admission.acquire().unwrap();
+    let ids = Arc::new(AtomicU64::new(1));
+    let (sender, _receiver) = mpsc::sync_channel(1);
+    let result = OutboundFlow::start(
+        "127.0.0.1:5060".parse().unwrap(),
+        Mode::Tcp,
+        Arc::clone(&admission),
+        Limits::default(),
+        Arc::clone(&ids),
+        sender,
+        Arc::new(AtomicBool::new(false)),
+    );
+    assert!(matches!(result, Err(ref e) if e.kind() == io::ErrorKind::WouldBlock));
+    assert_eq!(ids.load(Ordering::Acquire), 1);
+    drop(permit);
+    assert_eq!(admission.active(), 0);
 }
 
 #[test]
@@ -321,6 +398,75 @@ fn verified_mutual_tls_and_rejection_paths() {
     assert!(server.join().unwrap().is_err());
     drop(client);
     assert_eq!(admission.active(), 0);
+}
+
+#[test]
+fn outbound_mutual_tls_verifies_server_name_and_pem_trust() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64},
+        mpsc,
+    };
+    let f = Fixture::new();
+    let cert = fs::read(f.0.join("client.pem")).unwrap();
+    let key = fs::read(f.0.join("client.key")).unwrap();
+    let ca = fs::read(f.0.join("good.pem")).unwrap();
+    assert!(client_config_pem(&cert, &key, b"not a CA").is_err());
+    let config = client_config_pem(&cert, &key, &ca).unwrap();
+    let limits = Limits::default();
+    for name in ["localhost", "wrong.invalid"] {
+        let listener = Listener::bind(addr(), limits).unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let server_cfg =
+            server_config(f.roots("good"), vec![f.cert("server")], f.key("server")).unwrap();
+        let valid = name == "localhost";
+        let server = thread::spawn(move || {
+            let result = accept(&listener).unwrap().into_tls_server(server_cfg);
+            if valid {
+                let mut conn = result.unwrap();
+                assert!(matches!(
+                    conn.read_event().unwrap(),
+                    Some(StreamEvent::Message(_))
+                ));
+                conn.write_frame(REQUEST).unwrap();
+            } else {
+                assert!(result.is_err());
+            }
+        });
+        let (sender, receiver) = mpsc::sync_channel(8);
+        let flow = OutboundFlow::start(
+            endpoint,
+            Mode::Tls {
+                server_name: name.into(),
+                config: config.clone(),
+            },
+            Arc::new(Admission::new(1).unwrap()),
+            limits,
+            Arc::new(AtomicU64::new(1)),
+            sender,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .unwrap();
+        if valid {
+            assert!(matches!(
+                receiver.recv_timeout(Duration::from_secs(3)).unwrap(),
+                OutboundEvent::Opened { .. }
+            ));
+            flow.try_send(REQUEST.to_vec()).unwrap();
+            assert!(matches!(
+                receiver.recv_timeout(Duration::from_secs(3)).unwrap(),
+                OutboundEvent::Message { .. }
+            ));
+        } else {
+            assert!(matches!(
+                receiver.recv_timeout(Duration::from_secs(3)).unwrap(),
+                OutboundEvent::Closed { .. }
+            ));
+            assert!(flow.try_send(REQUEST.to_vec()).is_err());
+        }
+        flow.join();
+        server.join().unwrap();
+    }
 }
 
 #[test]
