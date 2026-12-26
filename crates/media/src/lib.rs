@@ -1130,6 +1130,65 @@ mod tests {
             Err(Error::Conflict)
         ));
     }
+
+    #[test]
+    fn fork_journal_accepts_a_late_tag_after_first_tag_cleanup() {
+        let (config, _daemon) = config();
+        let source = config.relay_ip;
+        let mut branches = BranchSessions::new_fork(config).unwrap();
+        let Begin::Dispatch(offer) = branches
+            .begin("branch", request(Action::Offer, 1, source))
+            .unwrap()
+        else {
+            panic!()
+        };
+        branches.finish(successful(offer)).unwrap();
+        let mut first = request(Action::Answer, 2, source);
+        first.to_tag = Some("first".into());
+        let Begin::Dispatch(job) = branches.begin("branch", first.clone()).unwrap() else {
+            panic!()
+        };
+        branches.finish(successful(job)).unwrap();
+        let mut changed = first.clone();
+        changed.sdp = sdp(source, 13000);
+        assert!(matches!(
+            branches.begin("branch", changed),
+            Err(Error::Conflict)
+        ));
+        first.id = 3;
+        assert!(matches!(
+            branches.begin("branch", first),
+            Err(Error::Conflict)
+        ));
+        let mut delete = request(Action::Delete, 4, source);
+        delete.to_tag = Some("first".into());
+        let Begin::Dispatch(job) = branches.begin("branch", delete).unwrap() else {
+            panic!()
+        };
+        branches.finish(successful(job)).unwrap();
+        assert!(!branches.forget("call-1", "caller", "branch"));
+        let mut late = request(Action::Answer, 5, source);
+        late.to_tag = Some("late".into());
+        let Begin::Dispatch(job) = branches.begin("branch", late).unwrap() else {
+            panic!()
+        };
+        branches.finish(successful(job)).unwrap();
+        assert!(branches.seal_branch("call-1", "caller", "branch"));
+        let mut late_delete = request(Action::Delete, 6, source);
+        late_delete.to_tag = Some("late".into());
+        let Begin::Dispatch(job) = branches.begin("branch", late_delete).unwrap() else {
+            panic!()
+        };
+        branches.finish(successful(job)).unwrap();
+        let Begin::Dispatch(job) = branches
+            .begin("branch", request(Action::Delete, 7, source))
+            .unwrap()
+        else {
+            panic!()
+        };
+        branches.finish(successful(job)).unwrap();
+        assert!(branches.forget("call-1", "caller", "branch"));
+    }
     #[test]
     fn strict_sdp_bounds_addresses_and_media() {
         let source: IpAddr = "10.2.0.4".parse().unwrap();
