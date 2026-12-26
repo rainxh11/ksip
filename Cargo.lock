@@ -864,12 +864,14 @@ dependencies = [
  "ksip-transaction",
  "ksip-transport",
  "ksip-ws-edge",
+ "libc",
  "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "signal-hook",
  "time",
+ "zeroize",
 ]
 
 [[package]]
