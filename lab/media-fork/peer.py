@@ -36,7 +36,7 @@ def relay_port(sdp):
     return port
 
 
-def response(request, code, body=''):
+def response(request, code, body='', rseq=None):
     reason = {180: 'Ringing', 183: 'Session Progress', 200: 'OK', 487: 'Request Terminated'}[code]
     lines = [f'SIP/2.0 {code} {reason}']
     for name in ('Via', 'From', 'To', 'Call-ID', 'CSeq'):
@@ -52,8 +52,81 @@ def response(request, code, body=''):
         lines.append(f'Contact: <sip:111@{IP}:5060>')
     if body:
         lines.append('Content-Type: application/sdp')
+    if rseq is not None:
+        if code != 183 or not field(request, 'CSeq').endswith(' INVITE') or not 0 < rseq < 2 ** 31:
+            raise ValueError('invalid reliable provisional response')
+        lines.extend(('Require: 100rel', f'RSeq: {rseq}'))
     lines.append(f'Content-Length: {len(body.encode())}')
     return ('\r\n'.join(lines) + '\r\n\r\n' + body).encode()
+
+
+def via_branch(text):
+    values = fields(text, 'Via')
+    if not values:
+        raise ValueError('missing Via')
+    via = values[0].split(',', 1)[0].strip()
+    matches = re.findall(r'(?i)(?:^|;)branch=([^;\s,]+)', via)
+    if len(matches) != 1 or not matches[0].startswith('z9hG4bK'):
+        raise ValueError('invalid Via branch')
+    return via, matches[0]
+
+
+def validate_prack(text, invite, rseq, previous=None):
+    """Accept one bodyless PRACK transaction for this exact early dialog."""
+    head, body = text.split('\r\n\r\n', 1)
+    if head.split('\r\n', 1)[0] != f'PRACK sip:111@{IP}:5060 SIP/2.0':
+        raise ValueError('PRACK target is not this peer')
+    if body or field(head, 'Content-Length') != '0' or fields(head, 'Content-Type'):
+        raise ValueError('PRACK must be bodyless')
+    if fields(head, 'Route'):
+        raise ValueError('proxy Route leaked to peer')
+    if field(head, 'Call-ID') != field(invite, 'Call-ID') or field(head, 'From') != field(invite, 'From'):
+        raise ValueError('PRACK dialog identity changed')
+    expected_to = field(invite, 'To')
+    if ';tag=' not in expected_to:
+        expected_to += f';tag=fork-{NAME}'
+    if field(head, 'To') != expected_to or field(head, 'CSeq') != '2 PRACK':
+        raise ValueError('PRACK tag or CSeq changed')
+    invite_sequence = re.fullmatch(r'([0-9]+) INVITE', field(invite, 'CSeq'))
+    if not invite_sequence or field(head, 'RAck') != f'{rseq} {invite_sequence.group(1)} INVITE':
+        raise ValueError('PRACK does not acknowledge this reliable provisional')
+    via, branch = via_branch(head)
+    if via.split(';', 1)[0] != f'SIP/2.0/UDP {KSIP[0]}:{KSIP[1]}' or branch == via_branch(invite)[1]:
+        raise ValueError('PRACK transport or transaction branch changed')
+    if previous is not None and text != previous:
+        raise ValueError('same PRACK CSeq changed transaction or contents')
+    return branch
+
+
+class ReliableProgress:
+    def __init__(self, invite, body):
+        required = [token.strip().lower() for value in fields(invite, 'Require') for token in value.split(',')]
+        if '100rel' not in required:
+            raise ValueError('reliable provisional not requested')
+        self.invite = invite
+        self.packet = response(invite, 183, body, rseq=17)
+        self.accepted = None
+        self.reply = None
+        self.state = {'rseq': 17, 'prack_ok': False, 'prack_branch': None,
+                      'prack_count': 0, 'invalid_pracks': 0}
+
+    def prack(self, text, terminated=False):
+        try:
+            if terminated or self.state['prack_count'] >= 128:
+                raise ValueError('PRACK after termination or packet bound')
+            branch = validate_prack(text, self.invite, self.state['rseq'], self.accepted)
+        except ValueError:
+            self.state['invalid_pracks'] += 1
+            raise
+        self.state.update(prack_ok=True, prack_branch=branch, prack_count=self.state['prack_count'] + 1)
+        if self.accepted is None:
+            self.accepted = text
+            self.reply = response(text, 200)
+        return self.reply
+
+    def require_answer(self, terminated=False):
+        if terminated or not self.state['prack_ok']:
+            raise ValueError('reliable final before valid PRACK or after termination')
 
 
 def main():
@@ -66,6 +139,8 @@ def main():
         invite = None
         call_id = None
         branch = None
+        reliable = None
+        terminated = False
         offered = None
         events = []
         timeline = []
@@ -101,6 +176,17 @@ def main():
                         invite, call_id = text, current
                         events.append('INVITE')
                         timeline.append({'event': 'INVITE', 'at': time.monotonic()})
+                    elif current == call_id and method == 'PRACK' and reliable is not None:
+                        try:
+                            reply = reliable.prack(text, terminated)
+                            events.append('PRACK')
+                            timeline.append({'event': 'PRACK', 'at': time.monotonic(), 'to': field(text, 'To'),
+                                             'rack': field(text, 'RAck'), 'cseq': field(text, 'CSeq'),
+                                             'branch': reliable.state['prack_branch'], 'body': ''})
+                            sip.sendto(reply, KSIP)
+                            timeline.append({'event': 'sent-200-PRACK', 'at': time.monotonic()})
+                        except ValueError:
+                            events.append('BAD_PRACK')
                     elif current == call_id and method in ('ACK', 'CANCEL', 'BYE'):
                         current_via = fields(text, 'Via')[0]
                         matched = re.search(r'(?i)\bbranch=([^;\s,]+)', current_via)
@@ -109,6 +195,7 @@ def main():
                         events.append(method)
                         timeline.append({'event': method, 'at': time.monotonic(), 'to': field(text, 'To')})
                         if method in ('CANCEL', 'BYE'):
+                            terminated = True
                             sip.sendto(response(text, 200), KSIP)
                 except (ValueError, UnicodeError, IndexError):
                     continue
@@ -126,25 +213,37 @@ def main():
                         command = json.loads(conn.makefile('rb').readline(1024))
                         action = command.get('action')
                         if action == 'status':
-                            result = {'ok': True, 'events': events, 'timeline': timeline, 'branch': branch, 'port': offered, 'received': packets, 'sent': sequence}
+                            result = {'ok': True, 'events': events, 'timeline': timeline, 'branch': branch, 'port': offered, 'received': packets, 'sent': sequence,
+                                      'reliable': reliable.state if reliable is not None else None}
                         elif action == 'start-rtp' and invite:
                             sending = True
                             result = {'ok': True}
-                        elif action in ('180', '183', '200', '487') and invite:
+                        elif action in ('180', '183', 'reliable-early', '200', '487') and invite:
                             if action == '487' and 'CANCEL' not in events:
                                 raise ValueError('487 before CANCEL')
+                            if action == '200' and reliable is not None:
+                                reliable.require_answer(terminated)
+                            if action == 'reliable-early' and terminated:
+                                raise ValueError('reliable provisional after termination')
                             sdp = ''
-                            if action in ('183', '200'):
+                            if action in ('183', 'reliable-early', '200'):
                                 sdp = (f'v=0\r\no=uas 1 1 IN IP4 {IP}\r\ns=lab\r\nc=IN IP4 {IP}\r\nt=0 0\r\n'
                                        'm=audio 12000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n')
                                 sending = True
                             if command.get('at') is not None:
                                 delay = command['at'] - time.monotonic()
-                                if action != '200' or not 0 < delay < .5:
+                                if action not in ('200', 'reliable-early') or not 0 < delay < .5:
                                     raise ValueError('invalid scheduled response')
                                 time.sleep(delay)
-                            sip.sendto(response(invite, int(action), sdp), KSIP)
-                            timeline.append({'event': 'sent-' + action, 'at': time.monotonic()})
+                            if action == 'reliable-early':
+                                if reliable is None:
+                                    reliable = ReliableProgress(invite, sdp)
+                                packet = reliable.packet
+                            else:
+                                packet = response(invite, int(action), sdp)
+                            sip.sendto(packet, KSIP)
+                            timeline.append({'event': 'sent-' + ('183' if action == 'reliable-early' else action),
+                                             'at': time.monotonic(), 'reliable': action == 'reliable-early'})
                             result = {'ok': True}
                         else:
                             raise ValueError('invalid action')
