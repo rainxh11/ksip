@@ -1,5 +1,22 @@
 # Reference signaling lab
 
+## Reproducing the early cancellation difference
+
+The complete `sh lab/reference/run.sh` ran in Linux Docker from a clean
+archive of `5adc3ee` without a pre-existing artifacts directory. Loading
+`tm` first removed the reference startup error. Both probes passed all
+five original checks, and the added after-ringing case passed on both
+systems. The relay delay for that case was 0.237 ms on Kamailio and 0.218 ms
+on KSIP. The original comparison still exited 1 with three matching cases
+and the early-CANCEL difference. KSIP forwarded that 180 in 0.316 ms.
+
+On a strict mismatch the wrapper now also runs
+`early_cancel_difference.py`. It checks probe results, client logs and
+both packet captures for each system. Only the exact expected sequence
+with a single extra 180 in KSIP and three matching unaffected cases yields
+diagnostic exit 0. The wrapper still returns failure on a strict mismatch.
+Preserve the original traces and this separate result for migration review.
+
 ## Additional cancellation after observed ringing
 
 The original early-CANCEL scenario, strict four-trace `compare.py`, and
@@ -77,7 +94,7 @@ On a Linux Docker host, from the repository root, run `sh lab/reference/run.sh`.
 
 Readiness sends local OPTIONS. The four SIPp scenarios test duplicate INVITEs, early CANCEL followed by 180 and 487, a CANCEL racing a successful INVITE with ACK and BYE, and upstream timeout. The existing probe checks one logical downstream INVITE branch, specific response ordering and SIPp exit status (except intentional timeout). PCAP, sanitized synthetic SIP logs, results JSON and JUnit are in the printed artifact directory. The comparator removes volatile headers, retransmitted response duplicates and 100 Trying, and compares the ordered remaining response method/status pairs. A difference returns a failure; this does not establish that either behavior violates a standard. Timer durations and retransmission counts are not normalized into parity claims.
 
-Observed on 2026-12-26, with a KSIP image built from the then-current shared checkout and a freshly rebuilt, validated proxy fixture: each side passed 5/5 individual checks. Three of four compared traces matched. In early cancellation, Kamailio delivered `200 CANCEL, 487 INVITE`, while KSIP delivered `200 CANCEL, 180 INVITE, 487 INVITE`; the comparison failed as designed. Both forwarded exactly one logical downstream branch. In the timeout case the captured reference sent 11 INVITE datagrams and KSIP sent 7, also one branch each. These are observed differences, not an assessment of RFC compliance. The complete `run.sh` wrapper has not yet been exercised end-to-end; its individual build, Compose and comparison commands were run in Linux Docker.
+Observed on 2026-12-26, with a KSIP image built from the then-current shared checkout and a freshly rebuilt, validated proxy fixture: each side passed 5/5 individual checks. Three of four compared traces matched. In early cancellation, Kamailio delivered `200 CANCEL, 487 INVITE`, while KSIP delivered `200 CANCEL, 180 INVITE, 487 INVITE`; the comparison failed as designed. Both forwarded exactly one logical downstream branch. In the timeout case the captured reference sent 11 INVITE datagrams and KSIP sent 7, also one branch each. These are observed differences, not an assessment of RFC compliance.
 
 This lab does not prove malformed-input safety, transaction cleanup, media, TLS, security policy equivalence, Asterisk interop, or all phase P0 gates. The SIPp fixture is a controlled peer rather than Asterisk. The candidate image represented the source snapshot taken when the build began, while other work continued in the shared checkout; rerun against the intended reviewed commit for durable acceptance evidence.
 
