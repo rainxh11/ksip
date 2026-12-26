@@ -13,4 +13,4 @@ docker run --rm --network "${project}_lab" --cap-drop ALL \
   -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/cache/forge-target \
   -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_BUILD_JOBS=2 \
   -w /workspace ksip-dev:0.2.2 \
-  forge test --offline --locked -p ksip-media --test rtp_flow -- --ignored --nocapture
+  forge test --offline --locked -p ksip-media --test rtp_flow -- --ignored --nocapture --test-threads=1
