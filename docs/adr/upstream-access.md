@@ -43,7 +43,11 @@ binding. This can leave a PBX contact until its own expiry.
   administrative introspection header is independent of that routing code.
   Existing clients must register again when migrating unqualified bindings.
 - Give the process a private writable directory (0700) for the 0600
-  effect journal. The writer reserves up to 4,096 IDs before transmission.
+  effect journal. The writer reserves each ID before transmission.
+  The default of 4,096 IDs can be raised to 1,048,576 with
+  `access.push.journal_max_ids`. Bounded record reads and an ordered
+  digest index preserve old reservations without loading the raw file
+  into memory. A pending wake holds both an ID and bytes for its cancel.
   A reserved ID remains consumed after a crash. A full, locked or corrupt
   journal fails closed. Gateway acceptance cannot prove handset delivery.
   The [offline audit procedure](../push-journal.md) reports capacity and

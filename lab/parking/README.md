@@ -139,8 +139,24 @@ The runner invokes the following checks with networking disabled.
     first wake's reply. A competing wake gets 503 without dispatch, then
     the first caller cancels and receives 200 and 487. Exactly the first
     wake and its cancellation are recorded.
-    The runner also executes [six offline checks](test_journal_audit.py).
+    The runner also executes [ten offline checks](test_journal_audit.py).
     See the [operator procedure](../../docs/push-journal.md).
+
+11. The [extended journal gate](journal_capacity_wire.py) runs seven cases
+    with an 8,192-ID limit, including pressure warnings, competing calls,
+    process loss, duplicate suppression past the original limit and refusal
+    to reopen an oversized history at the old limit. To include recovery of
+    1,048,574 records, run the following inside the isolated Linux Docker
+    test container with the release binary and the access policy mounted.
+
+    ```sh
+    KSIP_TEST_LARGE_JOURNAL=1 python3 -Bu lab/parking/journal_capacity_wire.py \
+      "$KSIP_BINARY" "$ACCESS_COMPONENT"
+    ```
+
+    The last case registers one more device, measures the server's Linux
+    peak resident memory, stops it, audits the file and verifies that a
+    failed downgrade leaves its contents intact.
 
 The test components exercise policy boundaries using synthetic identities.
 For the separate access policy used with a private PBX, see the
