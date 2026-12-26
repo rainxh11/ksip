@@ -61,22 +61,30 @@ def scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
     close(ws)
     print("PASS pinned allow resumes while active generation denies inbound", flush=True)
 
-    for generation, policy, seq in ((2, "deny", 3), (4, "trap", 4)):
-        if generation == 4:
-            activate(3, 4, "trap-inbound.wasm")
-        call_id, invite = park("pinned-" + policy)
-        activate(generation, generation + 1, "allow.wasm")
+    # Hold two different generations on the same mobile AoR, then install
+    # an allowing policy while both are pending. Stay within the host's
+    # four-generation bound including the retained initial dialog.
+    denied = park("pinned-deny")
+    activate(2, 3, "trap-inbound.wasm")
+    trapped = park("pinned-trap")
+    activate(3, 4, "allow.wasm")
+    for (call_id, invite), policy, seq in ((denied, "deny", 3), (trapped, "trap", 4)):
         ws = wake(call_id, seq)
-        final, _ = gate.recv_pbx(pbx, response(503, call_id))
+        final, peer = gate.recv_pbx(pbx, gate.status_for(503, "INVITE", call_id))
+        # ACK before waiting on the WebSocket. Otherwise an autonomous UDP
+        # retry could falsely satisfy the duplicate-INVITE assertion below.
+        ack = gate.pbx_non2xx_ack(invite, final).encode()
+        pbx.sendto(ack, peer)
         gate.ws_expect_no_invite(ws)
         gate.wait_event("cancel", call_id)
         # Retransmission must reuse the final outcome, without replaying push.
         pbx.sendto(invite.encode(), (gate.HOST, udp))
-        gate.recv_pbx(pbx, response(503, call_id))
+        replay, source = gate.recv_pbx(pbx, gate.status_for(503, "INVITE", call_id))
+        assert source == peer and replay == final, "different INVITE final on retransmission"
+        pbx.sendto(ack, peer)
         gate.ws_expect_no_invite(ws)
         assert len(gate.events("invite", call_id)) == 1
         assert len(gate.events("cancel", call_id)) == 1
-        pbx.sendto(gate.pbx_non2xx_ack(invite, final).encode(), (gate.HOST, udp))
         gate.register(ws, pbx, seq + 10)
         close(ws)
         assert process.poll() is None
