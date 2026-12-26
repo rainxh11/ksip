@@ -1,7 +1,7 @@
 //! Single-writer durable reservation journal. Records contain effect IDs only.
 //! Every accepted record is synchronized before its completion is published.
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -39,7 +39,7 @@ pub struct FileJournal {
     worker: Option<JoinHandle<()>>,
 }
 #[derive(Default)]
-struct KnownIds(HashSet<[u8; 32]>);
+struct KnownIds(BTreeSet<[u8; 32]>);
 impl KnownIds {
     fn contains(&self, id: &str) -> bool {
         self.0.contains(&<[u8; 32]>::from(Sha256::digest(id.as_bytes())))
