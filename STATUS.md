@@ -13,10 +13,18 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
-- The Saylo lab runs `ksip:unavailable-9cbde41`. Keep this image and
-  `ksip:history-6e86f04` with the matching policy for rollback. Both
-  use the same 65,536-ID journal and configuration. Preserve the current
-  journal. The orchestrator verified 724 Rust test executions in Linux
+- The Saylo lab runs `ksip:redirect-5eba49a` with the access policy
+  unchanged. Keep `ksip:unavailable-9cbde41` and its matching policy
+  for rollback. Preserve the current 65,536-ID journal. See the
+  [redirect and SIP evidence](docs/replacement-progress.md#bounded-redirection-and-sip-replay)
+  and [both phone runs](docs/replacement-progress.md#saylo-on-the-redirect-release).
+  Rust, TinyGo and C# guests each passed all 15 redirect cases. Sol
+  verified both cancellation timings. After ringing, both systems matched
+  exactly. Before ringing, the reference suppressed the 180 and KSIP
+  forwarded it. The original strict comparison still exited 1. All 61
+  validator tests passed. Replay acceptance remains open.
+- On the earlier upstream failure release the orchestrator verified
+  724 Rust test executions in Linux
   Docker, eight Compose fork checks, 32 UDP wire cases and 23 reliable
   transport checks. An isolated upstream 503 now produces a clean local
   500 while preserving serial failover and branch ACKs. The strict

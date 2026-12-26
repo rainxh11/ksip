@@ -23,6 +23,97 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Bounded redirection and SIP replay
+
+The orchestrator reviewed the [redirect decision](adr/transaction.md#one-authorized-redirect)
+and built `ksip:redirect-5eba49a` with the browser-edge feature using
+the root multistage Dockerfile. The Alpine image ran as 10001:10001.
+The SIP, policy and transaction owners supplied `d018ad6`, `0798ece`
+and `d9aac52`. Integration in `5eba49a` matched the media check to
+the transaction and connected media answer completions. The initial
+compile exited 101 on three missed call sites. An early test incorrectly
+expected an upstream send without a reserved alternate. Sol split out the
+four admission and timeout cases in `f709c2b`. The first process run
+also exposed a missing assertion for the cached 100 on a duplicate INVITE.
+The caller now consumes and verifies that exact response.
+
+| Orchestrator check in Linux Docker | Result |
+|---|---|
+| Forge 0.2.2 `fmt --all -- --check`, `clippy --locked --offline --workspace --all-features --all-targets -- -D warnings`, `test --offline --locked --workspace --all-features --quiet` and `build --offline --locked -p ksip --bin ksip --features browser-edge` | Exit 0. 724 workspace tests passed, including 11 redirect transaction and three media cases. The separate focused rerun of those three is excluded from the total. |
+| Isolated real-component Forge tests for ksip and ksip-ws-edge, plus the two RTPengine Compose profiles | Exit 0. 11 isolated and five RTPengine tests passed. Total Rust workspace and integration executions 740. The real media tests cover the existing relay and fork profiles. Redirection media staging uses a controlled completion. |
+| Rust proxy-lab and C# proxy guests from `22aa139`, including `proxy_conformance` in `82e457e` | Exit 0. Four Rust SDK tests, Wasm validation, locked .NET build, native C# checks, WASI virtualization and both Wasmtime invocations passed. The C# clock profile remains explicit. |
+| [Wire and SIPp commands](../lab/faults/README.md), `scripts/redirect_wire.py` and the separate reliable transport Compose lab | Exit 0. The previous release rejected the new configuration on startup, exit 1. Both current guests passed 15 redirect scenarios each, including denial without opt-in. The fork lab passed 9/9 including SIPp user 112. All 23 stream checks and 32 existing UDP and journal checks passed. |
+| `lab/parking/late_fork_wire.py` and `lab/parking/typed_wire.py` | Exit 0. Ten late-fork and six reload cases passed, including pinned old approvals and cancellation of a pending sibling. |
+| TinyGo guest from `8fe8a21`, `sh sdks/go/build.sh` in the Go SDK image, and Forge runtime programs `proxy_conformance`, `production_conformance` and `conformance --phase2` | Exit 0. Both Go test profiles and all three component validations passed. The opt-in Go proxy passed all 15 redirect cases, 15 unavailable and challenge cases and 9/9 Compose checks. The non-proxy guests retained their local replies and test isolation. |
+
+Sol implemented the [after-ringing replay](../lab/reference/README.md)
+in `128eb1d` and the independent early-CANCEL diagnosis in `a02b90e`.
+The orchestrator corrected the reference load order and project naming
+in `5adc3ee`. The after-ringing caller must actually receive the matching
+180 before it cancels. Both captures must show 180, CANCEL 200 and INVITE
+487 with matching inputs, branches and ACKs. The original early-CANCEL
+comparison remains separate. Its strict result is unchanged. No plan
+exception has been applied.
+
+The orchestrator ran `sh lab/reference/run.sh` from fresh Git archives
+in Linux Docker at `5adc3ee` and `03e2dd1`. The second included all
+61 validator tests, which passed. Each probe passed 5/5 plus the new
+after-ringing call. Both transaction reconstructions, the KSIP provisional
+check, the new after-ringing comparison and the narrow diagnosis exited
+0. Both upstream captures reported zero kernel drops. The reference
+startup error disappeared. The after-ringing 180 forwarding times in
+the second run were 0.310 ms on Kamailio and 0.295 ms on KSIP. The
+early-CANCEL 180 took 0.505 ms on KSIP. The original comparator and
+wrapper each exited 1, with three of four original traces matching.
+Kamailio sent the pending downstream CANCEL on receipt of the 180
+without forwarding it. KSIP forwarded that provisional before the INVITE
+final in accordance with [RFC 3261 section 16.7, step 5](https://www.rfc-editor.org/rfc/rfc3261.html#section-16.7).
+Both callers received 200 for CANCEL and 487 for INVITE. Approval of this
+precise difference or a matching trace is still required for replay credit.
+
+### Saylo on the redirect release
+
+The orchestrator verified the transferred image digest and idle Asterisk
+before replacing only the private lab edge. The rollback image is
+`ksip:unavailable-9cbde41`. The existing policy and its backup matched.
+All 386 pre-existing journal entries survived the switch. No redirect
+grant was enabled on the Saylo access profile.
+
+The first headless run exited 1 after browser audio, both transfers,
+two matched REFER/202 exchanges and three audio and mute checks passed.
+The first push-reject case reached one INVITE, 100 and 180. The mobile
+log recorded WebSocket code 1002 and an HTTP abort about 20 seconds after
+ringing. There was no outgoing 486. The edge logged a closed flow and
+had zero restarts. Asterisk returned to zero active channels and calls.
+The independent Docker audit rejected the log with exit 2.
+
+Sol traced the secondary exception in the ignored client copy to
+`UA.stop()` calling asynchronous session termination after the transport
+had already disposed of the INVITE transaction. The connection failure
+preceded the attempted rejection. These observations do not identify
+which endpoint caused the disconnect. The source Saylo checkout and
+the mobile client were left unchanged.
+
+The orchestrator confirmed the runner had stopped and Asterisk was idle,
+then repeated the unchanged headless suite once. The runner and the
+Docker `scripts/call_suite_audit.py` audit exited 0. Browser audio and
+all six Android cases passed, including both REFER/202 matches, two
+background disconnects, four complete incoming sequences and five
+bidirectional audio and mute checks. The retry recorded no SignalR
+error lines. The phone returned 403 on one crossed BYE during transfer.
+The original failure remains recorded. All 19 lab containers were
+running, the edge had zero restarts, the journal held 404 entries, and
+Asterisk showed zero active channels and zero calls.
+
+The Sol transport fixture `91cb697` exercised a real native WS listener
+in an isolated Linux container. The orchestrator ran
+`forge test --offline --locked -p ksip-ws-edge --test ringing_keepalive -- --ignored --nocapture`.
+It passed on a single connection held for 22 seconds after 100 and 180,
+with 12 masked Ping/Pong and CRLF exchanges, then 486, ACK and close.
+This brings the Rust test count to 741 including the separate listener
+test. The fixture isolates the native socket. It cannot reproduce all
+conditions on the emulator, control channel or public network.
+
 ### Upstream 503 handling
 
 The [transaction decision](adr/transaction.md#upstream-service-unavailability)
