@@ -15,6 +15,7 @@ use std::{
 const MAX_SDP: usize = 4096;
 const MAX_PACKET: usize = 16384;
 const MAX_SESSIONS: usize = 256;
+const MAX_FORK_TAGS: usize = 8;
 static NEXT_COOKIE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,11 +99,13 @@ struct Record {
 struct Session {
     records: Vec<Record>,
     to_tag: Option<String>,
+    sealed: bool,
 }
 pub struct Sessions {
     config: Config,
     sessions: HashMap<SessionKey, Session>,
     nonce: u64,
+    fork_mode: bool,
 }
 #[derive(Clone, Copy)]
 pub struct Client {
@@ -151,6 +154,7 @@ impl Sessions {
             config,
             sessions: HashMap::new(),
             nonce: hasher.finish(),
+            fork_mode: false,
         })
     }
     /// Reserve a unique operation before external I/O. Caller handles queue limits.
@@ -216,22 +220,37 @@ impl Sessions {
                     None => Begin::Pending,
                 });
             }
-            if session
-                .records
-                .iter()
-                .any(|r| r.request.action == request.action)
-            {
+            if session.records.iter().any(|r| {
+                r.request.action == request.action
+                    && (!self.fork_mode
+                        || request.action == Action::Offer
+                        || r.request.to_tag == request.to_tag)
+            }) {
                 return Err(Error::Conflict);
             }
             if request.action == Action::Offer {
                 return Err(Error::Conflict);
             }
             if request.action == Action::Answer {
-                if session
-                    .records
-                    .iter()
-                    .any(|r| r.request.action == Action::Delete)
+                if self.fork_mode && session.sealed {
+                    return Err(Error::Conflict);
+                }
+                if self.fork_mode
+                    && session
+                        .records
+                        .iter()
+                        .filter(|r| r.request.action == Action::Answer)
+                        .count()
+                        >= MAX_FORK_TAGS
                 {
+                    return Err(Error::Capacity);
+                }
+                if session.records.iter().any(|r| {
+                    r.request.action == Action::Delete
+                        && (!self.fork_mode
+                            || r.request.to_tag.is_none()
+                            || r.request.to_tag == request.to_tag)
+                }) {
                     return Err(Error::Conflict);
                 }
                 let offered = session
@@ -259,13 +278,45 @@ impl Sessions {
                     }
                 }
             }
-            if request.action == Action::Delete
+            if !self.fork_mode
+                && request.action == Action::Delete
                 && request
                     .to_tag
                     .as_ref()
                     .is_some_and(|tag| session.to_tag.as_ref().is_some_and(|known| known != tag))
             {
                 return Err(Error::Conflict);
+            }
+            if self.fork_mode && request.action == Action::Delete {
+                match &request.to_tag {
+                    Some(tag)
+                        if !session.records.iter().any(|r| {
+                            r.request.action == Action::Answer
+                                && r.request.to_tag.as_ref() == Some(tag)
+                        }) =>
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    None if !session.sealed
+                        || session
+                            .records
+                            .iter()
+                            .filter(|r| r.request.action == Action::Answer)
+                            .any(|answer| {
+                                !session.records.iter().any(|delete| {
+                                    delete.request.action == Action::Delete
+                                        && delete.request.to_tag == answer.request.to_tag
+                                        && delete
+                                            .result
+                                            .as_ref()
+                                            .is_some_and(|result| result.result.is_ok())
+                                })
+                            }) =>
+                    {
+                        return Err(Error::Conflict);
+                    }
+                    _ => {}
+                }
             }
         } else {
             if request.action != Action::Offer {
@@ -281,6 +332,7 @@ impl Sessions {
         let session = self.sessions.entry(k).or_insert_with(|| Session {
             records: Vec::new(),
             to_tag: None,
+            sealed: false,
         });
         let deferred = request.action == Action::Delete
             && session
@@ -363,6 +415,7 @@ impl Sessions {
         if self.sessions.get(&k).is_some_and(|s| {
             s.records.iter().any(|r| {
                 r.request.action == Action::Delete
+                    && (!self.fork_mode || (s.sealed && r.request.to_tag.is_none()))
                     && r.result.as_ref().is_some_and(|c| c.result.is_ok())
             })
         }) {
@@ -411,6 +464,7 @@ impl Sessions {
 pub struct BranchSessions {
     config: Config,
     branches: HashMap<BranchKey, Sessions>,
+    fork_mode: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct BranchKey {
@@ -426,7 +480,14 @@ impl BranchSessions {
         Ok(Self {
             config,
             branches: HashMap::new(),
+            fork_mode: false,
         })
+    }
+    /// Opt in to bounded independent To-tag journals and explicit sealing.
+    pub fn new_fork(config: Config) -> Result<Self, Error> {
+        let mut sessions = Self::new(config)?;
+        sessions.fork_mode = true;
+        Ok(sessions)
     }
     pub fn begin(&mut self, branch: &str, request: Request) -> Result<Begin, Error> {
         self.begin_with_policy(branch, request, None)
@@ -461,6 +522,7 @@ impl BranchSessions {
                 return Err(Error::Capacity);
             }
             let mut session = Sessions::new(self.config)?;
+            session.fork_mode = self.fork_mode;
             let mut result = session.begin_with_policy(request, policy)?;
             if let Begin::Dispatch(job) = &mut result {
                 job.via_branch = Some(branch.to_owned());
@@ -520,6 +582,30 @@ impl BranchSessions {
             from_tag: from_tag.to_owned(),
             branch: branch.to_owned(),
         })
+    }
+
+    /// Close admission of additional tags only when the native transaction's
+    /// late-response window has elapsed. Existing tag cleanup remains allowed.
+    pub fn seal_branch(&mut self, call_id: &str, from_tag: &str, branch: &str) -> bool {
+        if !self.fork_mode {
+            return false;
+        }
+        let key = BranchKey {
+            call_id: call_id.to_owned(),
+            from_tag: from_tag.to_owned(),
+            branch: branch.to_owned(),
+        };
+        let Some(sessions) = self.branches.get_mut(&key) else {
+            return false;
+        };
+        let Some(session) = sessions.sessions.get_mut(&SessionKey {
+            call_id: call_id.to_owned(),
+            from_tag: from_tag.to_owned(),
+        }) else {
+            return false;
+        };
+        session.sealed = true;
+        true
     }
 }
 #[derive(Serialize)]
@@ -926,6 +1012,123 @@ mod tests {
                 .unwrap();
             assert!(daemon.recv_from(&mut buffer).is_err(), "unexpected retry");
         })
+    }
+
+    fn successful(job: Job) -> Completion {
+        Completion {
+            id: job.request.id,
+            revision: job.request.revision,
+            generation: job.request.generation,
+            action: job.request.action,
+            result: Ok((job.request.action != Action::Delete).then(|| job.request.sdp.clone())),
+            token: job.token,
+            unsent: false,
+        }
+    }
+
+    #[test]
+    fn fork_tags_remain_independent_until_sealed_and_all_cleanup_confirmed() {
+        let (config, _daemon) = config();
+        let source = config.relay_ip;
+        let mut branches = BranchSessions::new_fork(config).unwrap();
+        let Begin::Dispatch(offer) = branches
+            .begin("branch", request(Action::Offer, 1, source))
+            .unwrap()
+        else {
+            panic!()
+        };
+        branches.finish(successful(offer)).unwrap();
+        let mut answer_a = request(Action::Answer, 2, source);
+        answer_a.to_tag = Some("a".into());
+        let mut answer_b = request(Action::Answer, 3, source);
+        answer_b.to_tag = Some("b".into());
+        let Begin::Dispatch(a) = branches.begin("branch", answer_a.clone()).unwrap() else {
+            panic!()
+        };
+        let Begin::Dispatch(b) = branches.begin("branch", answer_b).unwrap() else {
+            panic!()
+        };
+        assert!(matches!(
+            branches.begin("branch", answer_a.clone()),
+            Ok(Begin::Pending)
+        ));
+        assert!(matches!(
+            branches.begin("branch", request(Action::Delete, 4, source)),
+            Err(Error::Conflict)
+        ));
+        branches.finish(successful(a)).unwrap();
+        assert!(matches!(
+            branches.begin("branch", answer_a),
+            Ok(Begin::Cached(_))
+        ));
+        let mut delete_a = request(Action::Delete, 5, source);
+        delete_a.to_tag = Some("a".into());
+        assert!(matches!(
+            branches.begin("branch", delete_a),
+            Ok(Begin::Deferred)
+        ));
+        let next = branches.finish(successful(b)).unwrap().next.unwrap();
+        assert_eq!(next.via_branch.as_deref(), Some("branch"));
+        branches.finish(successful(next)).unwrap();
+        assert!(!branches.forget("call-1", "caller", "branch"));
+        assert!(branches.seal_branch("call-1", "caller", "branch"));
+        assert!(matches!(
+            branches.begin("branch", request(Action::Delete, 6, source)),
+            Err(Error::Conflict)
+        ));
+        let mut delete_b = request(Action::Delete, 7, source);
+        delete_b.to_tag = Some("b".into());
+        let Begin::Dispatch(job) = branches.begin("branch", delete_b).unwrap() else {
+            panic!()
+        };
+        branches.finish(successful(job)).unwrap();
+        let Begin::Dispatch(job) = branches
+            .begin("branch", request(Action::Delete, 6, source))
+            .unwrap()
+        else {
+            panic!()
+        };
+        branches.finish(successful(job)).unwrap();
+        assert!(branches.forget("call-1", "caller", "branch"));
+    }
+
+    #[test]
+    fn fork_tag_quota_and_sealing_fail_closed() {
+        let (config, _daemon) = config();
+        let source = config.relay_ip;
+        let mut branches = BranchSessions::new_fork(config).unwrap();
+        let Begin::Dispatch(offer) = branches
+            .begin("branch", request(Action::Offer, 1, source))
+            .unwrap()
+        else {
+            panic!()
+        };
+        branches.finish(successful(offer)).unwrap();
+        for id in 0..MAX_FORK_TAGS {
+            let mut answer = request(Action::Answer, 10 + id as u64, source);
+            answer.to_tag = Some(format!("tag{id}"));
+            assert!(matches!(
+                branches.begin("branch", answer),
+                Ok(Begin::Dispatch(_))
+            ));
+        }
+        let mut excess = request(Action::Answer, 100, source);
+        excess.to_tag = Some("excess".into());
+        assert!(matches!(
+            branches.begin("branch", excess.clone()),
+            Err(Error::Capacity)
+        ));
+        let mut unknown = request(Action::Delete, 101, source);
+        unknown.to_tag = Some("unknown".into());
+        assert!(matches!(
+            branches.begin("branch", unknown),
+            Err(Error::Conflict)
+        ));
+        assert!(branches.seal_branch("call-1", "caller", "branch"));
+        assert!(matches!(
+            branches.begin("branch", excess),
+            Err(Error::Conflict)
+        ));
     }
     #[test]
     fn strict_sdp_bounds_addresses_and_media() {

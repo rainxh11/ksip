@@ -35,6 +35,16 @@ pub struct Coordinator {
 
 impl Coordinator {
     pub fn new(settings: ksip_config::MediaConfig) -> Result<Self, Error> {
+        Self::with_mode(settings, false)
+    }
+
+    /// Use the same bounded worker and capacity, with per-To-tag fork journals.
+    /// Native owners must retain each branch until its late-response window ends.
+    pub fn new_fork(settings: ksip_config::MediaConfig) -> Result<Self, Error> {
+        Self::with_mode(settings, true)
+    }
+
+    fn with_mode(settings: ksip_config::MediaConfig, fork_mode: bool) -> Result<Self, Error> {
         let config = Config {
             endpoint: settings.endpoint,
             relay_ip: settings.relay_ip,
@@ -45,7 +55,11 @@ impl Coordinator {
         };
         Ok(Self {
             sessions: Sessions::new(config)?,
-            branches: BranchSessions::new(config)?,
+            branches: if fork_mode {
+                BranchSessions::new_fork(config)?
+            } else {
+                BranchSessions::new(config)?
+            },
             worker: Worker::new(config)?,
             identities: HashMap::new(),
             pending: HashMap::new(),
@@ -149,6 +163,11 @@ impl Coordinator {
             }
         }
         true
+    }
+
+    /// Seal only after native late-response handling has ended for the branch.
+    pub fn seal_branch(&mut self, call_id: &str, from_tag: &str, branch: &str) -> bool {
+        self.branches.seal_branch(call_id, from_tag, branch)
     }
 
     pub fn poll(&mut self) -> Result<Vec<Completion>, TryRecvError> {
@@ -405,6 +424,30 @@ mod tests {
         ));
         assert!(coordinator.branches.is_empty());
         assert!(coordinator.sessions.is_empty());
+    }
+
+    #[test]
+    fn fork_mode_seals_before_branch_wide_cleanup() {
+        let mut coordinator = Coordinator::new_fork(settings()).unwrap();
+        assert!(matches!(
+            coordinator.branches.begin("branch", offer(1, "fork")),
+            Ok(Begin::Dispatch(_))
+        ));
+        let mut delete = offer(1, "fork");
+        delete.revision = 2;
+        delete.action = Action::Delete;
+        delete.sdp.clear();
+        assert!(matches!(
+            coordinator.begin_branch("branch", delete.clone()),
+            Err(Error::Conflict)
+        ));
+        assert!(coordinator.seal_branch("fork", "caller", "branch"));
+        assert!(
+            coordinator
+                .begin_branch("branch", delete)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
