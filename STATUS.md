@@ -9,9 +9,10 @@ over to the replacement roadmap. The current checkout no longer includes the
 CI workflow used for the earlier release.
 
 The orchestrator's latest [replacement ledger](docs/replacement-progress.md)
-credits 24 of 32 source groups (75%) and 16 integrated groups (50%).
-The orchestrator's clean Docker Forge gate at `83d3d71` passed formatting,
-strict Clippy and 453 tests with ten ignored, exit 0. Staged relay edits,
+credits 25 of 32 source groups (78.125%) and 17 integrated groups (53.125%).
+The orchestrator's clean Docker Forge gate at `5788723` passed formatting,
+strict Clippy and 467 tests with 11 ignored, exit 0. Direct UDP registration
+recovery requires a trusted external generation. Staged relay edits,
 two-Asterisk drain and native RTPengine branch cleanup have separate live
 lab evidence. The private Saylo browser peers decoded audio in both
 directions. The Android suite exited 1 with five of six scenarios passing,

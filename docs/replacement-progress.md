@@ -15,13 +15,52 @@ P5 specialist services require a deployment-specific review before inclusion.
 | P0 host | 100% | 75% | Staged relay edits, typed event ABI, deployment conformance, sustained overload and fuzzing |
 | P1 dispatch and operations | 50% | 50% | Registry and probes, live selection and drain, topology and dialog events, CDR and admin |
 | P1 media | 75% | 25% | Branch reservations, WebRTC and codecs, early and late negotiation, real fork teardown and media |
-| P2 access | 75% | 50% | WS and WSS flow transport, revisioned bindings, authenticated registration and NAT, persistent state and disconnect recovery |
+| P2 access | 100% | 75% | WS and WSS flow transport, revisioned bindings, authenticated registration and NAT, persistent state and disconnect recovery |
 | P3 deferred calls | 75% | 50% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
 | P4 operations | 50% | 0% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
 | Saylo | 75% | 75% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
-| **Total** | **75%** | **50%** | **24 source groups, 16 integrated groups** |
+| **Total** | **78.125%** | **53.125%** | **25 source groups, 17 integrated groups** |
 
 ## Evidence and boundaries
+
+- Orchestrator, clean `5788723` archive. In Linux Docker, `forge fmt --all -- --check`,
+  `forge clippy --locked --offline --workspace --all-targets --all-features -- -D warnings`
+  and `forge test --locked --offline --workspace --all-features --quiet` all
+  exited 0 with 467 tests passed and 11 ignored. A prior check on `9f4498f`
+  stopped on module ordering. The correction in `b0af437` passed all three
+  gates with 465 tests passed and 11 ignored.
+- Registrar owner, [durable UDP gate](../lab/registrar/README.md), `97fc8c9`.
+  The real process withheld success on injected disk failure, rejected
+  a mismatched generation, and recovered a direct UDP registration after
+  restart with the correct independent fence. Replay did not generate a
+  second write. The process gate, 31 registration, three storage and 34
+  config tests passed. The P2 recovery credit covers approved direct UDP
+  bindings and fresh authenticated device reconnection. Flow authority does
+  not survive restart. An operator must provide the trusted generation.
+  NAT, external fencing and power-loss recovery remain open.
+- Media owner, [SIP and RTPengine](../lab/media/P1_SIP.md), `9f4498f`.
+  The clean `83d3d71` release, Asterisk and RTPengine passed six checks
+  in isolated Docker, exit 0. The probe received three PCMU echo packets.
+  Both relay inputs counted three packets. Downstream signaling confirmed
+  ACK, BYE and 200, busy and cancellation. Failed sessions were removed
+  after 32.36 and 32.28 seconds. The owner ran the commands individually
+  and syntax-checked the wrapper. The branch coordinator in `08d1809`
+  passed six focused tests. Media-enabled proxy forks are still denied.
+- Access owner, `5788723`. Eighteen call and eight adapter tests passed.
+  Initial native dialogs retain the actual Contact and expose a proxy alias
+  at egress. Same-flow proof updates require matching identity and device.
+  The live browser preamble still timed out on a PBX-origin re-INVITE
+  after BYE. The server rejected the subsequent non-2xx ACK.
+- Access owner, [process wire lab](../lab/access-server/README.md),
+  `1a7430b` against the frozen `5788723` server. All 11 scenarios passed
+  in network-isolated Linux Docker, exit 0. Both directions of hold and
+  resume preserved SDP, contact routing, tags, CSeq, ACK and BYE. The
+  fixture uses synthetic endpoints and cannot certify client media.
+
+## Earlier runs
+
+The following entries describe the named revisions at the time of each run.
+Later results supersede earlier limits only for the same tested profile.
 
 - Orchestrator, clean `83d3d71` archive. Docker Forge formatting, all-target
   strict Clippy and all-feature workspace tests exited 0. Of the test cases,
