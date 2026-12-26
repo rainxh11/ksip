@@ -350,23 +350,32 @@ fn refresh_authority(uri: &str) -> Option<(&str, &str)> {
     if rest.contains('?') {
         return None;
     }
-    let (authority, params) = rest
-        .split_once(';')
-        .map_or((rest, None), |(a, p)| (a, Some(p)));
-    let transport = match params {
-        None => "udp",
-        Some(param) => {
-            let (name, value) = param.split_once('=')?;
-            if !name.eq_ignore_ascii_case("transport")
-                || !["udp", "tcp", "tls", "ws", "wss"]
-                    .iter()
-                    .any(|v| value.eq_ignore_ascii_case(v))
-            {
-                return None;
-            }
-            value
+    // SIP.js can put the outbound flag on the initial WS Contact and omit
+    // it on a refresh. This marker never authorizes another target or flow.
+    let mut parts = rest.split(';');
+    let authority = parts.next()?;
+    let mut transport = None;
+    let mut outbound = false;
+    for param in parts {
+        if !outbound && param.eq_ignore_ascii_case("ob") {
+            outbound = true;
+            continue;
         }
-    };
+        let (name, value) = param.split_once('=')?;
+        if transport.is_some()
+            || !name.eq_ignore_ascii_case("transport")
+            || !["udp", "tcp", "tls", "ws", "wss"]
+                .iter()
+                .any(|v| value.eq_ignore_ascii_case(v))
+        {
+            return None;
+        }
+        transport = Some(value);
+    }
+    let transport = transport.unwrap_or("udp");
+    if outbound && !transport.eq_ignore_ascii_case("ws") && !transport.eq_ignore_ascii_case("wss") {
+        return None;
+    }
     let hostport = match authority.rsplit_once('@') {
         Some((user, hostport)) if !user.is_empty() => hostport,
         Some(_) => return None,
@@ -383,6 +392,41 @@ fn same_refresh_authority(previous: &str, proposed: &str) -> bool {
         .is_some_and(|((host_a, transport_a), (host_b, transport_b))| {
             host_a.eq_ignore_ascii_case(host_b) && transport_a.eq_ignore_ascii_case(transport_b)
         })
+}
+#[test]
+fn outbound_ws_refresh_keeps_the_original_authority_and_transport() {
+    let original = "sip:alice@browser.invalid;transport=ws;ob";
+    for proposed in [
+        "sip:alice@browser.invalid;transport=ws",
+        "sip:alice@browser.invalid;OB;transport=WS",
+        original,
+    ] {
+        assert!(same_refresh_authority(original, proposed));
+        assert!(same_refresh_authority(proposed, original));
+    }
+    assert!(same_refresh_authority(
+        "sip:alice@browser.invalid;transport=wss;ob",
+        "sip:alice@browser.invalid;transport=wss"
+    ));
+    for proposed in [
+        "sip:alice@other.invalid;transport=ws;ob",
+        "sip:alice@browser.invalid:5060;transport=ws;ob",
+        "sip:alice@browser.invalid;transport=wss;ob",
+        "sip:alice@browser.invalid;transport=ws;transport=ws",
+        "sip:alice@browser.invalid;transport=ws;ob;ob",
+        "sip:alice@browser.invalid;transport=ws;ob=1",
+        "sip:alice@browser.invalid;transport=ws;lr",
+        "sip:alice@browser.invalid;transport=ws;ob?Route=bad",
+    ] {
+        assert!(!same_refresh_authority(original, proposed));
+    }
+    for uri in [
+        "sip:alice@browser.invalid;ob",
+        "sip:alice@browser.invalid;transport=udp;ob",
+        "sip:alice@browser.invalid;transport=tcp;ob",
+    ] {
+        assert!(refresh_authority(uri).is_none());
+    }
 }
 impl Refresh {
     fn matches(&self, dialog: &Dialog) -> bool {
