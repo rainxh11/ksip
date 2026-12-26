@@ -23,6 +23,37 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+- Orchestrator, clean `3da49b5` archive. The browser-edge server build and
+  the three Linux Docker Forge 0.2.2 gates below exited 0, 518 passed and
+  11 ignored. The same gates at `95e4ae2` passed 515 tests with 11 ignored.
+  The latter includes 121 passing native transaction tests. The bounded
+  lifecycle stream reports confirmed and ended dialogs. On overflow a lost
+  end event cannot be reconstructed from a snapshot of active dialogs.
+  `e433568` retains the relay branch on media work and dialog cleanup.
+- Host owner, [signed reload](adr/signed-reload.md) at `dcd3759`.
+  On the isolated `7adea67` archive plus the scoped changes, a real server
+  accepted signed generation 2 and kept the first transaction pinned.
+  Reauthorizing generation 1's component bytes as generation 3 restored its
+  behavior. Old generation 2 leases remained valid. The harness rejected
+  invalid signatures, digests, worlds, grants, fallback requests, imports,
+  components and stale sequences. Eight config, 13 runtime and four manager
+  tests passed with strict Clippy, exit 0. Generation checks are process-local.
+  Restart still loads bootstrap policy with no persisted generation counter.
+- Orchestrator, private client correction on the existing `6330d2b` VPS
+  release. Preserving the case of the WebSocket key in the ignored transport
+  gave seven upgrades in seven attempts. Five of six scenarios passed, exit 1.
+  Push accept registered successfully after wake but then received 502 on
+  the next immediate registration. A separate `-Scenario 'push accept'`
+  rerun passed, exit 0. The PBX challenged both registrations and returned
+  200 to both Digest requests. Their dynamic grants were 59 seconds with
+  a separate static parking Contact. Mute yielded zero received packets
+  between counts of 97 and 129, and Asterisk finished with zero channels.
+  This focused pass leaves the intermittent registration failure open.
+  Ingress owner `7095c97` added failure categories and verified canonical
+  and malformed key handling in 14 native tests and one host test.
+
+## Deployed release evidence
+
 - Orchestrator, clean `6330d2b` archive. Linux Docker Forge 0.2.2 formatting,
   strict all-target Clippy and all-feature workspace tests exited 0, 500
   passed and 11 ignored. The [access process lab](../lab/access-server/README.md)
