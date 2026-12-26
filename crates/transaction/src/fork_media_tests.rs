@@ -1,4 +1,4 @@
-//! Native completion tests with fork state and relay offers simulated in memory.
+//! Native completion tests through public fork-media admission.
 use super::*;
 
 fn addr(s: &str) -> SocketAddr {
@@ -35,6 +35,7 @@ fn admitted_parallel_fork_reserves_group_before_staging_offers() {
         target_domain: "asterisk-a.invalid".into(),
         max_transactions: 8,
     });
+    assert!(engine.enable_fork_media());
     let invite = parse(
         "INVITE sip:111@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-offer\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:111@sip.lab.invalid>\r\nCall-ID: media-offer\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:a@client.invalid>\r\nContent-Length: 0\r\n\r\n",
     );
@@ -47,11 +48,15 @@ fn admitted_parallel_fork_reserves_group_before_staging_offers() {
             _ => None,
         })
         .unwrap();
-    // Exercise only the private admitted implementation; public admission
-    // continues to deny this unsupported combination.
-    engine.media_enabled = true;
-    let staged =
-        engine.fork_start_admitted(id, revision, "sip:111@asterisk-a.invalid".into(), true, 1);
+    let staged = engine.complete_route(
+        id,
+        revision,
+        RouteDecision::Fork {
+            uri: "sip:111@asterisk-a.invalid".into(),
+            parallel: true,
+        },
+        1,
+    );
     assert_eq!(engine.forks.len(), 1);
     assert_eq!(engine.quiescence_snapshot().fork_groups, 1);
     assert_eq!(engine.quiescence_snapshot().pending_media, 2);
@@ -143,6 +148,7 @@ fn invalid_offer_rolls_back_unexposed_branch_reservations() {
         target_domain: "asterisk-a.invalid".into(),
         max_transactions: 8,
     });
+    assert!(engine.enable_fork_media());
     let invite = parse(
         "INVITE sip:111@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-empty\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:111@sip.lab.invalid>\r\nCall-ID: media-empty\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:a@client.invalid>\r\nContent-Length: 0\r\n\r\n",
     );
@@ -155,9 +161,15 @@ fn invalid_offer_rolls_back_unexposed_branch_reservations() {
             _ => None,
         })
         .unwrap();
-    engine.media_enabled = true;
-    let actions =
-        engine.fork_start_admitted(id, revision, "sip:111@asterisk-a.invalid".into(), true, 1);
+    let actions = engine.complete_route(
+        id,
+        revision,
+        RouteDecision::Fork {
+            uri: "sip:111@asterisk-a.invalid".into(),
+            parallel: true,
+        },
+        1,
+    );
     assert!(
         !actions
             .iter()
@@ -179,6 +191,7 @@ fn serial_failure_discards_dormant_credit_and_releases_cleaned_branch() {
         target_domain: "asterisk-a.invalid".into(),
         max_transactions: 8,
     });
+    assert!(engine.enable_fork_media());
     let invite = parse(
         "INVITE sip:111@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-serial\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:111@sip.lab.invalid>\r\nCall-ID: media-serial\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:a@client.invalid>\r\nContent-Length: 0\r\n\r\n",
     );
@@ -191,9 +204,15 @@ fn serial_failure_discards_dormant_credit_and_releases_cleaned_branch() {
             _ => None,
         })
         .unwrap();
-    engine.media_enabled = true;
-    let staged =
-        engine.fork_start_admitted(id, revision, "sip:111@asterisk-a.invalid".into(), false, 1);
+    let staged = engine.complete_route(
+        id,
+        revision,
+        RouteDecision::Fork {
+            uri: "sip:111@asterisk-a.invalid".into(),
+            parallel: false,
+        },
+        1,
+    );
     let [Action::Media(offer)] = &staged[..] else {
         panic!("expected one serial offer")
     };
@@ -237,6 +256,7 @@ fn cancel_fences_both_unsent_offers_before_sealed_cleanup() {
         target_domain: "asterisk-a.invalid".into(),
         max_transactions: 8,
     });
+    assert!(engine.enable_fork_media());
     let invite = parse(
         "INVITE sip:111@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-cancel\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:111@sip.lab.invalid>\r\nCall-ID: media-cancel\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:a@client.invalid>\r\nContent-Length: 0\r\n\r\n",
     );
@@ -250,9 +270,15 @@ fn cancel_fences_both_unsent_offers_before_sealed_cleanup() {
             _ => None,
         })
         .unwrap();
-    engine.media_enabled = true;
-    let staged =
-        engine.fork_start_admitted(id, revision, "sip:111@asterisk-a.invalid".into(), true, 1);
+    let staged = engine.complete_route(
+        id,
+        revision,
+        RouteDecision::Fork {
+            uri: "sip:111@asterisk-a.invalid".into(),
+            parallel: true,
+        },
+        1,
+    );
     let offers: Vec<_> = staged
         .iter()
         .filter_map(|action| match action {
@@ -355,6 +381,7 @@ fn timed_out_and_failed_offers_are_fenced_and_aggregated() {
             target_domain: "asterisk-a.invalid".into(),
             max_transactions: 8,
         });
+        assert!(engine.enable_fork_media());
         let invite = parse(
             "INVITE sip:111@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-timeout\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:111@sip.lab.invalid>\r\nCall-ID: media-timeout\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:a@client.invalid>\r\nContent-Length: 0\r\n\r\n",
         );
@@ -367,9 +394,15 @@ fn timed_out_and_failed_offers_are_fenced_and_aggregated() {
                 _ => None,
             })
             .unwrap();
-        engine.media_enabled = true;
-        let staged =
-            engine.fork_start_admitted(id, revision, "sip:111@asterisk-a.invalid".into(), true, 1);
+        let staged = engine.complete_route(
+            id,
+            revision,
+            RouteDecision::Fork {
+                uri: "sip:111@asterisk-a.invalid".into(),
+                parallel: true,
+            },
+            1,
+        );
         let offers: Vec<_> = staged
             .iter()
             .filter_map(|action| match action {
@@ -465,6 +498,7 @@ fn accepted_branch_fences_a_sibling_whose_offer_has_not_completed() {
         target_domain: "asterisk-a.invalid".into(),
         max_transactions: 8,
     });
+    assert!(engine.enable_fork_media());
     let invite = parse(
         "INVITE sip:111@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-winner\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:111@sip.lab.invalid>\r\nCall-ID: media-winner\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:a@client.invalid>\r\nContent-Length: 0\r\n\r\n",
     );
@@ -477,9 +511,15 @@ fn accepted_branch_fences_a_sibling_whose_offer_has_not_completed() {
             _ => None,
         })
         .unwrap();
-    engine.media_enabled = true;
-    let staged =
-        engine.fork_start_admitted(id, revision, "sip:111@asterisk-a.invalid".into(), true, 1);
+    let staged = engine.complete_route(
+        id,
+        revision,
+        RouteDecision::Fork {
+            uri: "sip:111@asterisk-a.invalid".into(),
+            parallel: true,
+        },
+        1,
+    );
     let offers: Vec<_> = staged
         .iter()
         .filter_map(|action| match action {
@@ -629,6 +669,7 @@ fn distinct_branches_complete_answers_without_staling_each_other() {
         target_domain: "asterisk-a.invalid".into(),
         max_transactions: 8,
     });
+    assert!(engine.enable_fork_media());
     let invite = parse(
         "INVITE sip:111@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-media-fork\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:111@sip.lab.invalid>\r\nCall-ID: media-fork\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:a@client.invalid>\r\nContent-Length: 0\r\n\r\n",
     );
@@ -650,22 +691,31 @@ fn distinct_branches_complete_answers_without_staling_each_other() {
         },
         1,
     );
-    let legs: Vec<_> = sent
+    let offers: Vec<_> = sent
         .iter()
         .filter_map(|action| match action {
-            Action::Send { peer, bytes } if *peer != ingress => Some((
-                *peer,
-                Message::parse_datagram(bytes, &ksip_sip::ParseLimits::default()).unwrap(),
-            )),
+            Action::Media(work) if work.phase == MediaPhase::Offer => Some(work.clone()),
             _ => None,
         })
         .collect();
-    assert_eq!(legs.len(), 2);
-    // Production admission still denies media+fork. Simulate completed offers
-    // to exercise only the native answer/aggregation handoff.
-    engine.media_enabled = true;
-    for tx in &mut engine.transactions {
-        tx.media_offered = true;
+    assert_eq!(offers.len(), 2);
+    let mut legs = Vec::new();
+    for offer in offers {
+        let sent = engine.complete_media(
+            offer.id,
+            offer.revision,
+            offer.generation,
+            offer.phase,
+            Ok(body("10.2.0.12")),
+            2,
+        );
+        let [Action::Send { peer, bytes }] = &sent[..] else {
+            panic!("expected INVITE")
+        };
+        legs.push((
+            *peer,
+            Message::parse_datagram(bytes, &ksip_sip::ParseLimits::default()).unwrap(),
+        ));
     }
     let mut answers = Vec::new();
     for (i, (peer, request)) in legs.iter().enumerate() {
@@ -738,4 +788,288 @@ fn distinct_branches_complete_answers_without_staling_each_other() {
             )
         );
     }
+}
+
+// Each response below carries the same native Via branch, as when one
+// downstream proxy forks to multiple UASs.
+fn same_branch_fixture() -> (Engine, Message, SocketAddr, SocketAddr, Message) {
+    let ingress = addr("127.0.0.1:5061");
+    let mut engine = Engine::new(Config {
+        advertised: addr("127.0.0.1:5060"),
+        trusted_ingress: ingress,
+        upstream: addr("127.0.0.1:5070"),
+        alternate: Some(addr("127.0.0.1:5071")),
+        domain: "sip.lab.invalid".into(),
+        target_domain: "asterisk-a.invalid".into(),
+        max_transactions: 32,
+    });
+    assert!(engine.enable_fork_media());
+    let invite = with_body(
+        parse(
+            "INVITE sip:111@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-multi\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:111@sip.lab.invalid>\r\nCall-ID: media-multi\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:a@client.invalid>\r\nContent-Length: 0\r\n\r\n",
+        ),
+        &body("10.2.0.4"),
+    );
+    let incoming = engine.receive(invite.clone(), ingress, 0);
+    let (id, revision) = incoming
+        .actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Route { id, revision, .. } => Some((*id, *revision)),
+            _ => None,
+        })
+        .unwrap();
+    let offers = engine.complete_route(
+        id,
+        revision,
+        RouteDecision::Fork {
+            uri: "sip:111@asterisk-a.invalid".into(),
+            parallel: true,
+        },
+        1,
+    );
+    let offer = offers
+        .iter()
+        .find_map(|action| match action {
+            Action::Media(work) if work.phase == MediaPhase::Offer => Some(work.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let sent = engine.complete_media(
+        offer.id,
+        offer.revision,
+        offer.generation,
+        offer.phase,
+        Ok(body("10.2.0.12")),
+        2,
+    );
+    let [Action::Send { peer, bytes }] = &sent[..] else {
+        panic!("expected INVITE")
+    };
+    let request = Message::parse_datagram(bytes, &ksip_sip::ParseLimits::default()).unwrap();
+    (engine, invite, ingress, *peer, request)
+}
+
+fn tagged_answer(request: &Message, tag: &str, status: u16) -> Message {
+    let wire = String::from_utf8(request.local_response(status, "OK").unwrap()).unwrap();
+    let old = parse(&wire)
+        .transaction_fields()
+        .unwrap()
+        .to_tag
+        .unwrap()
+        .to_owned();
+    let wire = wire
+        .replace(&format!(";tag={old}"), &format!(";tag={tag}"))
+        .replace(
+            "Content-Length:",
+            &format!("Contact: <sip:111@{tag}.invalid>\r\nContent-Length:"),
+        );
+    with_body(parse(&wire), &body("10.2.0.11"))
+}
+
+fn dialog_request(method: &str, tag: &str, cseq: u32) -> Message {
+    parse(&format!(
+        "{method} sip:111@{tag}.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-{method}-{tag}\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:111@sip.lab.invalid>;tag={tag}\r\nCall-ID: media-multi\r\nCSeq: {cseq} {method}\r\nRoute: <sip:127.0.0.1:5060;lr>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+    ))
+}
+
+#[test]
+fn same_branch_tags_have_independent_pending_answers_caches_and_dialog_cleanup() {
+    let (mut engine, _, ingress, peer, request) = same_branch_fixture();
+    let responses = [
+        tagged_answer(&request, "one", 200),
+        tagged_answer(&request, "two", 202),
+    ];
+    let mut answers = Vec::new();
+    for (i, response) in responses.iter().enumerate() {
+        let outcome = engine.receive(response.clone(), peer, 3 + i as u64);
+        let [Action::Media(work)] = &outcome.actions[..] else {
+            panic!("expected only staged answer")
+        };
+        assert_eq!(work.phase, MediaPhase::Answer);
+        answers.push(work.clone());
+    }
+    assert_eq!(answers[0].relay_branch, answers[1].relay_branch);
+    assert_ne!(answers[0].id, answers[1].id);
+    assert_eq!(answers[0].to_tag.as_deref(), Some("one"));
+    assert_eq!(answers[1].to_tag.as_deref(), Some("two"));
+    assert!(
+        engine
+            .receive(responses[0].clone(), peer, 5)
+            .actions
+            .is_empty()
+    );
+    assert!(
+        engine
+            .complete_media(
+                answers[0].id,
+                answers[0].revision,
+                answers[0].generation + 1,
+                MediaPhase::Answer,
+                Ok(body("10.2.0.20")),
+                5
+            )
+            .is_empty()
+    );
+    let mut cached = Vec::new();
+    for (i, answer) in answers.iter().enumerate() {
+        assert!(engine.media_work_current(answer, 6));
+        let sent = engine.complete_media(
+            answer.id,
+            answer.revision,
+            answer.generation,
+            answer.phase,
+            Ok(body(if i == 0 { "10.2.0.20" } else { "10.2.0.21" })),
+            6 + i as u64,
+        );
+        let bytes = sent
+            .iter()
+            .find_map(|action| match action {
+                Action::Send { peer, bytes } if *peer == ingress => Some(bytes.clone()),
+                _ => None,
+            })
+            .expect("expected rewritten response");
+        let response = Message::parse_datagram(&bytes, &ksip_sip::ParseLimits::default()).unwrap();
+        assert!(
+            matches!(response.start_line(), StartLine::Response { status, .. } if *status == if i == 0 { 200 } else { 202 })
+        );
+        assert_eq!(
+            response.transaction_fields().unwrap().to_tag,
+            Some(if i == 0 { "one" } else { "two" })
+        );
+        assert!(
+            !bytes
+                .windows(body("10.2.0.11").len())
+                .any(|w| w == body("10.2.0.11"))
+        );
+        assert!(
+            engine
+                .complete_media(
+                    answer.id,
+                    answer.revision,
+                    answer.generation,
+                    answer.phase,
+                    Ok(body("10.2.0.99")),
+                    8
+                )
+                .is_empty()
+        );
+        cached.push(bytes);
+    }
+    for (i, response) in responses.iter().enumerate() {
+        let retransmission = engine.receive(response.clone(), peer, 9 + i as u64);
+        assert!(retransmission.actions.iter().any(
+            |a| matches!(a, Action::Send { peer, bytes } if *peer == ingress && *bytes == cached[i])
+        ));
+        let ack = engine.receive(
+            dialog_request("ACK", if i == 0 { "one" } else { "two" }, 1),
+            ingress,
+            11 + i as u64,
+        );
+        assert!(
+            ack.actions
+                .iter()
+                .any(|a| matches!(a, Action::Send { peer: target, .. } if *target == peer))
+        );
+    }
+    let mut deletes = Vec::new();
+    for (i, tag) in ["one", "two"].iter().enumerate() {
+        let sent = engine.receive(dialog_request("BYE", tag, 2), ingress, 13 + i as u64);
+        let bytes = sent
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Send {
+                    peer: target,
+                    bytes,
+                } if *target == peer => Some(bytes),
+                _ => None,
+            })
+            .expect("forwarded BYE");
+        let bye = Message::parse_datagram(bytes, &ksip_sip::ParseLimits::default()).unwrap();
+        let response = Message::parse_datagram(
+            &bye.local_response(200, "OK").unwrap(),
+            &ksip_sip::ParseLimits::default(),
+        )
+        .unwrap();
+        let done = engine.receive(response, peer, 15 + i as u64);
+        let delete = done
+            .actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Media(work) if work.phase == MediaPhase::Delete => Some(work.clone()),
+                _ => None,
+            })
+            .expect("tagged cleanup");
+        assert_eq!(delete.to_tag.as_deref(), Some(*tag));
+        assert!(!delete.seal_branch);
+        deletes.push(delete);
+    }
+    assert_ne!(deletes[0].id, deletes[1].id);
+    for delete in deletes {
+        assert!(engine.fork_media_cleanup_current(&delete));
+        engine.complete_media(
+            delete.id,
+            delete.revision,
+            delete.generation,
+            delete.phase,
+            Ok(Vec::new()),
+            18,
+        );
+        assert!(!engine.fork_media_cleanup_current(&delete));
+    }
+}
+
+#[test]
+fn same_branch_denies_ninth_tag_without_exposing_its_sdp() {
+    let (mut engine, _, ingress, peer, request) = same_branch_fixture();
+    let mut ids = Vec::new();
+    for i in 0..8 {
+        let outcome = engine.receive(
+            tagged_answer(&request, &format!("quota{i}"), 200),
+            peer,
+            3 + i,
+        );
+        let [Action::Media(work)] = &outcome.actions[..] else {
+            panic!("expected admitted answer {i}")
+        };
+        assert!(!ids.contains(&work.id));
+        ids.push(work.id);
+    }
+    let denied = engine.receive(tagged_answer(&request, "quota8", 200), peer, 12);
+    assert!(denied.actions.iter().any(|a| matches!(
+        a,
+        Action::MediaFailure {
+            phase: MediaPhase::Answer,
+            ..
+        }
+    )));
+    assert!(!denied.actions.iter().any(
+        |a| matches!(a, Action::Media(work) if work.phase == MediaPhase::Answer)
+            || matches!(a, Action::Send { peer, .. } if *peer == ingress)
+    ));
+}
+
+#[test]
+fn late_success_after_cancel_waits_for_relay_answer() {
+    let (mut engine, invite, ingress, peer, request) = same_branch_fixture();
+    engine.receive(invite.derive_cancel().unwrap(), ingress, 3);
+    let outcome = engine.receive(tagged_answer(&request, "late", 200), peer, 4);
+    let [Action::Media(answer)] = &outcome.actions[..] else {
+        panic!("late 2xx must await relay")
+    };
+    assert_eq!(answer.phase, MediaPhase::Answer);
+    let completed = engine.complete_media(
+        answer.id,
+        answer.revision,
+        answer.generation,
+        answer.phase,
+        Ok(body("10.2.0.20")),
+        5,
+    );
+    assert!(
+        completed
+            .iter()
+            .any(|a| matches!(a, Action::Send { peer, .. } if *peer == ingress))
+    );
 }
