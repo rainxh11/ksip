@@ -1,4 +1,6 @@
 //! Bounded SIP over WebSocket edge.
+/// Native SIP WebSocket connection ownership.
+pub mod native;
 mod policy;
 
 use ksip_runtime::{
