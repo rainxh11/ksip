@@ -226,6 +226,7 @@ def main():
                  'bidirectional early PCMU missing')
         assert not lab.reply(200, 'INVITE'), 'final response arrived before early media'
         assert 'sent-200' not in [e['event'] for e in control('a')['timeline']], 'peer sent final before early media'
+        print(f"PASS 183 before 200, early PCMU caller-rx={lab.winner} peer-rx={control('a')['received']}", flush=True)
     if scenario == 'overlap':
         # Both containers use the host monotonic clock. Release both finals
         # before the caller ACKs either one, independent of arrival order.
