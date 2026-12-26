@@ -15,6 +15,9 @@ import time
 from pathlib import Path
 from urllib.request import parse_http_list, parse_keqv_list
 
+# The optional suites import this module for shared synthetic credentials.
+sys.modules.setdefault("wire", sys.modules[__name__])
+
 REALM = "sip.lab.invalid"
 USER = "alice"
 PASSWORD = secrets.token_hex(24)
@@ -92,7 +95,7 @@ class WebSocket:
     def exchange(self, request, expected):
         self.send(request)
         result = self.recv()
-        assert result.startswith(f"SIP/2.0 {expected} "), f"expected {expected}"
+        assert result.startswith(f"SIP/2.0 {expected} "), f"expected {expected}, got {result.splitlines()[0]}"
         return result
 
     def close(self):
@@ -181,8 +184,13 @@ def main():
                         "-addext", "subjectAltName=DNS:localhost", "-addext", "basicConstraints=critical,CA:FALSE",
                         "-addext", "keyUsage=critical,digitalSignature,keyEncipherment", "-addext", "extendedKeyUsage=serverAuth"],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        shutil.copyfile("artifacts/rust-production.wasm", root / "router.wasm")
-        (root / "users.ha1").write_text(f"{USER}:{REALM}:{sha(f'{USER}:{REALM}:{PASSWORD}')}\n")
+        calls_enabled = os.environ.get("KSIP_WS_CALLS") == "1"
+        shutil.copyfile("artifacts/location.wasm" if calls_enabled else "artifacts/rust-production.wasm", root / "router.wasm")
+        credentials = f"{USER}:{REALM}:{sha(f'{USER}:{REALM}:{PASSWORD}')}\n"
+        if os.environ.get("KSIP_OUTBOUND_WIRE") == "1" or calls_enabled:
+            import outbound
+            credentials += outbound.credentials()
+        (root / "users.ha1").write_text(credentials)
         udp, ws, wss = reserve_port(), reserve_port(), reserve_port()
         assert len({udp, ws, wss}) == 3
         (root / "server.toml").write_text(f"""[server]
@@ -203,6 +211,7 @@ wss_listen='127.0.0.1:{wss}'
 certificate='cert.pem'
 private_key='identity.key'
 allowed_origins=['http://localhost:3000']
+{("registrar_calls=true" if calls_enabled else "")}
 """)
         server = subprocess.Popen([str(binary), "--config", str(root / "server.toml")], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         try:
@@ -216,9 +225,17 @@ allowed_origins=['http://localhost:3000']
                 except OSError:
                     assert time.monotonic() < deadline, "server not ready"
                     time.sleep(0.05)
-            suite(ws, False, root / "cert.pem")
-            suite(wss, True, root / "cert.pem")
-            print(f"PASS {len(COUNTS)} real-server scenarios")
+            if not calls_enabled:
+                suite(ws, False, root / "cert.pem")
+                suite(wss, True, root / "cert.pem")
+                print(f"PASS {len(COUNTS)} real-server scenarios")
+            if os.environ.get("KSIP_OUTBOUND_WIRE") == "1":
+                outbound.suite(ws, False, root / "cert.pem")
+                outbound.suite(wss, True, root / "cert.pem")
+            if calls_enabled:
+                import calls
+                calls.suite(ws, False, root / "cert.pem")
+                calls.suite(wss, True, root / "cert.pem")
         finally:
             server.terminate()
             try:
@@ -229,6 +246,7 @@ allowed_origins=['http://localhost:3000']
             if server.returncode not in (0, -15):
                 print("server exit:", server.returncode, file=sys.stderr)
                 print(server.stderr.read().decode(errors="replace")[-2000:], file=sys.stderr)
+                raise RuntimeError("unexpected server termination")
 
 if __name__ == "__main__":
     main()
