@@ -86,6 +86,15 @@ answered calls and both BYE responses. All of the following commands exited
 | `answer` | The original callee answered. The Busy destination received no INVITE. |
 | `dnd` | Server DND returned 486 with neither callee receiving an INVITE. |
 | `dndBusy` | Server DND bypassed the original browser and the Busy destination answered. |
+| `mute` | Each sender disabled its live audio track separately, then re-enabled it. The remote side decoded silence and recovered sound while the opposite direction stayed active. |
+
+For `mute`, both receivers initially measured about 2.132 units of
+WebRTC totalAudioEnergy growth over 2.2 seconds. During the 2.1-second
+mute windows, growth fell to about 0.000000125 on the muted direction
+and stayed near 2.035 on the reverse path. Decoded duration increased by
+at least 1.5 seconds. After unmute the two receivers gained 1.938 and
+1.948 respectively over two seconds. This checks track behavior at the
+receivers. It does not exercise a phone or React mute button.
 
 The initial browser runs found a tenant check using the administrative
 header instead of the enterprise GUID, unauthenticated unregister requests
@@ -101,6 +110,10 @@ inheritance. The API can disable DND but cannot restore a null value.
 The DND wrapper restored the original NULL with a guarded single-row
 update on the synthetic tenant, refreshed the service cache and compared
 the entire extension snapshot. Asterisk finished each case idle.
+The ten final logs contain 52 successful REGISTER responses across
+26 registration and removal pairs. There were no registration failures.
+The final check found the original five PBX contacts, zero channels,
+zero calls and zero edge restarts. The three test-only forwards were closed.
 
 These were SIP.js calls over WS with production Saylo services in a test
 deployment. The scenarios use a browser for the mobile account's desktop

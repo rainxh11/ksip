@@ -16,11 +16,19 @@ See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
 - The orchestrator verified [Saylo forwarding and server DND](docs/replacement-progress.md#saylo-browser-forwarding-and-server-dnd)
-  on the deployed ACK release. Nine private SIP.js cases passed, including
-  five forwarding scenarios and two server DND cases. The two direct
-  calls verified both destinations. All nine ended with the original
-  extension settings, no temporary rules and idle Asterisk. Terra 6.1
-  reviewed the private source and API behavior. The scripts stay ignored.
+  on the deployed ACK release. Ten private SIP.js cases passed. The
+  mute case verified silence, continued reverse audio and recovery in both
+  directions. All ten ended with the original extension settings, no
+  temporary rules and idle Asterisk. Terra 6.1 reviewed the private source
+  and API behavior. The scripts stay ignored.
+
+| Private browser checks on the deployed access profile | Source | Acceptance |
+|---|---:|---:|
+| Direct calls to both destinations | 100% | 2/2 (100%) |
+| Forwarding and original answer | 100% | 5/5 (100%) |
+| Server DND with and without Busy forwarding | 100% | 2/2 (100%) |
+| Two-way mute and unmute | 100% | 1/1 (100%) |
+| **Total for these scenarios** | **10/10 (100%)** | **10/10 (100%)** |
 
 - On 2026-12-26 Terra 6.1, Sol 6.1 and the orchestrator added
   [direct registered WebSocket calls](docs/replacement-progress.md#direct-registered-websocket-calls).
