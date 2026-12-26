@@ -439,6 +439,22 @@ impl Store {
         self.last_now = now;
         Ok(events)
     }
+    /// Verify an exact retained offline mobile event. This checks the stored
+    /// registration revision only; callers must separately recheck any registrar
+    /// state needed for their operation under the same owner boundary.
+    pub fn recheck_inactive(&self, now: u64, event: &DeviceEvent) -> bool {
+        now >= self.last_now
+            && !event.active
+            && self.entries.get(&event.device).is_some_and(|entry| {
+                entry.flow.is_none()
+                    && entry.identity_expires_at > now
+                    && entry.tenant == event.tenant
+                    && entry.aor == event.aor
+                    && entry.revision == event.revision
+                    && entry.registration_revision == event.registration_revision
+                    && matches!(&entry.device_key, DeviceKey::Mobile(key) if valid(key, 256))
+            })
+    }
     /// Revalidate immediately before a wake/branch commit, under the caller's
     /// serialization boundary. An event is only a hint, not proof or authority.
     pub fn recheck(
@@ -656,12 +672,31 @@ mod tests {
         assert!(!store.known_mobile(1, "t", a, "key", new_flow));
         assert!(store.matches_mobile_event(&original, "key"));
         assert!(!store.matches_mobile_event(&original, "wrong"));
+        assert!(!store.recheck_inactive(1, &original));
         registrar.invalidate_flow(2, old_flow).unwrap();
         let closed = store.invalidate_flow(2, old_flow, &mut registrar).unwrap();
         assert!(store.known_mobile(2, "t", a, "key", new_flow));
         assert!(!store.known_mobile(2 + IDENTITY_RETENTION, "t", a, "key", new_flow));
         assert!(!store.matches_mobile_event(&original, "key"));
         assert_eq!(closed.len(), 1);
+        assert!(store.recheck_inactive(2, &closed[0]));
+        assert!(!store.recheck_inactive(1, &closed[0]));
+        assert!(!store.recheck_inactive(2 + IDENTITY_RETENTION, &closed[0]));
+        let mut forged = closed[0].clone();
+        forged.tenant = "other".into();
+        assert!(!store.recheck_inactive(2, &forged));
+        forged = closed[0].clone();
+        forged.aor = b.into();
+        assert!(!store.recheck_inactive(2, &forged));
+        forged = closed[0].clone();
+        forged.revision += 1;
+        assert!(!store.recheck_inactive(2, &forged));
+        forged = closed[0].clone();
+        forged.registration_revision += 1;
+        assert!(!store.recheck_inactive(2, &forged));
+        forged = closed[0].clone();
+        forged.active = true;
+        assert!(!store.recheck_inactive(2, &forged));
         assert!(!closed[0].active);
         assert!(closed[0].device == original.device);
         assert!(closed[0].revision > original.revision);
@@ -688,6 +723,7 @@ mod tests {
                 &mut registrar,
             )
             .unwrap();
+        assert!(!store.recheck_inactive(3, &closed[0]));
         assert!(revived.device == original.device);
         let proof = store
             .recheck(3, &revived, &mut registrar, |flow| flow == new_flow)
@@ -739,9 +775,11 @@ mod tests {
             .confirm(1, claim("t", a, "key", contact, flow), rev, &mut registrar)
             .unwrap();
         registrar.invalidate_flow(2, flow).unwrap();
-        store.invalidate_flow(2, flow, &mut registrar).unwrap();
+        let offline = store.invalidate_flow(2, flow, &mut registrar).unwrap();
+        assert!(store.recheck_inactive(2, &offline[0]));
         assert!(store.revoke(2, "other", a, "key").unwrap().is_none());
         let removed = store.revoke(2, "t", a, "key").unwrap().unwrap();
+        assert!(!store.recheck_inactive(2, &offline[0]));
         assert!(removed.device == original.device && !removed.active);
         let next_flow = NonZeroU64::new(222).unwrap();
         let rev = register(&mut registrar, a, contact, next_flow, 2, 3);
@@ -845,6 +883,16 @@ mod tests {
         registrar.invalidate_flow(2, flow).unwrap();
         let events = store.invalidate_flow(2, flow, &mut registrar).unwrap();
         assert_eq!(events.len(), 2);
+        let browser_offline = events
+            .iter()
+            .find(|event| event.device == browser.device)
+            .unwrap();
+        let mobile_offline = events
+            .iter()
+            .find(|event| event.device == mobile.device)
+            .unwrap();
+        assert!(!store.recheck_inactive(2, browser_offline));
+        assert!(store.recheck_inactive(2, mobile_offline));
         assert!(!store.entries.contains_key(&browser.device));
         assert!(store.entries.contains_key(&mobile.device));
         assert!(matches!(
