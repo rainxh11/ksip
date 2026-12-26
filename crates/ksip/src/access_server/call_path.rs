@@ -11,7 +11,10 @@ use ksip::{
 };
 use ksip_registrar::Registrar;
 use ksip_sip::{Message, ParseLimits, SipUri, StartLine};
-use ksip_transaction::{RouteDecision, TransactionId};
+use ksip_transaction::{
+    RouteDecision, TransactionId,
+    flow::{Endpoint, FlowId, ReliableTransport},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
@@ -24,6 +27,7 @@ const MAX_PROOFS: usize = 128;
 const MAX_ROUTES: usize = 256;
 const MAX_ORIGINALS: usize = 512;
 const ORIGINAL_TTL_MS: u64 = 213_000;
+const DIALOG_TTL_MS: u64 = 3_600_000;
 
 pub struct Context<'a> {
     pub upstream: &'a mut Coordinator,
@@ -51,6 +55,18 @@ struct Original {
     message: Message,
     expires_ms: u64,
 }
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct DialogKey {
+    flow: NonZeroU64,
+    direction: Direction,
+    call_id: String,
+    from_tag: String,
+    to_tag: String,
+}
+struct DialogAlias {
+    uri: String,
+    expires_ms: u64,
+}
 struct Pending {
     flow: NonZeroU64,
     direction: Direction,
@@ -64,6 +80,7 @@ pub struct CallPath {
     policy: policy::PolicyWorker,
     proofs: BTreeMap<NonZeroU64, Proof>,
     originals: BTreeMap<Key, Original>,
+    dialog_aliases: BTreeMap<DialogKey, DialogAlias>,
     pending: BTreeMap<u64, Pending>,
     next: u64,
     domain: String,
@@ -187,6 +204,54 @@ fn key(flow: NonZeroU64, direction: Direction, message: &Message) -> Option<Key>
         cseq: tx.cseq_number,
     })
 }
+fn dialog_key(flow: NonZeroU64, direction: Direction, message: &Message) -> Option<DialogKey> {
+    let tx = message.transaction_fields().ok()?;
+    Some(DialogKey {
+        flow,
+        direction,
+        call_id: tx.call_id.to_owned(),
+        from_tag: tx.from_tag?.to_owned(),
+        to_tag: tx.to_tag?.to_owned(),
+    })
+}
+fn contact_uri(message: &Message) -> Option<String> {
+    let mut values = message.header_values("contact");
+    let value = values.next()?;
+    if values.next().is_some() || value.contains(',') {
+        return None;
+    }
+    let (prefix, tail) = value.split_once('<')?;
+    if !prefix.trim().is_empty() {
+        return None;
+    }
+    let (uri, _) = tail.split_once('>')?;
+    SipUri::parse(uri).ok()?;
+    Some(uri.to_owned())
+}
+fn rewrite_target(message: &Message, uri: &str) -> Result<Message, &'static str> {
+    let StartLine::Request { method, .. } = message.start_line() else {
+        return Err("invalid dialog request");
+    };
+    let raw = message.serialize();
+    let end = raw
+        .windows(2)
+        .position(|v| v == b"\r\n")
+        .ok_or("invalid dialog request")?;
+    let mut bytes = format!("{method} {uri} SIP/2.0\r\n").into_bytes();
+    bytes.extend_from_slice(&raw[end + 2..]);
+    parse(&bytes)
+}
+fn endpoint(flow: &calls::Flow) -> Endpoint {
+    Endpoint::Reliable {
+        peer: flow.peer,
+        id: FlowId::new(flow.id.get()).expect("nonzero flow"),
+        transport: if flow.secure {
+            ReliableTransport::Wss
+        } else {
+            ReliableTransport::Ws
+        },
+    }
+}
 fn initial(message: &Message) -> bool {
     matches!(message.start_line(), StartLine::Request { method, .. } if method == "INVITE")
         && message
@@ -232,6 +297,7 @@ impl CallPath {
             policy: worker,
             proofs: BTreeMap::new(),
             originals: BTreeMap::new(),
+            dialog_aliases: BTreeMap::new(),
             pending: BTreeMap::new(),
             next: 1,
             domain: config.domain.clone(),
@@ -302,6 +368,7 @@ impl CallPath {
         self.proofs.remove(&flow);
         self.pending.retain(|_, p| p.flow != flow);
         self.originals.retain(|key, _| key.flow != flow);
+        self.dialog_aliases.retain(|key, _| key.flow != flow);
     }
     fn face(&self, secure: bool) -> Result<String, &'static str> {
         let address = if secure {
@@ -333,7 +400,9 @@ impl CallPath {
             return Ok(());
         }
         self.originals.retain(|_, value| value.expires_ms > now);
-        if self.originals.len() >= MAX_ORIGINALS {
+        self.dialog_aliases
+            .retain(|_, value| value.expires_ms > now);
+        if self.originals.len() + self.dialog_aliases.len() >= MAX_ORIGINALS {
             return Err("call capacity");
         }
         self.originals.insert(
@@ -344,6 +413,104 @@ impl CallPath {
             },
         );
         Ok(())
+    }
+    fn remember_alias(
+        &mut self,
+        flow: NonZeroU64,
+        direction: Direction,
+        message: &Message,
+        now_ms: u64,
+    ) -> Result<(), &'static str> {
+        if !matches!(
+            message.start_line(),
+            StartLine::Response {
+                status: 200..=299,
+                ..
+            }
+        ) {
+            return Ok(());
+        }
+        let key = dialog_key(flow, direction, message).ok_or("invalid dialog response")?;
+        let uri = contact_uri(message).ok_or("missing dialog contact")?;
+        self.dialog_aliases
+            .retain(|_, value| value.expires_ms > now_ms);
+        if !self.dialog_aliases.contains_key(&key) && self.dialog_aliases.len() >= MAX_ORIGINALS {
+            return Err("dialog capacity");
+        }
+        self.dialog_aliases.insert(
+            key,
+            DialogAlias {
+                uri,
+                expires_ms: now_ms.saturating_add(DIALOG_TTL_MS),
+            },
+        );
+        Ok(())
+    }
+    fn restore_target(
+        &self,
+        flow: NonZeroU64,
+        direction: Direction,
+        source: Endpoint,
+        message: Message,
+        now_ms: u64,
+    ) -> Result<Message, &'static str> {
+        let Some(key) = dialog_key(flow, direction, &message) else {
+            return Ok(message);
+        };
+        let Some(alias) = self
+            .dialog_aliases
+            .get(&key)
+            .filter(|a| a.expires_ms > now_ms)
+        else {
+            return Ok(message);
+        };
+        if !matches!(message.start_line(), StartLine::Request { uri, .. } if uri == &alias.uri) {
+            return Ok(message);
+        }
+        let target = self
+            .owner
+            .dialog_target(calls::DialogTarget {
+                now_ms,
+                flow,
+                direction,
+                source,
+                message: &message,
+                exposed_uri: &alias.uri,
+            })
+            .ok_or("dialog target denied")?;
+        rewrite_target(&message, &target)
+    }
+    fn restore_pbx_target(&self, message: Message, now_ms: u64) -> Result<Message, &'static str> {
+        let StartLine::Request { uri, .. } = message.start_line() else {
+            return Ok(message);
+        };
+        let Ok(tx) = message.transaction_fields() else {
+            return Ok(message);
+        };
+        let candidates: Vec<_> = self
+            .dialog_aliases
+            .iter()
+            .filter(|(key, alias)| {
+                key.direction == Direction::PbxToWs
+                    && key.call_id == tx.call_id
+                    && Some(key.from_tag.as_str()) == tx.from_tag
+                    && Some(key.to_tag.as_str()) == tx.to_tag
+                    && alias.uri == *uri
+                    && alias.expires_ms > now_ms
+            })
+            .map(|(key, _)| key.flow)
+            .collect();
+        match candidates.as_slice() {
+            [] => Ok(message),
+            [flow] => self.restore_target(
+                *flow,
+                Direction::PbxToWs,
+                Endpoint::Udp(self.pbx),
+                message,
+                now_ms,
+            ),
+            _ => Err("ambiguous dialog target"),
+        }
     }
     fn current_proof<'a>(
         &'a self,
@@ -373,6 +540,17 @@ impl CallPath {
         now_ms: u64,
         wall: u64,
     ) -> Result<(), &'static str> {
+        let message = if initial(&message) {
+            message
+        } else {
+            self.restore_target(
+                flow.id,
+                Direction::WsToPbx,
+                endpoint(&flow),
+                message,
+                now_ms,
+            )?
+        };
         let proof = self.proofs.get(&flow.id).cloned();
         if let Some(proof) = &proof
             && (flow.peer != proof.flow.peer
@@ -449,6 +627,11 @@ impl CallPath {
                 .send_proxy(&response)
                 .map_err(|_| "PBX send failed");
         }
+        let message = if initial(&message) {
+            message
+        } else {
+            self.restore_pbx_target(message, now_ms)?
+        };
         let (message, proof) = if initial(&message) {
             let StartLine::Request { uri, .. } = message.start_line() else {
                 return Err("invalid PBX destination");
@@ -555,6 +738,19 @@ impl CallPath {
                             )
                             .map_err(|_| "invalid record route")?;
                         }
+                        if message
+                            .transaction_fields()
+                            .is_ok_and(|f| f.cseq_method == "INVITE")
+                            && matches!(
+                                message.start_line(),
+                                StartLine::Response {
+                                    status: 200..=299,
+                                    ..
+                                }
+                            )
+                        {
+                            self.remember_alias(flow, Direction::WsToPbx, &message, now_ms)?;
+                        }
                         ctx.flows
                             .send(flow, message.serialize())
                             .map_err(|_| "websocket send failed")?;
@@ -583,6 +779,7 @@ impl CallPath {
                                 })
                                 .collect();
                             if matches.len() == 1 {
+                                let flow = matches[0].0.flow;
                                 if message.header_values("record-route").next().is_some() {
                                     let secure = self
                                         .proofs
@@ -603,6 +800,20 @@ impl CallPath {
                                     &self.advertised.to_string(),
                                 )
                                 .map_err(|_| "invalid PBX response")?;
+                                if matches!(
+                                    message.start_line(),
+                                    StartLine::Response {
+                                        status: 200..=299,
+                                        ..
+                                    }
+                                ) {
+                                    self.remember_alias(
+                                        flow,
+                                        Direction::PbxToWs,
+                                        &message,
+                                        now_ms,
+                                    )?;
+                                }
                             } else {
                                 return Err("ambiguous PBX response");
                             }
@@ -750,6 +961,8 @@ impl CallPath {
     ) -> Result<(), &'static str> {
         let mut first_error = None;
         self.originals.retain(|_, value| value.expires_ms > now_ms);
+        self.dialog_aliases
+            .retain(|_, value| value.expires_ms > now_ms);
         self.pending.retain(|_, value| value.deadline_ms > now_ms);
         for _ in 0..MAX_ROUTES {
             let Some(completion) = self.policy.try_recv() else {
@@ -906,6 +1119,51 @@ mod tests {
         assert!(
             key(id, Direction::WsToPbx, &source)
                 != key(NonZeroU64::new(2).unwrap(), Direction::WsToPbx, &source)
+        );
+    }
+    #[test]
+    fn dialog_alias_key_keeps_flow_direction_and_both_tags() {
+        let msg = parse(b"ACK sip:alice@127.0.0.1:5060 SIP/2.0\r\nVia: SIP/2.0/WS peer.invalid;branch=z9hG4bK-ack\r\nFrom: <sip:alice@local.sip>;tag=caller\r\nTo: <sip:123@local.sip>;tag=callee\r\nCall-ID: one\r\nCSeq: 1 ACK\r\nRoute: <sip:127.0.0.1:8080;transport=ws;lr>\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let id = NonZeroU64::new(9).unwrap();
+        let expected = dialog_key(id, Direction::WsToPbx, &msg).unwrap();
+        let updated = rewrite_target(&msg, "sip:target@pbx.invalid").unwrap();
+        assert!(
+            matches!(updated.start_line(), StartLine::Request { uri, .. } if uri == "sip:target@pbx.invalid")
+        );
+        assert!(dialog_key(id, Direction::WsToPbx, &updated) == Some(expected));
+        assert!(
+            dialog_key(NonZeroU64::new(10).unwrap(), Direction::WsToPbx, &updated)
+                != dialog_key(id, Direction::WsToPbx, &msg)
+        );
+        assert!(updated.header_values("route").next().is_some());
+    }
+    #[test]
+    fn native_forward_keeps_host_issued_initial_contact_in_both_directions() {
+        let browser = invite("sip:123@local.sip", "alice", "123", "WS");
+        let ws = call_wire::initial_ws(&browser, "alice", "blue", "127.0.0.1:5060").unwrap();
+        let forwarded = ws
+            .forward_request("127.0.0.1:5060", "z9hG4bK-host", None, None)
+            .unwrap();
+        assert_eq!(
+            ws.header_values("contact").next(),
+            forwarded.header_values("contact").next()
+        );
+        assert_eq!(
+            forwarded.header_values("contact").next(),
+            Some("<sip:alice@127.0.0.1:5060>")
+        );
+        let pbx = invite("sip:m-alice@local.sip", "caller", "m-alice.blue", "UDP");
+        let inbound = call_wire::initial_pbx(&pbx, "m-alice", "blue", "127.0.0.1:5060").unwrap();
+        let forwarded = inbound
+            .forward_request("127.0.0.1:5060", "z9hG4bK-host2", None, None)
+            .unwrap();
+        assert_eq!(
+            inbound.header_values("contact").next(),
+            forwarded.header_values("contact").next()
+        );
+        assert_eq!(
+            forwarded.header_values("contact").next(),
+            Some("<sip:m-alice@127.0.0.1:5060>")
         );
     }
 }
