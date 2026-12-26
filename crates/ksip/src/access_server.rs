@@ -30,11 +30,52 @@ fn wall_time() -> Result<u64, Failure> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
+/// Only static host reasons enter this table. A repeated failure on one
+/// dialog must not suppress the first diagnostic for a different fault.
+#[derive(Default)]
+struct CallErrors {
+    total: u64,
+    reasons: std::collections::BTreeMap<&'static str, u64>,
+}
+impl CallErrors {
+    fn sample(&mut self, reason: &'static str) -> Option<u64> {
+        self.total = self.total.saturating_add(1);
+        let count = self.reasons.entry(reason).or_default();
+        *count = count.saturating_add(1);
+        count.is_power_of_two().then_some(*count)
+    }
+    fn report(&mut self, logger: &Logger, reason: &'static str) {
+        if let Some(count) = self.sample(reason) {
+            logger.emit(
+                Level::Warn,
+                "SIPWS",
+                None,
+                reason,
+                &[
+                    ("call_errors", self.total.into()),
+                    ("reason_count", count.into()),
+                ],
+            );
+        }
+    }
+}
+
+#[test]
+fn different_call_failures_have_independent_sampling() {
+    let mut errors = CallErrors::default();
+    assert_eq!(errors.sample("denied"), Some(1));
+    assert_eq!(errors.sample("denied"), Some(2));
+    assert_eq!(errors.sample("timeout"), Some(1));
+    assert_eq!(errors.sample("denied"), None);
+    assert_eq!(errors.sample("denied"), Some(4));
+    assert_eq!(errors.total, 5);
+}
+
 struct Owner {
     parking: Option<park_host::ParkHost>,
     pbx: std::net::SocketAddr,
     calls: Option<call_path::CallPath>,
-    call_errors: u64,
+    call_errors: CallErrors,
     mobile: Option<mobile::Mobile>,
     effect_failures: u64,
     refresh: secrets::RefreshWorker,
@@ -70,16 +111,7 @@ impl Owner {
         };
         operation(park, &mut context).unwrap_or_else(|reason| {
             // Never replay a packet against another owner after an ambiguous result.
-            self.call_errors = self.call_errors.saturating_add(1);
-            if self.call_errors.is_power_of_two() {
-                logger.emit(
-                    Level::Warn,
-                    "SIPWS",
-                    None,
-                    reason,
-                    &[("call_errors", self.call_errors.into())],
-                );
-            }
+            self.call_errors.report(logger, reason);
             true
         })
     }
@@ -99,16 +131,7 @@ impl Owner {
             flows: &mut self.flows,
         };
         if let Err(reason) = operation(calls, &mut context) {
-            self.call_errors = self.call_errors.saturating_add(1);
-            if self.call_errors.is_power_of_two() {
-                logger.emit(
-                    Level::Warn,
-                    "SIPWS",
-                    None,
-                    reason,
-                    &[("call_errors", self.call_errors.into())],
-                );
-            }
+            self.call_errors.report(logger, reason);
         }
     }
     fn send(&mut self, id: std::num::NonZeroU64, bytes: Vec<u8>) {
@@ -502,7 +525,7 @@ pub fn run(
         parking,
         pbx: profile.upstream,
         calls,
-        call_errors: 0,
+        call_errors: CallErrors::default(),
         mobile,
         effect_failures: 0,
         refresh,
