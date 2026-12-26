@@ -48,6 +48,24 @@ fn main() -> Result<()> {
     {
         bail!("proxy did not produce expected target");
     }
+    let proposed =
+        runtime.propose_edited_relay(&init, request("INVITE", uri), |request_uri, target| {
+            request_uri == uri && target.uri == "sip:100@asterisk-a.invalid"
+        })?;
+    if !matches!(proposed, Ok((ref target, ref edited)) if target.uri == "sip:100@asterisk-a.invalid" && edited.metadata.request_uri == uri)
+    {
+        bail!("authorized relay proposal was not returned");
+    }
+    if !matches!(runtime.propose_edited_relay(&init, request("INVITE", uri), |_, _| false)?, Err(ref error) if matches!(error.code, ksip_runtime::ErrorCode::Unauthorized))
+    {
+        bail!("relay proposal bypassed native authorization");
+    }
+    if runtime
+        .invoke_for_proxy(&init, request("ACK", "sip:other@sip.lab.invalid"))
+        .is_ok()
+    {
+        bail!("guest reply to ACK accepted");
+    }
     for (source, expected) in [
         ("sip:110@sip.lab.invalid", "sip:110@serial.invalid"),
         ("sip:111@sip.lab.invalid", "sip:111@parallel.invalid"),
@@ -70,6 +88,20 @@ fn main() -> Result<()> {
             .take(8 * 1024 * 1024 + 1)
             .read_to_end(&mut trap_bytes)?;
         let trap_runtime = Runtime::compile(&trap_bytes)?;
+        if !matches!(trap_runtime.propose_edited_relay(&init, request("STAGE", uri), |_, _| true)?, Err(ref error) if matches!(error.code, ksip_runtime::ErrorCode::InvalidPhase))
+        {
+            bail!("non-relay outcome returned staged edits");
+        }
+        if !matches!(trap_runtime.propose_edited_relay(&init, request("PROTECTED", uri), |_, _| true)?, Err(ref error) if matches!(error.code, ksip_runtime::ErrorCode::InvalidInput))
+        {
+            bail!("rejected edit did not poison the proposal");
+        }
+        if trap_runtime
+            .propose_edited_relay(&init, request("TRAP", uri), |_, _| true)
+            .is_ok()
+        {
+            bail!("guest trap returned staged edits");
+        }
         let error = trap_runtime
             .invoke_for_proxy(&init, request("TRAP", uri))
             .expect_err("guest TRAP must fail");

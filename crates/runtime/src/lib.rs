@@ -123,6 +123,7 @@ struct State {
     calls: u32,
     copied: usize,
     edits: bool,
+    edit_rejected: bool,
     active: bool,
     clock_origin: Instant,
 }
@@ -222,6 +223,7 @@ impl host::HostContext for State {
         self.check(ctx)?;
         self.bytes(uri.len())?;
         if !self.edits {
+            self.edit_rejected = true;
             return Ok(Err(host_error(ErrorCode::Unauthorized)));
         }
         if uri.len() > 2048
@@ -229,12 +231,14 @@ impl host::HostContext for State {
             || uri.bytes().any(|b| b <= 32 || b >= 127)
             || !ksip_sip::valid_uri(&uri, &self.request.metadata.method)
         {
+            self.edit_rejected = true;
             return Ok(Err(host_error(ErrorCode::InvalidInput)));
         }
         let size = request_size(&self.request)
             .saturating_sub(self.request.metadata.request_uri.len())
             .saturating_add(uri.len());
         if size > MAX_INPUT {
+            self.edit_rejected = true;
             return Ok(Err(host_error(ErrorCode::LimitExceeded)));
         }
         self.request.metadata.request_uri = uri;
@@ -248,6 +252,7 @@ impl host::HostContext for State {
         self.check(ctx)?;
         self.bytes(value.name.len().saturating_add(value.value.len()))?;
         if !self.edits || protected(&value.name) {
+            self.edit_rejected = true;
             return Ok(Err(host_error(ErrorCode::Unauthorized)));
         }
         if !header_name(&value.name)
@@ -256,6 +261,7 @@ impl host::HostContext for State {
                 .iter()
                 .any(|b| (*b < 32 && *b != b'\t') || *b == 127)
         {
+            self.edit_rejected = true;
             return Ok(Err(host_error(ErrorCode::InvalidInput)));
         }
         if self.request.headers.len() >= 256
@@ -264,6 +270,7 @@ impl host::HostContext for State {
                 .saturating_add(value.value.len())
                 > MAX_INPUT
         {
+            self.edit_rejected = true;
             return Ok(Err(host_error(ErrorCode::LimitExceeded)));
         }
         self.request.headers.push(value);
@@ -277,9 +284,11 @@ impl host::HostContext for State {
         self.check(ctx)?;
         self.bytes(name.len())?;
         if !self.edits || protected(&name) {
+            self.edit_rejected = true;
             return Ok(Err(host_error(ErrorCode::Unauthorized)));
         }
         if !header_name(&name) {
+            self.edit_rejected = true;
             return Ok(Err(host_error(ErrorCode::InvalidInput)));
         }
         self.request
@@ -578,6 +587,7 @@ impl Runtime {
                 calls: 0,
                 copied: 0,
                 edits,
+                edit_rejected: false,
                 active: false,
                 clock_origin: Instant::now(),
             },
@@ -633,6 +643,31 @@ impl Runtime {
         self.invoke_inner(initialization, request, false, true)
     }
 
+    /// Return a private edited snapshot only after a native policy authorizes both
+    /// the request URI and relay target. No network effect occurs here. The caller
+    /// must still enforce transaction revision and commit ordering.
+    pub fn propose_edited_relay(
+        &self,
+        initialization: &Initialization,
+        request: Request,
+        authorize: impl FnOnce(&str, &Target) -> bool,
+    ) -> Result<Result<(Target, Request), HostError>> {
+        let (decision, edited, edit_rejected) = self
+            .invoke_dispatch(initialization, request, true, true, false, None, 0)
+            .map_err(|failure| failure.error)?;
+        if edit_rejected {
+            return Ok(Err(host_error(ErrorCode::InvalidInput)));
+        }
+        match decision {
+            Ok(Decision::Relay(target)) if authorize(&edited.metadata.request_uri, &target) => {
+                Ok(Ok((target, edited)))
+            }
+            Ok(Decision::Relay(_)) => Ok(Err(host_error(ErrorCode::Unauthorized))),
+            Ok(_) => Ok(Err(host_error(ErrorCode::InvalidPhase))),
+            Err(error) => Ok(Err(error)),
+        }
+    }
+
     /// Classify only a guest unreachable during request dispatch as potentially recoverable.
     pub fn invoke_for_recovery_check(
         &self,
@@ -671,6 +706,7 @@ impl Runtime {
             completion,
             completion_size,
         )
+        .map(|(decision, _, _)| decision)
         .map_err(|failure| failure.error)
     }
 
@@ -692,6 +728,7 @@ impl Runtime {
         allow_relay: bool,
     ) -> std::result::Result<Result<Decision, types::HostError>, InvocationFailure> {
         self.invoke_dispatch(initialization, request, edits, allow_relay, false, None, 0)
+            .map(|(decision, _, _)| decision)
     }
     #[allow(clippy::too_many_arguments)] // Explicitly separate capability, event and bounded input size.
     fn invoke_dispatch(
@@ -703,7 +740,8 @@ impl Runtime {
         services: bool,
         completion: Option<Completion>,
         completion_size: usize,
-    ) -> std::result::Result<Result<Decision, types::HostError>, InvocationFailure> {
+    ) -> std::result::Result<(Result<Decision, types::HostError>, Request, bool), InvocationFailure>
+    {
         if request.headers.len() > 256
             || request_size(&request)
                 .saturating_add(init_size(initialization))
@@ -718,7 +756,7 @@ impl Runtime {
             if error.detail.len() > 1024 {
                 return Err(wasmtime::format_err!("guest error detail too large").into());
             }
-            return Ok(Err(sanitize_error(error)));
+            return Ok((Err(sanitize_error(error)), store.into_data().request, false));
         }
         store.data_mut().active = true;
         let initial = completion.is_none();
@@ -739,7 +777,8 @@ impl Runtime {
         })?;
         match &decision {
             Ok(Decision::Respond(reply)) => {
-                if !(200..=699).contains(&reply.status)
+                if store.data().request.metadata.method == "ACK"
+                    || !(200..=699).contains(&reply.status)
                     || reply.reason.as_ref().is_some_and(|r| {
                         r.len() > 256 || r.bytes().any(|b| (b < 32 && b != b'\t') || b == 127)
                     })
@@ -757,7 +796,13 @@ impl Runtime {
             }
             _ => {}
         }
-        Ok(decision.map_err(sanitize_error))
+        store.data_mut().active = false;
+        let state = store.into_data();
+        Ok((
+            decision.map_err(sanitize_error),
+            state.request,
+            state.edit_rejected,
+        ))
     }
 }
 
@@ -787,6 +832,7 @@ mod tests {
             calls: 0,
             copied: 0,
             edits: true,
+            edit_rejected: false,
             active: true,
             clock_origin: Instant::now(),
         }
