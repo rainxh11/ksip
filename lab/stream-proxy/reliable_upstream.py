@@ -1,7 +1,9 @@
 import socket
 import ssl
 import sys
+import time
 
+both = sys.argv[1] == 'both'
 tls = sys.argv[1] != 'tcp'
 transport = 'TLS' if tls else 'TCP'
 address = ({'bad': ('172.29.87.18', 5061), 'both': ('172.29.87.21', 5061)}.get(sys.argv[1], ('172.29.87.14', 5061))) if tls else ('172.29.87.13', 5060)
@@ -21,6 +23,40 @@ def response(text, code, reason, extra=''):
     keep = [line + ';tag=uas' if line.lower().startswith('to:') and ';tag=' not in line.lower() else line for line in keep]
     return (f'SIP/2.0 {code} {reason}\r\n' + '\r\n'.join(keep) + '\r\n' + extra + 'Content-Length: 0\r\n\r\n').encode()
 
+def partial_response(conn, call):
+    # Never finish the SIP frame or close it to manufacture a successful timeout.
+    # Continue writing well inside five seconds while observing the peer's EOF.
+    conn.sendall(b'SIP/2.0 180 Ringing\r\nX-Partial: ')
+    started = time.monotonic()
+    events.sendto(f'PARTIAL_STARTED {call}'.encode(), ('172.29.87.20', 9090))
+    next_write, trickles = started + .4, 0
+    conn.settimeout(.05)
+    closed = False
+    while time.monotonic() - started < 8:
+        try:
+            packet = conn.recv(65535)
+            if not packet:
+                closed = True
+                break
+            events.sendto(b'PARTIAL_UNEXPECTED ' + call.encode() + b' ' + packet, ('172.29.87.20', 9090))
+        except TimeoutError:
+            pass
+        except (ssl.SSLEOFError, ssl.SSLZeroReturnError, ConnectionResetError):
+            closed = True
+            break
+        if time.monotonic() >= next_write:
+            try:
+                conn.sendall(b'x')
+            except (OSError, ssl.SSLError):
+                # A failed write alone is not a timeout observation. Read the
+                # remote close on the next iteration before reporting success.
+                continue
+            trickles += 1
+            next_write += .4
+    elapsed = time.monotonic() - started
+    outcome = 'PARTIAL_CLOSED' if closed else 'PARTIAL_TIMEOUT'
+    events.sendto(f'{outcome} {call} {elapsed:.6f} {trickles}'.encode(), ('172.29.87.20', 9090))
+
 while True:
     raw, peer = listener.accept()
     try:
@@ -29,6 +65,10 @@ while True:
         events.sendto(b'TLS_REJECTED', ('172.29.87.20', 9090))
         raw.close()
         continue
+    if both:
+        assert conn.getpeercert(), 'missing verified outbound TLS client certificate'
+        assert peer[0] == '172.29.87.19', peer
+        events.sendto(f'TLS_VERIFIED {peer[0]}:{peer[1]} {address[0]}:{address[1]}'.encode(), ('172.29.87.20', 9090))
     pending, dialogs, buf = {}, {}, b''
     with conn:
         while True:
@@ -48,6 +88,9 @@ while True:
             events.sendto(packet, ('172.29.87.20', 9090))
             call = next((line.split(':', 1)[1].strip() for line in text.split('\r\n') if line.lower().startswith('call-id:')), '')
             if text.startswith('INVITE '):
+                if both and call.startswith('partial-'):
+                    partial_response(conn, call)
+                    break
                 if call.startswith('drop-'):
                     break
                 if call.startswith('close-'):
