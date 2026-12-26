@@ -1,0 +1,924 @@
+//! Serialized, host-authorized call adapter. No arbitrary destination is accepted.
+use ksip::{
+    access::{
+        call_wire,
+        calls::{self, Direction},
+        device, policy,
+    },
+    introspection::Identity,
+    ws_access::Registry,
+    ws_upstream::{self, Coordinator},
+};
+use ksip_registrar::Registrar;
+use ksip_sip::{Message, ParseLimits, SipUri, StartLine};
+use ksip_transaction::{RouteDecision, TransactionId};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::SocketAddr,
+    num::NonZeroU64,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const MAX_PROOFS: usize = 128;
+const MAX_ROUTES: usize = 256;
+const MAX_ORIGINALS: usize = 512;
+const ORIGINAL_TTL_MS: u64 = 213_000;
+
+pub struct Context<'a> {
+    pub upstream: &'a mut Coordinator,
+    pub devices: &'a mut device::Store,
+    pub registrar: &'a mut Registrar,
+    pub flows: &'a mut Registry,
+}
+
+#[derive(Clone)]
+struct Proof {
+    flow: calls::Flow,
+    event: device::DeviceEvent,
+    identity: Identity,
+    sip_user: String,
+}
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct Key {
+    flow: NonZeroU64,
+    direction: Direction,
+    call_id: String,
+    from_tag: String,
+    cseq: u32,
+}
+struct Original {
+    message: Message,
+    expires_ms: u64,
+}
+struct Pending {
+    flow: NonZeroU64,
+    direction: Direction,
+    transaction: TransactionId,
+    revision: u64,
+    uri: String,
+    deadline_ms: u64,
+}
+pub struct CallPath {
+    owner: calls::Owner,
+    policy: policy::PolicyWorker,
+    proofs: BTreeMap<NonZeroU64, Proof>,
+    originals: BTreeMap<Key, Original>,
+    pending: BTreeMap<u64, Pending>,
+    next: u64,
+    domain: String,
+    advertised: SocketAddr,
+    pbx: SocketAddr,
+    ws_advertised: Option<SocketAddr>,
+    wss_advertised: Option<SocketAddr>,
+    dial_users: BTreeSet<String>,
+    accounts: Vec<(String, String, String)>,
+}
+
+fn times(now_ms: u64, wall: u64) -> calls::Times {
+    calls::Times {
+        monotonic_ms: now_ms,
+        registrar_seconds: now_ms / 1000,
+        wall_seconds: wall,
+    }
+}
+fn parse(bytes: &[u8]) -> Result<Message, &'static str> {
+    if bytes.len() > 16_384 {
+        return Err("invalid call message");
+    }
+    Message::parse_datagram(bytes, &ParseLimits::default()).map_err(|_| "invalid call message")
+}
+fn user_uri(message: &Message, domain: &str) -> Option<String> {
+    let StartLine::Request { uri, .. } = message.start_line() else {
+        return None;
+    };
+    let uri = SipUri::parse(uri).ok()?;
+    let user = uri.user?;
+    if uri.scheme != "sip"
+        || uri.host != domain
+        || uri.port.is_some()
+        || uri.query.is_some()
+        || uri.parameters().next().is_some()
+        || user.is_empty()
+        || user.len() > 64
+        || !user.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(user.to_owned())
+}
+fn canonicalize_pbx_target(
+    message: &Message,
+    user: &str,
+    qualified_user: &str,
+    advertised: SocketAddr,
+    domain: &str,
+) -> Result<Message, &'static str> {
+    let StartLine::Request { method, uri } = message.start_line() else {
+        return Err("invalid target");
+    };
+    if method != "INVITE" || uri != &format!("sip:{user}@{advertised}") {
+        return Err("invalid target");
+    }
+    let mut result = format!("INVITE sip:{user}@{domain} SIP/2.0\r\n").into_bytes();
+    let mut seen = false;
+    for (name, value) in message.headers() {
+        let value = if name.eq_ignore_ascii_case("to") || name.eq_ignore_ascii_case("t") {
+            if seen {
+                return Err("invalid target");
+            }
+            seen = true;
+            let begin = value.find('<').ok_or("invalid target")?;
+            let end = value.find('>').ok_or("invalid target")?;
+            if begin >= end || value[end + 1..].contains(['<', '>']) {
+                return Err("invalid target");
+            }
+            let to = SipUri::parse(&value[begin + 1..end]).map_err(|_| "invalid target")?;
+            if to.scheme != "sip"
+                || (to.user != Some(user) && to.user != Some(qualified_user))
+                || (to.host != domain && to.host != advertised.ip().to_string())
+                || to.port.is_some_and(|p| p != advertised.port())
+                || to.query.is_some()
+                || to.parameters().next().is_some()
+            {
+                return Err("invalid target");
+            }
+            format!(
+                "{}<sip:{qualified_user}@{}>{}",
+                &value[..begin],
+                to.host,
+                &value[end + 1..]
+            )
+        } else {
+            value.to_owned()
+        };
+        result.extend_from_slice(name.as_bytes());
+        result.extend_from_slice(b": ");
+        result.extend_from_slice(value.as_bytes());
+        result.extend_from_slice(b"\r\n");
+    }
+    if !seen {
+        return Err("invalid target");
+    }
+    result.extend_from_slice(b"\r\n");
+    result.extend_from_slice(message.body());
+    parse(&result)
+}
+fn to_user(message: &Message) -> Option<&str> {
+    let mut values = message.header_values("to");
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let (_, tail) = value.split_once('<')?;
+    let (uri, _) = tail.split_once('>')?;
+    SipUri::parse(uri).ok()?.user
+}
+fn key(flow: NonZeroU64, direction: Direction, message: &Message) -> Option<Key> {
+    let tx = message.transaction_fields().ok()?;
+    if tx.cseq_method != "INVITE" {
+        return None;
+    }
+    Some(Key {
+        flow,
+        direction,
+        call_id: tx.call_id.to_owned(),
+        from_tag: tx.from_tag?.to_owned(),
+        cseq: tx.cseq_number,
+    })
+}
+fn initial(message: &Message) -> bool {
+    matches!(message.start_line(), StartLine::Request { method, .. } if method == "INVITE")
+        && message
+            .transaction_fields()
+            .is_ok_and(|f| f.to_tag.is_none())
+}
+impl CallPath {
+    pub fn new(
+        config: &ksip_config::Config,
+        runtime: Arc<ksip_runtime::Runtime>,
+        initialization: Arc<ksip_runtime::Initialization>,
+    ) -> Result<Self, &'static str> {
+        let profile = config.access.as_ref().ok_or("missing access profile")?;
+        if profile
+            .dial_users
+            .iter()
+            .any(|u| u.is_empty() || u.len() > 64 || !u.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return Err("invalid dial allowlist");
+        }
+        let calls = calls::Settings {
+            advertised: profile.advertised,
+            pbx: profile.upstream,
+            ws_domain: config.domain.clone(),
+            pbx_domain: config.domain.clone(),
+            upstream_realm: profile.upstream_realm.clone(),
+            authorized_users: profile.dial_users.clone(),
+            max_flows: MAX_PROOFS,
+            max_transactions_per_flow: 64,
+        };
+        let worker = policy::PolicyWorker::new(policy::Config {
+            runtime,
+            initialization,
+            workers: config.workers,
+            capacity: config.queue_capacity,
+            domain: config.domain.clone(),
+            upstream: profile.upstream,
+            grant: true,
+        })
+        .map_err(|_| "call policy unavailable")?;
+        Ok(Self {
+            owner: calls::Owner::new(calls).map_err(|_| "invalid call settings")?,
+            policy: worker,
+            proofs: BTreeMap::new(),
+            originals: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            next: 1,
+            domain: config.domain.clone(),
+            advertised: profile.advertised,
+            pbx: profile.upstream,
+            ws_advertised: profile.ws_advertised,
+            wss_advertised: profile.wss_advertised,
+            dial_users: profile.dial_users.iter().cloned().collect(),
+            accounts: profile
+                .accounts
+                .iter()
+                .map(|a| {
+                    (
+                        a.sip_user.clone(),
+                        a.tenant_code.clone(),
+                        a.upstream_username.clone(),
+                    )
+                })
+                .collect(),
+        })
+    }
+    /// Bind only a host-committed device event and attested identity to a live flow.
+    pub fn observe(
+        &mut self,
+        event: &ws_upstream::Event,
+        flows: &Registry,
+    ) -> Result<(), &'static str> {
+        let ws_upstream::Event::Committed {
+            flow,
+            sip_user,
+            identity,
+            device: Some(device),
+            ..
+        } = event
+        else {
+            return Ok(());
+        };
+        if !device.active {
+            self.disconnect(*flow);
+            return Ok(());
+        }
+        if device.tenant != identity.tenant
+            || !self.accounts.iter().any(|(sip, tenant, upstream)| {
+                sip == sip_user
+                    && tenant == &identity.tenant
+                    && device.aor == format!("sip:{upstream}@{}", self.domain)
+            })
+        {
+            return Err("invalid committed call proof");
+        }
+        let native_flow = flows.flow(*flow).ok_or("closed call flow")?;
+        if !self.proofs.contains_key(flow) && self.proofs.len() >= MAX_PROOFS {
+            return Err("call proof capacity");
+        }
+        self.proofs.insert(
+            *flow,
+            Proof {
+                flow: native_flow,
+                event: device.clone(),
+                identity: identity.clone(),
+                sip_user: sip_user.clone(),
+            },
+        );
+        Ok(())
+    }
+    pub fn disconnect(&mut self, flow: NonZeroU64) {
+        self.owner.disconnect(flow);
+        self.proofs.remove(&flow);
+        self.pending.retain(|_, p| p.flow != flow);
+        self.originals.retain(|key, _| key.flow != flow);
+    }
+    fn face(&self, secure: bool) -> Result<String, &'static str> {
+        let address = if secure {
+            self.wss_advertised
+        } else {
+            self.ws_advertised
+        }
+        .ok_or("missing advertised websocket")?;
+        Ok(format!(
+            "sip:{address};transport={};lr",
+            if secure { "wss" } else { "ws" }
+        ))
+    }
+    fn core(&self) -> String {
+        format!("sip:{};lr", self.advertised)
+    }
+    fn track(
+        &mut self,
+        flow: NonZeroU64,
+        direction: Direction,
+        original: &Message,
+        now: u64,
+    ) -> Result<(), &'static str> {
+        let key = key(flow, direction, original).ok_or("invalid invite")?;
+        if let Some(existing) = self.originals.get(&key) {
+            if existing.message != *original {
+                return Err("conflicting retransmission");
+            }
+            return Ok(());
+        }
+        self.originals.retain(|_, value| value.expires_ms > now);
+        if self.originals.len() >= MAX_ORIGINALS {
+            return Err("call capacity");
+        }
+        self.originals.insert(
+            key,
+            Original {
+                message: original.clone(),
+                expires_ms: now.saturating_add(ORIGINAL_TTL_MS),
+            },
+        );
+        Ok(())
+    }
+    fn current_proof<'a>(
+        &'a self,
+        flow: NonZeroU64,
+        ctx: &Context<'_>,
+        wall: u64,
+    ) -> Result<&'a Proof, &'static str> {
+        let proof = self.proofs.get(&flow).ok_or("unregistered flow")?;
+        if !ctx.flows.is_live(flow)
+            || ctx
+                .upstream
+                .credentials()
+                .authorize(&proof.identity, &proof.sip_user, wall)
+                .is_err()
+        {
+            return Err("stale call proof");
+        }
+        Ok(proof)
+    }
+    /// Receive a flow-affine WS message after registry validation.
+    pub fn receive_ws(
+        &mut self,
+        ctx: &mut Context<'_>,
+        flow: calls::Flow,
+        message: Message,
+        start: Instant,
+        now_ms: u64,
+        wall: u64,
+    ) -> Result<(), &'static str> {
+        let proof = self.proofs.get(&flow.id).cloned();
+        if let Some(proof) = &proof
+            && (flow.peer != proof.flow.peer
+                || flow.secure != proof.flow.secure
+                || !Arc::ptr_eq(&flow.alive, &proof.flow.alive))
+        {
+            return Err("flow changed");
+        }
+        let transformed = if initial(&message) {
+            let proof = self.current_proof(flow.id, ctx, wall)?.clone();
+            let target = user_uri(&message, &self.domain).ok_or("invalid destination")?;
+            if !self.dial_users.contains(&target) {
+                return Err("destination denied");
+            }
+            let result = call_wire::initial_ws(
+                &message,
+                &proof.sip_user,
+                &proof.event.tenant,
+                &self.advertised.to_string(),
+            )
+            .map_err(|_| "invalid call")?;
+            self.track(flow.id, Direction::WsToPbx, &message, now_ms)?;
+            result
+        } else if message.header_values("route").next().is_some()
+            && matches!(message.start_line(), StartLine::Request { .. })
+        {
+            call_wire::map_proxy_route(&message, &self.face(flow.secure)?, &self.core())
+                .map_err(|_| "invalid call route")?
+        } else {
+            message
+        };
+        let authentication = proof.as_ref().map(|p| calls::AuthenticatedDevice {
+            identity: p.identity.clone(),
+            sip_user: p.sip_user.clone(),
+        });
+        let output = self
+            .owner
+            .receive_ws(
+                calls::WsIngress {
+                    times: times(now_ms, wall),
+                    flow,
+                    message: transformed,
+                    event: proof.as_ref().map(|p| &p.event),
+                    authentication,
+                },
+                &mut calls::Bindings {
+                    devices: ctx.devices,
+                    registrar: ctx.registrar,
+                },
+            )
+            .map_err(|_| "call ingress denied")?;
+        self.apply(ctx, output, start, now_ms, wall)
+    }
+    fn receive_pbx(
+        &mut self,
+        ctx: &mut Context<'_>,
+        message: Message,
+        start: Instant,
+        now_ms: u64,
+        wall: u64,
+    ) -> Result<(), &'static str> {
+        let (message, proof) = if initial(&message) {
+            let StartLine::Request { uri, .. } = message.start_line() else {
+                return Err("invalid PBX destination");
+            };
+            let parsed = SipUri::parse(uri).map_err(|_| "invalid PBX destination")?;
+            let user = parsed.user.ok_or("invalid PBX destination")?.to_owned();
+            let to = to_user(&message).ok_or("invalid PBX target")?;
+            let account = self
+                .accounts
+                .iter()
+                .find(|(sip, _, upstream)| sip == &user && (upstream == to || sip == to))
+                .ok_or("unknown PBX target")?;
+            let matches: Vec<_> = self
+                .proofs
+                .values()
+                .filter(|p| {
+                    p.sip_user == account.0
+                        && p.event.tenant == account.1
+                        && ctx.flows.is_live(p.flow.id)
+                })
+                .cloned()
+                .collect();
+            if matches.len() != 1 {
+                return Err("ambiguous PBX target");
+            }
+            let qualified_user = account.2.clone();
+            let proof = matches.into_iter().next().ok_or("unknown PBX target")?;
+            self.current_proof(proof.flow.id, ctx, wall)?;
+            self.track(proof.flow.id, Direction::PbxToWs, &message, now_ms)?;
+            let canonical = canonicalize_pbx_target(
+                &message,
+                &proof.sip_user,
+                &qualified_user,
+                self.advertised,
+                &self.domain,
+            )?;
+            let mapped = call_wire::initial_pbx(
+                &canonical,
+                &proof.sip_user,
+                &proof.event.tenant,
+                &self.advertised.to_string(),
+            )
+            .map_err(|_| "invalid PBX invite")?;
+            (mapped, Some(proof))
+        } else {
+            (message, None)
+        };
+        let target = proof.as_ref().map(|p| (p.flow.clone(), &p.event));
+        let output = self
+            .owner
+            .receive_pbx(
+                calls::PbxIngress {
+                    times: times(now_ms, wall),
+                    peer: self.pbx,
+                    message,
+                    target,
+                },
+                &mut calls::Bindings {
+                    devices: ctx.devices,
+                    registrar: ctx.registrar,
+                },
+            )
+            .map_err(|_| "PBX call denied")?;
+        self.apply(ctx, output, start, now_ms, wall)
+    }
+    fn apply(
+        &mut self,
+        ctx: &mut Context<'_>,
+        actions: Vec<calls::Event>,
+        start: Instant,
+        now_ms: u64,
+        wall: u64,
+    ) -> Result<(), &'static str> {
+        let mut first_error = None;
+        for action in actions {
+            let result = (|| -> Result<(), &'static str> {
+                match action {
+                    calls::Event::SendWs { flow, bytes } => {
+                        if !ctx.flows.is_live(flow) {
+                            return Err("closed websocket flow");
+                        }
+                        let mut message = parse(&bytes)?;
+                        if matches!(message.start_line(), StartLine::Response { .. })
+                            && message
+                                .transaction_fields()
+                                .is_ok_and(|f| f.cseq_method == "INVITE")
+                        {
+                            let original = key(flow, Direction::WsToPbx, &message)
+                                .and_then(|key| self.originals.get(&key))
+                                .ok_or("missing original invite")?;
+                            message = call_wire::response_ws(
+                                &message,
+                                &original.message,
+                                &self.advertised.to_string(),
+                            )
+                            .map_err(|_| "invalid response")?;
+                        }
+                        if message.header_values("record-route").next().is_some() {
+                            let secure = self.proofs.get(&flow).ok_or("missing flow")?.flow.secure;
+                            message = call_wire::map_record_route(
+                                &message,
+                                &self.core(),
+                                &self.face(secure)?,
+                            )
+                            .map_err(|_| "invalid record route")?;
+                        }
+                        ctx.flows
+                            .send(flow, message.serialize())
+                            .map_err(|_| "websocket send failed")?;
+                    }
+                    calls::Event::SendPbx { peer, bytes } => {
+                        if peer != self.pbx {
+                            return Err("invalid PBX destination");
+                        }
+                        let mut message = parse(&bytes)?;
+                        if matches!(message.start_line(), StartLine::Response { .. })
+                            && message
+                                .transaction_fields()
+                                .is_ok_and(|f| f.cseq_method == "INVITE")
+                        {
+                            let response_tx = message
+                                .transaction_fields()
+                                .map_err(|_| "invalid PBX response")?;
+                            let matches: Vec<_> = self
+                                .originals
+                                .iter()
+                                .filter(|(key, _)| {
+                                    key.direction == Direction::PbxToWs
+                                        && key.call_id == response_tx.call_id
+                                        && key.cseq == response_tx.cseq_number
+                                        && Some(key.from_tag.as_str()) == response_tx.from_tag
+                                })
+                                .collect();
+                            if matches.len() == 1 {
+                                if message.header_values("record-route").next().is_some() {
+                                    let secure = self
+                                        .proofs
+                                        .get(&matches[0].0.flow)
+                                        .ok_or("missing flow")?
+                                        .flow
+                                        .secure;
+                                    message = call_wire::map_record_route(
+                                        &message,
+                                        &self.face(secure)?,
+                                        &self.core(),
+                                    )
+                                    .map_err(|_| "invalid record route")?;
+                                }
+                                message = call_wire::response_pbx(
+                                    &message,
+                                    &matches[0].1.message,
+                                    &self.advertised.to_string(),
+                                )
+                                .map_err(|_| "invalid PBX response")?;
+                            } else {
+                                return Err("ambiguous PBX response");
+                            }
+                        }
+                        ctx.upstream
+                            .send_proxy(&message)
+                            .map_err(|_| "PBX send failed")?;
+                    }
+                    calls::Event::Authorize {
+                        flow,
+                        direction,
+                        transaction,
+                        revision,
+                        deadline_ms,
+                        message,
+                    } => {
+                        if self.pending.len() >= MAX_ROUTES {
+                            let denial = self
+                                .owner
+                                .complete_route(
+                                    calls::RouteCompletion {
+                                        times: times(now_ms, wall),
+                                        flow,
+                                        direction,
+                                        transaction,
+                                        revision,
+                                        decision: RouteDecision::Reply {
+                                            status: 503,
+                                            reason: "Service Unavailable".into(),
+                                        },
+                                    },
+                                    &mut calls::Bindings {
+                                        devices: ctx.devices,
+                                        registrar: ctx.registrar,
+                                    },
+                                )
+                                .map_err(|_| "call policy capacity")?;
+                            return self.apply(ctx, denial, start, now_ms, wall);
+                        }
+                        let id = self.next;
+                        self.next = id.checked_add(1).ok_or("call policy exhausted")?;
+                        let uri = match message.start_line() {
+                            StartLine::Request { uri, .. } => uri.clone(),
+                            _ => return Err("invalid route"),
+                        };
+                        let deadline = start
+                            .checked_add(Duration::from_millis(deadline_ms))
+                            .ok_or("invalid policy deadline")?;
+                        let submitted = match direction {
+                            Direction::WsToPbx => {
+                                self.policy.submit(id, revision, &message, deadline)
+                            }
+                            Direction::PbxToWs => {
+                                let uri = match message.start_line() {
+                                    StartLine::Request { uri, .. } => {
+                                        SipUri::parse(uri).map_err(|_| "invalid PBX destination")?
+                                    }
+                                    _ => return Err("invalid PBX destination"),
+                                };
+                                let user = uri.user.ok_or("invalid PBX destination")?;
+                                self.policy.submit_inbound(
+                                    id,
+                                    revision,
+                                    &message,
+                                    self.pbx,
+                                    true,
+                                    Some(user),
+                                    deadline,
+                                )
+                            }
+                        };
+                        if submitted.is_err() {
+                            let denial = self
+                                .owner
+                                .complete_route(
+                                    calls::RouteCompletion {
+                                        times: times(now_ms, wall),
+                                        flow,
+                                        direction,
+                                        transaction,
+                                        revision,
+                                        decision: RouteDecision::Reply {
+                                            status: 503,
+                                            reason: "Service Unavailable".into(),
+                                        },
+                                    },
+                                    &mut calls::Bindings {
+                                        devices: ctx.devices,
+                                        registrar: ctx.registrar,
+                                    },
+                                )
+                                .map_err(|_| "call policy denied")?;
+                            self.apply(ctx, denial, start, now_ms, wall)?;
+                        } else {
+                            self.pending.insert(
+                                id,
+                                Pending {
+                                    flow,
+                                    direction,
+                                    transaction,
+                                    revision,
+                                    uri,
+                                    deadline_ms,
+                                },
+                            );
+                        }
+                    }
+                    calls::Event::Challenge {
+                        flow,
+                        direction,
+                        message,
+                    } => {
+                        let result = self
+                            .owner
+                            .retry_challenge(
+                                times(now_ms, wall),
+                                flow,
+                                direction,
+                                &message,
+                                ctx.upstream.credentials(),
+                                &mut calls::Bindings {
+                                    devices: ctx.devices,
+                                    registrar: ctx.registrar,
+                                },
+                            )
+                            .map_err(|_| "challenge denied")?;
+                        self.apply(ctx, result, start, now_ms, wall)?;
+                    }
+                }
+                Ok(())
+            })();
+            if first_error.is_none() {
+                first_error = result.err();
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+    /// Drain validated PBX traffic, policy completions and bounded native timers.
+    pub fn service(
+        &mut self,
+        ctx: &mut Context<'_>,
+        start: Instant,
+        now_ms: u64,
+        wall: u64,
+    ) -> Result<(), &'static str> {
+        let mut first_error = None;
+        self.originals.retain(|_, value| value.expires_ms > now_ms);
+        self.pending.retain(|_, value| value.deadline_ms > now_ms);
+        for message in ctx.upstream.drain_proxy() {
+            if matches!(message.start_line(), StartLine::Request { method, .. } if method == "NOTIFY")
+                && message
+                    .transaction_fields()
+                    .is_ok_and(|tx| tx.to_tag.is_none())
+            {
+                let result = message
+                    .local_response(489, "Bad Event")
+                    .map_err(|_| "invalid notify")
+                    .and_then(|bytes| parse(&bytes))
+                    .and_then(|response| {
+                        ctx.upstream
+                            .send_proxy(&response)
+                            .map_err(|_| "PBX send failed")
+                    });
+                if let Err(error) = result
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
+                }
+                continue;
+            }
+            if let Err(error) = self.receive_pbx(ctx, message, start, now_ms, wall)
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+        }
+        for _ in 0..MAX_ROUTES {
+            let Some(completion) = self.policy.try_recv() else {
+                break;
+            };
+            let Some(pending) = self.pending.remove(&completion.id) else {
+                continue;
+            };
+            if pending.revision != completion.revision || pending.deadline_ms <= now_ms {
+                continue;
+            }
+            let decision = if completion.allow {
+                RouteDecision::Relay { uri: pending.uri }
+            } else {
+                RouteDecision::Reply {
+                    status: 403,
+                    reason: "Forbidden".into(),
+                }
+            };
+            if completion.allow && self.current_proof(pending.flow, ctx, wall).is_err() {
+                if first_error.is_none() {
+                    first_error = Some("stale call proof");
+                }
+                continue;
+            }
+            match self.owner.complete_route(
+                calls::RouteCompletion {
+                    times: times(now_ms, wall),
+                    flow: pending.flow,
+                    direction: pending.direction,
+                    transaction: pending.transaction,
+                    revision: pending.revision,
+                    decision,
+                },
+                &mut calls::Bindings {
+                    devices: ctx.devices,
+                    registrar: ctx.registrar,
+                },
+            ) {
+                Ok(actions) => {
+                    if let Err(error) = self.apply(ctx, actions, start, now_ms, wall)
+                        && first_error.is_none()
+                    {
+                        first_error = Some(error);
+                    }
+                }
+                Err(_) => {
+                    if first_error.is_none() {
+                        first_error = Some("call route stale");
+                    }
+                }
+            }
+        }
+        match self.owner.tick(now_ms) {
+            Ok(actions) => {
+                if let Err(error) = self.apply(ctx, actions, start, now_ms, wall)
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
+                }
+            }
+            Err(_) => {
+                if first_error.is_none() {
+                    first_error = Some("call timer failed");
+                }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn invite(uri: &str, from: &str, to: &str, via: &str) -> Message {
+        parse(format!("INVITE {uri} SIP/2.0\r\nVia: SIP/2.0/{via} peer.invalid;branch=z9hG4bK-one\r\nFrom: <sip:{from}@local.sip>;tag=from\r\nTo: <sip:{to}@local.sip>\r\nCall-ID: one\r\nCSeq: 1 INVITE\r\nContact: <sip:{from}@peer.invalid>\r\nContent-Length: 0\r\n\r\n").as_bytes()).unwrap()
+    }
+    #[test]
+    fn outgoing_dial_is_numeric_exact_domain_and_cannot_use_uri_parameters() {
+        for uri in ["sip:123@local.sip", "sip:001@local.sip"] {
+            assert!(user_uri(&invite(uri, "alice", "123", "WS"), "local.sip").is_some());
+        }
+        for uri in [
+            "sip:alice@local.sip",
+            "sip:123@evil.invalid",
+            "sip:123@local.sip;transport=udp",
+            "sip:123@local.sip:5060",
+            "sip:123@local.sip?x=y",
+        ] {
+            assert!(user_uri(&invite(uri, "alice", "123", "WS"), "local.sip").is_none());
+        }
+    }
+    #[test]
+    fn pbx_target_is_exact_configured_contact_and_alias() {
+        let source = invite(
+            "sip:m-alice@127.0.0.1:5060",
+            "caller",
+            "m-alice.blue",
+            "UDP",
+        );
+        let result = canonicalize_pbx_target(
+            &source,
+            "m-alice",
+            "m-alice.blue",
+            "127.0.0.1:5060".parse().unwrap(),
+            "local.sip",
+        )
+        .unwrap();
+        assert!(
+            matches!(result.start_line(), StartLine::Request { uri, .. } if uri == "sip:m-alice@local.sip")
+        );
+        assert!(
+            canonicalize_pbx_target(
+                &source,
+                "alice",
+                "alice.blue",
+                "127.0.0.1:5060".parse().unwrap(),
+                "local.sip"
+            )
+            .is_err()
+        );
+        assert!(
+            canonicalize_pbx_target(
+                &source,
+                "m-alice",
+                "m-alice.blue",
+                "127.0.0.1:5061".parse().unwrap(),
+                "local.sip"
+            )
+            .is_err()
+        );
+        let plain_to = invite("sip:m-alice@127.0.0.1:5060", "caller", "m-alice", "UDP");
+        let transformed = canonicalize_pbx_target(
+            &plain_to,
+            "m-alice",
+            "m-alice.blue",
+            "127.0.0.1:5060".parse().unwrap(),
+            "local.sip",
+        )
+        .unwrap();
+        assert_eq!(to_user(&transformed), Some("m-alice.blue"));
+        let foreign_to = invite("sip:m-alice@127.0.0.1:5060", "caller", "mallory", "UDP");
+        assert!(
+            canonicalize_pbx_target(
+                &foreign_to,
+                "m-alice",
+                "m-alice.blue",
+                "127.0.0.1:5060".parse().unwrap(),
+                "local.sip"
+            )
+            .is_err()
+        );
+        let id = NonZeroU64::new(1).unwrap();
+        assert!(key(id, Direction::WsToPbx, &source) != key(id, Direction::PbxToWs, &source));
+        assert!(
+            key(id, Direction::WsToPbx, &source)
+                != key(NonZeroU64::new(2).unwrap(), Direction::WsToPbx, &source)
+        );
+    }
+}
