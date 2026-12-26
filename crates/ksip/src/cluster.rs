@@ -2,9 +2,9 @@
 //! No broker, durable fence, remote delivery, or socket migration is provided.
 use ksip_sip::SipUri;
 use std::{collections::BTreeMap, num::NonZeroU64};
-pub mod reconcile;
 #[cfg(target_os = "linux")]
 pub mod host;
+pub mod reconcile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Owner {
