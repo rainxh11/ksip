@@ -17,6 +17,7 @@ pub mod registrar_storage;
 pub mod registration;
 pub mod services;
 pub mod stream;
+pub mod subscriptions;
 pub mod upstream_auth;
 #[cfg(feature = "browser-edge")]
 pub mod ws_access;

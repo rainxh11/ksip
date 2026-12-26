@@ -599,6 +599,36 @@ impl Server {
         });
         Some(FlowReply { response, event })
     }
+    /// Desk subscriptions attach to one committed received UDP binding and domain.
+    /// The target may be offline but must be a known identity in that same registrar.
+    pub(crate) fn subscription_revision(
+        &mut self,
+        source: &str,
+        contact: &str,
+        peer: SocketAddr,
+        target: &str,
+        now: u64,
+    ) -> Option<u64> {
+        if !self.received_udp {
+            return None;
+        }
+        self.registrar.snapshot(now, target, None).ok()?;
+        let snapshot = self.registrar.snapshot(now, source, None).ok()?;
+        snapshot
+            .bindings
+            .iter()
+            .any(|entry| {
+                entry.binding.uri == contact
+                    && entry
+                        .binding
+                        .flow
+                        .as_deref()
+                        .and_then(|s| s.parse::<SocketAddr>().ok())
+                        == Some(peer)
+            })
+            .then_some(snapshot.revision)
+    }
+
     /// Check that an authenticated registration still contains this exact source flow.
     pub fn source_active(&mut self, aor: &str, contact: &str, peer: SocketAddr, now: u64) -> bool {
         let direct = self.durable_allowed(aor, contact) && Self::direct_peer(contact) == Some(peer);

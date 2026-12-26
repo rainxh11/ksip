@@ -1,0 +1,64 @@
+# Registered UDP phone event lab
+
+This isolated Linux Docker test uses a compiled Rust policy, three local
+registrar identities, a synthetic notifier and UDP phone peers. No physical
+phone or private service participates. See the [scope and remaining
+requirements](../../docs/adr/desk-phone-subscriptions.md).
+
+## Run
+
+From the repository root on a Linux Docker host with the pinned KSIP
+development and SDK images, shared cache and offline registry available,
+build the guest and release, then run the wire checks.
+
+```sh
+set -eu
+mkdir -p artifacts
+docker run --rm --network none -v "$PWD:/work:ro" -w /work \
+  -v "$PWD/artifacts:/out" -v ksip-cache:/cache -v ksip-registry:/cache/cargo \
+  -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/cache/desk-fixture \
+  -e KSIP_DESK_OUTPUT=/out/desk-phone-lab.wasm ksip-rust-sdk:0.1.0 \
+  sh lab/desk-phones/build.sh
+docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:desk-events .
+KSIP_LAB_SERVER_IMAGE=ksip:desk-events sh lab/desk-phones/run.sh
+```
+
+The runner extracts the binary by image ID. The test process and all
+peers use loopback in a non-root container with no external network.
+Each run leaves only image identity, hashes, result markers and exit
+status in a fresh directory under `artifacts`. The timeout case needs
+32 seconds. The overall limit is 120 seconds.
+
+## Configuration and checks
+
+The optional `event_peer` setting is an IPv4 socket address inside
+`[registrar]`. The [probe](probe.py) supplies the IP and ports at runtime.
+It requires `received_udp = true`, the strict guest profile and disabled
+guest edits. Omit the setting to disable event forwarding. For example,
+on an isolated loopback network the registrar section could be
+
+```toml
+[registrar]
+advertised = "127.0.0.1:5060"
+credentials = "users.ha1"
+nonce_ttl_seconds = 30
+received_udp = true
+event_peer = "127.0.0.1:5070"
+```
+
+The fixture permits Alice and Bob as watch targets and denies Carol.
+Only explicit Expires values up to 3600 seconds are accepted. The host
+allows 128 watches, at most 16 per source identity, a 32-job policy
+queue and 512 transactions including retained responses. Inputs use
+single Via and angle-bracket addresses. The sole loose route points to
+the advertised registrar. A notifier Contact must be the watched user
+at the configured provider. A NOTIFY body is limited to 8192 bytes
+and must match the event media type.
+
+The probe exercises BLF dialog status and presence, retransmission,
+matched NOTIFY and response delivery, refresh, unsubscribe, early NOTIFY,
+expiry of an unresponsive transaction, same-contact REGISTER refresh and
+revocation through unregister. It rejects forged sources, trust headers,
+wrong tags, unknown dialogs, unsupported events and denied watch targets.
+The negative forwarding window is 1.2 seconds per check. The companion
+native tests cover transaction timers and header parsing with no sleeps.

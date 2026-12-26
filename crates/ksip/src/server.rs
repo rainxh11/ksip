@@ -656,7 +656,24 @@ pub(crate) fn run_with_args(
         &[("port", u64::from(socket.local_addr()?.port()).into())],
     );
 
+    let subscriptions = if let Some(c) = config.as_ref()
+        && let Some(reg) = c.registrar.as_ref()
+        && let Some(peer) = reg.event_peer
+    {
+        Some(ksip::subscriptions::Relay::new(
+            peer,
+            reg.advertised,
+            c.domain.clone(),
+            generations
+                .as_ref()
+                .ok_or("missing registrar policy")?
+                .active(),
+        )?)
+    } else {
+        None
+    };
     let mut state = LoopState {
+        subscriptions,
         cluster_routes: replica::Routes::new(config.as_ref()),
         #[cfg(feature = "dns-pin")]
         dns_expiry,
@@ -866,6 +883,7 @@ fn service_durability(state: &mut LoopState) {
 }
 
 struct LoopState {
+    subscriptions: Option<ksip::subscriptions::Relay>,
     cluster_routes: Option<replica::Routes>,
     #[cfg(feature = "dns-pin")]
     dns_expiry: Option<Instant>,
@@ -2182,6 +2200,13 @@ fn ingress_loop(state: &mut LoopState) {
         service_streams(state);
         #[cfg(feature = "browser-edge")]
         service_web(state);
+        if let (Some(relay), Some(registrar)) = (&mut state.subscriptions, &mut state.registrar) {
+            for (dest, packet) in relay.tick(registrar, elapsed_ms(state.clock_start)) {
+                if state.socket.send_to(&packet, dest).is_err() {
+                    state.proxy_send_errors = state.proxy_send_errors.saturating_add(1);
+                }
+            }
+        }
         let received = state.socket.recv_from(&mut buffer);
         service_reload(state);
         if service_maintenance(state) {
@@ -2203,6 +2228,7 @@ fn ingress_loop(state: &mut LoopState) {
             media_failures,
             services,
             registrar,
+            subscriptions,
             durability,
             cdr,
             maintenance,
@@ -2248,6 +2274,9 @@ fn ingress_loop(state: &mut LoopState) {
                     engine
                         .as_ref()
                         .is_some_and(|engine| engine.is_correlated(message, peer))
+                        || subscriptions
+                            .as_ref()
+                            .is_some_and(|relay| relay.correlated(message, peer))
                 });
                 // The peer tuple is reserved. New cross-node work enters
                 // through authenticated IPC, never through REGISTER or an
@@ -2296,6 +2325,18 @@ fn ingress_loop(state: &mut LoopState) {
                         && matches!(message.start_line(), ksip_sip::StartLine::Request { method, .. } if method != "ACK")
                         && let Ok(response) = message.local_response(503, "Service Unavailable")
                         && socket.send_to(&response, peer).is_err()
+                    {
+                        *proxy_send_errors = proxy_send_errors.saturating_add(1);
+                    }
+                    continue;
+                }
+                if let (Some(relay), Some(registrar), Ok(message)) =
+                    (subscriptions.as_mut(), registrar.as_mut(), parsed.as_ref())
+                    && ksip::subscriptions::Relay::handles(message)
+                {
+                    if let Some((dest, packet)) =
+                        relay.receive(message, peer, registrar, elapsed_ms(*clock_start))
+                        && socket.send_to(&packet, dest).is_err()
                     {
                         *proxy_send_errors = proxy_send_errors.saturating_add(1);
                     }
@@ -2354,11 +2395,23 @@ fn ingress_loop(state: &mut LoopState) {
                                 *registrar_send_errors = registrar_send_errors.saturating_add(1);
                             }
                         }
-                    } else if let Some(response) =
-                        registrar.handle(message, &buffer[..size], peer, now)
-                        && socket.send_to(&response, peer).is_err()
-                    {
-                        *registrar_send_errors = registrar_send_errors.saturating_add(1);
+                    } else {
+                        if let Some(relay) = subscriptions.as_mut() {
+                            // Retire expired bindings before an identical registration can reappear.
+                            relay.registered(registrar, now);
+                        }
+                        if let Some(response) =
+                            registrar.handle(message, &buffer[..size], peer, now)
+                        {
+                            if response.starts_with(b"SIP/2.0 200 ")
+                                && let Some(relay) = subscriptions.as_mut()
+                            {
+                                relay.registered(registrar, now);
+                            }
+                            if socket.send_to(&response, peer).is_err() {
+                                *registrar_send_errors = registrar_send_errors.saturating_add(1);
+                            }
+                        }
                     }
                     continue;
                 }

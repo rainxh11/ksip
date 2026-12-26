@@ -200,6 +200,8 @@ pub struct RegistrarConfig {
     pub persistence: Option<RegistrarPersistence>,
     /// Direct authenticated UDP only; source flow is never persisted.
     pub received_udp: bool,
+    /// Fixed host-only destination for registrar event packages, when enabled.
+    pub event_peer: Option<SocketAddr>,
     pub cluster: Option<RegistrarCluster>,
 }
 
@@ -453,6 +455,7 @@ struct RawRegistrar {
     persistence: Option<RegistrarPersistence>,
     #[serde(default)]
     received_udp: bool,
+    event_peer: Option<SocketAddr>,
     cluster: Option<RegistrarCluster>,
 }
 #[derive(Deserialize)]
@@ -797,6 +800,7 @@ fn load_registrar(
             advertised,
             persistence: setting.persistence,
             received_udp: setting.received_udp,
+            event_peer: setting.event_peer,
             cluster: setting.cluster,
         })
     }
@@ -1215,6 +1219,39 @@ impl Config {
         }
         if raw.registrar.is_some() && (raw.proxy.is_some() || csharp_clock) {
             return Err(ConfigError("incompatible registrar configuration"));
+        }
+        if let Some(registrar) = raw.registrar.as_ref()
+            && let Some(peer) = registrar.event_peer
+        {
+            let valid_peer = match peer {
+                SocketAddr::V4(addr) => {
+                    let ip = addr.ip();
+                    (ip.is_loopback() || ip.is_private())
+                        // The operator must also exclude directed broadcast addresses
+                        // on the actual subnet. A host address alone cannot tell us its prefix.
+                        && ip.octets()[3] != 255
+                        && addr.port() != 0
+                }
+                SocketAddr::V6(_) => false,
+            };
+            let listener_ip = match raw.server.listen.ip() {
+                IpAddr::V6(ip) => ip
+                    .to_ipv4_mapped()
+                    .map(IpAddr::V4)
+                    .unwrap_or(IpAddr::V6(ip)),
+                ip => ip,
+            };
+            if !valid_peer
+                || !registrar.received_udp
+                || !matches!(raw.routing.profile, Profile::Strict)
+                || raw.reload.is_some()
+                || raw.routing.allow_edits
+                || peer == normalize_endpoint(registrar.advertised)?
+                || (peer.port() == raw.server.listen.port()
+                    && (listener_ip.is_unspecified() || peer.ip() == listener_ip))
+            {
+                return Err(ConfigError("invalid or incompatible registrar event peer"));
+            }
         }
         if let Some(cluster) = raw.registrar.as_ref().and_then(|r| r.cluster.as_ref())
             && ((cluster.peer_sip.port() == raw.server.listen.port()
@@ -1682,6 +1719,79 @@ mod durable_config_tests {
         )
         .unwrap();
         assert!(Config::load(&path).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn registrar_event_peer_requires_isolated_received_udp_and_private_ipv4() {
+        let dir =
+            std::env::temp_dir().join(format!("ksip-event-peer-config-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("users.ha1"), "alice:sip.lab.invalid:3ebb10d34efb8026740b4762f71a19367e06e4a78bafc98ffe2db7a640aef5fc\n").unwrap();
+        std::fs::write(dir.join("router.wasm"), b"synthetic component").unwrap();
+        let base = "[server]\nlisten='127.0.0.1:5060'\nworkers=1\nqueue_capacity=8\n[routing]\ncomponent='router.wasm'\n[application]\ndomain='sip.lab.invalid'\n[registrar]\ncredentials='users.ha1'\nnonce_ttl_seconds=30\nadvertised='127.0.0.1:5060'\nreceived_udp=true\n";
+        let path = dir.join("server.toml");
+        std::fs::write(&path, base).unwrap();
+        assert!(
+            Config::load(&path)
+                .unwrap()
+                .registrar
+                .unwrap()
+                .event_peer
+                .is_none()
+        );
+        for peer in [
+            "127.0.0.1:5070",
+            "10.1.2.3:5070",
+            "172.16.0.1:5070",
+            "192.168.1.2:5070",
+        ] {
+            std::fs::write(&path, format!("{base}event_peer='{peer}'\n")).unwrap();
+            let config = Config::load(&path).unwrap();
+            assert_eq!(
+                config.registrar.unwrap().event_peer,
+                Some(peer.parse().unwrap())
+            );
+            assert!(
+                !String::from_utf8(config.config_json)
+                    .unwrap()
+                    .contains("event_peer")
+            );
+        }
+        for peer in [
+            "0.0.0.0:5070",
+            "169.254.1.1:5070",
+            "224.0.0.1:5070",
+            "255.255.255.255:5070",
+            "192.168.1.255:5070",
+            "8.8.8.8:5070",
+            "100.64.0.1:5070",
+            "127.0.0.1:0",
+            "127.0.0.1:5060",
+            "[::1]:5070",
+            "[::ffff:127.0.0.1]:5070",
+        ] {
+            std::fs::write(&path, format!("{base}event_peer='{peer}'\n")).unwrap();
+            assert!(Config::load(&path).is_err(), "accepted {peer}");
+        }
+        let enabled = format!("{base}event_peer='127.0.0.1:5070'\n");
+        for bad in [
+            enabled.replace("received_udp=true", "received_udp=false"),
+            enabled.replace("listen='127.0.0.1:5060'", "listen='0.0.0.0:5070'"),
+            enabled.replace("advertised='127.0.0.1:5060'", "advertised='127.0.0.1:5070'"),
+            enabled.replace(
+                "component='router.wasm'",
+                "component='router.wasm'\nallow_edits=true",
+            ),
+            enabled.replace(
+                "component='router.wasm'",
+                "component='router.wasm'\nprofile='scoped-v02'",
+            ),
+            format!("{enabled}\n[reload]\n"),
+            format!("{enabled}\n[websocket]\nws_listen='127.0.0.1:8080'\n"),
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(Config::load(&path).is_err());
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
