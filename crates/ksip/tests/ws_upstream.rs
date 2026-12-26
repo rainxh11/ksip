@@ -164,14 +164,42 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
             session_expiry: None,
         }),
     };
-    let id = match coordinator.begin(ingress(), 1000).unwrap() {
+    // The ordinary coordinator test remains artifact-free. When the existing
+    // policy fixture is provided, also verify ingress-time generation pinning.
+    let generations = std::env::var_os("KSIP_WS_POLICY_COMPONENT").map(|path| {
+        let runtime = Arc::new(ksip_runtime::Runtime::compile(&fs::read(path).unwrap()).unwrap());
+        let init = |id| {
+            Arc::new(ksip_runtime::Initialization {
+                generation: id,
+                config_json: b"{}".to_vec(),
+                config_digest: "fixture".into(),
+                state_schema: 1,
+            })
+        };
+        (
+            ksip::generation::Generation::new(runtime.clone(), init(1)),
+            ksip::generation::Generation::new(runtime, init(2)),
+        )
+    });
+    let initial = if let Some((first, _)) = &generations {
+        coordinator
+            .begin_pinned(ingress(), 1000, first.clone())
+            .unwrap()
+    } else {
+        coordinator.begin(ingress(), 1000).unwrap()
+    };
+    let id = match initial {
         Begin::Pending(id) => id,
         _ => panic!("expected new"),
     };
-    assert!(matches!(
-        coordinator.begin(ingress(), 1000).unwrap(),
-        Begin::Duplicate
-    ));
+    let duplicate = if let Some((_, next)) = &generations {
+        coordinator
+            .begin_pinned(ingress(), 1000, next.clone())
+            .unwrap()
+    } else {
+        coordinator.begin(ingress(), 1000).unwrap()
+    };
+    assert!(matches!(duplicate, Begin::Duplicate));
     let deadline = Instant::now() + Duration::from_secs(3);
     let revision = loop {
         let events = coordinator.poll_auth(1000, wall).unwrap();
@@ -179,10 +207,14 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
             id: got,
             revision,
             request,
+            generation,
             ..
         }) = events.into_iter().next()
         {
             assert_eq!(got, id);
+            if generations.is_some() {
+                assert_eq!(generation.as_ref().map(|value| value.id), Some(1));
+            }
             assert!(
                 request
                     .header_values("x-authorization-jwt")
@@ -316,10 +348,19 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
             .len(),
         1
     );
-    assert!(matches!(
-        coordinator.begin(ingress(), 1505).unwrap(),
-        Begin::Cached(_)
-    ));
+    let replay = if let Some((_, next)) = &generations {
+        assert_eq!(coordinator.live_generations(), vec![1]);
+        assert_eq!(
+            coordinator.retained_policy_decisions(),
+            vec![(1, Some(true))]
+        );
+        coordinator
+            .begin_pinned(ingress(), 1505, next.clone())
+            .unwrap()
+    } else {
+        coordinator.begin(ingress(), 1505).unwrap()
+    };
+    assert!(matches!(replay, Begin::Cached(_)));
     let proxy_request = String::from_utf8(first.serialize())
         .unwrap()
         .replace("REGISTER", "OPTIONS");
@@ -395,6 +436,15 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
     coordinator
         .disconnect(flow, 3505, &mut registrar, &mut devices)
         .unwrap();
+    if generations.is_some() {
+        // The flow cache is gone, but native transaction tombstones still own
+        // the committed generation snapshot until their timers reap them.
+        assert_eq!(coordinator.live_generations(), vec![1]);
+        assert_eq!(
+            coordinator.retained_policy_decisions(),
+            vec![(1, Some(true))]
+        );
+    }
     assert!(
         registrar
             .lookup(3, "sip:m-alice.blue@lab.invalid")
@@ -473,6 +523,9 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
             .unwrap()
             .is_empty()
     );
+    if generations.is_some() {
+        assert!(coordinator.live_generations().is_empty());
+    }
     let raw = String::from_utf8(request().serialize()).unwrap().replace(
         ";expires=60",
         ";+sip.instance=\"<urn:uuid:unknown-device>\";expires=60",
@@ -484,11 +537,18 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         secure: false,
         alive: Arc::new(AtomicBool::new(true)),
         original_digest: request_digest(&unknown),
-        message: unknown,
+        message: unknown.clone(),
         push: None,
         mobile_device: Some("unknown-device".into()),
     };
-    let unknown_id = match coordinator.begin(input, 36_100).unwrap() {
+    let pending_unknown = if let Some((_, next)) = &generations {
+        coordinator
+            .begin_pinned(input, 36_100, next.clone())
+            .unwrap()
+    } else {
+        coordinator.begin(input, 36_100).unwrap()
+    };
+    let unknown_id = match pending_unknown {
         Begin::Pending(id) => id,
         _ => panic!("expected pending"),
     };
@@ -515,6 +575,25 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
     assert!(pbx.recv_from(&mut buf).is_err());
     pbx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     assert!(coordinator.deny(unknown_id, unknown_rev).is_some());
+    if generations.is_some() {
+        assert_eq!(
+            coordinator.retained_policy_decisions(),
+            vec![(2, Some(true))]
+        );
+    }
+    let denied_replay = Ingress {
+        flow: NonZeroU64::new(20).unwrap(),
+        peer: "127.0.0.1:4003".parse().unwrap(),
+        secure: false,
+        alive: Arc::new(AtomicBool::new(true)),
+        original_digest: request_digest(&unknown),
+        message: unknown,
+        push: None,
+        mobile_device: Some("unknown-device".into()),
+    };
+    assert!(
+        matches!(coordinator.begin(denied_replay, 36_101).unwrap(), Begin::Cached(bytes) if bytes.starts_with(b"SIP/2.0 403 "))
+    );
     let third = Ingress {
         flow: NonZeroU64::new(19).unwrap(),
         peer: "127.0.0.1:4002".parse().unwrap(),

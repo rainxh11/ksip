@@ -79,6 +79,11 @@ struct DialogAlias {
     uri: String,
     expires_ms: u64,
 }
+struct PolicyRecord {
+    flow: calls::Flow,
+    initialization: Arc<ksip_runtime::Initialization>,
+    decision: Option<RouteDecision>,
+}
 struct Pending {
     flow: NonZeroU64,
     direction: Direction,
@@ -95,6 +100,7 @@ pub struct CallPath {
     dialog_aliases: BTreeMap<DialogKey, DialogAlias>,
     refreshes: BTreeMap<RefreshKey, Refresh>,
     pending: BTreeMap<u64, Pending>,
+    policy_records: BTreeMap<(NonZeroU64, Direction, u64), PolicyRecord>,
     next: u64,
     domain: String,
     advertised: SocketAddr,
@@ -430,6 +436,7 @@ impl CallPath {
             max_flows: MAX_PROOFS,
             max_transactions_per_flow: 64,
         };
+        let initial_generation = initialization.generation;
         let worker = policy::PolicyWorker::new(policy::Config {
             runtime,
             initialization,
@@ -441,6 +448,9 @@ impl CallPath {
         })
         .map_err(|_| "call policy unavailable")?;
         let mut owner = calls::Owner::new(calls).map_err(|_| "invalid call settings")?;
+        owner
+            .set_generation(initial_generation)
+            .map_err(|_| "invalid call generation")?;
         if !profile.dial_users.is_empty()
             && let Some(first) = profile.accounts.first()
             && profile
@@ -460,6 +470,7 @@ impl CallPath {
             dialog_aliases: BTreeMap::new(),
             refreshes: BTreeMap::new(),
             pending: BTreeMap::new(),
+            policy_records: BTreeMap::new(),
             next: 1,
             domain: config.domain.clone(),
             advertised: profile.advertised,
@@ -480,6 +491,48 @@ impl CallPath {
                 })
                 .collect(),
         })
+    }
+    /// Atomically use a verified policy generation for future calls only.
+    pub fn set_generation(
+        &mut self,
+        generation: Arc<ksip::generation::Generation>,
+    ) -> Result<(), &'static str> {
+        if generation.id == 0 {
+            return Err("call policy generation rejected");
+        }
+        self.policy
+            .set_generation(Arc::clone(&generation))
+            .map_err(|_| "call policy generation rejected")?;
+        self.owner
+            .set_generation(generation.id)
+            .map_err(|_| "call policy generation rejected")
+    }
+    /// Audit IDs only; committed snapshots do not retain executable runtimes.
+    #[allow(dead_code)] // Reserved for access reload status reporting.
+    pub fn live_generations(&self) -> Vec<u64> {
+        let mut ids: Vec<_> = self
+            .retained_policy_decisions()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+    /// Bounded audit of decisions; None denotes a still-pending policy outcome.
+    pub fn retained_policy_decisions(&self) -> Vec<(u64, Option<bool>)> {
+        self.policy_records
+            .values()
+            .map(|record| {
+                (
+                    record.initialization.generation,
+                    record
+                        .decision
+                        .as_ref()
+                        .map(|decision| matches!(decision, RouteDecision::Relay { .. })),
+                )
+            })
+            .collect()
     }
     /// Bind only a host-committed device event and attested identity to a live flow.
     pub fn observe(
@@ -532,6 +585,7 @@ impl CallPath {
         self.owner.disconnect(flow);
         self.proofs.remove(&flow);
         self.pending.retain(|_, p| p.flow != flow);
+        self.policy_records.retain(|(id, _, _), _| *id != flow);
         self.originals.retain(|key, _| key.flow != flow);
         self.dialog_aliases.retain(|key, _| key.flow != flow);
         self.refreshes.retain(|key, _| key.flow != flow);
@@ -1390,7 +1444,9 @@ impl CallPath {
                         deadline_ms,
                         message,
                     } => {
-                        if self.pending.len() >= MAX_ROUTES {
+                        if self.pending.len() >= MAX_ROUTES
+                            || self.policy_records.len() >= MAX_ORIGINALS
+                        {
                             let denial = self
                                 .owner
                                 .complete_route(
@@ -1422,10 +1478,32 @@ impl CallPath {
                         let deadline = start
                             .checked_add(Duration::from_millis(deadline_ms))
                             .ok_or("invalid policy deadline")?;
+                        let generation = self
+                            .policy
+                            .generation()
+                            .map_err(|_| "call policy unavailable")?;
+                        let pin_key = (flow, direction, transaction.0);
+                        let flow_handle =
+                            self.proofs.get(&flow).ok_or("missing flow")?.flow.clone();
+                        if self.policy_records.contains_key(&pin_key) {
+                            return Err("duplicate call policy transaction");
+                        }
+                        self.policy_records.insert(
+                            pin_key,
+                            PolicyRecord {
+                                flow: flow_handle,
+                                initialization: Arc::clone(&generation.init),
+                                decision: None,
+                            },
+                        );
                         let submitted = match direction {
-                            Direction::WsToPbx => {
-                                self.policy.submit(id, revision, &message, deadline)
-                            }
+                            Direction::WsToPbx => self.policy.submit_with_generation(
+                                id,
+                                revision,
+                                &message,
+                                deadline,
+                                Arc::clone(&generation),
+                            ),
                             Direction::PbxToWs => {
                                 let uri = match message.start_line() {
                                     StartLine::Request { uri, .. } => {
@@ -1434,7 +1512,7 @@ impl CallPath {
                                     _ => return Err("invalid PBX destination"),
                                 };
                                 let user = uri.user.ok_or("invalid PBX destination")?;
-                                self.policy.submit_inbound(
+                                self.policy.submit_inbound_with_generation(
                                     id,
                                     revision,
                                     &message,
@@ -1442,6 +1520,7 @@ impl CallPath {
                                     true,
                                     Some(user),
                                     deadline,
+                                    generation,
                                 )
                             }
                         };
@@ -1466,6 +1545,12 @@ impl CallPath {
                                     },
                                 )
                                 .map_err(|_| "call policy denied")?;
+                            if let Some(record) = self.policy_records.get_mut(&pin_key) {
+                                record.decision = Some(RouteDecision::Reply {
+                                    status: 503,
+                                    reason: "Service Unavailable".into(),
+                                });
+                            }
                             self.apply(ctx, denial, start, now_ms, wall)?;
                         } else {
                             self.pending.insert(
@@ -1549,6 +1634,7 @@ impl CallPath {
                 }
                 continue;
             }
+            let committed_decision = decision.clone();
             match self.owner.complete_route(
                 calls::RouteCompletion {
                     times: times(now_ms, wall),
@@ -1564,6 +1650,15 @@ impl CallPath {
                 },
             ) {
                 Ok(actions) => {
+                    if !actions.is_empty()
+                        && let Some(record) = self.policy_records.get_mut(&(
+                            pending.flow,
+                            pending.direction,
+                            pending.transaction.0,
+                        ))
+                    {
+                        record.decision = Some(committed_decision);
+                    }
                     if let Err(error) = self.apply(ctx, actions, start, now_ms, wall)
                         && first_error.is_none()
                     {
@@ -1591,6 +1686,16 @@ impl CallPath {
                 }
             }
         }
+        self.policy_records
+            .retain(|(_, direction, transaction), record| {
+                self.owner.transaction_or_dialog_live(
+                    &record.flow,
+                    *direction,
+                    TransactionId(*transaction),
+                    record.initialization.generation,
+                    now_ms,
+                )
+            });
         first_error.map_or(Ok(()), Err)
     }
 }

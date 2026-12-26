@@ -5,6 +5,7 @@ use crate::{
         registration::{self, Owner, PushBinding, Start},
         secrets,
     },
+    generation::Generation,
     introspection,
 };
 use ksip_registrar::Registrar;
@@ -124,6 +125,8 @@ pub enum Event {
         revision: u64,
         deadline_ms: u64,
         request: Message,
+        /// Ingress-time policy lease; production hosts must reject None.
+        generation: Option<Arc<Generation>>,
     },
     Response {
         flow: NonZeroU64,
@@ -162,7 +165,13 @@ pub struct Ingress {
     /// Host-parsed tokenless mobile instance, distinct from browser flows.
     pub mobile_device: Option<String>,
 }
+#[derive(Clone)]
+struct PolicyRecord {
+    _generation: Arc<ksip_runtime::Initialization>,
+    _allowed: Option<bool>,
+}
 struct Cached {
+    _policy: Option<PolicyRecord>,
     digest: [u8; 32],
     response: Vec<u8>,
     valid_until_ms: u64,
@@ -187,6 +196,8 @@ struct Pending {
     revision: u64,
     deadline_ms: u64,
     authorized: Option<Message>,
+    generation: Option<Arc<Generation>>,
+    policy: Option<PolicyRecord>,
     identity: Option<introspection::Identity>,
     mobile_device: Option<String>,
 }
@@ -198,6 +209,7 @@ pub struct Coordinator {
     owner: Owner,
     transactions: client::ClientTransactions,
     tx_owner: BTreeMap<client::Id, u64>,
+    tx_policies: BTreeMap<client::Id, PolicyRecord>,
     completed: BTreeMap<TxKey, Cached>,
     proxy_inbound: VecDeque<Message>,
     proxy_dropped: u64,
@@ -311,6 +323,7 @@ impl Coordinator {
             transactions: client::ClientTransactions::new(capacity * 2)
                 .map_err(|_| Error::Invalid)?,
             tx_owner: BTreeMap::new(),
+            tx_policies: BTreeMap::new(),
             completed: BTreeMap::new(),
             proxy_inbound: VecDeque::new(),
             proxy_dropped: 0,
@@ -344,6 +357,49 @@ impl Coordinator {
 
     pub fn proxy_dropped(&self) -> u64 {
         self.proxy_dropped
+    }
+    /// Audit IDs only. Snapshots do not require retaining executable runtimes.
+    pub fn live_generations(&self) -> Vec<u64> {
+        let mut ids = Vec::new();
+        for pending in self.pending.values() {
+            if let Some(generation) = &pending.generation {
+                ids.push(generation.id);
+            }
+            if let Some(policy) = &pending.policy {
+                ids.push(policy._generation.generation);
+            }
+        }
+        for cached in self.completed.values() {
+            if let Some(policy) = &cached._policy {
+                ids.push(policy._generation.generation);
+            }
+        }
+        ids.extend(
+            self.tx_policies
+                .values()
+                .map(|policy| policy._generation.generation),
+        );
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+    /// Bounded, non-identifying audit of retained committed policy decisions.
+    pub fn retained_policy_decisions(&self) -> Vec<(u64, Option<bool>)> {
+        let mut decisions: Vec<_> = self
+            .pending
+            .values()
+            .filter_map(|pending| pending.policy.as_ref())
+            .chain(
+                self.completed
+                    .values()
+                    .filter_map(|cached| cached._policy.as_ref()),
+            )
+            .chain(self.tx_policies.values())
+            .map(|policy| (policy._generation.generation, policy._allowed))
+            .collect();
+        decisions.sort_unstable();
+        decisions.dedup();
+        decisions
     }
     fn note(&mut self, diagnostic: Diagnostic) {
         let count = &mut self.diagnostics[diagnostic as usize];
@@ -394,9 +450,30 @@ impl Coordinator {
         Ok(())
     }
 
-    /// Submit a parsed REGISTER. Push metadata must be independently host-authorized.
+    /// Coordinator-only compatibility entry point without a guest policy lease.
+    /// The access server uses `begin_pinned` and rejects an unpinned policy event.
     /// Exact same-flow retransmissions never submit another introspection.
     pub fn begin(&mut self, input: Ingress, now_ms: u64) -> Result<Begin, Error> {
+        self.begin_inner(input, now_ms, None)
+    }
+    /// Pin the policy at ingress, before asynchronous identity introspection.
+    pub fn begin_pinned(
+        &mut self,
+        input: Ingress,
+        now_ms: u64,
+        generation: Arc<Generation>,
+    ) -> Result<Begin, Error> {
+        if generation.legacy_runtime().is_none() || generation.id != generation.init.generation {
+            return Err(Error::Invalid);
+        }
+        self.begin_inner(input, now_ms, Some(generation))
+    }
+    fn begin_inner(
+        &mut self,
+        input: Ingress,
+        now_ms: u64,
+        generation: Option<Arc<Generation>>,
+    ) -> Result<Begin, Error> {
         let Ingress {
             flow,
             peer,
@@ -506,6 +583,8 @@ impl Coordinator {
                 revision,
                 deadline_ms,
                 authorized: None,
+                generation,
+                policy: None,
                 identity: None,
                 mobile_device,
             },
@@ -562,6 +641,7 @@ impl Coordinator {
                         revision: pending.revision,
                         deadline_ms: pending.deadline_ms,
                         request,
+                        generation: pending.generation.clone(),
                     });
                 }
                 Err(_) => {
@@ -576,8 +656,9 @@ impl Coordinator {
             }
         }
         for id in denied {
-            self.owner.cancel(id);
-            self.pending.remove(&id);
+            // Preserve this terminal denial across exact retransmissions and
+            // retain only immutable generation metadata after auth completes.
+            let _ = self.failure(id, 403, "Forbidden", now_ms);
         }
         Ok(events)
     }
@@ -599,6 +680,14 @@ impl Coordinator {
             || !pending.alive.load(Ordering::Acquire)
         {
             return Err(Error::Stale);
+        }
+        // Record the guest's approved decision even if a later host recheck
+        // denies the effect; the final response remains independently cached.
+        if pending.policy.is_none() {
+            pending.policy = pending.generation.take().map(|generation| PolicyRecord {
+                _generation: Arc::clone(&generation.init),
+                _allowed: Some(true),
+            });
         }
         self.credentials
             .authorize(
@@ -659,6 +748,13 @@ impl Coordinator {
             }
         };
         self.tx_owner.insert(started.id, id);
+        if let Some(policy) = self
+            .pending
+            .get(&id)
+            .and_then(|pending| pending.policy.clone())
+        {
+            self.tx_policies.insert(started.id, policy);
+        }
         if self.socket.send_to(&bytes, target).ok() != Some(bytes.len()) {
             let _ = self.transactions.stop(started.id);
             self.note(Diagnostic::InitialSend);
@@ -673,9 +769,26 @@ impl Coordinator {
         if pending.revision != revision {
             return None;
         }
-        let pending = self.pending.remove(&id)?;
+        let mut pending = self.pending.remove(&id)?;
         self.owner.cancel(id);
         let bytes = pending.original.local_response(403, "Forbidden").ok()?;
+        let policy = pending.policy.take().or_else(|| {
+            pending.generation.take().map(|generation| PolicyRecord {
+                _generation: Arc::clone(&generation.init),
+                _allowed: Some(false),
+            })
+        });
+        self.completed.insert(
+            pending.key,
+            Cached {
+                _policy: policy,
+                digest: pending.digest,
+                response: bytes.clone(),
+                valid_until_ms: self.last_ms.saturating_add(32_000),
+                expired_response: bytes.clone(),
+                expires_ms: self.last_ms.saturating_add(32_000),
+            },
+        );
         Some(Event::Response {
             flow: pending.flow,
             bytes,
@@ -683,8 +796,14 @@ impl Coordinator {
     }
 
     fn failure(&mut self, id: u64, code: u16, reason: &str, now_ms: u64) -> Option<Event> {
-        let pending = self.pending.remove(&id)?;
+        let mut pending = self.pending.remove(&id)?;
         self.owner.cancel(id);
+        let policy = pending.policy.take().or_else(|| {
+            pending.generation.take().map(|generation| PolicyRecord {
+                _generation: Arc::clone(&generation.init),
+                _allowed: None,
+            })
+        });
         for (tx, owner) in &self.tx_owner {
             if *owner == id {
                 let _ = self.transactions.stop(*tx);
@@ -697,6 +816,7 @@ impl Coordinator {
         self.completed.insert(
             pending.key,
             Cached {
+                _policy: policy,
                 digest: pending.digest,
                 response: bytes.clone(),
                 valid_until_ms: now_ms.saturating_add(32_000),
@@ -887,6 +1007,13 @@ impl Coordinator {
                             }
                         };
                         self.tx_owner.insert(started.id, id);
+                        if let Some(policy) = self
+                            .pending
+                            .get(&id)
+                            .and_then(|pending| pending.policy.clone())
+                        {
+                            self.tx_policies.insert(started.id, policy);
+                        }
                         if self.socket.send_to(&bytes, target).ok() != Some(bytes.len()) {
                             let _ = self.transactions.stop(started.id);
                             return Err(Diagnostic::RetrySend);
@@ -956,6 +1083,7 @@ impl Coordinator {
                         self.completed.insert(
                             pending.key,
                             Cached {
+                                _policy: pending.policy,
                                 digest: pending.digest,
                                 response: bytes.clone(),
                                 valid_until_ms: now_ms.saturating_add(retention),
@@ -1007,6 +1135,7 @@ impl Coordinator {
                     self.completed.insert(
                         pending.key,
                         Cached {
+                            _policy: pending.policy,
                             digest: pending.digest,
                             response: bytes.clone(),
                             valid_until_ms: now_ms.saturating_add(32_000),
@@ -1070,6 +1199,7 @@ impl Coordinator {
                     }
                 }
                 client::Action::Timeout { id: tx } => {
+                    self.tx_policies.remove(&tx);
                     if let Some(id) = self.tx_owner.remove(&tx)
                         && let Some(event) = self.failure(id, 504, "Server Time-out", now_ms)
                     {
@@ -1077,6 +1207,7 @@ impl Coordinator {
                     }
                 }
                 client::Action::Reaped { id: tx } => {
+                    self.tx_policies.remove(&tx);
                     self.tx_owner.remove(&tx);
                 }
             }
