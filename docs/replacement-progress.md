@@ -14,14 +14,77 @@ P5 specialist services require a deployment-specific review before inclusion.
 | P0 protocol | 100% | 75% | UDP admission, reference replay, inbound TCP and mTLS, outbound streams and dialog affinity |
 | P0 host | 100% | 100% | Staged relay edits, typed event ABI, deployment conformance, sustained overload and fuzzing |
 | P1 dispatch and operations | 75% | 75% | Registry and probes, live selection and drain, topology and dialog events, CDR and admin |
-| P1 media | 75% | 75% | Branch reservations, WebRTC and codecs, early and late negotiation, real fork teardown and media |
+| P1 media | 100% | 100% | Branch reservations, WebRTC and codecs, early and late negotiation, real fork teardown and media |
 | P2 access | 100% | 100% | WS and WSS flow transport, revisioned bindings, authenticated registration and NAT, persistent state and disconnect recovery |
 | P3 deferred calls | 100% | 100% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
-| P4 operations | 100% | 75% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
+| P4 operations | 100% | 100% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
 | Saylo | 100% | 100% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
-| **Total** | **93.75%** | **87.50%** | **30 source groups, 28 integrated groups** |
+| **Total** | **96.875%** | **93.75%** | **31 source groups, 30 integrated groups** |
 
 ## Evidence and boundaries
+
+- Media, host and transaction owners with orchestrator integration,
+  `63c5854`, `2dcf7b2`, `1bdfed5` and `fa733d4`. See the
+  [media decision](adr/rtpengine.md) for opt-in settings, ownership and
+  timeout policy. The first focused run exposed three early-dialog
+  assertions, including replay after failed media. Tests now distinguish
+  a reserved dialog from a confirmed one. A subsequent regression test
+  exited 101 because an INVITE retransmission still returned the losing
+  183 after 486. The fork cache now tracks the provisional response's
+  owner and invalidates that entry. Strict Clippy initially flagged a
+  nested condition. After correction, Docker Forge transaction tests
+  passed 161/161 and strict Clippy exited 0.
+
+- Orchestrator, clean archive `26a155c`. Repeated the full workspace and
+  separate fixture commands recorded below with Linux Docker and
+  0xtlt Forge 0.2.2. Formatting, strict Clippy and the browser-edge build
+  exited 0. Standard tests passed 647 with 13 ignored. All 13 passed
+  separately (8 component, 2 relay and 3 RTP), 660 total.
+  `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:fork-26a155c .`
+  exited 0. Docker reported UID/GID 10001 and image ID
+  `sha256:43e97c9bdca837b0e8880346917645ab851c5996533dfce3726ef4374ef69256`.
+  The Rust proxy guest rebuilt and validated with the same command and
+  SHA-256 as the earlier fork gate below.
+
+  The [fork](../lab/media-fork/README.md) and [delayed offer](../lab/media-late/README.md)
+  owners supplied the fixtures. Docker fixture checks passed 6/6 and 2/2.
+  The first delayed probe dialed the parallel extension and exited 1.
+  `3504a89` selects the single-peer route. With the clean image and guest,
+  `docker compose -f lab/media-late/compose.yml up --no-build --pull never --abort-on-container-exit --exit-code-from probe`
+  and the same command for `lab/media-fork/compose.yml` exited 0 across
+  six fresh isolated projects. All projects were removed.
+
+  | Scenario | Relay and SIP evidence |
+  |---|---|
+  | MED-02 early | Caller received 11 PCMU packets and peer received 10 before 200. The 183 and 200 shared a tag and rewritten SDP. Only one NG answer ran. After loser cleanup counts reached 1,614 and 1,613. |
+  | MED-03 delayed | No offer on INVITE. Tagged 200 carried the offer, two ACKs delivered the same rewritten answer, and PCMU flowed both ways. One NG offer, answer and delete. No session after BYE. |
+  | Fork regressions | Baseline, crossed 200s, late 200 after CANCEL and caller CANCEL all passed independent cleanup checks. |
+
+  These cases use synthetic SIP peers and real RTPengine. The early
+  profile requires trusted direct branches. The delayed profile requires
+  one UDP peer. Neither case establishes general SDP renegotiation.
+
+- Cluster owner and orchestrator, `9c36507` and `9c4ff65`.
+  Used `docker build -f lab/maintenance/Dockerfile.rolling --build-arg OLD=ksip:fork-f8b8dbc --build-arg NEW=ksip:fork-26a155c -t ksip:cluster-26a155c lab/maintenance`.
+  Ran `python3 -Bu rolling.py`, `python3 -Bu live.py` and
+  `python3 -Bu upgrade.py` with network disabled and capabilities dropped
+  in that Docker image. Build and all final gates exited 0. The
+  [independent listener gate](../lab/maintenance/README.md) passed six
+  milestones and the [two-node gate](../lab/cluster-sip/README.md)
+  passed 14 scenarios. The location guest SHA-256 was
+  `573944caf7b095759dadef96ea55d102575a38d2c3700f78f0f8f76c706f1a1b`.
+  The first upgrade run exited 1 after incorrectly waiting for a process
+  exit on an incompatible checkpoint. The cluster worker validates disk
+  state asynchronously. The corrected gate verifies explicit revocation,
+  remote denial before and after a fresh owner registration, successful
+  local registration and byte-for-byte preservation of the checkpoint.
+  Both mixed-version role orders, old/old, new/new and rollback passed
+  two-hop calls, CANCEL and owner-loss denial across fresh epochs.
+  This closes the tracked upgrade and recovery group for this same-host
+  deployment. Cluster transitions restart both pinned processes and incur
+  downtime. The independent listener drain test uses a separate profile.
+  Multi-host failover and live socket or transaction migration remain outside
+  this evidence.
 
 - Native fork and host owners, `ecf8333`, `92f03f1`, `e9d979e` and
   `17d9187`. An explicit `proxy.group.media_single_dialog` assertion
@@ -64,8 +127,8 @@ P5 specialist services require a deployment-specific review before inclusion.
   | overlap | 0 | Both finals sent within 50 ms and received before either ACK. Both dialogs completed with media and teardown. |
   | caller-cancel | 0 | Two branch CANCELs and 487 ACKs, one upstream 487 and no relay answer on either branch. |
 
-  This earns the real fork teardown group. Source stays at three groups.
-  Early SDP in 18x and a late offer answered in ACK remain incomplete.
+  This earned the real fork teardown group. The later negotiation
+  evidence above covers early SDP and delayed offers.
   The SIP endpoints are synthetic. This does not establish media through
   a downstream forking proxy, WebRTC on forks, Asterisk fork media, or
   failover of relay sessions.

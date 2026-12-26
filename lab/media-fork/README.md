@@ -22,7 +22,7 @@ docker run --rm --network none -e PYTHONDONTWRITEBYTECODE=1 \
   python3 -m unittest -v test_fixtures
 ```
 
-On 2026-12-26, the fixture tests passed 5/5. Compose configuration and shell syntax passed. An intentionally pre-feature server (`2ae348c`) rejected the opt-in configuration and the Compose gate exited 1; this negative run verifies no acceptance against that older binary. The fork-enabled candidate passed the four live cases described here. See [replacement progress](../../docs/replacement-progress.md) for release evidence.
+The fixture tests passed 6/6. A pre-feature server (`2ae348c`) rejected the opt-in configuration and the Compose gate exited 1. The fork-enabled candidate `26a155c` passed the five live cases described here. See [replacement progress](../../docs/replacement-progress.md) for release evidence.
 
 ## Late second 2xx scenario
 

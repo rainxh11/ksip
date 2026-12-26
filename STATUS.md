@@ -8,10 +8,18 @@ earlier table below covers a narrower lab release. Its scores do not carry
 over to the replacement roadmap. The current checkout no longer includes the
 CI workflow used for the earlier release.
 
-The orchestrator credits 30 of 32 source groups (93.75%) and 28 integrated
-groups (87.50%). See the [ledger](docs/replacement-progress.md) for scope,
+The orchestrator credits 31 of 32 source groups (96.875%) and 30 integrated
+groups (93.75%). See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- Clean `26a155c` passed formatting, strict Clippy and all 660 Forge tests
+  in Linux Docker. Six real RTPengine scenarios passed, including tagged
+  183 audio before the final response and a delayed offer answered in ACK.
+  These are separate opt-in UDP profiles. See the [media ADR](docs/adr/rtpengine.md).
+- `9c4ff65` exercised old and new owner/replica pairings, rollback and
+  checkpoint rejection against `f8b8dbc` and `26a155c`. The separate
+  rolling drain gate passed six milestones. The paired cluster requires
+  both processes to restart during upgrades.
 - Clean `6286a1b` passed formatting, strict Clippy and all 650 Forge tests
   in Linux Docker. The [fork media lab](lab/media-fork/README.md) ran the
   same server code built at `f8b8dbc`. All four scenarios passed against
