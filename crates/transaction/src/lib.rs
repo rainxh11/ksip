@@ -20,6 +20,8 @@ mod fork_challenge_tests;
 mod fork_media_ownership;
 #[cfg(test)]
 mod fork_media_tests;
+#[cfg(test)]
+mod fork_prack_tests;
 mod media_update;
 pub mod parked_native;
 pub mod parking;
@@ -3136,7 +3138,10 @@ impl Engine {
         if tx.forwarded.is_none() {
             return handled(vec![]);
         }
-        if tx.key.method == "PRACK" && !prack::response_matches(tx, &message, status) {
+        if tx.key.method == "PRACK"
+            && (!prack::response_matches(tx, &message, status)
+                || (self.media_enabled && !access_update::bodyless(&message)))
+        {
             return handled(vec![]);
         }
         if let Some(update) = &tx.access_update {
@@ -3304,7 +3309,16 @@ impl Engine {
             if fork_owned {
                 if let Some(answer) = tx.fork_answers.iter_mut().find(|a| a.tag == to_tag) {
                     if status < 200 {
-                        return answer.replay(tx.source);
+                        let Some(bytes) = answer.provisional(&forwarded_response) else {
+                            return handled(vec![]);
+                        };
+                        let id = tx.id;
+                        let actions = vec![Action::Send {
+                            peer: tx.source,
+                            bytes: bytes.clone(),
+                        }];
+                        self.observe_media_prack(id, &forwarded_response, &bytes, &actions, now);
+                        return handled(actions);
                     }
                     if contact_target(&message).is_none() {
                         return handled(vec![]);
@@ -3450,7 +3464,10 @@ impl Engine {
                     expires: now.saturating_add(DIALOG_LIFETIME),
                     caller_cseq: tx.key.cseq,
                     caller_accepted_cseq: Some(tx.key.cseq),
-                    caller_request_cseq: tx.key.cseq,
+                    caller_request_cseq: self
+                        .prack
+                        .high_water(tx.id, to_tag)
+                        .map_or(tx.key.cseq, |n| n.max(tx.key.cseq)),
                     caller_cseq_offset: 0,
                     callee_cseq: 0,
                     callee_accepted_cseq: None,
@@ -3571,7 +3588,18 @@ impl Engine {
         actions.extend(early_cleanups);
         if tx.key.method == "INVITE"
             && (101..200).contains(&status)
-            && !self.media_enabled
+            && (!self.media_enabled
+                || (prack::media_invite(
+                    self.fork_media_enabled,
+                    self.fork_media_ownership.contains(tx.id, tx.generation),
+                    tx,
+                ) && access_update::bodyless(&message)
+                    && message.transaction_fields().is_ok_and(|fields| {
+                        !tx.fork_answers.iter().any(|answer| {
+                            Some(answer.tag.as_str()) == fields.to_tag
+                                && !answer.permits_bodyless_provisional()
+                        })
+                    })))
             && !self.delayed_enabled
             && self.cluster_hop.is_none()
             && let Some(authorization) =
@@ -3580,7 +3608,11 @@ impl Engine {
         {
             self.prack.observe(
                 tx,
-                &message,
+                if self.media_enabled {
+                    &forwarded_response
+                } else {
+                    &message
+                },
                 status,
                 now,
                 self.config.max_transactions,

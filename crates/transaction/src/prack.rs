@@ -1,8 +1,8 @@
 //! Bounded native early-dialog PRACK correlation for authorized UDP branches.
 //! PRACK has its own ordinary non-INVITE transaction; no guest is invoked.
 use super::{
-    Engine, EngineConfig, ForkGroup, Key, Transaction, TransactionId, contact_target, flow,
-    refresh_authority,
+    Action, Engine, EngineConfig, ForkGroup, Key, Transaction, TransactionId, access_update,
+    contact_target, flow, refresh_authority,
 };
 use ksip_sip::{Message, StartLine};
 use std::{
@@ -129,7 +129,6 @@ impl State {
             || tx.digest.is_some()
             || tx.source_endpoint != flow::Endpoint::Udp(tx.source)
             || tx.destination_endpoint != tx.destination.map(flow::Endpoint::Udp)
-            || tx.last_status.is_some_and(|status| status >= 200)
             || tx.cancel_pending
             || tx.cancel_sent
             || tx.timed_out
@@ -262,6 +261,10 @@ pub(super) fn response_matches(tx: &Transaction, message: &Message, status: u16)
     expected.is_some() && (actual == expected || (status == 100 && actual.is_none()))
 }
 
+pub(super) fn media_invite(enabled: bool, owned: bool, tx: &Transaction) -> bool {
+    enabled && owned && tx.media_offered && tx.delayed.is_none() && !tx.original.body().is_empty()
+}
+
 impl Engine {
     pub(super) fn prack_route(
         &self,
@@ -271,7 +274,7 @@ impl Engine {
         now: u64,
     ) -> Option<Route> {
         let max_forwards = message.max_forwards().ok()?;
-        if self.media_enabled
+        if (self.media_enabled && !self.fork_media_enabled)
             || self.delayed_enabled
             || self.cluster_hop.is_some()
             || Some(peer) != self.config.trusted_ingress
@@ -314,6 +317,16 @@ impl Engine {
                     .is_some_and(|early| early.tag.as_deref() == Some(to_tag))
         })?;
         let early = self.prack.early.get(&invite.id)?;
+        if self.media_enabled
+            && (!media_invite(
+                self.fork_media_enabled,
+                self.fork_media_ownership
+                    .contains(invite.id, invite.generation),
+                invite,
+            ) || !access_update::bodyless(message))
+        {
+            return None;
+        }
         let destination = invite.destination?;
         branch_authorization(&self.config, &self.forks, invite, &self.prack)?;
         if early.blocked
@@ -347,5 +360,42 @@ impl Engine {
             destination,
             generation: invite.generation,
         })
+    }
+
+    pub(super) fn observe_media_prack(
+        &mut self,
+        id: TransactionId,
+        identity: &Message,
+        bytes: &[u8],
+        actions: &[Action],
+        now: u64,
+    ) {
+        let Some(tx) = self.transactions.iter().find(|tx| tx.id == id) else {
+            return;
+        };
+        if !self.media_enabled || self.delayed_enabled || self.cluster_hop.is_some()
+            || !media_invite(self.fork_media_enabled, self.fork_media_ownership.contains(id, tx.generation), tx)
+            || !actions.iter().any(|action| matches!(action, Action::Send { peer, bytes: emitted } if *peer == tx.source && emitted.as_slice() == bytes))
+        { return; }
+        let StartLine::Response {
+            status: status @ 101..=199,
+            ..
+        } = identity.start_line()
+        else {
+            return;
+        };
+        let Some(authorization) = branch_authorization(&self.config, &self.forks, tx, &self.prack)
+            .filter(|authorization| authorization.learn)
+        else {
+            return;
+        };
+        self.prack.observe(
+            tx,
+            identity,
+            *status,
+            now,
+            self.config.max_transactions,
+            authorization,
+        );
     }
 }

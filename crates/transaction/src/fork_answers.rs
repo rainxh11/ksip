@@ -14,12 +14,12 @@ enum State {
         deadline: u64,
         final_response: Option<Box<Message>>,
     },
-    Ready {
+    Early {
         bytes: Vec<u8>,
-        original_sdp: Vec<u8>,
+        original_response: Box<Message>,
         rewritten_sdp: Vec<u8>,
-        early: bool,
     },
+    Ready(Vec<u8>),
     Failed,
 }
 
@@ -70,13 +70,44 @@ pub(super) enum Final {
 }
 
 impl Answer {
+    pub fn permits_bodyless_provisional(&self) -> bool {
+        matches!(self.state, State::Early { .. })
+    }
+
+    /// Reuse only an already committed answer, preserving the current response
+    /// identity. A different provisional must never receive stale cached bytes.
+    pub fn provisional(&mut self, message: &Message) -> Option<Vec<u8>> {
+        let State::Early {
+            bytes,
+            original_response,
+            rewritten_sdp,
+        } = &mut self.state
+        else {
+            return None;
+        };
+        if original_response.as_ref() == message {
+            return Some(bytes.clone());
+        }
+        if message.body() != original_response.body()
+            || message.requires_100rel() != Ok(true)
+            || original_response.requires_100rel() != Ok(true)
+            || !matches!((message.rseq(), original_response.rseq()), (Ok(Some(next)), Ok(Some(previous))) if next > previous)
+        {
+            return None;
+        }
+        let rewritten = message.with_sdp_body(rewritten_sdp).ok()?;
+        *bytes = rewritten.serialize();
+        **original_response = message.clone();
+        Some(bytes.clone())
+    }
+
     pub fn abandon_early(&mut self) -> bool {
         let early = match &self.state {
             State::Pending { response, .. } => {
                 matches!(response.start_line(), StartLine::Response { status, .. } if *status < 200)
             }
-            State::Ready { early, .. } => *early,
-            State::Failed => false,
+            State::Early { .. } => true,
+            State::Ready(_) | State::Failed => false,
         };
         if early {
             self.state = State::Failed;
@@ -104,13 +135,12 @@ impl Answer {
                 *final_response = Some(Box::new(message));
                 Final::Pending
             }
-            State::Ready {
-                bytes,
-                original_sdp,
+            State::Early {
+                original_response,
                 rewritten_sdp,
-                early,
-            } if *early => {
-                if !message.body().is_empty() && message.body() != original_sdp {
+                ..
+            } => {
+                if !message.body().is_empty() && message.body() != original_response.body() {
                     return Final::Invalid;
                 }
                 let result = if message.body().is_empty() {
@@ -120,14 +150,14 @@ impl Answer {
                 };
                 match result {
                     Some(message) => {
-                        *bytes = message.serialize();
-                        *early = false;
-                        Final::Ready(bytes.clone(), true)
+                        let bytes = message.serialize();
+                        self.state = State::Ready(bytes.clone());
+                        Final::Ready(bytes, true)
                     }
                     None => Final::Invalid,
                 }
             }
-            State::Ready { bytes, .. } => Final::Ready(bytes.clone(), false),
+            State::Ready(bytes) => Final::Ready(bytes.clone(), false),
             State::Failed => Final::Ignored,
         }
     }
@@ -135,16 +165,6 @@ impl Answer {
         match self.state {
             State::Pending { deadline, .. } => Some(deadline),
             _ => None,
-        }
-    }
-
-    pub fn replay(&self, peer: SocketAddr) -> Outcome {
-        match &self.state {
-            State::Ready { bytes, .. } => handled(vec![Action::Send {
-                peer,
-                bytes: bytes.clone(),
-            }]),
-            _ => handled(Vec::new()),
         }
     }
 
@@ -232,15 +252,15 @@ impl Engine {
                 );
             }
             let bytes = message.serialize();
-            answer.state = State::Ready {
-                bytes: bytes.clone(),
-                original_sdp: if early {
-                    response.body().to_vec()
-                } else {
-                    Vec::new()
-                },
-                rewritten_sdp: if early { rewritten_sdp } else { Vec::new() },
-                early,
+            let identity = early.then(|| (*response).clone());
+            answer.state = if early {
+                State::Early {
+                    bytes: bytes.clone(),
+                    original_response: response,
+                    rewritten_sdp,
+                }
+            } else {
+                State::Ready(bytes.clone())
             };
             let final_bytes = final_response.and_then(|response| {
                 let status = match response.start_line() {
@@ -277,12 +297,15 @@ impl Engine {
                     *status,
                     handled(vec![Action::Send {
                         peer: source,
-                        bytes,
+                        bytes: bytes.clone(),
                     }]),
                     now,
                     false,
                 )
                 .actions;
+            if let Some(identity) = identity {
+                self.observe_media_prack(parent, &identity, &bytes, &actions, now);
+            }
             if let Some((status, bytes, _)) = final_bytes {
                 actions.extend(
                     self.fork_response(
