@@ -82,9 +82,35 @@ def scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
     time.sleep(.5)
     print("PASS unrelated wake cannot satisfy a pending offline lookup", flush=True)
 
+    # Keep a valid result queued past the native two-second deadline.
+    # A live registration cannot turn the timed-out transaction into a branch.
+    expired_id, expired, started = start("expired-admission")
+    ws = reconnect(4)
+    unavailable = gate.status_for(503, "INVITE", expired_id)
+    final, peer = gate.recv_pbx(pbx, unavailable, timeout=4)
+    elapsed = time.monotonic() - started
+    assert 1.95 <= elapsed < 4, f"unexpected offline timeout: {elapsed:.3f}s"
+    ack = gate.pbx_non2xx_ack(expired, final).encode()
+    pbx.sendto(ack, peer)
+    hold.unlink()
+    gate.ws_expect_no_invite(ws)
+    pbx.sendto(expired.encode(), (gate.HOST, udp))
+    repeated, source = gate.recv_pbx(pbx, unavailable)
+    assert repeated == final and source == peer
+    pbx.sendto(ack, source)
+    no_effects(expired_id)
+    ws.close(); clients.remove(ws)
+    time.sleep(.5)
+    print(f"PASS expired offline admission replays 503 at {elapsed:.3f}s", flush=True)
+
     # Registration commits after offline lookup and before the held decision.
     call_id, invite, started = start("registration-race")
-    ws = reconnect(4)
+    ws = reconnect(5)
+    # The sole owner must still complete an unrelated call end to end
+    # while the original offline decision is unavailable.
+    base.call(ws, pbx, label="independent WS call completes during offline admission")
+    assert hold.exists()
+    no_effects(call_id)
     release(started)
     expect_ringing(call_id)
     branch = ws.recv()
@@ -107,9 +133,10 @@ def scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
     no_effects(call_id)
     no_effects(cancelled_id)
     no_effects(other_id)
+    no_effects(expired_id)
     assert process.poll() is None
     print("PASS committed same-device registration routes held INVITE without push", flush=True)
-    print("PASS 3 instrumented offline-admission scenarios", flush=True)
+    print("PASS 5 instrumented offline-admission scenarios", flush=True)
 
 
 if __name__ == "__main__":

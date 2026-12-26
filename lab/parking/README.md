@@ -49,10 +49,13 @@ include both `scripts` and `lab/parking` in the workspace.
 The test starts a second copy of the Rust test executable. A temporary
 file pauses consumption of parking policy results after lookup while
 registration, CANCEL and transaction timers continue. The fixture
-releases the result after the WS client sees registration succeed and
-within the original two-second deadline. It checks cancellation, a
+normally releases the result after the WS client sees registration succeed
+and within the original two-second deadline. It checks cancellation, a
 marker for an unrelated call, and an ordinary registration that connects
 one branch through ACK and BYE without a push or cancellation event.
+An independent WS call must finish while the first decision remains
+queued. A separate deadline case holds the result past two seconds,
+checks 503 and requires an identical retransmission after release.
 The file check and server adapter exist only in test builds. Run the
 other wire gates separately against the intended release executable.
 

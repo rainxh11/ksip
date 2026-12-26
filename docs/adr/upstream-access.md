@@ -50,6 +50,17 @@ binding. This can leave a PBX contact until its own expiry.
 
 ## Authorization after a mobile wake
 
+An ordinary registration can commit while the initial `pbx-offline`
+decision is pending. The owner checks for that transition before sending
+any push. It requires the same authenticated device, tenant and address,
+newer device and registration revisions, and exactly one current binding
+matching the live connection and Contact. A REGISTER carrying a wake or
+decline marker cannot supply that proof. The owner stages the INVITE
+and requests the pinned inbound grant below. It checks uniqueness again
+before delivery. Since this path never requests a wake, it never sends
+a cancellation to the gateway. CANCEL and the admission deadline still
+apply while the policy result is pending.
+
 The legacy access component must grant two requests for a parked call.
 The initial `pbx-offline` decision permits a push. After authenticated
 registration commits, KSIP asks the **same generation** for a
