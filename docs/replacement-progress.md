@@ -11,7 +11,7 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 | Area | Source | Acceptance | Four groups |
 |---|---:|---:|---|
-| P0 protocol | 100% | 75% | UDP admission, reference replay, inbound TCP and mTLS, outbound streams and dialog affinity |
+| P0 protocol | 100% | 100% | UDP admission, reference replay with one approved difference, inbound TCP and mTLS, outbound streams and dialog affinity |
 | P0 host | 100% | 100% | Staged relay edits, typed event ABI, deployment conformance, sustained overload and fuzzing |
 | P1 dispatch and operations | 100% | 100% | Registry and probes, live selection and drain, topology and dialog events, CDR and admin |
 | P1 media | 100% | 100% | Branch reservations, WebRTC and codecs, early and late negotiation, real fork teardown and media |
@@ -19,9 +19,78 @@ P5 specialist services require a deployment-specific review before inclusion.
 | P3 deferred calls | 100% | 100% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
 | P4 operations | 100% | 100% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
 | Saylo | 100% | 100% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
-| **Total** | **100%** | **96.875%** | **32 source groups, 31 integrated groups** |
+| **Total** | **100%** | **100%** | **32 source groups, 32 integrated groups** |
+
+[Strict replay](#early-cancel-migration-acceptance) remains **3/4 (75%), exit 1**.
+The migration result is **4/4 accepted**, including one explicit exception.
+The table combines the named lab runs across revisions. It grants no
+production approval or claim of complete Kamailio equivalence.
 
 ## Evidence and boundaries
+
+### Early CANCEL migration acceptance
+
+On 2026-12-26 the project owner [approved one extra 180](adr/early-cancel.md)
+in `00675e4`. Sol 6.1 implemented the migration gate and failure tests.
+The orchestrator corrected the validator mount, reviewed the decision,
+ran both modes and integrated `dc745d4`. The first packaged attempt stopped
+with nine path errors before wire tests. Both final runs executed the
+same 84 validators in the frozen lab tree, including 23 migration tests.
+All passed. The original comparator, SIPp scenarios, Kamailio configuration
+and KSIP early-CANCEL forwarding behavior remain unchanged.
+
+Both [reference runs](../lab/reference/README.md) used Linux Docker,
+`KSIP_REFERENCE_SERVER_IMAGE=ksip:prack-media-6ebdf32` and
+`KSIP_REFERENCE_COMPONENT="$(pwd)/artifacts/proxy.wasm"`. The validated
+component SHA-256 was `daf07d33587c183683fab7914f81e7ec4e49b8d53c9a763e35d7541e7cb289c7`.
+The runner verified the installed Kamailio package `6.0.1-1+deb13u2`,
+its embedded configuration and 21 reviewed inputs.
+
+| Command | Strict comparison | Migration | KSIP 180 delay | Runner exit |
+|---|---|---|---:|---:|
+| `sh lab/reference/run.sh` | 3/4, exit 1 | 4/4, exit 0 | 0.303 ms | 0 |
+| `sh lab/reference/run.sh --strict` | 3/4, exit 1 | 4/4, exit 0 | 0.194 ms | 1 |
+
+Both 5/5 probes, both independent transaction reconstructions, the KSIP
+provisional check, the after-ringing strict comparison, the exact
+difference diagnosis and cleanup exited 0 on both runs. Early CANCEL
+produced 200 CANCEL then 487 INVITE on Kamailio. KSIP forwarded one 180
+between those events. Retransmission, the successful-answer race and
+timeout matched. The runner records both verdicts in `outcome.txt` and
+preserves the unmodified `compare.log`. Running
+`python3 -B migration_gate.py OUTPUT_DIR` on a copy of the live evidence
+in network-disabled Docker exited 0. Removing the reference caller PCAP,
+changing the timeout comparison or changing the package version on
+separate disposable copies each exited 1. This closes only the tracked
+P0 reference group.
+
+### Reliable early media on both fork branches
+
+Sol 6.1 and the orchestrator integrated the [transaction changes](adr/transaction.md#reliable-responses-from-multiple-backends)
+and six regressions in `6ebdf32`. The orchestrator separated early state
+from the final response cache so finalization releases the SDP rewrite.
+Lab teardown, peers and [dual early audio](../lab/media-fork/README.md#reliable-early-audio-on-both-branches)
+landed in `5c11bbb`, `b42dd53` and `5473093`. The first control used
+Supported where the synthetic peer required Require and stopped before
+183. After correcting the INVITE, the previous release
+`ksip:prack-fork-856433c` passed early audio but failed at PRACK/200,
+exit 1. This UDP profile allows bodyless PRACK on an offered fork.
+It excludes further offer/answer negotiation inside PRACK.
+
+| Linux Docker command or profile | Result |
+|---|---|
+| Forge 0.2.2 in `ksip-dev:0.2.2`, `forge fmt --all -- --check`, `forge clippy --locked --offline --workspace --all-features --all-targets -- -D warnings`, `forge test --offline --locked --workspace --all-features --quiet`, `forge build --offline --locked -p ksip --bin ksip --features browser-edge` | Exit 0 each. 871 passed, 18 fixture-dependent tests run separately. |
+| Same isolated fixture commands as [two-backend PRACK](#two-backend-reliable-provisional-responses) | Exit 0. 12 host and WebSocket tests with networking disabled, six real relay tests across three isolated Compose runs. 889 Rust tests total. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:prack-media-6ebdf32 .` | Exit 0. Alpine 3.24.3, UID/GID 10001, 40,773,144 bytes, image ID `sha256:d68844a1044d2866cb6b9a1f4be150738fd3775449fb382cfb7cadf0ae9b0291`. |
+| Extracted release with `scripts/prack_fork_wire.py`, `scripts/prack_wire.py` with and without `--configured-alternate`, `scripts/fork_challenge_wire.py` and `scripts/redirect_wire.py` | Exit 0. 35 fork checks, 47 configured-alternate checks, 46 single-peer checks. Challenge and redirect regressions passed. |
+| `python3 -B -m unittest -v test_fixtures` in `lab/media-fork` | Exit 0, 12/12. |
+| `KSIP_MEDIA_FORK_SCENARIO=prack-a sh lab/media-fork/run.sh` and repeat with `prack-b` using the release and proxy component above | Both exited 0. Each had two early bidirectional PCMU streams, equal RSeq 17 and PRACK CSeq 2, cached retransmissions, sibling CANCEL/487, winner ACK/BYE and uninterrupted winner media. Each observed eight NG operations and zero remaining relay sessions. |
+
+The seven prior `lab/media-fork/run.sh` scenarios also exited 0 on the
+same release. Baseline, early, early-loser, overlap, late-200, caller-cancel
+and cancel-timeout each ran on a fresh internal network. The timeout
+case returned exactly one 408 at 32.008 seconds and released both relays.
+The local tests did not redeploy Saylo or requalify its phone clients.
 
 ### Two-backend reliable provisional responses
 
@@ -59,7 +128,7 @@ both sockets. No routing or capture data was changed for this correction.
 The stock policy, guest ABI and deployed Saylo edge are unchanged.
 This extends plain UDP signaling. It does not establish reliable
 provisional support on access flows, streams, or the RTPengine profile.
-The migration gate still needs a decision on the early-CANCEL difference.
+This result predates [approval of the early-CANCEL difference](adr/early-cancel.md).
 
 ### Reliable provisional responses and PRACK
 
@@ -127,8 +196,8 @@ after-ringing comparison. Both original comparisons and wrappers exited
 forwarded a 180 in 0.290 ms with the reused release and 0.221 ms with
 the default build. Kamailio 6.0.1 suppressed it. Both sent 200 for
 CANCEL and 487 for INVITE. The exact difference diagnostic exited 0
-on each run. The original comparison, independent forwarding requirement
-and the migration approval requirement are unchanged.
+on each run. The original comparison and independent forwarding
+requirement remain unchanged after approval.
 
 ### Durable relay ownership after a crash
 
@@ -577,7 +646,7 @@ emulator within 0.2 seconds of the runner. Assuming similar offsets during
 the call, the abrupt counter was published after the last logged BYE/200.
 Coalescing and the absence of per-flow identifiers prevent assigning an
 exact disconnect time or endpoint. The previous mobile failure remains
-unresolved. The earlier SIP replay exception is still pending.
+unresolved. The SIP replay exception was approved separately.
 
 ### Bounded redirection and SIP replay
 
@@ -624,8 +693,8 @@ wrapper each exited 1, with three of four original traces matching.
 Kamailio sent the pending downstream CANCEL on receipt of the 180
 without forwarding it. KSIP forwarded that provisional before the INVITE
 final in accordance with [RFC 3261 section 16.7, step 5](https://www.rfc-editor.org/rfc/rfc3261.html#section-16.7).
-Both callers received 200 for CANCEL and 487 for INVITE. Approval of this
-precise difference or a matching trace is still required for replay credit.
+Both callers received 200 for CANCEL and 487 for INVITE. The project
+owner subsequently [approved this precise difference](adr/early-cancel.md).
 
 ### Saylo on the redirect release
 

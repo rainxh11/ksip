@@ -8,17 +8,29 @@ earlier table below covers a narrower lab release. Its scores do not carry
 over to the replacement roadmap. The current checkout no longer includes the
 CI workflow used for the earlier release.
 
-The orchestrator credits 32 of 32 tracked source groups (100%) and 31
-integrated groups (96.875%). This counts the named lab profiles only.
+The orchestrator credits all 32 tracked source groups (100%) and
+all 32 integrated groups (100%). This counts the named lab profiles only.
+Strict replay is **3/4 (75%), exit 1**. Migration acceptance is **4/4,
+exit 0** including [one approved difference](docs/adr/early-cancel.md).
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
+
+- Sol 6.1 and the orchestrator verified [early CANCEL migration acceptance](docs/replacement-progress.md#early-cancel-migration-acceptance)
+  with Kamailio 6.0.1 and Alpine `ksip:prack-media-6ebdf32`. All 84
+  validators passed. KSIP forwarded one 180 between 200 CANCEL and
+  487 INVITE. The original comparator still reports that discrepancy.
+  The project owner's approval applies only to that sequence.
+- [Reliable early media](docs/replacement-progress.md#reliable-early-media-on-both-fork-branches)
+  passed with either RTPengine branch winning. Both calls released all
+  relay sessions. All 889 Rust tests passed. This is a local UDP profile
+  with bodyless PRACK. The deployed Saylo edge is unchanged.
 
 - Sol 6.1 and the orchestrator verified [two-backend PRACK](docs/replacement-progress.md#two-backend-reliable-provisional-responses)
   on Alpine `ksip:prack-fork-856433c`. All 883 Rust tests passed.
   The fork probe passed 35 checks across ten flows. Both Asterisk
   winner directions passed with independent captures and zero active
   channels. Strict comparison remains 3/4, exit 1. The early-CANCEL
-  difference still needs migration approval. These results concern
+  difference was subsequently approved. These results concern
   plain UDP signaling, with no changes on the Saylo VPS.
 
 - Sol 6.1 and the orchestrator verified [reliable UDP provisional
@@ -29,8 +41,8 @@ owners, commands, exit codes and previous failures.
   channels. This profile covers one fixed UDP backend without RTPengine.
   [Strict replay](docs/replacement-progress.md#strict-replay-with-reusable-build-inputs)
   reproduced the early-CANCEL 180 difference on both the reused image
-  and the fresh build. Each matched 3/4 and exited 1. Approval of that
-  specific difference remains open. No change was deployed to Saylo.
+  and the fresh build. Each matched 3/4 and exited 1 before approval.
+  No change was deployed to Saylo.
 
 - Sol 6.1 and the orchestrator verified [durable relay ownership after
   a crash](docs/replacement-progress.md#durable-relay-ownership-after-a-crash)
@@ -49,7 +61,7 @@ owners, commands, exit codes and previous failures.
   eight live checks passed. A generation 1 call retained audio after
   generation 2 retired. Both successful calls released their relays.
   This earlier release covered fixed plain UDP media during live reload.
-  The early-CANCEL decision remains open.
+  This run predates the early-CANCEL approval.
 
 - Local `ksip:ng-06141a5` checks for confirmed relay absence after a
   lost delete reply. The [Sol 6.1 implementation and Docker results](docs/replacement-progress.md#lost-confirmation-of-a-successful-relay-delete)
@@ -115,7 +127,7 @@ owners, commands, exit codes and previous failures.
   verified both cancellation timings. After ringing, both systems matched
   exactly. Before ringing, the reference suppressed the 180 and KSIP
   forwarded it. The original strict comparison still exited 1. All 61
-  validator tests passed. Replay acceptance remains open.
+  validator tests passed. This run predates migration approval.
 - On the earlier upstream failure release the orchestrator verified
   724 Rust test executions in Linux
   Docker, eight Compose fork checks, 32 UDP wire cases and 23 reliable
