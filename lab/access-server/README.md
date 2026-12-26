@@ -31,6 +31,28 @@ test can report the client status and fail. This exposes the older
 release's 502 after the upstream grant. Native tests use a controlled
 clock for expiry and check that cancellation releases a staged slot.
 
+## Crossed BYE and pre-answer UPDATE
+
+Use the same release extraction and access component as the registration
+check above. Run in Linux Docker with loopback only.
+
+```sh
+docker run --rm --network none --user 10001:10001 \
+  -v "$PWD/scripts:/scripts:ro" -v "$PWD/artifacts/replay/ksip:/candidate:ro" \
+  -v ksip-access-server-guest:/guest:ro ksip-dev:0.2.2 sh -ec '
+  install -m755 /candidate /tmp/ksip
+  timeout 90 python3 -Bu /scripts/edge_crossed_bye_wire.py /tmp/ksip /guest/access-server-policy.wasm'
+```
+
+The two peers send BYE on one established dialog before either replies.
+The test varies which side sends first, which replies first and whether
+the simulated handset returns 200 or 403. The PBX always replies 200.
+Check both responses against the original Via, tags, Call-ID and CSeq,
+then end a separate dialog on the same connection. An additional UPDATE
+between 180 and 200 must carry the handset's 403 back to the PBX and
+allow the INVITE to finish. These checks establish proxy behavior.
+They do not certify a handset or count a denied request as a successful BYE.
+
 ## General access profile
 
 Run from a Linux Docker-capable host at the repository root. All runtime traffic is loopback inside a `--network none` container. No published ports, real accounts, external services or pre-existing guest artifacts are used. The policy fixture is compiled specifically for `127.0.0.1:5090`, and its output is stored separately in a Docker volume.
