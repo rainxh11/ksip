@@ -64,10 +64,11 @@ pub struct Completion {
 }
 /// Opaque one-shot worker item; it is deliberately not Clone.
 pub struct Job {
-    request: Request,
+    request: Box<Request>,
     token: u64,
     cookie: String,
     config: Config,
+    via_branch: Option<String>,
 }
 pub enum Begin {
     Dispatch(Job),
@@ -246,10 +247,11 @@ impl Sessions {
             Ok(Begin::Deferred)
         } else {
             Ok(Begin::Dispatch(Job {
-                request,
+                request: Box::new(request),
                 token,
                 cookie: format!("k{:016x}{token:016x}", self.nonce),
                 config: self.config,
+                via_branch: None,
             }))
         }
     }
@@ -290,10 +292,11 @@ impl Sessions {
         {
             record.deferred = false;
             next = Some(Job {
-                request: record.request.clone(),
+                request: Box::new(record.request.clone()),
                 token: record.token,
                 cookie: format!("k{:016x}{:016x}", self.nonce, record.token),
                 config: self.config,
+                via_branch: None,
             });
         }
         Some(Finished { completion, next })
@@ -341,6 +344,98 @@ impl Sessions {
         self.sessions.is_empty()
     }
 }
+/// Independent, explicitly identified fork reservations. A branch identity must
+/// be stable for every offer, answer and delete belonging to that branch.
+/// This API currently retains the strict single-PCMU negotiation profile.
+pub struct BranchSessions {
+    config: Config,
+    branches: HashMap<BranchKey, Sessions>,
+}
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct BranchKey {
+    call_id: String,
+    from_tag: String,
+    branch: String,
+}
+impl BranchSessions {
+    pub fn new(config: Config) -> Result<Self, Error> {
+        if !valid_config(config) {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            config,
+            branches: HashMap::new(),
+        })
+    }
+    pub fn begin(&mut self, branch: &str, request: Request) -> Result<Begin, Error> {
+        if !safe_id(branch) || !safe_id(&request.call_id) || !safe_id(&request.from_tag) {
+            return Err(Error::Invalid);
+        }
+        let key = BranchKey {
+            call_id: request.call_id.clone(),
+            from_tag: request.from_tag.clone(),
+            branch: branch.to_owned(),
+        };
+        if !self.branches.contains_key(&key) {
+            if request.action != Action::Offer {
+                return Err(Error::Invalid);
+            }
+            if self.branches.len() >= self.config.max_sessions {
+                return Err(Error::Capacity);
+            }
+            let mut session = Sessions::new(self.config)?;
+            let mut result = session.begin(request)?;
+            if let Begin::Dispatch(job) = &mut result {
+                job.via_branch = Some(branch.to_owned());
+            }
+            self.branches.insert(key, session);
+            return Ok(result);
+        }
+        let mut result = self
+            .branches
+            .get_mut(&key)
+            .ok_or(Error::Invalid)?
+            .begin(request)?;
+        if let Begin::Dispatch(job) = &mut result {
+            job.via_branch = Some(branch.to_owned());
+        }
+        Ok(result)
+    }
+    /// A late completion is recorded in its original branch, and any deferred
+    /// cleanup retains that same relay branch identity.
+    pub fn finish(&mut self, completion: Completion) -> Option<Finished> {
+        for (key, session) in &mut self.branches {
+            if let Some(mut finished) = session.finish(completion.clone()) {
+                if let Some(job) = &mut finished.next {
+                    job.via_branch = Some(key.branch.clone());
+                }
+                return Some(finished);
+            }
+        }
+        None
+    }
+    /// Only a confirmed delete or definitely unsent offer releases a branch.
+    pub fn forget(&mut self, call_id: &str, from_tag: &str, branch: &str) -> bool {
+        let key = BranchKey {
+            call_id: call_id.to_owned(),
+            from_tag: from_tag.to_owned(),
+            branch: branch.to_owned(),
+        };
+        let removable = self.branches.get_mut(&key).is_some_and(|s| {
+            s.forget_deleted(call_id, from_tag) || s.forget_unsent(call_id, from_tag)
+        });
+        if removable {
+            self.branches.remove(&key);
+        }
+        removable
+    }
+    pub fn len(&self) -> usize {
+        self.branches.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.branches.is_empty()
+    }
+}
 #[derive(Serialize)]
 struct NgRequest<'a> {
     command: &'a str,
@@ -350,6 +445,8 @@ struct NgRequest<'a> {
     from_tag: &'a str,
     #[serde(rename = "to-tag", skip_serializing_if = "Option::is_none")]
     to_tag: Option<&'a str>,
+    #[serde(rename = "via-branch", skip_serializing_if = "Option::is_none")]
+    via_branch: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     sdp: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -373,7 +470,10 @@ impl Client {
     }
     /// Exactly one UDP send; any failure after send is indeterminate and never retried.
     pub fn execute(&self, job: Job) -> Completion {
-        let result = self.execute_inner(&job);
+        let (result, unsent) = match self.prepare(&job) {
+            Ok((socket, packet)) => (self.exchange(&job, socket, &packet), false),
+            Err(error) => (Err(error), true),
+        };
         Completion {
             id: job.request.id,
             revision: job.request.revision,
@@ -381,7 +481,7 @@ impl Client {
             action: job.request.action,
             result,
             token: job.token,
-            unsent: false,
+            unsent,
         }
     }
     /// Turn a worker-queue rejection into a definite unsent result. Do not call
@@ -397,7 +497,7 @@ impl Client {
             unsent: true,
         }
     }
-    fn execute_inner(&self, job: &Job) -> Result<Option<Vec<u8>>, Error> {
+    fn prepare(&self, job: &Job) -> Result<(UdpSocket, Vec<u8>), Error> {
         if self.config != job.config {
             return Err(Error::Invalid);
         }
@@ -416,6 +516,7 @@ impl Client {
             call_id: &job.request.call_id,
             from_tag: &job.request.from_tag,
             to_tag: job.request.to_tag.as_deref(),
+            via_branch: job.via_branch.as_deref(),
             sdp,
             flags: (job.request.action == Action::Delete).then_some(["fast"]),
         })
@@ -434,7 +535,17 @@ impl Client {
         socket
             .set_read_timeout(Some(Duration::from_millis(self.config.timeout_ms)))
             .map_err(|_| Error::Unavailable)?;
-        let n = socket.send(&packet).map_err(|_| Error::Unavailable)?;
+        Ok((socket, packet))
+    }
+    fn exchange(
+        &self,
+        job: &Job,
+        socket: UdpSocket,
+        packet: &[u8],
+    ) -> Result<Option<Vec<u8>>, Error> {
+        // Once a send is attempted, retain the reservation even on an error:
+        // callers cannot safely infer the relay's state from a failed send.
+        let n = socket.send(packet).map_err(|_| Error::Indeterminate)?;
         if n != packet.len() {
             return Err(Error::Indeterminate);
         }
@@ -767,6 +878,181 @@ mod tests {
         assert!(finished.completion.result.is_ok());
         assert!(sessions.forget_deleted("call-1", "caller"));
         assert!(sessions.is_empty());
+        server.join().unwrap();
+    }
+    #[test]
+    #[ignore = "requires the isolated RTPengine lab"]
+    fn real_relay_branch_cleanup_keeps_sibling_negotiable() {
+        let relay: IpAddr = "172.29.92.12".parse().unwrap();
+        let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
+        probe.connect(SocketAddr::new(relay, 2223)).unwrap();
+        let source = probe.local_addr().unwrap().ip();
+        let config = Config {
+            endpoint: SocketAddr::new(relay, 2223),
+            relay_ip: relay,
+            port_min: 30000,
+            port_max: 30100,
+            timeout_ms: 1000,
+            max_sessions: 2,
+        };
+        let client = Client::new(config).unwrap();
+        let mut branches = BranchSessions::new(config).unwrap();
+        for (branch, id) in [("branch-a", 1), ("branch-b", 2)] {
+            let Begin::Dispatch(job) = branches
+                .begin(branch, request(Action::Offer, id, source))
+                .unwrap()
+            else {
+                panic!("offer")
+            };
+            let finished = branches.finish(client.execute(job)).unwrap();
+            assert_eq!(
+                finished.completion.result.as_ref().map(|s| s.is_some()),
+                Ok(true)
+            );
+        }
+        let Begin::Dispatch(delete) = branches
+            .begin("branch-a", request(Action::Delete, 3, source))
+            .unwrap()
+        else {
+            panic!("delete a")
+        };
+        assert_eq!(
+            branches
+                .finish(client.execute(delete))
+                .unwrap()
+                .completion
+                .result,
+            Ok(None)
+        );
+        assert!(branches.forget("call-1", "caller", "branch-a"));
+        let Begin::Dispatch(answer) = branches
+            .begin("branch-b", request(Action::Answer, 4, source))
+            .unwrap()
+        else {
+            panic!("answer b")
+        };
+        assert_eq!(
+            branches
+                .finish(client.execute(answer))
+                .unwrap()
+                .completion
+                .result
+                .as_ref()
+                .map(|s| s.is_some()),
+            Ok(true)
+        );
+        let Begin::Dispatch(delete) = branches
+            .begin("branch-b", request(Action::Delete, 5, source))
+            .unwrap()
+        else {
+            panic!("delete b")
+        };
+        assert_eq!(
+            branches
+                .finish(client.execute(delete))
+                .unwrap()
+                .completion
+                .result,
+            Ok(None)
+        );
+        assert!(branches.forget("call-1", "caller", "branch-b"));
+    }
+    #[test]
+    fn branches_keep_wire_identity_and_independent_cleanup() {
+        let (config, daemon) = config();
+        let relay = config.relay_ip;
+        let server = thread::spawn(move || {
+            let mut buf = [0u8; 16384];
+            for (command, branch) in [
+                ("offer", "branch-a"),
+                ("offer", "branch-b"),
+                ("delete", "branch-a"),
+            ] {
+                let (n, peer) = daemon.recv_from(&mut buf).unwrap();
+                let (cookie, body) = std::str::from_utf8(&buf[..n])
+                    .unwrap()
+                    .split_once(' ')
+                    .unwrap();
+                let value: serde_json::Value = serde_json::from_str(body).unwrap();
+                assert_eq!(value["command"], command);
+                assert_eq!(value["via-branch"], branch);
+                let reply = if command == "delete" {
+                    serde_json::json!({"result":"ok"})
+                } else {
+                    serde_json::json!({"result":"ok","sdp":String::from_utf8(sdp(relay,30000)).unwrap()})
+                };
+                daemon
+                    .send_to(format!("{cookie} {reply}").as_bytes(), peer)
+                    .unwrap();
+            }
+        });
+        let ip = "10.2.0.4".parse().unwrap();
+        let client = Client::new(config).unwrap();
+        let mut branches = BranchSessions::new(config).unwrap();
+        let Begin::Dispatch(a) = branches
+            .begin("branch-a", request(Action::Offer, 1, ip))
+            .unwrap()
+        else {
+            panic!("offer a")
+        };
+        let Begin::Dispatch(b) = branches
+            .begin("branch-b", request(Action::Offer, 2, ip))
+            .unwrap()
+        else {
+            panic!("offer b")
+        };
+        assert!(matches!(
+            branches.begin("branch-c", request(Action::Offer, 3, ip)),
+            Err(Error::Capacity)
+        ));
+        assert!(matches!(
+            branches.begin("branch-a", request(Action::Delete, 4, ip)),
+            Ok(Begin::Deferred)
+        ));
+        let delete = branches.finish(client.execute(a)).unwrap().next.unwrap();
+        branches.finish(client.execute(b)).unwrap();
+        assert!(!branches.forget("call-1", "caller", "branch-b"));
+        branches.finish(client.execute(delete)).unwrap();
+        assert!(branches.forget("call-1", "caller", "branch-a"));
+        assert!(!branches.forget("call-1", "caller", "branch-b"));
+        assert_eq!(branches.len(), 1);
+        server.join().unwrap();
+    }
+    #[test]
+    fn pre_send_failure_can_be_reclaimed_but_not_before_finish() {
+        let (config, _daemon) = config();
+        let mut sessions = Sessions::new(config).unwrap();
+        let request = request(Action::Offer, 1, "10.2.0.4".parse().unwrap());
+        let Begin::Dispatch(job) = sessions.begin(request).unwrap() else {
+            panic!("missing offer")
+        };
+        assert!(!sessions.forget_unsent("call-1", "caller"));
+        // A different valid client configuration fails before opening a socket.
+        let other = Config {
+            timeout_ms: config.timeout_ms + 1,
+            ..config
+        };
+        let completion = Client::new(other).unwrap().execute(job);
+        assert_eq!(completion.result, Err(Error::Invalid));
+        sessions.finish(completion).unwrap();
+        assert!(sessions.forget_unsent("call-1", "caller"));
+        assert!(sessions.is_empty());
+    }
+    #[test]
+    fn ambiguous_send_result_is_not_reclaimed() {
+        let (config, daemon) = config();
+        let server = worker(daemon, config.relay_ip, false);
+        let mut sessions = Sessions::new(config).unwrap();
+        let Begin::Dispatch(job) = sessions
+            .begin(request(Action::Offer, 1, "10.2.0.4".parse().unwrap()))
+            .unwrap()
+        else {
+            panic!("missing offer")
+        };
+        let completion = Client::new(config).unwrap().execute(job);
+        assert_eq!(completion.result, Err(Error::Indeterminate));
+        sessions.finish(completion).unwrap();
+        assert!(!sessions.forget_unsent("call-1", "caller"));
         server.join().unwrap();
     }
     #[test]
