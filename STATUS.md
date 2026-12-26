@@ -1,5 +1,15 @@
 # KSIP implementation and acceptance
 
+## Module replacement and Saylo migration
+
+This work is **not ready for a production cutover**. The expanded scope has
+its own ledger in [replacement progress](docs/replacement-progress.md). The
+earlier table below covers a narrower lab release. Its scores do not carry
+over to the replacement roadmap. The current checkout no longer includes the
+CI workflow used for the earlier release.
+
+## Initial lab release (historical)
+
 The first release is a thin, independently implemented proxy and registrar.
 This table measures the requested implementation and lab scenarios. The
 [roadmap](ksip-plan/docs/07-roadmap.md) and
