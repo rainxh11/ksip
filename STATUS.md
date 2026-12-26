@@ -19,6 +19,10 @@ owners, commands, exit codes and previous failures.
   verified 703 Rust test executions, nine push scenarios per guest, six
   offline audit cases, 60 access, topology and parking cases and twelve
   service checks in Linux Docker. Strict SIPp comparison remains 3/4.
+  The first Android run failed during the local push accept control
+  request. The unchanged rerun passed browser audio, all six Android
+  cases and five audio and mute checks. Asterisk ended idle. Intermittent
+  control failures, phone 403s and SignalR errors remain open.
   See [capacity evidence](docs/replacement-progress.md#cancellation-capacity-and-offline-audit)
   and the [operator procedure](docs/push-journal.md).
 - The previous release `ksip:wake-4e05a8b` changed push handling. A gateway

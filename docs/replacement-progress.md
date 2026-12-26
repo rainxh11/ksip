@@ -59,6 +59,17 @@ client reconnected. The test stopped before both foreground cases.
 The edge had zero restarts and Asterisk had zero active calls or
 channels. The logs do not establish the cause of the abort.
 
+The unchanged private suite then exited 0 on the same image and guest.
+Browser audio passed. All six Android cases passed, with two background
+disconnects, two REFER 202 responses and five bidirectional audio and
+mute checks. The push acceptance case progressed through INVITE, 100,
+180, 200, ACK, BYE and 200. During attended transfer both BYEs received
+200 and the app logged no BYE or UPDATE 403 on this run. There were
+77 lines matching SignalR errors. The edge finished with zero restarts
+and no panic logged. All 19 lab containers were running. Asterisk showed
+zero calls and channels. The successful run does not explain the earlier
+control abort or establish push reliability.
+
 This reservation protects against journal record exhaustion. It cannot
 guarantee queue availability, successful disk writes, gateway delivery
 or provider reconciliation. No automated journal retirement is enabled.
