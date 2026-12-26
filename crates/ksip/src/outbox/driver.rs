@@ -1,6 +1,6 @@
 //! Caller-driven nonblocking delivery and retention scheduling.
 use super::{
-    Cdr, Completion, Failure, Limits, MAX_DELIVERY, MAX_UTC_MICROS, Outbox, SubmitError,
+    Cdr, Completion, Failure, Limits, MAX_DELIVERY, MAX_UTC_MICROS, Outbox, Storage, SubmitError,
     consumer::LedgerSink,
 };
 use std::{
@@ -43,6 +43,13 @@ pub enum Error {
     Unavailable,
     Halted,
 }
+/// Counts recovered before any new work; records may overlap across the stores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Recovery {
+    pub producer_records: usize,
+    pub producer_pending: usize,
+    pub consumer_records: usize,
+}
 impl From<SubmitError> for Error {
     fn from(value: SubmitError) -> Self {
         match value {
@@ -79,6 +86,23 @@ impl Driver {
         consumer_limits: Limits,
         settings: Settings,
     ) -> io::Result<Self> {
+        Self::open_local_with_recovery(
+            producer,
+            consumer,
+            producer_limits,
+            consumer_limits,
+            settings,
+        )
+        .map(|(driver, _)| driver)
+    }
+    /// Open locally and report bounded startup counts for conservative admission budgets.
+    pub fn open_local_with_recovery(
+        producer: &Path,
+        consumer: &Path,
+        producer_limits: Limits,
+        consumer_limits: Limits,
+        settings: Settings,
+    ) -> io::Result<(Self, Recovery)> {
         if !settings.valid() {
             return Err(io::Error::other("invalid CDR driver settings"));
         }
@@ -95,8 +119,32 @@ impl Driver {
             ));
         }
         let sink = LedgerSink::open(consumer, consumer_limits)?;
-        let outbox = Outbox::open(producer, producer_limits, sink)?;
-        Self::new(outbox, settings).map_err(|_| io::Error::other("invalid CDR driver settings"))
+        let consumer_records = sink.records().count();
+        let storage = Storage::open(producer, producer_limits)?;
+        for entry in storage.records.values() {
+            match sink.get(entry.record.event_id) {
+                Some(record) if record != &entry.record => {
+                    return Err(io::Error::other("CDR store conflict"));
+                }
+                None if entry.acknowledged_at_us.is_some() => {
+                    return Err(io::Error::other("acknowledged CDR missing from ledger"));
+                }
+                _ => {}
+            }
+        }
+        let outbox = Outbox::start(storage, sink)?;
+        let producer_records = outbox.recovered_records();
+        let producer_pending = outbox.recovered_pending();
+        let driver = Self::new(outbox, settings)
+            .map_err(|_| io::Error::other("invalid CDR driver settings"))?;
+        Ok((
+            driver,
+            Recovery {
+                producer_records,
+                producer_pending,
+                consumer_records,
+            },
+        ))
     }
     /// A custom host-only sink must provide the same durable idempotency contract.
     pub fn new(outbox: Outbox, settings: Settings) -> Result<Self, Error> {

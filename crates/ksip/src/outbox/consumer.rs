@@ -113,6 +113,9 @@ impl LedgerSink {
     pub fn records(&self) -> impl Iterator<Item = &Cdr> {
         self.records.values()
     }
+    pub(super) fn get(&self, id: Id) -> Option<&Cdr> {
+        self.records.get(&id)
+    }
     fn accept(&mut self, key: Id, record: &Cdr) -> Result<(), SinkError> {
         if self.poisoned || key != record.event_id || !record.valid() {
             return Err(SinkError);

@@ -1,0 +1,38 @@
+services:
+  init:
+    image: ksip-dev:0.2.2
+    entrypoint: ["sh", "-c", "mkdir -p /cdr/producer /cdr/consumer /cdr/bin && chown 10001:10001 /cdr/producer /cdr/consumer && chmod 700 /cdr/producer /cdr/consumer && cp /cache/forge-target/p1-admin/debug/ksip /cdr/bin/ksip && chmod 755 /cdr/bin /cdr/bin/ksip"]
+    volumes: ["cdr-data:/cdr", "ksip-admit-target:/cache/forge-target:ro"]
+  ksip:
+    image: ksip-dev:0.2.2
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    entrypoint: ["/cdr/bin/ksip"]
+    command: ["--config", "/lab/server.toml"]
+    environment: {NO_COLOR: "1"}
+    volumes:
+      - "./server.toml:/lab/server.toml:ro"
+      - "${CDR_COMPONENT:-../../artifacts/proxy.wasm}:/lab/router.wasm:ro"
+      - "cdr-data:/cdr"
+    networks: {lab: {ipv4_address: 172.29.96.10}}
+    depends_on: {init: {condition: service_completed_successfully}}
+  upstream:
+    image: ksip-dev:0.2.2
+    user: "10001:10001"
+    entrypoint: ["python3", "/lab/wire.py", "upstream"]
+    volumes: ["./wire.py:/lab/wire.py:ro"]
+    networks: {lab: {ipv4_address: 172.29.96.11}}
+  probe:
+    image: ksip-dev:0.2.2
+    user: "10001:10001"
+    entrypoint: ["python3", "/lab/wire.py", "probe"]
+    volumes: ["./wire.py:/lab/wire.py:ro", "cdr-data:/cdr:ro"]
+    networks: {lab: {ipv4_address: 172.29.96.20}}
+volumes:
+  ksip-admit-target: {external: true}
+  cdr-data: {}
+networks:
+  lab:
+    internal: true
+    ipam: {config: [{subnet: 172.29.96.0/24}]}

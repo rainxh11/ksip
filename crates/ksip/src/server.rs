@@ -57,6 +57,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .as_deref()
         .map(ksip_config::Config::load)
         .transpose()?;
+    if listen.is_some() && config.as_ref().is_some_and(|c| c.cdr.is_some()) {
+        return Err("CDR profile forbids listener overrides".into());
+    }
     #[cfg(not(feature = "browser-edge"))]
     if config.as_ref().is_some_and(|c| c.websocket.is_some()) {
         return Err("native websocket listeners require browser-edge".into());
@@ -72,6 +75,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "dns-pin")]
     if dns_pin.is_some() && config.as_ref().is_some_and(|c| c.access.is_some()) {
         return Err("access cannot be combined with --dns-pin".into());
+    }
+    #[cfg(feature = "dns-pin")]
+    if dns_pin.is_some() && config.as_ref().is_some_and(|c| c.cdr.is_some()) {
+        return Err("CDR profile cannot be combined with --dns-pin".into());
     }
     #[cfg(feature = "dns-pin")]
     if dns_pin.is_some() && config.as_ref().is_some_and(|c| c.scoped_grants.is_some()) {
@@ -407,6 +414,45 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Instant::now()
     };
+    let cdr = if let Some(settings) = config.as_ref().and_then(|c| c.cdr.as_ref()) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| "CDR clock unavailable")?
+            .as_micros();
+        let origin = u64::try_from(now).map_err(|_| "CDR clock unavailable")?;
+        let limits = ksip::outbox::Limits {
+            records: settings.records,
+            bytes: settings.bytes,
+        };
+        let policy = ksip::outbox::driver::Settings {
+            retry_interval: Duration::from_millis(100),
+            delivery_timeout: Duration::from_secs(2),
+            prune_interval: Duration::from_secs(1),
+            acknowledged_retention_us: settings
+                .retention_seconds
+                .checked_mul(1_000_000)
+                .ok_or("invalid CDR retention")?,
+            batch: 32,
+        };
+        let accounting = ksip::cdr::Accounting::open(
+            &settings.producer_dir,
+            &settings.consumer_dir,
+            limits,
+            limits,
+            policy,
+            origin,
+        )
+        .map_err(|_| "CDR storage initialization failed")?;
+        if !engine
+            .as_mut()
+            .is_some_and(|engine| engine.enable_dialog_events(2048))
+        {
+            return Err("CDR native dialog events unavailable".into());
+        }
+        Some(accounting)
+    } else {
+        None
+    };
     let proxy_send_errors = 0_u64;
     let proxy_received = 0_u64;
     let proxy_input_burst = 0_usize;
@@ -425,6 +471,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         dispatcher,
         #[cfg(feature = "dns-pin")]
         dispatch_reservations: HashMap::new(),
+        cdr,
+        last_cdr_health: None,
         config,
         stopping,
         socket,
@@ -623,6 +671,8 @@ struct LoopState {
     dispatcher: Option<ksip::dispatcher::Controller>,
     #[cfg(feature = "dns-pin")]
     dispatch_reservations: HashMap<ksip_transaction::TransactionId, u64>,
+    cdr: Option<ksip::cdr::Accounting>,
+    last_cdr_health: Option<ksip::cdr::Health>,
     config: Option<ksip_config::Config>,
     stopping: Arc<AtomicBool>,
     socket: UdpSocket,
@@ -798,6 +848,72 @@ fn service_reload(state: &mut LoopState) {
         state.engine.as_mut(),
     ) {
         reload.poll(generations, engine, &state.logger);
+    }
+}
+fn service_cdr(state: &mut LoopState) {
+    let (Some(accounting), Some(engine)) = (state.cdr.as_mut(), state.engine.as_mut()) else {
+        return;
+    };
+    let now = elapsed_ms(state.clock_start);
+    match engine.drain_dialog_events() {
+        Some(batch) => {
+            if batch.gap {
+                accounting.mark_gap();
+            }
+            for event in batch.events {
+                let transition = match event.kind {
+                    ksip_transaction::dialog_events::Kind::Confirmed => {
+                        ksip::cdr::Transition::Confirmed
+                    }
+                    ksip_transaction::dialog_events::Kind::Ended(_) => ksip::cdr::Transition::Ended,
+                };
+                let item = ksip::cdr::NativeEvent {
+                    dialog: event.id.get(),
+                    transaction: event.transaction.0,
+                    generation: event.generation,
+                    revision: event.revision,
+                    at_ms: event.at_ms,
+                    confirmed_at_ms: event.confirmed_at_ms,
+                    transition,
+                };
+                if accounting.observe(item, now).is_err() {
+                    accounting.mark_gap();
+                }
+            }
+        }
+        None => accounting.mark_gap(),
+    }
+    accounting.reap(|id| {
+        engine
+            .transaction_generation(ksip_transaction::TransactionId(id))
+            .is_some()
+    });
+    accounting.service(now);
+    let health = accounting.health();
+    if state.last_cdr_health != Some(health) {
+        let (level, message) = match health {
+            ksip::cdr::Health::Ready => (Level::Info, "CDR accounting ready"),
+            ksip::cdr::Health::Starting => {
+                (Level::Info, "CDR accounting starting; new calls disabled")
+            }
+            ksip::cdr::Health::Degraded => (
+                Level::Warn,
+                "CDR accounting unavailable; new calls disabled",
+            ),
+            ksip::cdr::Health::Capacity => (
+                Level::Warn,
+                "CDR accounting capacity exhausted; new calls disabled",
+            ),
+            ksip::cdr::Health::Gap => (Level::Error, "CDR accounting gap; new calls disabled"),
+        };
+        state.logger.emit(
+            level,
+            "SIP",
+            None,
+            message,
+            &[("failures", accounting.counters.failures.into())],
+        );
+        state.last_cdr_health = Some(health);
     }
 }
 fn service_timers(state: &mut LoopState) {
@@ -1628,6 +1744,7 @@ fn ingress_loop(state: &mut LoopState) {
         service_media(state);
         service_broker(state);
         service_worker_completions(state);
+        service_cdr(state);
         service_durability(state);
         if state.stopping.load(Ordering::Acquire) {
             break;
@@ -1653,6 +1770,7 @@ fn ingress_loop(state: &mut LoopState) {
             services,
             registrar,
             durability,
+            cdr,
             logger,
             clock_start,
             registrar_received,
@@ -1813,6 +1931,28 @@ fn ingress_loop(state: &mut LoopState) {
                     };
                     let now = elapsed_ms(*clock_start);
                     let outcome = engine.receive(message.clone(), peer, now);
+                    let mut actions = outcome.actions;
+                    if let Some(accounting) = cdr.as_mut()
+                        && let Some((id, revision)) = actions.iter().find_map(|action| match action
+                        {
+                            ksip_transaction::Action::Route { id, revision, .. } => {
+                                Some((*id, *revision))
+                            }
+                            _ => None,
+                        })
+                        && accounting.reserve_transaction(id.0).is_err()
+                    {
+                        actions.retain(|action| !matches!(action, ksip_transaction::Action::Route { id: candidate, .. } if *candidate == id));
+                        actions.extend(engine.complete_route(
+                            id,
+                            revision,
+                            ksip_transaction::RouteDecision::Reply {
+                                status: 503,
+                                reason: "Service Unavailable".into(),
+                            },
+                            now,
+                        ));
+                    }
                     if let Some(media) = media.as_ref() {
                         media.borrow().cancel_stale(engine);
                     }
@@ -1821,14 +1961,7 @@ fn ingress_loop(state: &mut LoopState) {
                     {
                         services.cancel_stale(engine);
                     }
-                    drive_actions(
-                        engine,
-                        dispatch,
-                        socket,
-                        outcome.actions,
-                        now,
-                        proxy_send_errors,
-                    );
+                    drive_actions(engine, dispatch, socket, actions, now, proxy_send_errors);
                     if outcome.handled {
                         *proxy_received = proxy_received.saturating_add(1);
                         if *proxy_received == 1 || proxy_received.is_multiple_of(1024) {

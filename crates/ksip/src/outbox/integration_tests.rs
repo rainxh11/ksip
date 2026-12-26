@@ -625,3 +625,85 @@ fn store_schema_confusion_and_corrupt_files_fail_closed() {
     fs::set_permissions(&dest, fs::Permissions::from_mode(0o600)).unwrap();
     assert!(LedgerSink::open(&dirs.ledger, limits(4)).is_err());
 }
+
+#[test]
+fn driver_rejects_acknowledged_record_missing_from_ledger_on_restart() {
+    let dirs = Directories::new();
+    let sink = LedgerSink::open(&dirs.ledger, limits(4)).unwrap();
+    let mut outbox = Outbox::open(&dirs.producer, limits(4), sink).unwrap();
+    outbox.try_enqueue(1, record(1)).unwrap();
+    assert!(matches!(
+        receive(&mut outbox),
+        Completion::Enqueued {
+            result: Enqueue::Stored,
+            ..
+        }
+    ));
+    outbox
+        .try_deliver(2, 200, 4, Instant::now() + Duration::from_secs(1))
+        .unwrap();
+    assert!(matches!(
+        receive(&mut outbox),
+        Completion::Delivered {
+            acknowledged: 1,
+            ..
+        }
+    ));
+    drop(outbox);
+    fs::remove_file(dirs.ledger.join("cdr-ledger.json")).unwrap();
+    assert!(
+        Driver::open_local(
+            &dirs.producer,
+            &dirs.ledger,
+            limits(4),
+            limits(4),
+            settings()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn driver_rejects_recovered_same_id_with_conflicting_consumer_payload() {
+    let dirs = Directories::new();
+    let sink = LostAck {
+        ledger: LedgerSink::open(&dirs.ledger, limits(4)).unwrap(),
+        once: true,
+    };
+    let mut outbox = Outbox::open(&dirs.producer, limits(4), sink).unwrap();
+    outbox.try_enqueue(1, record(1)).unwrap();
+    assert!(matches!(
+        receive(&mut outbox),
+        Completion::Enqueued {
+            result: Enqueue::Stored,
+            ..
+        }
+    ));
+    outbox
+        .try_deliver(2, 200, 4, Instant::now() + Duration::from_secs(1))
+        .unwrap();
+    assert!(matches!(
+        receive(&mut outbox),
+        Completion::Delivered {
+            acknowledged: 0,
+            remaining: 1,
+            interrupted: true,
+            ..
+        }
+    ));
+    drop(outbox);
+    let file = dirs.ledger.join("cdr-ledger.json");
+    let mut ledger: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    ledger["records"][0]["duration_us"] = 21.into();
+    fs::write(file, serde_json::to_vec(&ledger).unwrap()).unwrap();
+    assert!(
+        Driver::open_local(
+            &dirs.producer,
+            &dirs.ledger,
+            limits(4),
+            limits(4),
+            settings()
+        )
+        .is_err()
+    );
+}

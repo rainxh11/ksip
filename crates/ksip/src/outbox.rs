@@ -467,10 +467,21 @@ pub struct Outbox {
     output: Receiver<Completion>,
     pending: HashSet<u64>,
     worker: Option<JoinHandle<()>>,
+    recovered_records: usize,
+    recovered_pending: usize,
 }
 impl Outbox {
-    pub fn open(directory: &Path, limits: Limits, mut sink: impl Sink) -> io::Result<Self> {
-        let mut storage = Storage::open(directory, limits)?;
+    pub fn open(directory: &Path, limits: Limits, sink: impl Sink) -> io::Result<Self> {
+        let storage = Storage::open(directory, limits)?;
+        Self::start(storage, sink)
+    }
+    fn start(mut storage: Storage, mut sink: impl Sink) -> io::Result<Self> {
+        let recovered_records = storage.records.len();
+        let recovered_pending = storage
+            .records
+            .values()
+            .filter(|entry| entry.acknowledged_at_us.is_none())
+            .count();
         let (sender, receiver) = mpsc::sync_channel::<Command>(MAX_OUTSTANDING);
         let (output_tx, output) = mpsc::sync_channel::<Completion>(MAX_OUTSTANDING);
         let worker = thread::Builder::new()
@@ -514,7 +525,17 @@ impl Outbox {
             output,
             pending: HashSet::new(),
             worker: Some(worker),
+            recovered_records,
+            recovered_pending,
         })
+    }
+    /// Count from the bounded startup snapshot, before any new commands.
+    pub fn recovered_records(&self) -> usize {
+        self.recovered_records
+    }
+    /// Pending startup records may already exist at the consumer after a lost ack.
+    pub fn recovered_pending(&self) -> usize {
+        self.recovered_pending
     }
     fn submit(&mut self, command: Command) -> Result<(), SubmitError> {
         let operation = command.operation();

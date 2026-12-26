@@ -51,6 +51,18 @@ pub struct Config {
     pub media: Option<MediaConfig>,
     /// Optional strictly pinned two-member UDP dispatcher.
     pub dispatcher: Option<DispatcherConfig>,
+    /// Optional single-tenant synthetic CDR profile for the standalone UDP proxy.
+    pub cdr: Option<CdrConfig>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CdrConfig {
+    pub producer_dir: std::path::PathBuf,
+    pub consumer_dir: std::path::PathBuf,
+    pub records: usize,
+    pub bytes: usize,
+    pub retention_seconds: u64,
 }
 
 /// Operator-supplied capabilities. Missing fields grant nothing.
@@ -260,6 +272,22 @@ struct RawConfig {
     services: Option<Services>,
     media: Option<MediaConfig>,
     dispatcher: Option<DispatcherConfig>,
+    cdr: Option<CdrConfig>,
+}
+
+fn valid_cdr_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.as_os_str().len() <= 256
+        && !path.as_os_str().as_encoded_bytes().contains(&0)
+        && !path
+            .as_os_str()
+            .as_encoded_bytes()
+            .split(|c| *c == b'/')
+            .any(|part| part == b"." || part == b"..")
+        && path.components().any(|c| matches!(c, Component::Normal(_)))
+        && path
+            .components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
 }
 
 fn private_endpoint(addr: SocketAddr) -> bool {
@@ -931,6 +959,29 @@ impl Config {
         {
             return Err(ConfigError("incompatible C# clock profile configuration"));
         }
+        if let Some(cdr) = &raw.cdr
+            && (raw.proxy.as_ref().is_none_or(|p| p.group.is_some())
+                || raw.access.is_some()
+                || raw.registrar.is_some()
+                || raw.stream.is_some()
+                || raw.outbound.is_some()
+                || raw.websocket.is_some()
+                || raw.reload.is_some()
+                || raw.services.is_some()
+                || raw.media.is_some()
+                || raw.dispatcher.is_some()
+                || raw.routing.allow_edits
+                || csharp_clock
+                || scoped_grants.is_some()
+                || !valid_cdr_path(&cdr.producer_dir)
+                || !valid_cdr_path(&cdr.consumer_dir)
+                || cdr.producer_dir == cdr.consumer_dir
+                || !(2..=4096).contains(&cdr.records)
+                || !(2304..=4 * 1024 * 1024).contains(&cdr.bytes)
+                || !(1..=31_536_000).contains(&cdr.retention_seconds))
+        {
+            return Err(ConfigError("invalid or incompatible CDR configuration"));
+        }
         if raw.registrar.is_some() && (raw.proxy.is_some() || csharp_clock) {
             return Err(ConfigError("incompatible registrar configuration"));
         }
@@ -1136,6 +1187,7 @@ impl Config {
                 services,
                 media,
                 dispatcher: raw.dispatcher,
+                cdr: raw.cdr,
             })
         }
     }
