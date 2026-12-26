@@ -17,6 +17,17 @@ ZERO = (202, b'{"accepted":true,"target_count":0}')
 ACCEPT = (202, b'{"accepted":true,"target_count":1}')
 
 
+def receive(pbx, predicate, call_id, final):
+    def checked(message):
+        if (base.fields(message, "Call-ID") == [call_id]
+                and base.fields(message, "CSeq") == ["1 INVITE"]
+                and message.startswith("SIP/2.0 ")):
+            status = int(message.split(" ", 2)[1])
+            assert status < 200 or status == final, f"contradictory final {status}"
+        return predicate(message)
+    return gate.recv_pbx(pbx, checked)
+
+
 def scenario(mode):
     def run(root, key, process, logpath, udp, ws_port, pbx, clients):
         entered = threading.Event()
@@ -46,10 +57,10 @@ def scenario(mode):
             assert entered.wait(5), "gateway did not receive wake"
 
             if mode == "zero":
-                final, peer = gate.recv_pbx(pbx, gate.status_for(480, "INVITE", call_id))
+                final, peer = receive(pbx, gate.status_for(480, "INVITE", call_id), call_id, 480)
                 assert base.fields(final, "To") == base.fields(ringing, "To")
                 pbx.sendto(invite.encode(), address)
-                replay, source = gate.recv_pbx(pbx, gate.status_for(480, "INVITE", call_id))
+                replay, source = receive(pbx, gate.status_for(480, "INVITE", call_id), call_id, 480)
                 assert replay == final and source == peer
                 pbx.sendto(gate.pbx_non2xx_ack(invite, final).encode(), peer)
                 gate.wait_event("cancel", call_id)
@@ -58,21 +69,21 @@ def scenario(mode):
                 gate.ws_expect_no_invite(ws)
             elif mode == "cancel":
                 pbx.sendto(gate.pbx_cancel(invite).encode(), address)
-                gate.recv_pbx(pbx, gate.status_for(200, "CANCEL", call_id))
-                final, peer = gate.recv_pbx(pbx, gate.status_for(487, "INVITE", call_id))
+                receive(pbx, gate.status_for(200, "CANCEL", call_id), call_id, 487)
+                final, peer = receive(pbx, gate.status_for(487, "INVITE", call_id), call_id, 487)
                 pbx.sendto(gate.pbx_non2xx_ack(invite, final).encode(), peer)
                 release.set()
                 assert returned.wait(2)
                 gate.wait_event("cancel", call_id)
                 pbx.sendto(invite.encode(), address)
-                replay, _ = gate.recv_pbx(pbx, gate.status_for(487, "INVITE", call_id))
+                replay, _ = receive(pbx, gate.status_for(487, "INVITE", call_id), call_id, 487)
                 assert replay == final
                 pbx.sendto(gate.pbx_non2xx_ack(invite, replay).encode(), address)
             else:
                 if mode == "unknown":
                     assert returned.wait(2)
                     pbx.sendto(invite.encode(), address)
-                    replay, _ = gate.recv_pbx(pbx, gate.status_for(180, "INVITE", call_id))
+                    replay, _ = receive(pbx, gate.status_for(180, "INVITE", call_id), call_id, 200)
                     assert replay == ringing
                 ws = base.Ws(ws_port); clients.append(ws)
                 gate.register(ws, pbx, 2, wake=hashlib.sha256(call_id.encode()).hexdigest())
@@ -82,7 +93,7 @@ def scenario(mode):
                 assert len(rr) == 1
                 accepted_ws = base.pbx_reply(branch, 200, f"Contact: <sip:m-alice@browser.invalid;transport=ws>\r\nRecord-Route: {rr[0]}\r\n").decode()
                 ws.send(accepted_ws)
-                accepted, _ = gate.recv_pbx(pbx, gate.status_for(200, "INVITE", call_id))
+                accepted, _ = receive(pbx, gate.status_for(200, "INVITE", call_id), call_id, 200)
                 if mode == "branch":
                     release.set()
                     assert returned.wait(2)
@@ -90,7 +101,7 @@ def scenario(mode):
                 ack = ws.recv()
                 assert ack.startswith("ACK ") and base.fields(ack, "Call-ID") == [call_id]
                 ws.send(gate.ws_bye(branch, accepted_ws))
-                bye, peer = gate.recv_pbx(pbx, lambda m: m.startswith("BYE ") and base.fields(m, "Call-ID") == [call_id])
+                bye, peer = receive(pbx, lambda m: m.startswith("BYE ") and base.fields(m, "Call-ID") == [call_id], call_id, 200)
                 pbx.sendto(base.pbx_reply(bye, 200), peer)
                 assert ws.recv().startswith("SIP/2.0 200 ")
                 gate.wait_event("cancel", call_id)
