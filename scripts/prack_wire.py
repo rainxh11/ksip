@@ -1,8 +1,9 @@
 """Real UDP RFC3262 gate for the plain single-peer non-media proxy.
 
 Run only in Linux Docker --network none, with the stock proxy component:
-  python3 -Bu scripts/prack_wire.py KSIP_BINARY artifacts/proxy.wasm [EVIDENCE_DIR]
+  python3 -Bu scripts/prack_wire.py [--configured-alternate] KSIP_BINARY artifacts/proxy.wasm [EVIDENCE_DIR]
 """
+import argparse
 import json
 import os
 import re
@@ -11,7 +12,6 @@ import select
 import shutil
 import socket
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
@@ -441,11 +441,16 @@ def ready(w, server):
 def main():
     if not Path('/.dockerenv').is_file() or {item.name for item in Path('/sys/class/net').iterdir()} != {'lo'}:
         raise SystemExit('run inside Linux Docker --network none')
-    if len(sys.argv) not in (3, 4):
-        raise SystemExit(__doc__)
-    binary = str(Path(sys.argv[1]).resolve())
-    component = Path(sys.argv[2]).resolve()
-    evidence = Path(sys.argv[3]).resolve() if len(sys.argv) == 4 else None
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--configured-alternate', action='store_true',
+                        help='Configure a second backend but keep all calls on the primary')
+    parser.add_argument('binary', type=Path)
+    parser.add_argument('component', type=Path)
+    parser.add_argument('evidence', nargs='?', type=Path)
+    args = parser.parse_args()
+    binary = str(args.binary.resolve())
+    component = args.component.resolve()
+    evidence = args.evidence.resolve() if args.evidence else None
     if evidence:
         evidence.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='ksip-prack-') as temporary, \
@@ -456,7 +461,15 @@ def main():
             sock.bind(address)
         w = Wire(client, upstream, rogue)
         config = Path(temporary) / 'server.toml'
-        config.write_text(CONFIG, encoding='utf-8')
+        # The unused backend is also our adversarial socket. Its configured
+        # address alone must not authorize provisional responses or PRACKs.
+        group = f'''[proxy.group]
+alternate = "{ROGUE[0]}:{ROGUE[1]}"
+serial_domain = "serial.invalid"
+parallel_domain = "parallel.invalid"
+redirect_domain = "redirect.invalid"
+''' if args.configured_alternate else ''
+        config.write_text(CONFIG + group, encoding='utf-8')
         shutil.copyfile(component, config.with_name('router.wasm'))
         log_path = evidence / 'server.log' if evidence else Path(temporary) / 'server.log'
         summary = None
@@ -477,6 +490,9 @@ def main():
                 # after all negative and cancellation state has settled.
                 pipelined(w, 'fresh-after-negative-and-cancel', 91)
                 summary = wire_summary(w)
+                if args.configured_alternate:
+                    w.quiet()
+                    w.passed('configured-alternate-received-no-traffic')
             except Exception as exc:
                 failure = f'{type(exc).__name__}: {exc}'
                 raise
@@ -491,6 +507,7 @@ def main():
                 if evidence:
                     (evidence / 'wire.json').write_text(json.dumps(w.trace, indent=2) + '\n', encoding='utf-8')
                     (evidence / 'results.json').write_text(json.dumps({'checks': w.checks, 'flows': summary,
+                                                                      'configured_alternate': args.configured_alternate,
                                                                       'failure': failure,
                                                                       'failures': int(failure is not None or server.returncode != 0),
                                                                       'server_exit_code': server.returncode}, indent=2) + '\n', encoding='utf-8')
