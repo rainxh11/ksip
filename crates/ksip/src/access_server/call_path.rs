@@ -426,7 +426,8 @@ impl CallPath {
             .map_err(|_| "call ingress denied")?;
         self.apply(ctx, output, start, now_ms, wall)
     }
-    fn receive_pbx(
+    /// Handle one packet selected by the parent from the fixed PBX socket.
+    pub fn receive_pbx(
         &mut self,
         ctx: &mut Context<'_>,
         message: Message,
@@ -434,6 +435,20 @@ impl CallPath {
         now_ms: u64,
         wall: u64,
     ) -> Result<(), &'static str> {
+        if matches!(message.start_line(), StartLine::Request { method, .. } if method == "NOTIFY")
+            && message
+                .transaction_fields()
+                .is_ok_and(|tx| tx.to_tag.is_none())
+        {
+            let bytes = message
+                .local_response(489, "Bad Event")
+                .map_err(|_| "invalid notify")?;
+            let response = parse(&bytes)?;
+            return ctx
+                .upstream
+                .send_proxy(&response)
+                .map_err(|_| "PBX send failed");
+        }
         let (message, proof) = if initial(&message) {
             let StartLine::Request { uri, .. } = message.start_line() else {
                 return Err("invalid PBX destination");
@@ -725,7 +740,7 @@ impl CallPath {
         }
         first_error.map_or(Ok(()), Err)
     }
-    /// Drain validated PBX traffic, policy completions and bounded native timers.
+    /// Drive policy completions and bounded native timers; the parent demultiplexes PBX packets.
     pub fn service(
         &mut self,
         ctx: &mut Context<'_>,
@@ -736,34 +751,6 @@ impl CallPath {
         let mut first_error = None;
         self.originals.retain(|_, value| value.expires_ms > now_ms);
         self.pending.retain(|_, value| value.deadline_ms > now_ms);
-        for message in ctx.upstream.drain_proxy() {
-            if matches!(message.start_line(), StartLine::Request { method, .. } if method == "NOTIFY")
-                && message
-                    .transaction_fields()
-                    .is_ok_and(|tx| tx.to_tag.is_none())
-            {
-                let result = message
-                    .local_response(489, "Bad Event")
-                    .map_err(|_| "invalid notify")
-                    .and_then(|bytes| parse(&bytes))
-                    .and_then(|response| {
-                        ctx.upstream
-                            .send_proxy(&response)
-                            .map_err(|_| "PBX send failed")
-                    });
-                if let Err(error) = result
-                    && first_error.is_none()
-                {
-                    first_error = Some(error);
-                }
-                continue;
-            }
-            if let Err(error) = self.receive_pbx(ctx, message, start, now_ms, wall)
-                && first_error.is_none()
-            {
-                first_error = Some(error);
-            }
-        }
         for _ in 0..MAX_ROUTES {
             let Some(completion) = self.policy.try_recv() else {
                 break;
