@@ -19,21 +19,118 @@ fn request(method: &str, uri: &str) -> Request {
     }
 }
 
+fn csharp_proxy(bytes: &[u8], init: &Initialization) -> Result<()> {
+    if Runtime::compile(bytes).is_ok() {
+        bail!("strict host accepted clock imports");
+    }
+    let uri = "sip:100@sip.lab.invalid";
+    let diagnostic = Runtime::compile_csharp_diagnostic(bytes)?;
+    if !matches!(diagnostic.validate(init)?, Ok(()))
+        || diagnostic
+            .invoke_for_proxy(init, request("INVITE", uri))
+            .is_ok()
+    {
+        bail!("diagnostic host did not confine the guest to local responses");
+    }
+    drop(diagnostic);
+    let runtime = Runtime::compile_csharp_proxy(bytes)?;
+    if !matches!(runtime.validate(init)?, Ok(())) {
+        bail!("proxy initialization failed");
+    }
+    let invalid = Initialization {
+        generation: 1,
+        config_json: vec![],
+        config_digest: "test".into(),
+        state_schema: 0,
+    };
+    if !matches!(runtime.validate(&invalid)?, Err(ref e) if matches!(e.code, ksip_runtime::ErrorCode::InvalidInput))
+    {
+        bail!("bad initialization was not rejected");
+    }
+    for protocol in [
+        Transport::Tcp,
+        Transport::Tls,
+        Transport::Ws,
+        Transport::Wss,
+    ] {
+        let mut input = request("INVITE", uri);
+        input.metadata.protocol = protocol;
+        if runtime.invoke_for_proxy(init, input).is_ok() {
+            bail!("C# proxy accepted non-UDP transport");
+        }
+    }
+    if runtime.invoke(init, request("INVITE", uri)).is_ok()
+        || runtime
+            .invoke_with_edits(init, request("OPTIONS", uri))
+            .is_ok()
+        || runtime
+            .propose_edited_relay(init, request("INVITE", uri), |_, _| true)
+            .is_ok()
+        || runtime
+            .invoke_for_services(init, request("OPTIONS", uri), None)
+            .is_ok()
+        || runtime.invoke_for_proxy(init, request("ACK", uri)).is_ok()
+    {
+        bail!("C# invocation escaped the requested capability");
+    }
+    for (method, target, status) in [
+        ("OPTIONS", uri, 200),
+        ("INVITE", "sip:100@other.invalid", 403),
+        ("INVITE", "sip:103@sip.lab.invalid", 403),
+        ("INVITE", "sip:111@sip.lab.invalid;transport=udp", 403),
+        ("TRAP", uri, 403),
+        ("UNKNOWN", uri, 403),
+    ] {
+        if !matches!(runtime.invoke_for_proxy(init, request(method, target))?, Ok(Decision::Respond(ref r)) if r.status == status)
+        {
+            bail!("unexpected C# policy reply for {method} {target}");
+        }
+    }
+    for (user, domain) in [
+        ("100", "asterisk-a.invalid"),
+        ("101", "asterisk-a.invalid"),
+        ("102", "asterisk-a.invalid"),
+        ("110", "serial.invalid"),
+        ("111", "parallel.invalid"),
+    ] {
+        let input = request("INVITE", &format!("sip:{user}@sip.lab.invalid"));
+        if !matches!(runtime.invoke_for_proxy(init,input)?, Ok(Decision::Relay(ref t)) if t.uri == format!("sip:{user}@{domain}") && t.listener.is_none())
+        {
+            bail!("unexpected C# relay target for {user}");
+        }
+    }
+    println!(
+        "C# UDP proxy passed 5 relay targets, 6 replies, import, initialization and invocation restrictions"
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
-    let Some(path) = std::env::args_os().nth(1) else {
-        bail!("usage: proxy_conformance COMPONENT");
+    let mut args = std::env::args_os().skip(1).peekable();
+    let csharp = args.peek().is_some_and(|arg| arg == "--csharp");
+    if csharp {
+        args.next();
+    }
+    let Some(path) = args.next() else {
+        bail!("usage: proxy_conformance COMPONENT [TRAP_COMPONENT] | --csharp COMPONENT");
     };
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take(8 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)?;
-    let runtime = Runtime::compile(&bytes)?;
     let init = Initialization {
         generation: 1,
         config_json: b"{}".to_vec(),
         config_digest: "test".into(),
         state_schema: 1,
     };
+    if csharp {
+        if args.next().is_some() {
+            bail!("expected one C# proxy component");
+        }
+        return csharp_proxy(&bytes, &init);
+    }
+    let runtime = Runtime::compile(&bytes)?;
     let uri = "sip:100@sip.lab.invalid";
     if runtime.invoke(&init, request("INVITE", uri)).is_ok() {
         bail!("default profile accepted relay");
@@ -82,7 +179,7 @@ fn main() -> Result<()> {
     {
         bail!("unknown target was not denied");
     }
-    if let Some(trap_path) = std::env::args_os().nth(2) {
+    if let Some(trap_path) = args.next() {
         let mut trap_bytes = Vec::new();
         std::fs::File::open(trap_path)?
             .take(8 * 1024 * 1024 + 1)

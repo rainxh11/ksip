@@ -462,7 +462,7 @@ fn empty_request() -> Request {
     }
 }
 
-// The diagnostic profile declares only the names required by the C# component.
+// The C# profiles declare only the names required by the component.
 // Subscription and wall-clock imports are present solely to satisfy linking and trap if called.
 struct Pollable;
 fn add_diagnostic_clocks(linker: &mut Linker<State>) -> Result<()> {
@@ -531,27 +531,40 @@ impl From<wasmtime::Error> for InvocationFailure {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Strict,
+    CsharpDiagnostic,
+    CsharpProxy,
+}
+
 /// A compiled but unprivileged router component.
 pub struct Runtime {
     engine: Engine,
     pre: bindings::RouterPre<State>,
     _ticker: Ticker,
-    csharp: bool,
+    profile: Profile,
 }
 
 impl Runtime {
     /// Compile and validate the component imports and exports.
     pub fn compile(bytes: &[u8]) -> Result<Self> {
-        Self::compile_profile(bytes, false)
+        Self::compile_profile(bytes, Profile::Strict)
     }
 
     /// Opt in to a diagnostic C# profile with a bounded monotonic clock only.
     /// Wall-clock and poll operations trap; no filesystem, network or environment is linked.
     pub fn compile_csharp_diagnostic(bytes: &[u8]) -> Result<Self> {
-        Self::compile_profile(bytes, true)
+        Self::compile_profile(bytes, Profile::CsharpDiagnostic)
     }
 
-    fn compile_profile(bytes: &[u8], csharp: bool) -> Result<Self> {
+    /// Allow read-only C# policy to propose UDP relay targets for native validation.
+    /// This shares the diagnostic clock linker and grants no additional imports.
+    pub fn compile_csharp_proxy(bytes: &[u8]) -> Result<Self> {
+        Self::compile_profile(bytes, Profile::CsharpProxy)
+    }
+
+    fn compile_profile(bytes: &[u8], profile: Profile) -> Result<Self> {
         if bytes.len() > MAX_COMPONENT {
             bail!("component too large");
         }
@@ -565,7 +578,7 @@ impl Runtime {
             &mut linker,
             |state: &mut State| state,
         )?;
-        if csharp {
+        if profile != Profile::Strict {
             add_diagnostic_clocks(&mut linker)?;
         }
         let pre = linker.instantiate_pre(&component)?;
@@ -575,16 +588,17 @@ impl Runtime {
             engine,
             pre,
             _ticker: ticker,
-            csharp,
+            profile,
         })
     }
 
     fn store(&self, request: Request, edits: bool) -> Result<Store<State>> {
+        let csharp = self.profile != Profile::Strict;
         let mut store = Store::new(
             &self.engine,
             State {
                 limits: Limits {
-                    max_memory: if self.csharp {
+                    max_memory: if csharp {
                         128 * 1024 * 1024
                     } else {
                         MAX_MEMORY
@@ -601,8 +615,8 @@ impl Runtime {
             },
         );
         store.limiter(|s| &mut s.limits);
-        store.set_fuel(if self.csharp { 100_000_000 } else { FUEL })?;
-        store.set_epoch_deadline(if self.csharp { 50 } else { DEADLINE_TICKS });
+        store.set_fuel(if csharp { 100_000_000 } else { FUEL })?;
+        store.set_epoch_deadline(if csharp { 50 } else { DEADLINE_TICKS });
         Ok(store)
     }
 
@@ -787,6 +801,15 @@ impl Runtime {
         completion_size: usize,
     ) -> std::result::Result<(Result<Decision, types::HostError>, Request, bool), InvocationFailure>
     {
+        if self.profile != Profile::Strict
+            && (edits
+                || services
+                || (allow_relay
+                    && (self.profile != Profile::CsharpProxy
+                        || !matches!(request.metadata.protocol, Transport::Udp))))
+        {
+            return Err(wasmtime::format_err!("unsupported C# invocation capability").into());
+        }
         if request.headers.len() > 256
             || request_size(&request)
                 .saturating_add(init_size(initialization))

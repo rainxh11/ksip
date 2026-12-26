@@ -61,6 +61,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .as_deref()
         .map(ksip_config::Config::load)
         .transpose()?;
+    let csharp_proxy = config
+        .as_ref()
+        .is_some_and(|c| c.csharp_clock && c.proxy.is_some());
+    if csharp_proxy && listen.is_some() {
+        return Err("C# proxy forbids listener overrides".into());
+    }
+    #[cfg(feature = "dns-pin")]
+    if csharp_proxy && dns_pin.is_some() {
+        return Err("C# proxy requires a fixed upstream".into());
+    }
     if listen.is_some() && config.as_ref().is_some_and(|c| c.cdr.is_some()) {
         return Err("CDR profile forbids listener overrides".into());
     }
@@ -142,7 +152,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .map_err(|_| "typed component validation failed")?;
             (None, Some(generation))
         } else {
-            let runtime = if config.csharp_clock {
+            let runtime = if csharp_proxy {
+                ksip_runtime::Runtime::compile_csharp_proxy(component)
+            } else if config.csharp_clock {
                 ksip_runtime::Runtime::compile_csharp_diagnostic(&config.component)
             } else {
                 ksip_runtime::Runtime::compile(&config.component)
