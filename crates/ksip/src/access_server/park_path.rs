@@ -27,7 +27,9 @@ struct Entry<G> {
     identity: Identity,
     fingerprint: Option<String>,
     correlation: ksip_transaction::parking::Correlation,
-    _pin: Arc<G>,
+    registration_revision: u64,
+    deadline_ms: u64,
+    pin: Arc<G>,
 }
 pub struct Path<G> {
     entries: BTreeMap<u64, Entry<G>>,
@@ -43,6 +45,16 @@ pub struct Staged {
     pub call_id: String,
     pub deadline_ms: u64,
     pub ringing: Vec<Action>,
+}
+/// Snapshot for policy evaluation. The owner must recheck with `registered`
+/// after asynchronous policy completes; this snapshot does not reserve a claim.
+pub struct Resume<G> {
+    pub id: u64,
+    pub revision: u64,
+    pub generation: Arc<G>,
+    pub request: Message,
+    pub user: String,
+    pub deadline_ms: u64,
 }
 pub struct StageFailure {
     pub error: Error,
@@ -221,7 +233,9 @@ impl<G> Path<G> {
                 identity,
                 fingerprint: Some(key),
                 correlation,
-                _pin: pin,
+                registration_revision,
+                deadline_ms,
+                pin,
             },
         );
         Ok(Staged {
@@ -229,6 +243,76 @@ impl<G> Path<G> {
             call_id,
             deadline_ms,
             ringing,
+        })
+    }
+
+    /// Authorize a non-decline wake without consuming the wait or creating a
+    /// branch. The returned generation and message belong to the original
+    /// transaction. A later policy result must still pass `registered`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn preflight(
+        &self,
+        wake: &push::contact::Wake,
+        event: &DeviceEvent,
+        endpoint: Endpoint,
+        now_ms: u64,
+        devices: &mut Store,
+        registrar: &mut Registrar,
+        flow_live: impl FnOnce(NonZeroU64) -> bool,
+    ) -> Result<Resume<G>, Error> {
+        if !valid_fingerprint(&wake.fingerprint) || wake.decline {
+            return Err(Error::Invalid);
+        }
+        let id = *self
+            .fingerprints
+            .get(&wake.fingerprint)
+            .ok_or(Error::Missing)?;
+        let entry = self.entries.get(&id).ok_or(Error::Missing)?;
+        if !active_wait(entry, now_ms)
+            || entry.identity.tenant != event.tenant
+            || entry.identity.aor != event.aor
+            || entry.correlation.device != event.device.get().get()
+            || event.registration_revision < entry.registration_revision
+        {
+            return Err(Error::Rejected);
+        }
+        let Endpoint::Reliable {
+            id: flow,
+            transport:
+                ksip_transaction::flow::ReliableTransport::Ws
+                | ksip_transaction::flow::ReliableTransport::Wss,
+            ..
+        } = endpoint
+        else {
+            return Err(Error::Rejected);
+        };
+        let proof = devices
+            .recheck(now_ms / 1000, event, registrar, flow_live)
+            .map_err(|_| Error::Rejected)?;
+        if flow.get() != proof.flow.get() {
+            return Err(Error::Rejected);
+        }
+        let request = entry
+            .engine
+            .parked_original(entry.transaction)
+            .ok_or(Error::Missing)?;
+        let user = match request.start_line() {
+            ksip_sip::StartLine::Request { method, uri }
+                if method == "INVITE" && uri == &entry.identity.aor =>
+            {
+                ksip_sip::SipUri::parse(uri).ok().and_then(|uri| uri.user)
+            }
+            _ => None,
+        }
+        .map(str::to_owned)
+        .ok_or(Error::Invalid)?;
+        Ok(Resume {
+            id,
+            revision: entry.revision,
+            generation: Arc::clone(&entry.pin),
+            request,
+            user,
+            deadline_ms: entry.deadline_ms,
         })
     }
 
@@ -801,6 +885,166 @@ mod tests {
             })
         ));
     }
+    #[test]
+    fn preflight_is_non_consuming_and_claim_still_rechecks() {
+        let (mut registrar, mut devices, event) = register();
+        let mut path = Path::new(4).unwrap();
+        let staged = stage(&mut path, &event);
+        let wake = Wake {
+            fingerprint: fingerprint(&staged.call_id),
+            decline: false,
+        };
+        let first = path
+            .preflight(
+                &wake,
+                &event,
+                endpoint(),
+                1_002,
+                &mut devices,
+                &mut registrar,
+                |_| true,
+            )
+            .ok()
+            .unwrap();
+        assert_eq!(first.id, staged.id);
+        assert_eq!(first.deadline_ms, staged.deadline_ms);
+        assert_eq!(first.request.serialize(), invite().serialize());
+        assert_eq!(first.user, "100");
+        let second = path
+            .preflight(
+                &wake,
+                &event,
+                endpoint(),
+                1_002,
+                &mut devices,
+                &mut registrar,
+                |_| true,
+            )
+            .ok()
+            .unwrap();
+        assert_eq!(first.revision, second.revision);
+        assert!(Arc::ptr_eq(&first.generation, &second.generation));
+        assert!(path.is_waiting(staged.id, 1_002));
+        assert!(
+            path.registered(
+                &wake,
+                &event,
+                endpoint(),
+                1_002,
+                &mut devices,
+                &mut registrar,
+                |_| true
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            path.preflight(
+                &wake,
+                &event,
+                endpoint(),
+                1_003,
+                &mut devices,
+                &mut registrar,
+                |_| true
+            ),
+            Err(Error::Missing)
+        ));
+    }
+
+    #[test]
+    fn preflight_rejects_wrong_device_stale_flow_cancel_and_expiry() {
+        let (mut registrar, mut devices, event) = register();
+        let (_, _, other) = register();
+        let mut path = Path::new(4).unwrap();
+        let staged = stage(&mut path, &event);
+        let wake = Wake {
+            fingerprint: fingerprint(&staged.call_id),
+            decline: false,
+        };
+        assert!(
+            path.preflight(
+                &wake,
+                &other,
+                endpoint(),
+                1_002,
+                &mut devices,
+                &mut registrar,
+                |_| true
+            )
+            .is_err()
+        );
+        let mut stale = event.clone();
+        stale.registration_revision += 1;
+        assert!(
+            path.preflight(
+                &wake,
+                &stale,
+                endpoint(),
+                1_002,
+                &mut devices,
+                &mut registrar,
+                |_| true
+            )
+            .is_err()
+        );
+        assert!(
+            path.preflight(
+                &wake,
+                &event,
+                endpoint(),
+                1_002,
+                &mut devices,
+                &mut registrar,
+                |_| false
+            )
+            .is_err()
+        );
+        assert!(
+            path.preflight(
+                &wake,
+                &event,
+                Endpoint::Udp(addr("127.0.0.1:50000")),
+                1_002,
+                &mut devices,
+                &mut registrar,
+                |_| true
+            )
+            .is_err()
+        );
+        assert!(
+            path.preflight(
+                &wake,
+                &event,
+                endpoint(),
+                staged.deadline_ms,
+                &mut devices,
+                &mut registrar,
+                |_| true
+            )
+            .is_err()
+        );
+        assert!(path.is_waiting(staged.id, 1_002));
+        path.receive(
+            invite().derive_cancel().unwrap(),
+            Endpoint::Udp(addr("127.0.0.1:5061")),
+            1_003,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            path.preflight(
+                &wake,
+                &event,
+                endpoint(),
+                1_004,
+                &mut devices,
+                &mut registrar,
+                |_| true
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn lookup_claim_and_route_retains_the_native_engine() {
         assert_eq!(
