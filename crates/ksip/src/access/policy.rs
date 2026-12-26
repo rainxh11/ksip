@@ -1,12 +1,13 @@
 //! Bounded, fail-closed prior-ABI policy evaluation for authenticated WS traffic.
 //! No SIP, network, or registrar effect is performed by this worker.
+use crate::generation::Generation;
 use ksip_runtime::{Decision, Initialization, Metadata, Request, Runtime, Transport};
 use ksip_sip::{Message, SipUri, StartLine};
 use std::{
     collections::HashSet,
     net::{IpAddr, SocketAddr},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
@@ -53,14 +54,13 @@ struct Job {
     uri: String,
     inbound: bool,
     offline: bool,
+    generation: Arc<Generation>,
 }
 struct ResultItem {
     completion: Completion,
     deadline: Instant,
 }
 struct Policy {
-    runtime: Arc<Runtime>,
-    initialization: Arc<Initialization>,
     target: String,
     grant: bool,
 }
@@ -72,8 +72,16 @@ pub struct PolicyWorker {
     capacity: usize,
     domain: String,
     upstream: SocketAddr,
+    active: RwLock<Arc<Generation>>,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
+}
+fn compatible(active: &Generation, candidate: &Generation) -> bool {
+    candidate.legacy_runtime().is_some()
+        && candidate.id == candidate.init.generation
+        && active.init.config_json == candidate.init.config_json
+        && active.init.config_digest == candidate.init.config_digest
+        && active.init.state_schema == candidate.init.state_schema
 }
 fn private(ip: IpAddr) -> bool {
     match ip {
@@ -111,9 +119,8 @@ impl PolicyWorker {
             return Err(SubmitError::Invalid);
         }
         let domain = config.domain.to_ascii_lowercase();
+        let active = Generation::new(config.runtime, config.initialization);
         let policy = Arc::new(Policy {
-            runtime: config.runtime,
-            initialization: config.initialization,
             target: format!("sip:{}", config.upstream),
             grant: config.grant,
         });
@@ -181,9 +188,35 @@ impl PolicyWorker {
             capacity: config.capacity,
             domain,
             upstream: config.upstream,
+            active: RwLock::new(active),
             stop,
             threads,
         })
+    }
+    /// A queued job owns this immutable generation even if the active policy
+    /// changes before its worker starts or finishes.
+    pub fn generation(&self) -> Result<Arc<Generation>, SubmitError> {
+        self.active
+            .read()
+            .map(|generation| Arc::clone(&generation))
+            .map_err(|_| SubmitError::Unavailable)
+    }
+    /// Called by the serialized access owner after a verified legacy activation.
+    pub fn set_generation(&self, generation: Arc<Generation>) -> Result<(), SubmitError> {
+        let mut active = self.active.write().map_err(|_| SubmitError::Unavailable)?;
+        if !compatible(&active, &generation) {
+            return Err(SubmitError::Invalid);
+        }
+        *active = generation;
+        Ok(())
+    }
+    fn check_generation(&self, generation: &Generation) -> Result<(), SubmitError> {
+        let active = self.active.read().map_err(|_| SubmitError::Unavailable)?;
+        if compatible(&active, generation) {
+            Ok(())
+        } else {
+            Err(SubmitError::Invalid)
+        }
     }
     /// Submit an authenticated registration or initial INVITE event. A failure must be denied by its owner.
     /// INVITE routing identity is limited to a plain user at the configured domain.
@@ -195,6 +228,18 @@ impl PolicyWorker {
         request: &Message,
         deadline: Instant,
     ) -> Result<(), SubmitError> {
+        self.submit_with_generation(id, revision, request, deadline, self.generation()?)
+    }
+    /// Submit with the lease captured when the native transaction was admitted.
+    pub fn submit_with_generation(
+        &self,
+        id: u64,
+        revision: u64,
+        request: &Message,
+        deadline: Instant,
+        generation: Arc<Generation>,
+    ) -> Result<(), SubmitError> {
+        self.check_generation(&generation)?;
         let now = Instant::now();
         if deadline <= now {
             return Err(SubmitError::Expired);
@@ -240,6 +285,7 @@ impl PolicyWorker {
             uri,
             inbound: false,
             offline: false,
+            generation,
         })
     }
 
@@ -258,6 +304,30 @@ impl PolicyWorker {
         active_user: Option<&str>,
         deadline: Instant,
     ) -> Result<(), SubmitError> {
+        self.submit_inbound_with_generation(
+            id,
+            revision,
+            request,
+            peer,
+            authenticated,
+            active_user,
+            deadline,
+            self.generation()?,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_inbound_with_generation(
+        &self,
+        id: u64,
+        revision: u64,
+        request: &Message,
+        peer: SocketAddr,
+        authenticated: bool,
+        active_user: Option<&str>,
+        deadline: Instant,
+        generation: Arc<Generation>,
+    ) -> Result<(), SubmitError> {
+        self.check_generation(&generation)?;
         let now = Instant::now();
         if deadline <= now {
             return Err(SubmitError::Expired);
@@ -300,6 +370,7 @@ impl PolicyWorker {
             uri: format!("sip:{user}@{}", self.domain),
             inbound: true,
             offline: false,
+            generation,
         })
     }
     /// Submit only after native authentication and an unambiguous configured
@@ -316,6 +387,30 @@ impl PolicyWorker {
         offline: Option<OfflineMobile<'_>>,
         deadline: Instant,
     ) -> Result<(), SubmitError> {
+        self.submit_offline_inbound_with_generation(
+            id,
+            revision,
+            request,
+            peer,
+            authenticated,
+            offline,
+            deadline,
+            self.generation()?,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_offline_inbound_with_generation(
+        &self,
+        id: u64,
+        revision: u64,
+        request: &Message,
+        peer: SocketAddr,
+        authenticated: bool,
+        offline: Option<OfflineMobile<'_>>,
+        deadline: Instant,
+        generation: Arc<Generation>,
+    ) -> Result<(), SubmitError> {
+        self.check_generation(&generation)?;
         let now = Instant::now();
         if deadline <= now {
             return Err(SubmitError::Expired);
@@ -361,6 +456,7 @@ impl PolicyWorker {
             uri: uri.clone(),
             inbound: true,
             offline: true,
+            generation,
         })
     }
     fn enqueue(&self, job: Job) -> Result<(), SubmitError> {
@@ -438,7 +534,7 @@ fn evaluate(policy: &Policy, job: &Job) -> bool {
     } else {
         &policy.target
     };
-    matches!(policy.runtime.invoke_for_proxy(&policy.initialization, request), Ok(Ok(Decision::Relay(target))) if target.uri == *expected && target.listener.is_none())
+    job.generation.legacy_runtime().is_some_and(|runtime| matches!(runtime.invoke_for_proxy(&job.generation.init, request), Ok(Ok(Decision::Relay(target))) if target.uri == *expected && target.listener.is_none()))
 }
 
 #[cfg(test)]
@@ -458,6 +554,60 @@ mod tests {
             assert!(Instant::now() < deadline, "policy worker timed out");
             std::thread::yield_now();
         }
+    }
+    #[test]
+    #[ignore = "requires the two test components from lab/parking/build-generations.sh"]
+    fn queued_offline_decision_uses_explicit_immutable_generation() {
+        let allow = std::fs::read(std::env::var_os("KSIP_PARK_ALLOW_COMPONENT").unwrap()).unwrap();
+        let deny = std::fs::read(std::env::var_os("KSIP_PARK_DENY_COMPONENT").unwrap()).unwrap();
+        let init = Initialization {
+            generation: 1,
+            config_json: b"{}".to_vec(),
+            config_digest: "fixture".into(),
+            state_schema: 1,
+        };
+        let old = Generation::stage(&allow, &init, 1).unwrap();
+        let new = Generation::stage(&deny, &init, 2).unwrap();
+        let worker = PolicyWorker::new(Config {
+            runtime: Arc::new(Runtime::compile(&allow).unwrap()),
+            initialization: Arc::new(init),
+            workers: 1,
+            capacity: 4,
+            domain: "local.sip".into(),
+            upstream: "127.0.0.1:5090".parse().unwrap(),
+            grant: true,
+        })
+        .unwrap();
+        worker.set_generation(old.clone()).unwrap();
+        worker.set_generation(new.clone()).unwrap();
+        let request = message("INVITE", "sip:m-alice.blue@local.sip");
+        let submit = |id, generation| {
+            worker
+                .submit_offline_inbound_with_generation(
+                    id,
+                    1,
+                    &request,
+                    "127.0.0.1:5090".parse().unwrap(),
+                    true,
+                    Some(OfflineMobile {
+                        sip_user: "m-alice.blue",
+                        tenant: "blue",
+                    }),
+                    Instant::now() + Duration::from_secs(3),
+                    generation,
+                )
+                .unwrap()
+        };
+        submit(1, old);
+        assert!(
+            output(&worker).allow,
+            "old admitted event must retain old decision"
+        );
+        submit(2, new);
+        assert!(
+            !output(&worker).allow,
+            "new events must observe the activated policy"
+        );
     }
     #[test]
     #[ignore = "requires the test component built by lab/ws-upstream-policy/build.sh"]
