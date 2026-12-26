@@ -1,5 +1,52 @@
 # KSIP implementation and acceptance
 
+## Production migration
+
+**Production cutover is open.** The earlier 100% was the score for 32
+selected groups of laboratory checks across multiple releases. It did
+not measure the complete module catalog, every Saylo route or a single
+deployable release. There is no defensible whole-project percentage yet.
+
+| Scope | Reviewed source | Acceptance |
+|---|---:|---:|
+| Named P0–P4 and Saylo lab groups across builds | 32/32 (100%) | 32/32 (100%) |
+| Unified runner profiles named in the plan | 1/5 (20%) | 1/5 (20%) |
+| Private Android suite on the ACK release | 6/6 (100%) | 6/6 (100%) |
+| Private browser suite on the ACK release | 10/10 (100%) | 10/10 (100%) |
+| **Total production migration** | **Unmeasured** | **Open** |
+
+Rows overlap and cannot be added. The unified entry point runs basic SIP.
+Media, deferred calls, cluster and reference currently have separate
+commands. Fault injection also uses dedicated commands. The next release
+gate is to validate one image and policy set across the required Saylo
+flows and reconcile the phone's 403 during a crossed BYE. Compare the
+deployment's remaining routes and external effects, including any
+required presence or feature subscriptions, against the private reference.
+Record the security review, sustained capacity and recovery evidence,
+artifact provenance, shadow decisions and rollback drill before seeking
+approval for a canary. P5 specialist services are deployment-dependent.
+
+## Candidate validation on 2026-12-26
+
+Terra 6.1 and the orchestrator completed [REGISTER replay admission
+and dual-device validation](docs/replacement-progress.md#register-replay-capacity-and-dual-device-calls).
+The linked evidence includes commands, exit codes and the original 502.
+The candidate returned 503 locally at capacity and was tested on the
+VPS using a simulated push receiver. The ACK release and original push
+gateway were restored. The complete Android and browser suites still
+need to run together on the chosen release.
+
+| Candidate checks | Source | Acceptance |
+|---|---:|---:|
+| Real-server replay quota checks | 4/4 (100%) | 4/4 (100%) |
+| Access, topology and device wire checks | 57/57 (100%) | 57/57 (100%) |
+| Private dual-device calls and registration overflow | 10/10 (100%) | 10/10 (100%) |
+| **Total for these checks** | **71/71 (100%)** | **71/71 (100%)** |
+
+Forge v0.2.2 formatting, Clippy and 921 Rust tests passed in Linux Docker,
+including 18 tests run separately. All 54 evidence audit tests passed.
+The 19:33 local Docker review recovered zero bytes.
+
 ## Module replacement and Saylo migration
 
 This work is **not ready for a production cutover**. The expanded scope has
@@ -8,8 +55,6 @@ earlier table below covers a narrower lab release. Its scores do not carry
 over to the replacement roadmap. The current checkout no longer includes the
 CI workflow used for the earlier release.
 
-The orchestrator credits all 32 tracked source groups (100%) and
-all 32 integrated groups (100%). This counts the named lab profiles only.
 Strict replay is **3/4 (75%), exit 1**. Migration acceptance is **4/4,
 exit 0** including [one approved difference](docs/adr/early-cancel.md).
 See the [ledger](docs/replacement-progress.md) for scope,

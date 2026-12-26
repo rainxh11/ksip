@@ -28,6 +28,114 @@ production approval or claim of complete Kamailio equivalence.
 
 ## Evidence and boundaries
 
+### REGISTER replay capacity and dual-device calls
+
+On 2026-12-26 Terra 6.1 implemented the private SIP.js peer, the public
+marker audit, the initial quota check and the wire test. The orchestrator
+implemented the private call driver and isolated signed event receiver,
+added the staged registration check and negative audit cases, reviewed
+the changes and ran the Docker and private VPS checks.
+
+**Failure and fix.** Each fresh SIP.js Registerer uses a new Call-ID.
+The first six scenarios used 16 mobile Call-IDs for one address of record.
+Two subsequent registration attempts on the ACK release failed with 502.
+The first was during setup of the after-answer test. The second occurred
+when B joined the refresh test. Both cases passed on fresh attempts after
+older history expired. Those failed logs are retained privately.
+
+The [wire gate](../lab/access-server/README.md#register-replay-capacity)
+isolated the cause. The original image forwarded the excess request,
+received a grant and returned 502. In `8cbb8dd` the access owner checks
+replay capacity after authorization and before forwarding. It accounts
+for live staged registrations of the same AoR, deduplicates retained IDs
+and rechecks at commit. The cap remains 16. Cancellation releases the
+staged slot without evicting replay history. This change addresses replay
+capacity only. Other commit errors can still fail after an upstream grant.
+
+| Linux Docker command or gate | Result |
+|---|---|
+| Forge v0.2.2 `fmt --all -- --check`, `clippy --offline --locked --workspace --all-features --all-targets -- -D warnings`, `test --offline --locked --workspace --all-features --quiet` | All exited 0. 903 passed, 18 run separately. The first focused offline WS invocation exited 101 because the default cache lacked critical-section. Mounting the existing ksip-registry at /cache/cargo resolved it. |
+| [Separate host and relay commands](#replay-fixture-commands) | All exited 0. 12 loopback host cases and 6 real RTPengine cases. The deferred call run ended with all nine resource counts at zero. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:replay-admission .` | Exit 0. Alpine 10001:10001, 40,867,611 bytes. Image ID `sha256:8ee3b6e19c641e83bc137449e61fc3a3fa34efcf801067603d0e94df1c5daf1d`. |
+| `python3 -Bu lab/access-server/replay_capacity_wire.py KSIP POLICY` in Docker without networking | Exit 0 on the new binary, 4/4. Capacity, cached 503 without additional introspection or PBX traffic, higher-CSeq refresh and independent AoR. The ACK release exited 1 after forwarding the excess registration and returning 502. The first fixture attempt used an invalid desktop alias and both processes rejected startup. The corrected fixture uses the identity and its permitted mobile alias. |
+| `scripts/access_server_wire.py`, `scripts/topology_wire.py`, `lab/parking/offline_devices_wire.py` with the extracted candidate | All exited 0. 23 access, 24 topology and 10 live or offline device checks. The last gate used typed-fork-allow.wasm. |
+
+#### Replay fixture commands
+
+The [isolated host procedure](#lost-confirmation-of-a-successful-relay-delete)
+used `forge test --locked --offline -p ksip -p ksip-ws-edge --all-features -- --ignored --skip real_relay_is_deleted_on_native_dialog_expiry_without_bye --test-threads=1 --nocapture`.
+For the two internal media networks, run one relay service at a time from
+`lab/media/rtp-flow.compose.yml` and `lab/media/compose.yml`. Use
+`forge test --offline --locked` with `-p ksip-media --test rtp_flow` on
+the first network, then `-p ksip-media --lib` and
+`-p ksip --all-features --test media_expiry` on the second. Append
+`-- --ignored --test-threads=1 --nocapture` each time. Use the
+[expiry environment](adr/rtpengine.md#expiry-and-definite-non-delivery).
+Both projects and networks were removed. This totals 921 Rust tests
+on the candidate, including 903 ordinary tests.
+
+#### Private dual-device procedure
+
+Use the ignored private harness only. Check zero calls and channels, the
+access release digest and the policy digest before installing an isolated
+override. The override substitutes a signed event recorder, an ephemeral
+key and a separate journal. Keep the real push gateway and its device
+bindings isolated from synthetic devices. The private PowerShell runner
+uses the Android test mutex and sends credentials via stdin. It starts
+three Chromium SIP.js peers inside Linux Docker and uses loopback tunnels
+to the isolated VPS services. The caller and both devices authenticate
+against the real Saylo identity service. A and B share one mobile AoR
+and have distinct device identities and WebSocket flows.
+
+Run the private `Run.ps1 -SshTarget <lab> -Case <case>` sequentially.
+The candidate ran register, live, late-a, late-b, cancel and
+cancel-before-wake. Then overflow reproduced the 17th Call-ID and
+received exactly one 503 with no binding event. The test recreated
+only the idle candidate edge to isolate the next cases from the saturated
+history. Refresh, after-answer and wrong-wake all passed. The restart
+is not evidence of natural expiry. The registrar test covers that with
+a simulated clock. The original release's nine cases also passed, with
+the two failed attempts and retries described above.
+
+| Candidate cases | Observed result |
+|---|---|
+| register, live | Both peers registered and refreshed. With both online, both rang and B answered. No wake was sent. |
+| late-a, late-b, refresh | B registered after A rang. Either device could win. Refresh produced no extra branch. The losing device completed CANCEL/200, 487 and ACK. |
+| cancel, cancel-before-wake | No new branch after cancellation, including when both devices registered later. |
+| after-answer, wrong-wake | B received no INVITE after A answered or when B presented A's wake marker. A could still answer with the correct marker. |
+
+The six answered calls passed three decoded windows on each receiver,
+36/36 total. Every window required at least ten additional packets,
+300 ms of decoded duration and 0.0001 additional audio energy. The
+driver checked branch and wake correlation before discarding identifiers.
+The candidate receiver accepted 42 signed events with zero errors. The
+[audit](../scripts/dual_device_audit.py) checks ordered frame markers
+and counts. Raw SIP identifiers and wake tokens are absent from the logs.
+Wake totals rely on the driver's assertions. This exercises real WS,
+Asterisk and media with a simulated push receiver. It does not prove
+two simultaneous handset wakes or push-provider delivery.
+
+In network-disabled Linux Docker run the following from `scripts/` with
+the nine private logs mounted read-only at `/evidence`.
+
+```sh
+python3 -B -m unittest test_dual_device_audit test_transfer_media_audit test_transfer_audit test_call_suite_audit
+python3 -B dual_device_audit.py /evidence
+```
+
+Both exited 0. All 54 tests passed. For each release the gate counted
+37 successful registrations before PASS, 27 successful cleanup exchanges,
+11 device INVITEs and seven paired wake and cancellation events. Overflow
+is a separate assertion and is excluded from those nine logs.
+
+After both runs the orchestrator restored the ACK release with its
+original policy, gateway and journal. All 19 lab services were running.
+The edge was non-root with zero restarts. The PBX returned to five
+contacts, zero channels and zero calls. The temporary receiver, key,
+overrides in use, uploaded image archive, disposable remote images and
+SSH forwards were removed. The 19:33 local cleanup review by Terra 6.1
+low found no disposable resources and recovered zero bytes.
+
 ### Basic Compose entry point
 
 On 2026-12-26 Terra 6.1 supplied the Compose services and probe entry
