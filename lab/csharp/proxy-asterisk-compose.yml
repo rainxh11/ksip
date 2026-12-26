@@ -16,6 +16,14 @@ services:
     volumes: ["${KSIP_CSHARP_LAB_ROOT}/artifacts/csharp-proxy/${LAB_TARGET}:/artifacts"]
   capture-b:
     volumes: ["${KSIP_CSHARP_LAB_ROOT}/artifacts/csharp-proxy/${LAB_TARGET}:/artifacts"]
+  capture-ingress:
+    build:
+      context: ../..
+      dockerfile: lab/asterisk/Dockerfile
+    entrypoint: ["tcpdump", "--immediate-mode", "-i", "any", "-U", "-s", "0", "-w", "/artifacts/ingress.pcap", "udp dst port 5060 and dst host 172.29.83.10"]
+    cap_add: [NET_RAW]
+    network_mode: service:ksip
+    volumes: ["${KSIP_CSHARP_LAB_ROOT}/artifacts/csharp-proxy/${LAB_TARGET}:/artifacts"]
   probe:
     entrypoint: ["sh", "/lab/proxy-check.sh"]
     volumes:

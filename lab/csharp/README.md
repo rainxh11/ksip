@@ -25,8 +25,9 @@ supplied component read-only and uses the supplied image for KSIP.
 The first two isolated runs reuse the Asterisk SIPp answer, busy, CANCEL and
 PCMU echo checks, and capture signaling at both PBXs. Each maps the same guest
 target to a different native upstream. The first also sends an INVITE from
-an untrusted source and an unknown target from the trusted source, requiring
-403 and no packet at either PBX for both. The third
+an untrusted source and an unknown target from the trusted source. The first
+must be silently dropped and the second must receive 403. Captures must show
+both requests arriving at KSIP and neither at either PBX. The third
 uses Asterisk's serial 503-to-answer scenario. The fourth reuses the controlled
 peer suite for serial denial/retry, parallel sibling cancellation, crossed
 2xx and negative aggregation. Run these fixed-subnet suites sequentially and

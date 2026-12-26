@@ -1,4 +1,4 @@
-"""Check that a routed INVITE from an untrusted UDP source cannot relay."""
+"""Prove the INVITE arrived and did not reach either PBX."""
 import socket
 import subprocess
 import sys
@@ -16,32 +16,40 @@ request = (
     'From: <sip:caller@sip.lab.invalid>;tag=deny\r\n'
     f'To: <sip:{user}@sip.lab.invalid>\r\n'
     f'Call-ID: {callid}\r\nCSeq: 1 INVITE\r\n'
+    f'Contact: <sip:caller@{ip}:{port}>\r\n'
     'Max-Forwards: 70\r\nContent-Length: 0\r\n\r\n'
 ).encode('ascii')
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
     sock.bind((ip, port))
-    sock.settimeout(0.5)
-    deadline = time.monotonic() + 30
+    sock.sendto(request, ('172.29.83.10', 5060))
+    deadline = time.monotonic() + 3
     while True:
-        assert time.monotonic() < deadline, 'no denial within 30 seconds'
-        sock.sendto(request, ('172.29.83.10', 5060))
+        sock.settimeout(max(0.001, deadline - time.monotonic()))
         try:
             response, source = sock.recvfrom(65535)
         except TimeoutError:
-            continue
-        assert source == ('172.29.83.10', 5060), source
-        if not response.startswith(b'SIP/2.0 100 '):
+            assert not trusted, 'no response for trusted unknown user'
             break
-assert response.startswith(b'SIP/2.0 403 '), response
-assert callid.encode('ascii') in response, response
+        assert not time.monotonic() > deadline, 'response deadline exceeded'
+        assert source == ('172.29.83.10', 5060), source
+        assert trusted, f'untrusted source received a response: {response!r}'
+        assert callid.encode('ascii') in response, response
+        if response.startswith(b'SIP/2.0 100 '):
+            continue
+        assert response.startswith(b'SIP/2.0 403 '), response
+        break
 time.sleep(1)
-for name in ('a', 'b'):
+for name in ('ingress', 'a', 'b'):
     capture = subprocess.run(
         ['tcpdump', '-A', '-nn', '-r', f'/artifacts/{name}.pcap'],
         check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     ).stdout
-    assert callid.encode('ascii') not in capture, f'{label} call appeared at PBX {name}'
+    if name == 'ingress':
+        assert callid.encode('ascii') in capture, f'{label} call did not arrive at KSIP'
+    else:
+        assert callid.encode('ascii') not in capture, f'{label} call appeared at PBX {name}'
+outcome = 'received 403' if trusted else 'silently dropped'
 Path(f'/artifacts/{label}.txt').write_text(
-    f'{callid}: {label} received 403; no packet at either PBX\n', encoding='utf-8'
+    f'{callid}: {label} {outcome}; no packet at either PBX\n', encoding='utf-8'
 )
 print(f'PASS {label} denied; no PBX packet', flush=True)

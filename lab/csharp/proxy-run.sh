@@ -25,13 +25,16 @@ for target in a b group; do
     trap cleanup EXIT
     compose up -d --build ksip capture-a capture-b
     if [ "$target" = a ]; then
+      compose up -d --build capture-ingress
+    fi
+    compose up --build --no-deps --abort-on-container-exit --exit-code-from probe probe
+    if [ "$target" = a ]; then
       compose up -d --build --no-deps deny
-      deny_id=$(compose ps -q deny)
+      deny_id=$(compose ps -aq deny)
       deny_status=$(docker wait "$deny_id")
       compose logs --no-color deny > "artifacts/csharp-proxy/$target/deny-output.txt" 2>&1
       [ "$deny_status" = 0 ] || { echo "untrusted ingress check failed (exit $deny_status)" >&2; exit 1; }
     fi
-    compose up --build --no-deps --abort-on-container-exit --exit-code-from probe probe
   )
 done
 (
