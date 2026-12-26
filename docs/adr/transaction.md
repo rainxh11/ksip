@@ -20,6 +20,32 @@ finals after branches finish, prefers a 6xx, forwards 2xx responses and cancels
 pending siblings. It preserves each accepted dialog's peer and Contact. Dormant
 and completed branches are bounded; groups expire if their peers never finish.
 
+## Dialog ACKs and refused media changes
+
+A dialog records the last successfully accepted INVITE CSeq in each
+direction. Zero is a valid CSeq. Matching the tags and endpoints alone
+cannot authorize an ACK. Pending and failed re-INVITEs do not advance
+the accepted sequence. The transaction layer consumes the matching
+non-2xx ACK locally. The ACK for an accepted INVITE must address its
+Contact and use the pinned route and flow.
+
+A locally generated timeout can precede a real 2xx. While the transaction
+is retained, that 2xx can still be acknowledged at its own Contact.
+An older transaction cannot overwrite the targets of a later successful
+refresh. The engine uses its native transaction order across directions,
+since the two endpoints have independent CSeq spaces. After transaction
+expiry, only the latest accepted sequence per direction remains eligible.
+
+In the UDP media profile, KSIP refuses unsupported SDP changes with 488
+on the established dialog. A matching UPDATE requires a ready relay,
+a live dialog, the exact target and route, a newer CSeq and a single
+UDP Via. It neither dispatches a guest nor changes the media reservation,
+dialog lifetime or accepted sequence. Invalid and ambiguous messages are
+dropped. The [media lab](../../lab/media/README.md) checks that neither
+failed offer reaches Asterisk, that audio continues on the same ports
+and that BYE releases the relay. This covers refusal of SDP changes only.
+It does not implement successful renegotiation or early-dialog UPDATE.
+
 ## One authorized redirect
 
 An operator can add `redirect_domain = "redirect.invalid"` to
