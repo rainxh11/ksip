@@ -15,10 +15,9 @@ Content-Length: 0
   <recv response="100" optional="true" />
   <recv response="401">
     <action>
-      <ereg regexp="[Ww][Ww][Ww]-[Aa]uthenticate:[[:space:]]*Digest realm=&quot;fork-a&quot;, nonce=&quot;first&quot;" search_in="msg" check_it="true" assign_to="1" />
-      <ereg regexp="[Pp]roxy-[Aa]uthenticate:[[:space:]]*Digest realm=&quot;fork-b&quot;, nonce=&quot;second&quot;" search_in="msg" check_it="true" assign_to="2" />
-      <ereg regexp="[Tt]o:[^&#10;]*;tag=fork-a" search_in="msg" check_it="true" assign_to="3" />
-      <log message="Verified synthetic challenges: [$1]; [$2]; [$3]" />
+      <ereg regexp="Digest realm=[[:punct:]]fork-a[[:punct:]], nonce=[[:punct:]]first[[:punct:]]" search_in="hdr" header="WWW-Authenticate:" check_it="true" assign_to="1" />
+      <ereg regexp="Digest realm=[[:punct:]]fork-b[[:punct:]], nonce=[[:punct:]]second[[:punct:]]" search_in="hdr" header="Proxy-Authenticate:" check_it="true" assign_to="2" />
+      <ereg regexp=";tag=fork-a([[:space:]]|$)" search_in="hdr" header="To:" check_it="true" assign_to="3" />
     </action>
   </recv>
   <send><![CDATA[
@@ -32,4 +31,5 @@ Max-Forwards: 70
 Content-Length: 0
 
 ]]></send>
+  <Reference variables="1,2,3" />
 </scenario>

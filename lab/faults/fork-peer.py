@@ -34,6 +34,10 @@ def respond(packet, code, reason, tag=None, contact=False):
             if name == 'To' and tag and not re.search(r'(?i);tag=', value):
                 value += f';tag={tag}'
             lines.append(f'{name}: {value}')
+    if code == 401:
+        lines.append('WWW-Authenticate: Digest realm="fork-a", nonce="first"')
+    elif code == 407:
+        lines.append('Proxy-Authenticate: Digest realm="fork-b", nonce="second"')
     if contact:
         lines.extend(f'Record-Route: {v}' for v in values(packet, 'Record-Route'))
         user = re.match(r'INVITE sip:([^@]+)@', packet).group(1)
@@ -79,7 +83,8 @@ while True:
                         result = {'ok': False, 'error': 'INVITE not seen'}
                     else:
                         code = int(request['code'])
-                        reason = {180: 'Ringing', 200: 'OK', 403: 'Forbidden', 404: 'Not Found',
+                        reason = {180: 'Ringing', 200: 'OK', 401: 'Unauthorized',
+                                  403: 'Forbidden', 404: 'Not Found', 407: 'Proxy Authentication Required',
                                   486: 'Busy Here', 487: 'Request Terminated', 503: 'Service Unavailable'}[code]
                         respond(invites[callid], code, reason, f'fork-{NAME}', code in (180, 200))
                         save()

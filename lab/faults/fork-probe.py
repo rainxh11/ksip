@@ -2,6 +2,7 @@
 import json
 import re
 import socket
+import subprocess
 import time
 import traceback
 import uuid
@@ -205,6 +206,42 @@ def ready():
     raise AssertionError('fork lab not ready within 30 seconds')
 
 
+def sipp_challenge():
+    callid = f'fork-auth-{uuid.uuid4().hex}@lab.invalid'
+    args = [
+        'sipp', f'{KSIP[0]}:{KSIP[1]}', '-sf', '/lab/fork-challenge.xml',
+        '-i', SOURCE[0], '-p', str(SOURCE[1]), '-cid_str', callid, '-m', '1',
+        '-timeout', '15s', '-timeout_error', '-nostdin', '-trace_msg',
+        '-message_file', str(OUT / 'challenge-messages.log'),
+    ]
+    with (OUT / 'challenge-sipp.log').open('wb') as log:
+        process = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            primary, alternate = two_branches(callid)
+            # Release the 407 first. The UAC must still see a 401 with both fields.
+            for peer, code, expected in (('b', 407, alternate), ('a', 401, primary)):
+                reply(peer, callid, code)
+                ack = wait_event(peer, callid, 'ACK')[0]['packet']
+                assert branch(ack) == expected and field(ack, 'CSeq') == '1 ACK'
+                assert field(ack, 'To').endswith(f';tag=fork-{peer}')
+            result = process.wait(timeout=16)
+            assert result == 0, f'SIPp challenge scenario failed ({result})'
+            # Verify exact quoting and occurrence count independently of SIPp's
+            # XML pattern syntax. Only the synthetic peer values are expected.
+            lines = (OUT / 'challenge-messages.log').read_text().splitlines()
+            assert lines.count('SIP/2.0 401 Unauthorized') == 1
+            assert lines.count('WWW-Authenticate: Digest realm="fork-a", nonce="first"') == 1
+            assert lines.count('Proxy-Authenticate: Digest realm="fork-b", nonce="second"') == 1
+            assert lines.count('ACK sip:111@sip.lab.invalid SIP/2.0') == 1
+            for peer in PEERS:
+                assert len(events(peer, callid, 'ACK')) == 1
+                assert not events(peer, callid, 'CANCEL')
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=4)
+
+
 def check(name, fn):
     started = time.monotonic()
     try:
@@ -221,6 +258,7 @@ def check(name, fn):
 if check('ready', ready):
     for name in ('serial-deny', 'serial-retry', 'sibling-cancel', 'crossed-2xx', 'all-negative'):
         check(name, lambda name=name: run_case(name))
+    check('sipp-mixed-challenges', sipp_challenge)
 (OUT / 'results.json').write_text(json.dumps(results, indent=2) + '\n', encoding='utf-8')
 suite = ET.Element('testsuite', name='ksip-fork-faults', tests=str(len(results)), failures=str(sum(bool(r['error']) for r in results)))
 for result in results:
