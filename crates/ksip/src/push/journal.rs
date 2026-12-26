@@ -28,6 +28,7 @@ pub struct FileJournal {
     sender: Option<SyncSender<String>>,
     output: Receiver<Completion>,
     known: HashSet<String>,
+    cancel_slots: HashSet<String>,
     outstanding: usize,
     failed: bool,
     worker: Option<JoinHandle<()>>,
@@ -38,6 +39,14 @@ fn valid_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+}
+fn effect_suffix<'a>(id: &'a str, prefix: &str) -> Option<&'a str> {
+    let suffix = id.strip_prefix(prefix)?;
+    (suffix.len() == 64
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    .then_some(suffix)
 }
 impl FileJournal {
     /// The parent directory must already exist and be private (mode 0700 or
@@ -118,6 +127,7 @@ impl FileJournal {
             sender: Some(sender),
             output,
             known,
+            cancel_slots: HashSet::new(),
             outstanding: 0,
             failed: false,
             worker: Some(worker),
@@ -134,7 +144,18 @@ impl FileJournal {
         if self.known.contains(id) {
             return Err(Error::Duplicate);
         }
-        if self.known.len() >= MAX_IDS || self.outstanding >= QUEUE {
+        let wake_cancel = effect_suffix(id, "wake:").map(|suffix| format!("cancel:{suffix}"));
+        if wake_cancel
+            .as_ref()
+            .is_some_and(|cancel| self.known.contains(cancel))
+        {
+            return Err(Error::Duplicate);
+        }
+        let consumes_slot = self.cancel_slots.contains(id);
+        let added_slots = usize::from(wake_cancel.is_some()) + 1 - usize::from(consumes_slot);
+        if self.known.len() + self.cancel_slots.len() + added_slots > MAX_IDS
+            || self.outstanding >= QUEUE
+        {
             return Err(Error::Full);
         }
         match self
@@ -145,11 +166,23 @@ impl FileJournal {
         {
             Ok(()) => {
                 self.known.insert(id.to_owned());
+                if consumes_slot {
+                    self.cancel_slots.remove(id);
+                }
+                if let Some(cancel) = wake_cancel {
+                    self.cancel_slots.insert(cancel);
+                }
                 self.outstanding += 1;
                 Ok(())
             }
             Err(TrySendError::Full(_)) => Err(Error::Full),
             Err(TrySendError::Disconnected(_)) => Err(Error::Unavailable),
+        }
+    }
+    /// Release only a live wake's transient cancel capacity after a definitive no-send.
+    pub(super) fn release_cancel_slot(&mut self, wake_id: &str) {
+        if let Some(suffix) = effect_suffix(wake_id, "wake:") {
+            self.cancel_slots.remove(&format!("cancel:{suffix}"));
         }
     }
     pub fn try_recv(&mut self) -> Option<Completion> {
@@ -216,6 +249,114 @@ mod tests {
         assert_eq!(recv(&mut reopened).result, Ok(()));
         drop(reopened);
         assert_eq!(fs::read_to_string(&path).unwrap(), "effect-1\neffect-2\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
+    fn seed(path: &Path, count: usize) {
+        let content: String = (0..count).map(|i| format!("seed-{i}\n")).collect();
+        fs::write(path, content).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fn effect(kind: &str, digit: char) -> String {
+        format!("{kind}:{}", digit.to_string().repeat(64))
+    }
+    #[test]
+    fn cancel_capacity_is_reserved_across_interleaved_admissions() {
+        let dir = directory();
+        let path = dir.join("effects");
+        seed(&path, MAX_IDS - 3);
+        let mut j = FileJournal::open(&path).unwrap();
+        let wake = effect("wake", 'a');
+        let cancel = effect("cancel", 'a');
+        j.reserve(&wake).unwrap();
+        assert_eq!(j.reserve(&wake), Err(Error::Duplicate));
+        assert_eq!(recv(&mut j).result, Ok(()));
+        assert_eq!(j.reserve(&effect("wake", 'b')), Err(Error::Full));
+        j.reserve("registration").unwrap();
+        assert_eq!(recv(&mut j).result, Ok(()));
+        assert_eq!(j.reserve("unrelated"), Err(Error::Full));
+        assert_eq!(j.reserve(&effect("cancel", 'b')), Err(Error::Full));
+        j.reserve(&cancel).unwrap();
+        assert_eq!(j.reserve(&cancel), Err(Error::Duplicate));
+        assert_eq!(recv(&mut j).result, Ok(()));
+        drop(j);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn single_free_slot_rejects_wake_without_mutation() {
+        let dir = directory();
+        let path = dir.join("effects");
+        seed(&path, MAX_IDS - 1);
+        let mut j = FileJournal::open(&path).unwrap();
+        let wake = effect("wake", 'a');
+        assert_eq!(j.reserve(&wake), Err(Error::Full));
+        assert!(!j.known.contains(&wake));
+        assert!(j.cancel_slots.is_empty());
+        j.reserve("registration").unwrap();
+        assert_eq!(recv(&mut j).result, Ok(()));
+        drop(j);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn full_queue_does_not_change_reservations() {
+        let dir = directory();
+        let path = dir.join("effects");
+        let mut j = FileJournal::open(&path).unwrap();
+        let wake = effect("wake", 'a');
+        let cancel = effect("cancel", 'a');
+        j.reserve(&wake).unwrap();
+        assert_eq!(recv(&mut j).result, Ok(()));
+        j.outstanding = QUEUE;
+        assert_eq!(j.reserve(&cancel), Err(Error::Full));
+        assert!(!j.known.contains(&cancel));
+        assert!(j.cancel_slots.contains(&cancel));
+        assert_eq!(j.reserve(&effect("wake", 'b')), Err(Error::Full));
+        assert_eq!(j.cancel_slots.len(), 1);
+        j.outstanding = 0;
+        j.reserve(&cancel).unwrap();
+        assert_eq!(recv(&mut j).result, Ok(()));
+        drop(j);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn restart_does_not_hold_capacity_for_historical_wake() {
+        let dir = directory();
+        let path = dir.join("effects");
+        seed(&path, MAX_IDS - 2);
+        let wake = effect("wake", 'a');
+        let mut j = FileJournal::open(&path).unwrap();
+        j.reserve(&wake).unwrap();
+        assert_eq!(recv(&mut j).result, Ok(()));
+        drop(j);
+        let mut j = FileJournal::open(&path).unwrap();
+        assert_eq!(j.reserve(&wake), Err(Error::Duplicate));
+        j.reserve("registration").unwrap();
+        assert_eq!(recv(&mut j).result, Ok(()));
+        drop(j);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn preexisting_cancel_blocks_wake_and_release_preserves_record() {
+        let dir = directory();
+        let path = dir.join("effects");
+        seed(&path, MAX_IDS - 3);
+        let wake = effect("wake", 'a');
+        let cancel = effect("cancel", 'a');
+        let mut j = FileJournal::open(&path).unwrap();
+        j.reserve(&cancel).unwrap();
+        assert_eq!(recv(&mut j).result, Ok(()));
+        assert_eq!(j.reserve(&wake), Err(Error::Duplicate));
+        let wake_b = effect("wake", 'b');
+        j.reserve(&wake_b).unwrap();
+        assert_eq!(recv(&mut j).result, Ok(()));
+        assert_eq!(j.reserve("registration"), Err(Error::Full));
+        j.release_cancel_slot(&wake_b);
+        j.release_cancel_slot(&wake_b);
+        assert_eq!(j.reserve(&wake_b), Err(Error::Duplicate));
+        j.reserve("registration").unwrap();
+        assert_eq!(recv(&mut j).result, Ok(()));
+        drop(j);
+        let content = fs::read_to_string(&path).unwrap();
+        assert!(content.lines().any(|id| id == wake_b));
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]
