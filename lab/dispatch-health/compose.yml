@@ -1,0 +1,33 @@
+services:
+  dns:
+    build: {context: ../.., dockerfile: lab/dns/Dockerfile}
+    entrypoint: ["python3", "/test/dns.py"]
+    volumes: ["./:/test:ro"]
+    networks: {lab: {ipv4_address: 172.29.94.53}}
+  a:
+    build: {context: ../.., dockerfile: lab/dns/Dockerfile}
+    entrypoint: ["python3", "/test/uas.py", "a"]
+    volumes: ["./:/test:ro"]
+    networks: {lab: {ipv4_address: 172.29.94.11}}
+  b:
+    build: {context: ../.., dockerfile: lab/dns/Dockerfile}
+    entrypoint: ["python3", "/test/uas.py", "b"]
+    volumes: ["./:/test:ro"]
+    networks: {lab: {ipv4_address: 172.29.94.12}}
+  ksip:
+    image: ksip:dispatch
+    command: ["--config", "/test/server.toml"]
+    environment: {NO_COLOR: "1"}
+    volumes:
+      - "./server.toml:/test/server.toml:ro"
+      - "../../artifacts/proxy.wasm:/test/router.wasm:ro"
+    networks: {lab: {ipv4_address: 172.29.94.10}}
+  probe:
+    build: {context: ../.., dockerfile: lab/dns/Dockerfile}
+    entrypoint: ["python3", "/test/probe.py"]
+    volumes: ["./:/test:ro"]
+    networks: {lab: {ipv4_address: 172.29.94.20}}
+networks:
+  lab:
+    internal: true
+    ipam: {config: [{subnet: 172.29.94.0/24}]}

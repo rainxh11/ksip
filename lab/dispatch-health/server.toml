@@ -1,0 +1,30 @@
+[server]
+listen = "0.0.0.0:5060"
+workers = 2
+queue_capacity = 16
+[routing]
+component = "router.wasm"
+[application]
+domain = "sip.lab.invalid"
+[proxy]
+advertised = "172.29.94.10:5060"
+trusted_ingress = "172.29.94.20:5061"
+upstream = "172.29.94.11:5060"
+target_domain = "asterisk-a.invalid"
+[dispatcher]
+interval_ms = 500
+timeout_ms = 150
+failures = 2
+successes = 2
+[[dispatcher.members]]
+id = "a"
+nameserver = "172.29.94.53:5353"
+owner = "a.lab.invalid"
+target = "a-node.lab.invalid"
+expected = "172.29.94.11:5060"
+[[dispatcher.members]]
+id = "b"
+nameserver = "172.29.94.53:5353"
+owner = "b.lab.invalid"
+target = "b-node.lab.invalid"
+expected = "172.29.94.12:5060"
