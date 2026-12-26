@@ -182,6 +182,8 @@ pub struct WebSocketConfig {
     pub ws_listen: Option<SocketAddr>,
     pub wss: Option<WebSocketTls>,
     pub allowed_origins: Vec<String>,
+    /// Opt in to direct calls between locally registered WebSocket flows.
+    pub registrar_calls: bool,
 }
 
 pub struct WebSocketTls {
@@ -439,6 +441,8 @@ struct RawWebSocket {
     private_key: Option<String>,
     #[serde(default)]
     allowed_origins: Vec<String>,
+    #[serde(default)]
+    registrar_calls: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -971,6 +975,7 @@ fn load_websocket(
         ws_listen: raw.ws_listen,
         wss,
         allowed_origins: raw.allowed_origins,
+        registrar_calls: raw.registrar_calls,
     })
 }
 
@@ -1098,6 +1103,41 @@ impl Config {
             raw.routing.profile,
             Profile::CsharpClock | Profile::CsharpProxy
         );
+        if let Some(websocket) = raw.websocket.as_ref().filter(|ws| ws.registrar_calls) {
+            let registrar = raw.registrar.as_ref().ok_or(ConfigError(
+                "registrar websocket calls require a native registrar",
+            ))?;
+            let advertised = normalize_endpoint(registrar.advertised)?;
+            if !advertised.is_ipv4()
+                || [websocket.ws_listen, websocket.wss_listen]
+                    .into_iter()
+                    .flatten()
+                    .any(|listener| listener.port() == 0 || listener.ip() != advertised.ip())
+                || (websocket.ws_listen.is_none() && websocket.wss_listen.is_none())
+                || registrar.persistence.is_some()
+                || registrar.received_udp
+                || registrar.cluster.is_some()
+                || raw.access.is_some()
+                || raw.proxy.is_some()
+                || raw.stream.is_some()
+                || raw.outbound.is_some()
+                || raw.reload.is_some()
+                || raw.services.is_some()
+                || raw.media.is_some()
+                || raw.media_recovery.is_some()
+                || raw.media_webrtc.is_some()
+                || raw.dispatcher.is_some()
+                || raw.cdr.is_some()
+                || raw.maintenance.is_some()
+                || raw.routing.allow_edits
+                || csharp_clock
+                || scoped_profile
+            {
+                return Err(ConfigError(
+                    "incompatible registrar websocket calls configuration",
+                ));
+            }
+        }
         if matches!(raw.routing.profile, Profile::CsharpClock)
             && (raw.server.workers > 2 || raw.routing.allow_edits || raw.proxy.is_some())
         {

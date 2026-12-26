@@ -111,6 +111,13 @@ pub struct Registry {
     flows: HashMap<NonZeroU64, Flow>,
 }
 impl Registry {
+    /// Clone the bounded writer only for the exact live socket incarnation.
+    pub fn writer(&self, id: NonZeroU64) -> Option<native::Output> {
+        let flow = self.flows.get(&id)?;
+        flow.alive
+            .load(Ordering::Acquire)
+            .then(|| flow.output.clone())
+    }
     /// Reconstruct an endpoint only from an open native flow. The caller must
     /// still check the registration and recheck liveness before each send.
     pub fn flow(&self, id: NonZeroU64) -> Option<crate::access::calls::Flow> {
@@ -386,6 +393,7 @@ mod tests {
     fn wss_only_snapshot_is_labeled_and_finalized_after_worker_exit() {
         let stopping = Arc::new(AtomicBool::new(false));
         let settings = WebSocketConfig {
+            registrar_calls: false,
             ws_listen: None,
             wss: Some(ksip_config::WebSocketTls {
                 listen: "127.0.0.1:0".parse().unwrap(),
@@ -431,6 +439,7 @@ mod tests {
     fn ws_and_wss_snapshots_keep_distinct_fixed_labels() {
         let stopping = Arc::new(AtomicBool::new(false));
         let settings = WebSocketConfig {
+            registrar_calls: false,
             ws_listen: Some("127.0.0.1:0".parse().unwrap()),
             wss: Some(ksip_config::WebSocketTls {
                 listen: "127.0.0.1:0".parse().unwrap(),
@@ -490,6 +499,7 @@ mod tests {
     fn loopback_registry_limits_methods_and_reaps_disconnected_id() {
         let stop = Arc::new(AtomicBool::new(false));
         let config = WebSocketConfig {
+            registrar_calls: false,
             ws_listen: Some("127.0.0.1:0".parse().unwrap()),
             wss: None,
             allowed_origins: vec![],
