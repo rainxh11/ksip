@@ -3,10 +3,27 @@ set -eu
 : "${CARGO_TARGET_DIR:?target directory required}"
 : "${KSIP_PARKING_GENERATION_OUTPUT:?output directory required}"
 mkdir -p "$KSIP_PARKING_GENERATION_OUTPUT"
-for mode in allow deny deny-inbound trap-inbound; do
+# Stage the combined test world outside the checkout. The public WIT is unchanged.
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT HUP INT TERM
+mkdir -p "$stage/lab/parking" "$stage/wit/deferred/deps/routing"
+cp -R lab/parking/generation-guest "$stage/lab/parking/"
+cp wit/router.wit "$stage/wit/deferred/deps/routing/router.wit"
+cp wit/deferred/policy.wit "$stage/wit/deferred/policy.wit"
+cat >> "$stage/wit/deferred/policy.wit" <<'WIT'
+
+world combined {
+    include ksip:routing/router@0.1.0;
+    export policy;
+}
+WIT
+for mode in allow deny deny-inbound trap-inbound typed-allow typed-deny typed-trap typed-oversize typed-schema typed-reject typed-registration-only; do
+  case "$mode" in
+    typed-*) manifest="$stage/lab/parking/generation-guest/Cargo.toml" ;;
+    *) manifest=lab/parking/generation-guest/Cargo.toml ;;
+  esac
   KSIP_PARKING_POLICY_MODE=$mode forge build --offline --locked \
-    --manifest-path lab/parking/generation-guest/Cargo.toml \
-    --target wasm32-unknown-unknown --release
+    --manifest-path "$manifest" --target wasm32-unknown-unknown --release
   wasm-tools component new "$CARGO_TARGET_DIR/wasm32-unknown-unknown/release/ksip_ws_policy_test_guest.wasm" \
     -o "$KSIP_PARKING_GENERATION_OUTPUT/$mode.wasm"
   wasm-tools validate --features component-model "$KSIP_PARKING_GENERATION_OUTPUT/$mode.wasm"
