@@ -925,6 +925,21 @@ mod tests {
         assert_eq!(first.revision, second.revision);
         assert!(Arc::ptr_eq(&first.generation, &second.generation));
         assert!(path.is_waiting(staged.id, 1_002));
+        // Losing the exact flow while policy executes must invalidate an
+        // otherwise allowed completion without consuming the parked wait.
+        assert!(matches!(
+            path.registered(
+                &wake,
+                &event,
+                endpoint(),
+                1_002,
+                &mut devices,
+                &mut registrar,
+                |_| false
+            ),
+            Err(Error::Rejected)
+        ));
+        assert!(path.is_waiting(staged.id, 1_002));
         assert!(
             path.registered(
                 &wake,
@@ -949,6 +964,55 @@ mod tests {
             ),
             Err(Error::Missing)
         ));
+    }
+
+    #[test]
+    fn policy_allow_after_cancel_or_timeout_cannot_release_a_branch() {
+        for cancel in [false, true] {
+            let (mut registrar, mut devices, event) = register();
+            let mut path = Path::new(4).unwrap();
+            let staged = stage(&mut path, &event);
+            let wake = Wake {
+                fingerprint: fingerprint(&staged.call_id),
+                decline: false,
+            };
+            let pending = path
+                .preflight(
+                    &wake,
+                    &event,
+                    endpoint(),
+                    1_002,
+                    &mut devices,
+                    &mut registrar,
+                    |_| true,
+                )
+                .unwrap();
+            let now = if cancel {
+                path.receive(
+                    invite().derive_cancel().unwrap(),
+                    Endpoint::Udp(addr("127.0.0.1:5061")),
+                    1_003,
+                )
+                .unwrap()
+                .unwrap();
+                1_004
+            } else {
+                pending.deadline_ms
+            };
+            assert!(!path.is_waiting(pending.id, now));
+            assert!(
+                path.registered(
+                    &wake,
+                    &event,
+                    endpoint(),
+                    now,
+                    &mut devices,
+                    &mut registrar,
+                    |_| true
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]
