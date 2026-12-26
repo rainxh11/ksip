@@ -1,0 +1,8 @@
+{
+  "name": "ksip-routing",
+  "version": "0.1.0",
+  "description": "Create a KSIP routing project",
+  "bin": { "ksip-routing": "bin/ksip-routing.cjs" },
+  "files": ["bin/ksip-routing.cjs", "bin/ksip-routing.wasm", "README.md"],
+  "engines": { "node": ">=20" }
+}
