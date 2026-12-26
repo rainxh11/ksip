@@ -8,9 +8,11 @@ use std::{
     fs::{File, OpenOptions},
     io::Read,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 const MANIFEST_LIMIT: u64 = 16 * 1024;
+const FENCE_LIMIT: u64 = 1024;
 const LEGACY_WORLD: &str = "ksip:routing/router@0.1.0";
 const SCOPED_WORLD: &str = "ksip:scoped/scoped-router@0.2.0";
 
@@ -23,6 +25,7 @@ pub struct ReloadConfig {
     bootstrap_sha256: String,
     services_enabled: bool,
     scoped_grants: Option<ScopedGrantsConfig>,
+    fence: Option<Fence>,
     pub fallback_on_trap: bool,
 }
 impl fmt::Debug for ReloadConfig {
@@ -37,12 +40,40 @@ pub struct Candidate {
     pub component: Vec<u8>,
     /// True only when this signed candidate explicitly authorizes the pinned bootstrap.
     pub allow_fallback: bool,
+    // Retains the external publisher's shared lock through native activation.
+    fence_lease: Option<FenceLease>,
+}
+/// A verified restart checkpoint. Keep this value alive through activation.
+pub struct Startup {
+    pub generation: u64,
+    /// None means the configured bootstrap; Some is the verified signed artifact.
+    pub component: Option<Vec<u8>>,
+    _lease: FenceLease,
+}
+#[derive(Clone)]
+struct Fence {
+    name: String,
+    lock_name: String,
+    anchor: Arc<File>,
+}
+struct FenceLease {
+    _lock: File,
+    generation: u64,
+    sha256: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FenceRecord {
+    generation: u64,
+    sha256: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawReload {
     public_key: String,
     manifest: String,
+    /// Externally maintained, monotonic sibling checkpoint; optional and typed-only.
+    fence: Option<String>,
     #[serde(default)]
     pub(super) fallback_on_trap: bool,
 }
@@ -126,6 +157,104 @@ fn read_sibling(directory: &Path, name: &str, limit: u64) -> Result<Vec<u8>, Con
     }
 }
 
+// The fence is an externally trusted monotonic source, not a counter made
+// trustworthy by file permissions. The parent directory, checkpoint and stable
+// lock inode must be controlled by that provider; all writers cooperate with flock.
+#[cfg(target_os = "linux")]
+fn trusted_file(directory: &Path, name: &str) -> Result<File, ConfigError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(directory.join(name))
+        .map_err(|_| ConfigError("cannot open fence file"))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| ConfigError("cannot inspect fence file"))?;
+    // geteuid has no arguments or side effects and returns the effective process owner.
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_file()
+        || meta.nlink() != 1
+        || (meta.uid() != uid && meta.uid() != 0)
+        || meta.mode() & 0o022 != 0
+    {
+        return Err(ConfigError("untrusted fence file"));
+    }
+    Ok(file)
+}
+#[cfg(target_os = "linux")]
+fn trusted_directory(directory: &Path) -> Result<(), ConfigError> {
+    use std::os::unix::fs::MetadataExt;
+    let meta =
+        std::fs::metadata(directory).map_err(|_| ConfigError("cannot inspect fence directory"))?;
+    // The directory is already canonicalized; only a trusted owner may modify it.
+    let uid = unsafe { libc::geteuid() };
+    if !meta.is_dir() || (meta.uid() != uid && meta.uid() != 0) || meta.mode() & 0o022 != 0 {
+        return Err(ConfigError("untrusted fence directory"));
+    }
+    Ok(())
+}
+#[cfg(target_os = "linux")]
+fn fence_policy(directory: &Path, name: String) -> Result<Fence, ConfigError> {
+    if !valid_name(&name, ".toml", 245) {
+        return Err(ConfigError("invalid fence name"));
+    }
+    trusted_directory(directory)?;
+    let lock_name = format!("{name}.lock");
+    let lock = trusted_file(directory, &lock_name)?;
+    Ok(Fence {
+        name,
+        lock_name,
+        anchor: Arc::new(lock),
+    })
+}
+#[cfg(not(target_os = "linux"))]
+fn fence_policy(_directory: &Path, _name: String) -> Result<Fence, ConfigError> {
+    Err(ConfigError("fence requires Linux"))
+}
+#[cfg(target_os = "linux")]
+fn acquire_fence(directory: &Path, fence: &Fence) -> Result<FenceLease, ConfigError> {
+    use std::os::{fd::AsRawFd, unix::fs::MetadataExt};
+    trusted_directory(directory)?;
+    let lock = trusted_file(directory, &fence.lock_name)?;
+    let meta = lock
+        .metadata()
+        .map_err(|_| ConfigError("cannot inspect fence lock"))?;
+    let anchor = fence
+        .anchor
+        .metadata()
+        .map_err(|_| ConfigError("cannot inspect fence lock"))?;
+    if meta.dev() != anchor.dev() || meta.ino() != anchor.ino() {
+        return Err(ConfigError("fence lock changed"));
+    }
+    // A nonblocking shared flock is released automatically when this File drops.
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+        return Err(ConfigError("fence lock unavailable"));
+    }
+    let mut data = Vec::new();
+    trusted_file(directory, &fence.name)?
+        .take(FENCE_LIMIT + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| ConfigError("cannot read fence"))?;
+    if data.len() as u64 > FENCE_LIMIT {
+        return Err(ConfigError("fence too large"));
+    }
+    let text = std::str::from_utf8(&data).map_err(|_| ConfigError("invalid fence"))?;
+    let record: FenceRecord = toml::from_str(text).map_err(|_| ConfigError("invalid fence"))?;
+    if record.generation == 0 || !valid_digest(&record.sha256) {
+        return Err(ConfigError("invalid fence"));
+    }
+    Ok(FenceLease {
+        _lock: lock,
+        generation: record.generation,
+        sha256: record.sha256,
+    })
+}
+#[cfg(not(target_os = "linux"))]
+fn acquire_fence(_directory: &Path, _fence: &Fence) -> Result<FenceLease, ConfigError> {
+    Err(ConfigError("fence requires Linux"))
+}
+
 pub(crate) fn load(
     path: &Path,
     raw: RawReload,
@@ -133,6 +262,9 @@ pub(crate) fn load(
     services_enabled: bool,
     scoped_grants: Option<ScopedGrantsConfig>,
 ) -> Result<ReloadConfig, ConfigError> {
+    if raw.fence.is_some() && scoped_grants.is_none() {
+        return Err(ConfigError("fence requires scoped-v02"));
+    }
     if scoped_grants.is_some() && (raw.fallback_on_trap || services_enabled) {
         return Err(ConfigError("incompatible scoped reload policy"));
     }
@@ -148,6 +280,10 @@ pub(crate) fn load(
     let key: [u8; 32] = read_sibling(&directory, &raw.public_key, 32)?
         .try_into()
         .map_err(|_| ConfigError("invalid reload public key"))?;
+    let fence = raw
+        .fence
+        .map(|name| fence_policy(&directory, name))
+        .transpose()?;
     Ok(ReloadConfig {
         directory,
         public_key: key,
@@ -155,6 +291,7 @@ pub(crate) fn load(
         bootstrap_sha256: format!("{:x}", Sha256::digest(bootstrap)),
         services_enabled,
         scoped_grants,
+        fence,
         fallback_on_trap: raw.fallback_on_trap,
     })
 }
@@ -165,9 +302,54 @@ impl ReloadConfig {
         self.scoped_grants
     }
 
+    /// Reconcile a trusted restart fence before opening listeners. A returned
+    /// lease must remain alive until the manager has installed this generation.
+    pub fn startup(&self, config_digest: &str) -> Result<Option<Startup>, ConfigError> {
+        let Some(fence) = &self.fence else {
+            return Ok(None);
+        };
+        let lease = acquire_fence(&self.directory, fence)?;
+        if lease.generation == 1 {
+            if lease.sha256 != self.bootstrap_sha256 {
+                return Err(ConfigError("bootstrap fence mismatch"));
+            }
+            return Ok(Some(Startup {
+                generation: 1,
+                component: None,
+                _lease: lease,
+            }));
+        }
+        let active = lease.generation - 1;
+        let candidate = self.candidate_with_lease(config_digest, active, Some(lease))?;
+        let Candidate {
+            generation,
+            component,
+            fence_lease,
+            ..
+        } = candidate;
+        Ok(Some(Startup {
+            generation,
+            component: Some(component),
+            _lease: fence_lease.ok_or(ConfigError("missing fence lease"))?,
+        }))
+    }
+
     /// Read once, authenticate the exact manifest bytes, and return verified component bytes.
     /// Any failure is sanitized and must leave the current active generation unchanged.
     pub fn candidate(&self, config_digest: &str, active: u64) -> Result<Candidate, ConfigError> {
+        let lease = self
+            .fence
+            .as_ref()
+            .map(|fence| acquire_fence(&self.directory, fence))
+            .transpose()?;
+        self.candidate_with_lease(config_digest, active, lease)
+    }
+    fn candidate_with_lease(
+        &self,
+        config_digest: &str,
+        active: u64,
+        fence_lease: Option<FenceLease>,
+    ) -> Result<Candidate, ConfigError> {
         if !valid_digest(config_digest) {
             return Err(ConfigError("invalid current config digest"));
         }
@@ -216,6 +398,11 @@ impl ReloadConfig {
         if !valid_name(&manifest.component, ".wasm", 255) || !valid_digest(&manifest.sha256) {
             return Err(ConfigError("invalid reload component metadata"));
         }
+        if let Some(lease) = &fence_lease
+            && (lease.generation != manifest.generation || lease.sha256 != manifest.sha256)
+        {
+            return Err(ConfigError("candidate does not match fence"));
+        }
         let allow_fallback = match &manifest.fallback_sha256 {
             None => false,
             Some(digest)
@@ -237,6 +424,7 @@ impl ReloadConfig {
             generation: manifest.generation,
             component,
             allow_fallback,
+            fence_lease,
         })
     }
 }

@@ -18,6 +18,8 @@ struct Candidate {
     expected: u64,
     generation: Arc<Generation>,
     allow_fallback: bool,
+    // Keeps a verified fence lease until this candidate is accepted or rejected.
+    _verified: ksip_config::Candidate,
 }
 struct Pending {
     result: Receiver<Option<Candidate>>,
@@ -71,6 +73,20 @@ impl Controller {
         engine: &mut ksip_transaction::Engine,
         logger: &Logger,
     ) {
+        let live = engine.live_generations();
+        if let Some(id) = self.poll_with(manager, &live, logger) {
+            engine.set_active_generation(id);
+        }
+    }
+    /// Serialized owners may use this without a transaction Engine. Apply any
+    /// returned generation to the owner's native pin before processing events.
+    pub fn poll_with(
+        &mut self,
+        manager: &mut Manager,
+        live_generations: &[u64],
+        logger: &Logger,
+    ) -> Option<u64> {
+        let mut activated = None;
         let result = self
             .pending
             .as_ref()
@@ -87,7 +103,7 @@ impl Controller {
                         .activate(candidate.expected, candidate.generation)
                         .is_ok()
                     {
-                        engine.set_active_generation(id);
+                        activated = Some(id);
                         if candidate.allow_fallback {
                             self.approved.insert(id);
                         }
@@ -161,6 +177,7 @@ impl Controller {
                                             expected: candidate.expected,
                                             generation,
                                             allow_fallback: candidate.allow_fallback,
+                                            _verified: candidate,
                                         })
                                     })
                             })
@@ -173,7 +190,7 @@ impl Controller {
             }
         }
         if !self.draining.is_empty() && Instant::now() >= self.next_collect {
-            let retired = manager.collect(&engine.live_generations());
+            let retired = manager.collect(live_generations);
             for id in &retired {
                 event(logger, "Routing generation retired", Some(*id));
             }
@@ -183,6 +200,7 @@ impl Controller {
             }
             self.next_collect = Instant::now() + Duration::from_secs(1);
         }
+        activated
     }
 }
 impl Drop for Controller {

@@ -121,7 +121,10 @@ operator configuration before restarting, since the flag is process-local.
 This local lab uses three sibling files instead of a package archive.
 Activation and generation numbers are in memory. A restart loads the
 operator-provided bootstrap again, so the arrangement does not supply
-persistent rollback protection. It also lacks live key revocation, canary
-assignment and a hard wall-clock limit for compilation. Shutdown can wait for
+persistent rollback protection by itself. Scoped-v02 can opt into an externally
+maintained trusted monotonic checkpoint and cooperative lock, as documented in
+the [typed lab](../../lab/typed-conformance/README.md); a mutable file alone is
+not an independently trustworthy monotonic source. It also lacks live key
+revocation, canary assignment and a hard wall-clock limit for compilation. Shutdown can wait for
 the single staging worker. See [acceptance evidence](../../STATUS.md) for
 the checks that have run.

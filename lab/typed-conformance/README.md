@@ -94,9 +94,45 @@ retain their existing format. Changing ABI, grants or configuration requires a
 restart and a separately authorized startup configuration.
 
 Sequence checks apply within the running process: `expected` must equal the
-active ID and `generation` must be exactly one greater. The loader does not
-persist an anti-rollback counter across restart; a restart returns to the
-configured bootstrap generation. Do not treat this as cross-restart rollback
-protection or a production key-management procedure. The lab creates and
+active ID and `generation` must be exactly one greater. Without the optional external fence below, the loader does not persist an
+anti-rollback counter across restart and returns to the configured bootstrap
+generation. The lab is not a production key-management procedure. The lab creates and
 destroys a synthetic signing key in a temporary directory and exercises real
 HUP activation on loopback with Docker networking disabled.
+
+## Optional externally managed restart fence
+
+For a trusted external monotonic publisher, add `fence = "fence.toml"` to the
+scoped-v02 `[reload]` table. The file and the stable sibling
+`fence.toml.lock` must be regular, single-link files owned by root or the
+service user and not group/other writable; their parent directory must also
+be owned by root or the service user and not group/other writable. The
+checkpoint is strict TOML with no other fields:
+
+```toml
+generation = 2
+sha256 = "<64 lowercase hex characters of the authorized component>"
+```
+
+A separate trusted publisher must retain an actually monotonic value across
+process and host restarts; an ordinary file and its permissions cannot by
+themselves prevent a privileged or compromised writer from rolling it back.
+All publishers must take an exclusive `flock` on the stable lockfile, publish
+the signed manifest, detached signature and exact component, then atomically
+replace and durably sync the checkpoint and directory before releasing the
+lock and issuing HUP. Never replace the lockfile itself. The server acquires a
+nonblocking shared lock during verification and holds it through activation;
+a busy or invalid fence rejects the candidate without changing active state.
+
+At startup, checkpoint 1 must match the configured bootstrap digest. A later
+checkpoint must match the current signed manifest's exact generation and
+component digest; the server verifies and instantiates it before binding, or
+exits without listening. A crash after the trusted publisher advances the
+checkpoint but before HUP therefore reconciles to the already authorized
+candidate on restart, or fails closed if publication was incomplete. Numeric
+replay is rejected against the externally retained generation. This protection
+depends entirely on the provider's monotonicity, durable writes and cooperative
+locking; a restored or equivocated external checkpoint is outside the guarantee.
+The optional fence is currently scoped-v02 only and never enables fallback.
+The loopback test covers process restart and abrupt process termination, not
+power-loss durability or an independent monotonic hardware service.

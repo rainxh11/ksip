@@ -371,3 +371,92 @@ fn scoped_reload_requires_false_grants_to_be_explicit_too() {
         assert!(reload.candidate(&config.config_digest, 1).is_err());
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn externally_fenced_startup_and_candidate_hold_lock_and_fail_closed() {
+    use std::os::{
+        fd::AsRawFd,
+        unix::fs::{PermissionsExt, symlink},
+    };
+    let lab = Lab::new();
+    let base = BASE.replace("component='router.wasm'", "component='router.wasm'\nprofile='scoped-v02'\nallow_edits=true\n[routing.scoped_grants]\nread_request_uri=true\nrewrite_request_uri=true\nappend_header=true\nrelay=true");
+    let reload_text = RELOAD.replace(
+        "manifest='candidate.toml'",
+        "manifest='candidate.toml'\nfence='fence.toml'",
+    );
+    let fence = lab.dir.join("fence.toml");
+    let lock = lab.dir.join("fence.toml.lock");
+    fs::write(&lock, b"").unwrap();
+    let bootstrap_sha = format!("{:x}", Sha256::digest(b"initial component"));
+    fs::write(&fence, format!("generation=1\nsha256='{bootstrap_sha}'\n")).unwrap();
+    let config = lab.config(&format!("{base}{reload_text}")).unwrap();
+    let reload = config.reload.as_ref().unwrap();
+    let startup = reload.startup(&config.config_digest).unwrap().unwrap();
+    assert_eq!(startup.generation, 1);
+    assert!(startup.component.is_none());
+    let writer_lock = std::fs::File::open(&lock).unwrap();
+    // A separate descriptor cannot acquire an exclusive publisher lock during startup.
+    assert_ne!(
+        unsafe { libc::flock(writer_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    drop(startup);
+    assert_eq!(
+        unsafe { libc::flock(writer_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    let candidate_sha = format!("{:x}", Sha256::digest(b"candidate component"));
+    fs::write(&fence, format!("generation=2\nsha256='{candidate_sha}'\n")).unwrap();
+    assert_eq!(
+        unsafe { libc::flock(writer_lock.as_raw_fd(), libc::LOCK_UN) },
+        0
+    );
+    let signed = format!(
+        "{}[scoped_grants]\nread_request_uri=true\nrewrite_request_uri=true\nappend_header=true\nrelay=true\n",
+        lab.manifest(&config.config_digest).replace(
+            "ksip:routing/router@0.1.0",
+            "ksip:scoped/scoped-router@0.2.0"
+        )
+    );
+    lab.sign(&signed);
+    let candidate = reload.candidate(&config.config_digest, 1).unwrap();
+    assert_eq!(candidate.generation, 2);
+    assert_ne!(
+        unsafe { libc::flock(writer_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    drop(candidate);
+    let startup = reload.startup(&config.config_digest).unwrap().unwrap();
+    assert_eq!(startup.generation, 2);
+    assert_eq!(
+        startup.component.as_deref(),
+        Some(b"candidate component".as_slice())
+    );
+    drop(startup);
+    assert_eq!(
+        unsafe { libc::flock(writer_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
+    );
+    assert!(reload.candidate(&config.config_digest, 1).is_err());
+    assert_eq!(
+        unsafe { libc::flock(writer_lock.as_raw_fd(), libc::LOCK_UN) },
+        0
+    );
+    fs::write(&fence, "generation=2\nsha256='invalid'\n").unwrap();
+    assert!(reload.startup(&config.config_digest).is_err());
+    fs::write(&fence, format!("generation=2\nsha256='{candidate_sha}'\n")).unwrap();
+    fs::set_permissions(&fence, fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(reload.startup(&config.config_digest).is_err());
+    fs::remove_file(&fence).unwrap();
+    symlink("candidate.toml", &fence).unwrap();
+    assert!(reload.startup(&config.config_digest).is_err());
+    fs::remove_file(&fence).unwrap();
+    fs::write(&fence, format!("generation=2\nsha256='{candidate_sha}'\n")).unwrap();
+    fs::remove_file(&lock).unwrap();
+    fs::write(&lock, b"").unwrap();
+    assert!(
+        reload.startup(&config.config_digest).is_err(),
+        "replaced lock inode accepted"
+    );
+}

@@ -2,7 +2,7 @@
 mod access;
 mod reload;
 pub use access::{AccessAccount, AccessConfig, IntrospectionConfig, PushConfig};
-pub use reload::{Candidate, ReloadConfig};
+pub use reload::{Candidate, ReloadConfig, Startup as ReloadStartup};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{

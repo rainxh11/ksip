@@ -87,10 +87,26 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let address = listen
         .or_else(|| config.as_ref().map(|c| c.listen))
         .unwrap_or("0.0.0.0:5060".parse()?);
+    // Hold a trusted restart-fence lease until the matching generation and
+    // native transaction owner are installed. No listener is opened first.
+    let restart = match config.as_ref() {
+        Some(config) => config
+            .reload
+            .as_ref()
+            .map(|r| r.startup(&config.config_digest))
+            .transpose()?
+            .flatten(),
+        None => None,
+    };
     // Compile and instantiate the explicitly selected ABI before opening any listener.
     let (prepared, typed_prepared) = if let Some(config) = config.as_ref() {
+        let startup_generation = restart.as_ref().map_or(1, |fence| fence.generation);
+        let component = restart
+            .as_ref()
+            .and_then(|fence| fence.component.as_deref())
+            .unwrap_or(&config.component);
         let initialization = ksip_runtime::Initialization {
-            generation: 1,
+            generation: startup_generation,
             config_json: config.config_json.clone(),
             config_digest: config.config_digest.clone(),
             state_schema: 1,
@@ -102,8 +118,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 append_header: grants.append_header,
                 relay: grants.relay,
             };
-            let generation = Generation::stage_typed(&config.component, &initialization, 1, grants)
-                .map_err(|_| "typed component validation failed")?;
+            let generation =
+                Generation::stage_typed(component, &initialization, startup_generation, grants)
+                    .map_err(|_| "typed component validation failed")?;
             (None, Some(generation))
         } else {
             let runtime = if config.csharp_clock {
@@ -281,6 +298,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    if let (Some(engine), Some(manager)) = (engine.as_mut(), generations.as_ref()) {
+        engine.set_active_generation(manager.active().id);
+    }
+    drop(restart);
     let reload = match (
         config.as_ref().and_then(|config| config.reload.as_ref()),
         generations.as_ref(),
@@ -300,7 +321,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 "SIP",
                 None,
                 "Routing generation activated",
-                &[("generation", 1_u64.into())],
+                &[("generation", generations.active().id.into())],
             );
             Some(crate::reload::Controller::new(
                 reload.clone(),
