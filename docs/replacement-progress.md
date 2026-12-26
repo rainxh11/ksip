@@ -23,6 +23,46 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Media session expiry and lost control replies
+
+Sol 6.1 added [lifetime regressions](../crates/transaction/tests/media_lifetime.rs)
+in `e6ccc1c`, the [NG fault lab](../lab/media-fault/README.md) in
+`286ddbf` and a real relay expiry test in `dd0a2d9`. The orchestrator
+reviewed and integrated the transaction changes in `b74dd22` and
+host coordinator changes in `a27b76d`. The [ownership rules and
+reproduction steps](adr/rtpengine.md#expiry-and-definite-non-delivery)
+distinguish definitely unsent offers from uncertain operations.
+
+Against the `38a667e` archive the final lifetime suite failed four
+of five tests in a separate target directory, exit 101. After the
+INVITE transactions drained, the public scheduler returned no deadline
+for normal, delayed and forked dialogs. A separate explicit rejection
+of the first SIP send in the engine API left the relay without cleanup.
+The server's periodic tick already checked dialog expiry, and its
+dispatcher configuration excludes media. These are engine API findings.
+The first shared-target candidate run reused the earlier compiled
+transaction library and reproduced the original three failures. A scoped
+`forge clean --offline -p ksip-transaction` rebuild passed. The initial
+network-disabled full run exited 101 in the two private-address discovery
+tests in `media_late_proof`. The full run on a Linux Docker bridge passed.
+
+| Orchestrator verification in Linux Docker | Observed result |
+|---|---|
+| Forge v0.2.2 `fmt --all -- --check`, `clippy --locked --offline --workspace --all-features --all-targets -- -D warnings`, `test --offline --locked --workspace --all-features --quiet`, `build --offline --locked -p ksip --bin ksip --features browser-edge` | Exit 0, 799 passed, 18 isolated. Includes 5 lifetime tests, 18 fork media tests and 25 host media tests. |
+| `forge test --locked --offline -p ksip -p ksip-ws-edge --all-features -- --ignored --test-threads=1 --nocapture` with the original isolated guests, plus live `ksip-media` profiles `--lib` and `--test rtp_flow` | Exit 0. All 12 isolated host and 5 relay tests passed. |
+| MED-06 · `forge test --offline --locked -p ksip --test media_expiry -- --ignored --test-threads=1 --nocapture` | Exit 0. One more isolated test, 817 Rust tests in total. The production engine and coordinator delivered 10 PCMU packets each way before and just short of one hour on a controlled monotonic clock. With no BYE, expiry deleted the real session. Independent NG queries found it absent. Subsequent RTP and stale completions did not revive it. This is not a wall-clock soak. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:media-a27b76d .` | Exit 0. Alpine 10001:10001, 40,538,080 bytes, image ID `sha256:16ff0144c4f6429a507f41244e6647ff93f4315a4982388c0e193dfcbe145f21`. |
+| MED-07 · `sh lab/media-fault/run.sh` with `KSIP_MEDIA_FAULT_SERVER_IMAGE` set explicitly and validated proxy guest | Exit 0. The committed probe passed 6/6 on both `ksip:ack-85625ff` and `ksip:media-a27b76d`. The latter returned 500 after 1.076 s for a lost successful offer reply and 1.097 s for an unreachable NG destination. One offer and one cleanup attempt per failed call, no downstream SIP, successful PCMU on the next call and no remaining real session. Packet captures verified the positive NG query before the lost-reply cleanup. |
+| [Asterisk media](../lab/media/README.md) and [fork profiles](../lab/media-fork/README.md) with the candidate and proxy guest | Exit 0. NG smoke, all eight Asterisk media cases and seven fork scenarios passed. Two unanswered branches yielded one 408 after 32.005 s and no remaining relay sessions. |
+
+The fault lab verifies behavior shared with the earlier image. The
+unit tests separately exercise queue refusal, an already waiting
+delete, and uncertainty during cleanup. An unanswered delete remains
+reserved in the bounded in-memory journal. The fixture's independent
+query does not clear that reservation. No crash recovery or automatic
+reconciliation credit is granted. The Saylo access deployment and the
+strict early-CANCEL comparison are unchanged.
+
 ### ACK routing and rejected media refreshes
 
 Sol 6.1 supplied the packet assertions in `d39eee7`, the ACK regressions

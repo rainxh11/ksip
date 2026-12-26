@@ -34,6 +34,46 @@ work is stopped rather than starting new cleanup; RTPengine's external expiry
 is needed for any allocations that remain. An ambiguous delete remains in the
 journal until process restart.
 
+## Expiry and definite non-delivery
+
+The engine reports the earliest live dialog expiry to its scheduler even
+after the SIP transactions have drained. A single late timer wake can
+expire both a fork branch and its dialog. The tagged session must be
+removed before the branch-wide cleanup is released. An uncertain tagged
+delete cannot authorize removal of the base reservation. A failed first
+local send in the single-branch Engine API schedules cleanup at the end
+of the response retention window. The server configuration keeps the
+dispatcher and media profiles separate.
+
+For ordinary offers the coordinator keeps evidence of a definite queue
+or preparation failure within the session limit. An exact cleanup with
+the same Call-ID, From tag, owner and generation and a newer revision
+consumes that evidence without contacting RTPengine. A delete that was
+already waiting behind the same unsent offer completes locally through
+its original job token. A timeout after a send cannot take this path.
+The [fault lab](../../lab/media-fault/README.md) verifies real allocation,
+one compensating delete after loss of the offer reply, an unreachable
+control port, and a separate successful call.
+
+To exercise [dialog expiry](../../crates/ksip/tests/media_expiry.rs)
+with real RTPengine, run the following on a Linux Docker host with the
+KSIP development and relay images prepared. Use the repository root,
+a free media lab subnet and an unused project. The test advances the
+engine clock, while NG operations and audio use actual UDP sockets.
+
+```sh
+set -eu
+project="ksip-expiry-$$"
+compose() { docker compose -p "$project" -f lab/media/compose.yml "$@"; }
+trap 'compose down' EXIT
+compose up --no-build --pull never -d rtpengine
+docker run --rm --network "${project}_lab" --ip 172.29.92.21 --cap-drop ALL \
+  -v "$PWD:/workspace" -w /workspace -v ksip-cache:/cache \
+  -v ksip-registry:/cache/cargo -e KSIP_MEDIA_EXPIRY_IP=172.29.92.21 \
+  -e KSIP_MEDIA_EXPIRY_RELAY=172.29.92.12:2223 ksip-dev:0.2.2 \
+  sh -ec 'forge test --offline --locked -p ksip --test media_expiry -- --ignored --test-threads=1 --nocapture'
+```
+
 ## Delayed offers
 
 Set `delayed_offer = true` in `[media]` only for a fixed single-peer UDP

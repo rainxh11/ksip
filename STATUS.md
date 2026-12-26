@@ -13,6 +13,13 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- Sol 6.1 and the orchestrator verified native expiry and NG reply
+  loss on local `ksip:media-a27b76d`. The [MED-06 and MED-07 evidence](docs/replacement-progress.md#media-session-expiry-and-lost-control-replies)
+  covers 817 Rust tests, six fault checks, eight Asterisk media checks
+  and seven fork cases. An unanswered delete retains its reservation.
+  The next media gate is reconciliation after an uncertain delete.
+  The early-CANCEL comparison remains 3/4.
+
 - The private Saylo test edge runs `ksip:ack-85625ff` as 10001:10001.
   The previous image `ksip:close-5d7b86d` and its policy are available
   for rollback. Preserve the 65,536-ID journal. On the first run
