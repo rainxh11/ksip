@@ -388,7 +388,14 @@ impl PolicyWorker {
         resume: Option<ParkingResume>,
     ) -> Result<(), SubmitError> {
         self.submit_registered_route(
-            id, revision, request, peer, authenticated, active_user, deadline, generation,
+            id,
+            revision,
+            request,
+            peer,
+            authenticated,
+            active_user,
+            deadline,
+            generation,
             resume.map_or(Route::Incoming, Route::Resume),
         )
     }
@@ -412,7 +419,14 @@ impl PolicyWorker {
             return Err(SubmitError::Invalid);
         }
         self.submit_registered_route(
-            id, revision, request, peer, authenticated, active_user, deadline, generation,
+            id,
+            revision,
+            request,
+            peer,
+            authenticated,
+            active_user,
+            deadline,
+            generation,
             Route::LiveFork(registration_revision),
         )
     }
@@ -786,7 +800,8 @@ mod tests {
     #[test]
     #[ignore = "requires components from lab/parking/build-generations.sh"]
     fn live_fork_requires_both_grants_and_preserves_exports() {
-        let dir = std::path::PathBuf::from(std::env::var_os("KSIP_PARKING_GENERATION_OUTPUT").unwrap());
+        let dir =
+            std::path::PathBuf::from(std::env::var_os("KSIP_PARKING_GENERATION_OUTPUT").unwrap());
         let init = Initialization {
             generation: 1,
             config_json: b"{}".to_vec(),
@@ -794,7 +809,12 @@ mod tests {
             state_schema: 1,
         };
         let stage = |name: &str, id| {
-            Generation::stage(&std::fs::read(dir.join(format!("{name}.wasm"))).unwrap(), &init, id).unwrap()
+            Generation::stage(
+                &std::fs::read(dir.join(format!("{name}.wasm"))).unwrap(),
+                &init,
+                id,
+            )
+            .unwrap()
         };
         let allow = stage("typed-live-allow", 1);
         let deny = stage("typed-live-deny", 2);
@@ -802,35 +822,117 @@ mod tests {
         let late = stage("typed-fork-allow", 4);
         let deferred = stage("typed-allow", 5);
         let worker = PolicyWorker::new(Config {
-            runtime: Arc::new(Runtime::compile(&std::fs::read(dir.join("typed-live-allow.wasm")).unwrap()).unwrap()),
+            runtime: Arc::new(
+                Runtime::compile(&std::fs::read(dir.join("typed-live-allow.wasm")).unwrap())
+                    .unwrap(),
+            ),
             initialization: Arc::new(init),
             workers: 1,
             capacity: 4,
             domain: "local.sip".into(),
             upstream: "127.0.0.1:5090".parse().unwrap(),
             grant: true,
-        }).unwrap();
-        assert_eq!(worker.set_generation(late.clone()), Err(SubmitError::Invalid));
+        })
+        .unwrap();
+        assert_eq!(
+            worker.set_generation(late.clone()),
+            Err(SubmitError::Invalid)
+        );
         assert_eq!(worker.set_generation(deferred), Err(SubmitError::Invalid));
         let request = message("INVITE", "sip:m-alice.blue@local.sip");
         let peer = "127.0.0.1:5090".parse().unwrap();
         let deadline = || Instant::now() + Duration::from_secs(3);
-        for (id, generation, expected) in [(1, allow.clone(), true), (2, deny, false), (3, trap, false)] {
-            worker.submit_live_fork(id, 7, &request, peer, true, Some("m-alice.blue"), deadline(), generation, 9).unwrap();
+        for (id, generation, expected) in
+            [(1, allow.clone(), true), (2, deny, false), (3, trap, false)]
+        {
+            worker
+                .submit_live_fork(
+                    id,
+                    7,
+                    &request,
+                    peer,
+                    true,
+                    Some("m-alice.blue"),
+                    deadline(),
+                    generation,
+                    9,
+                )
+                .unwrap();
             let timeout = deadline();
             let (completion, saved) = loop {
-                if let Some(result) = worker.try_recv_parking() { break result; }
+                if let Some(result) = worker.try_recv_parking() {
+                    break result;
+                }
                 assert!(Instant::now() < timeout, "policy worker timed out");
                 std::thread::yield_now();
             };
-            assert_eq!(completion, Completion { id, revision: 7, allow: expected });
+            assert_eq!(
+                completion,
+                Completion {
+                    id,
+                    revision: 7,
+                    allow: expected
+                }
+            );
             assert!(saved.is_none());
         }
-        assert_eq!(worker.submit_live_fork(4, 7, &request, peer, true, Some("m-alice.blue"), deadline(), late, 9), Err(SubmitError::Invalid));
-        assert_eq!(worker.submit_live_fork(4, 7, &request, peer, true, Some("m-alice.blue"), deadline(), allow.clone(), 0), Err(SubmitError::Invalid));
-        assert_eq!(worker.submit_live_fork(4, 7, &request, peer, false, Some("m-alice.blue"), deadline(), allow.clone(), 9), Err(SubmitError::Invalid));
+        assert_eq!(
+            worker.submit_live_fork(
+                4,
+                7,
+                &request,
+                peer,
+                true,
+                Some("m-alice.blue"),
+                deadline(),
+                late,
+                9
+            ),
+            Err(SubmitError::Invalid)
+        );
+        assert_eq!(
+            worker.submit_live_fork(
+                4,
+                7,
+                &request,
+                peer,
+                true,
+                Some("m-alice.blue"),
+                deadline(),
+                allow.clone(),
+                0
+            ),
+            Err(SubmitError::Invalid)
+        );
+        assert_eq!(
+            worker.submit_live_fork(
+                4,
+                7,
+                &request,
+                peer,
+                false,
+                Some("m-alice.blue"),
+                deadline(),
+                allow.clone(),
+                9
+            ),
+            Err(SubmitError::Invalid)
+        );
         let noncanonical = message("INVITE", "sip:m-alice.blue@LOCAL.SIP");
-        assert_eq!(worker.submit_live_fork(4, 7, &noncanonical, peer, true, Some("m-alice.blue"), deadline(), allow, 9), Err(SubmitError::Invalid));
+        assert_eq!(
+            worker.submit_live_fork(
+                4,
+                7,
+                &noncanonical,
+                peer,
+                true,
+                Some("m-alice.blue"),
+                deadline(),
+                allow,
+                9
+            ),
+            Err(SubmitError::Invalid)
+        );
     }
     #[test]
     #[ignore = "requires the two test components from lab/parking/build-generations.sh"]

@@ -330,6 +330,7 @@ impl Owner {
     fn with_parking(
         &mut self,
         logger: &Logger,
+        wall: u64,
         operation: impl FnOnce(
             &mut park_host::ParkHost,
             &mut park_host::Context<'_>,
@@ -339,6 +340,8 @@ impl Owner {
             return false;
         };
         let mut context = park_host::Context {
+            calls: self.calls.as_ref(),
+            wall,
             upstream: &self.upstream,
             registrar: &mut self.registrar,
             devices: &mut self.devices,
@@ -547,7 +550,7 @@ impl Owner {
                             },
                             id: FlowId::new(id.get()).expect("nonzero flow"),
                         };
-                        if self.with_parking(logger, |park, ctx| {
+                        if self.with_parking(logger, wall, |park, ctx| {
                             park.receive(ctx, message.clone(), endpoint, start, now)
                         }) {
                             continue;
@@ -631,7 +634,7 @@ impl Owner {
                 );
             }
             if let mobile::Observation::Wake(wake) = observation {
-                self.with_parking(logger, |park, ctx| {
+                self.with_parking(logger, wall, |park, ctx| {
                     park.wake(ctx, wake, start, now).map(|_| true)
                 });
             }
@@ -643,7 +646,7 @@ impl Owner {
         }
         for message in self.upstream.drain_proxy() {
             let peer = Endpoint::Udp(self.pbx);
-            if self.with_parking(logger, |park, ctx| {
+            if self.with_parking(logger, wall, |park, ctx| {
                 park.receive(ctx, message.clone(), peer, start, now)
             }) {
                 continue;
@@ -652,7 +655,7 @@ impl Owner {
                 calls.receive_pbx(ctx, message, start, now, wall)
             });
         }
-        self.with_parking(logger, |park, ctx| {
+        self.with_parking(logger, wall, |park, ctx| {
             park.service(ctx, start, now).map(|_| false)
         });
         if self.calls.is_some() {

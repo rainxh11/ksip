@@ -2,6 +2,7 @@
 //! registrar, device store and flow registry; all network effects follow native
 //! state commit and journal reservation.
 mod late;
+mod live;
 use super::{
     mobile::{CallIntent, CommittedWake, Mobile},
     park_path,
@@ -31,6 +32,8 @@ use std::{
 };
 
 pub struct Context<'a> {
+    pub calls: Option<&'a super::call_path::CallPath>,
+    pub wall: u64,
     pub upstream: &'a Coordinator,
     pub flows: &'a Registry,
     pub devices: &'a mut Store,
@@ -43,12 +46,16 @@ struct Account {
     tenant: String,
     alias: String,
 }
+enum Target {
+    Offline(DeviceEvent),
+    Live(Box<live::Pair>),
+}
 struct Pending {
     engine: Engine,
     generation: Arc<ksip::generation::Generation>,
     transaction: TransactionId,
     revision: u64,
-    event: DeviceEvent,
+    target: Target,
     // A sibling can disconnect after this device. Its removal advances the
     // AoR revision without changing the selected device's inactive proof.
     registration_baseline: u64,
@@ -411,9 +418,17 @@ impl ParkHost {
             None => return Ok(false),
         };
         let aor = format!("sip:{}@{}", account.alias, self.domain);
-        let Some((event, registration_baseline)) =
+        let (target, registration_baseline) = if let Some((event, revision)) =
             offline_candidate(&self.devices, ctx, &account.tenant, &aor, now_ms / 1000)
-        else {
+        {
+            (Target::Offline(event), revision)
+        } else if self.generation.has_live_fork_policy()
+            && let Some((pair, revision)) =
+                self.live_pair(ctx, &account.tenant, &aor, now_ms / 1000)
+        {
+            (Target::Live(Box::new(pair)), revision)
+        } else {
+            // Single live endpoints continue through the ordinary access owner.
             return Ok(false);
         };
         if self.pending.len() >= self.max || self.next == u64::MAX {
@@ -449,9 +464,19 @@ impl ParkHost {
         self.next += 1;
         let deadline_ms = now_ms.saturating_add(2_000);
         let caller = caller_uri(&message).ok_or("invalid caller")?;
-        if self
-            .policy
-            .submit_parking(
+        let submitted = match &target {
+            Target::Live(_) => self.policy.submit_live_fork(
+                id,
+                revision,
+                &canonical,
+                self.pbx,
+                true,
+                Some(&account.alias),
+                start + Duration::from_millis(deadline_ms),
+                generation.clone(),
+                registration_baseline,
+            ),
+            Target::Offline(_) => self.policy.submit_parking(
                 id,
                 revision,
                 &canonical,
@@ -464,9 +489,9 @@ impl ParkHost {
                 start + Duration::from_millis(deadline_ms),
                 generation.clone(),
                 Some(registration_baseline),
-            )
-            .is_err()
-        {
+            ),
+        };
+        if submitted.is_err() {
             let actions = engine.complete_route(
                 transaction,
                 revision,
@@ -477,9 +502,9 @@ impl ParkHost {
                 now_ms,
             );
             Self::send_pbx(ctx, actions)?;
-            return Ok(true);
+        } else {
+            Self::send_pbx(ctx, out.actions)?;
         }
-        Self::send_pbx(ctx, out.actions)?;
         self.pending.insert(
             id,
             Pending {
@@ -487,7 +512,7 @@ impl ParkHost {
                 generation,
                 transaction,
                 revision,
-                event,
+                target,
                 registration_baseline,
                 identity: Identity {
                     tenant: account.tenant,
@@ -495,7 +520,7 @@ impl ParkHost {
                 },
                 caller,
                 deadline_ms,
-                waiting: true,
+                waiting: submitted.is_ok(),
             },
         );
         Ok(true)
@@ -876,7 +901,8 @@ impl ParkHost {
                 || done.revision != p.revision
                 || now_ms >= p.deadline_ms
                 || !done.allow
-                || p.generation.has_deferred_policy() != saved.is_some()
+                || (matches!(p.target, Target::Offline(_)) && p.generation.has_deferred_policy())
+                    != saved.is_some()
             {
                 let actions = p.engine.complete_route(
                     p.transaction,
@@ -892,20 +918,22 @@ impl ParkHost {
                 self.pending.insert(done.id, p);
                 continue;
             }
-            let inactive = offline_candidate(
-                &self.devices,
-                ctx,
-                &p.event.tenant,
-                &p.event.aor,
-                now_ms / 1000,
-            )
-            .is_some_and(|(event, revision)| {
-                event == p.event && revision == p.registration_baseline
-            });
+            let event = match &p.target {
+                Target::Live(_) => {
+                    self.finish_live(ctx, done.id, p, now_ms)?;
+                    continue;
+                }
+                Target::Offline(event) => event.clone(),
+            };
+            let inactive =
+                offline_candidate(&self.devices, ctx, &event.tenant, &event.aor, now_ms / 1000)
+                    .is_some_and(|(current, revision)| {
+                        current == event && revision == p.registration_baseline
+                    });
             let race = if inactive {
                 None
             } else {
-                registration_race_candidate(&self.devices, &self.ordinary, &p.event, ctx, now_ms)
+                registration_race_candidate(&self.devices, &self.ordinary, &event, ctx, now_ms)
                     .filter(|(event, _)| event.registration_revision > p.registration_baseline)
             };
             if !inactive && race.is_none() {
@@ -928,7 +956,7 @@ impl ParkHost {
                 p.transaction,
                 p.revision,
                 p.identity.clone(),
-                p.event.device.get(),
+                event.device.get(),
                 p.registration_baseline,
                 now_ms,
                 p.generation.clone(),
@@ -972,7 +1000,7 @@ impl ParkHost {
                                 device,
                                 flow,
                                 endpoint,
-                                Some(p.event),
+                                Some(event),
                                 start,
                                 now_ms,
                             )

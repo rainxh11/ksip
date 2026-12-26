@@ -857,19 +857,32 @@ impl CallPath {
             _ => Err("ambiguous dialog target"),
         }
     }
-    fn proof_current(proof: &Proof, ctx: &mut Context<'_>, now_ms: u64, wall: u64) -> bool {
-        let Some(native) = ctx.flows.flow(proof.flow.id) else {
+    fn authenticated(proof: &Proof, flows: &Registry, upstream: &Coordinator, wall: u64) -> bool {
+        let Some(native) = flows.flow(proof.flow.id) else {
             return false;
         };
-        if native.peer != proof.flow.peer
-            || native.secure != proof.flow.secure
-            || !Arc::ptr_eq(&native.alive, &proof.flow.alive)
-            || ctx
-                .upstream
+        native.peer == proof.flow.peer
+            && native.secure == proof.flow.secure
+            && Arc::ptr_eq(&native.alive, &proof.flow.alive)
+            && upstream
                 .credentials()
                 .authorize(&proof.identity, &proof.sip_user, wall)
-                .is_err()
-        {
+                .is_ok()
+    }
+    /// The live fork owner separately checks the exact device, Contact,
+    /// registrar revision and liveness under the same serialized event.
+    pub(super) fn authorizes_leg(
+        &self,
+        ctx: &super::park_host::Context<'_>,
+        leg: &device::DeviceProof,
+    ) -> bool {
+        self.proofs.get(&leg.flow).is_some_and(|proof| {
+            proof.event == leg.event
+                && Self::authenticated(proof, ctx.flows, ctx.upstream, ctx.wall)
+        })
+    }
+    fn proof_current(proof: &Proof, ctx: &mut Context<'_>, now_ms: u64, wall: u64) -> bool {
+        if !Self::authenticated(proof, ctx.flows, ctx.upstream, wall) {
             return false;
         }
         let live = ctx.flows.is_live(proof.flow.id);
