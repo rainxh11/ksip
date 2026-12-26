@@ -1,5 +1,38 @@
 # Real access-profile control-plane lab
 
+## REGISTER replay capacity
+
+Run the policy build below first. For the release check, extract the
+browser-edge binary from the multistage Alpine image. The script starts
+the real process in an isolated Linux container and uses a synthetic
+introspection service and a UDP peer that issues a Digest challenge.
+No credentials need to be supplied.
+
+```sh
+docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:replay-admission .
+mkdir -p artifacts/replay
+cid=$(docker create --network none ksip:replay-admission)
+docker cp "$cid:/usr/local/bin/ksip" artifacts/replay/ksip
+docker rm "$cid"
+docker run --rm --network none -v "$PWD:/workspace:ro" \
+  -v ksip-access-server-guest:/guest:ro ksip-dev:0.2.2 sh -ec '
+  install -m755 artifacts/replay/ksip /tmp/ksip
+  python3 -Bu lab/access-server/replay_capacity_wire.py /tmp/ksip /guest/access-server-policy.wasm'
+```
+
+The wire test deliberately sets the pending transaction budget above
+the replay limit. Sixteen distinct Call-IDs register on one flow for
+one address of record (AoR). The next one must authenticate and receive
+503 locally. An exact retransmission must replay the response without
+another introspection or upstream packet. A higher CSeq on an existing
+Call-ID and registration of another authorized AoR must still succeed.
+If the excess request reaches the UDP peer, the peer grants it so the
+test can report the client status and fail. This exposes the older
+release's 502 after the upstream grant. Native tests use a controlled
+clock for expiry and check that cancellation releases a staged slot.
+
+## General access profile
+
 Run from a Linux Docker-capable host at the repository root. All runtime traffic is loopback inside a `--network none` container. No published ports, real accounts, external services or pre-existing guest artifacts are used. The policy fixture is compiled specifically for `127.0.0.1:5090`, and its output is stored separately in a Docker volume.
 
 ```sh
