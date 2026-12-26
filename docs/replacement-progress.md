@@ -16,13 +16,54 @@ P5 specialist services require a deployment-specific review before inclusion.
 | P1 dispatch and operations | 50% | 50% | Registry and probes, live selection and drain, topology and dialog events, CDR and admin |
 | P1 media | 75% | 25% | Branch reservations, WebRTC and codecs, early and late negotiation, real fork teardown and media |
 | P2 access | 75% | 50% | WS and WSS flow transport, revisioned bindings, authenticated registration and NAT, persistent state and disconnect recovery |
-| P3 deferred calls | 75% | 0% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
+| P3 deferred calls | 75% | 50% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
 | P4 operations | 50% | 0% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
-| Saylo | 25% | 25% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
-| **Total** | **68.75%** | **37.5%** | **22 source groups, 12 integrated groups** |
+| Saylo | 75% | 75% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
+| **Total** | **75%** | **50%** | **24 source groups, 16 integrated groups** |
 
 ## Evidence and boundaries
 
+- Orchestrator, clean `83d3d71` archive. Docker Forge formatting, all-target
+  strict Clippy and all-feature workspace tests exited 0. Of the test cases,
+  453 passed and ten were ignored. The non-root Alpine release used the
+  browser-edge feature and the real Wasmtime policy component.
+- Private Saylo service and Android runner, `83d3d71`. The full `all` run
+  exited 1 with **five of six** scenarios passing. Foreground accept/reject,
+  push accept/reject and unattended transfer passed. Both pushed calls
+  started after the activity paused and its idle SIP socket closed.
+  Firebase accepted both invite and cancel events. Android registered
+  again and the parked leg reached the phone. The caller received 486 on
+  each decline. The runner checked decoded audio, mute and unmute on
+  accepted calls, including the transferred browser bridge. Remote audio
+  power fell from 0.0232 to zero during mute and recovered on unmute.
+  This supports the wait and late-branch groups. Failure races and the full
+  push cancellation matrix remain open. Asterisk provided WebRTC media.
+- Fixture limits. The ignored Android copy uses the SIP peer extension
+  while the initial contact placeholder is visible. The test runner reads
+  full accessibility nodes to identify the caller and native controls.
+  The source Saylo repository and media thresholds are unchanged.
+  The isolated gateway uses a replacement, read-only credential for the
+  same Firebase project and service account. The prior key was rejected.
+  The credential and captures stay outside Git. KSIP now retains the
+  tenant-qualified mobile address on both binding and wake operations.
+- Transfer owner, `f1c9660`. Seventeen focused tests passed. The profile
+  only grants REFER within one configured tenant, to allowed numeric users.
+  Attended Replaces must match a live consultation on the same flow.
+  On the device, attended transfer stalled before consultation. Asterisk
+  repeatedly returned 200 to the hold re-INVITE without receiving ACK.
+  A subsequent focused run stopped earlier during WS registration.
+- Dispatch owner, [two-Asterisk lab](../lab/dispatch-asterisk/README.md)
+  in `99589cb` passed the no-ambiguous-retry gate against `f5d477c`.
+  The tightened [synthetic harness](../lab/dispatch-health/README.md)
+  initially failed during health convergence and passed after `97da84c`
+  waited for thresholds before starting a new recovery call.
+- Cluster owner, [two-process gate](../lab/cluster/README.md) at `421accd`.
+  `forge test --offline --locked -p ksip --test cluster_process -- --test-threads=1`
+  exited 0 in Docker with networking disabled. Two test functions ran,
+  including a child entry point. The lab verified gap recovery, authenticated
+  events, restart fencing and duplicate suppression. The peer protocol,
+  authority and simulated flow liveness are fixtures, so this does not
+  qualify the distributed SIP deployment.
 - Orchestrator, clean `f5d477c` archive in Linux Docker. Forge v0.2.2
   formatting, strict workspace Clippy and all-feature tests below exited 0.
   439 tests passed and eight were ignored. This includes the dispatcher,

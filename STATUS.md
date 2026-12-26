@@ -9,13 +9,15 @@ over to the replacement roadmap. The current checkout no longer includes the
 CI workflow used for the earlier release.
 
 The orchestrator's latest [replacement ledger](docs/replacement-progress.md)
-credits 22 of 32 source groups (68.75%) and 12 integrated groups (37.5%).
-The orchestrator's clean Docker Forge gate at `f5d477c` passed formatting,
-strict Clippy and 439 tests with eight ignored, exit 0. Staged relay edits,
+credits 24 of 32 source groups (75%) and 16 integrated groups (50%).
+The orchestrator's clean Docker Forge gate at `83d3d71` passed formatting,
+strict Clippy and 453 tests with ten ignored, exit 0. Staged relay edits,
 two-Asterisk drain and native RTPengine branch cleanup have separate live
 lab evidence. The private Saylo browser peers decoded audio in both
-directions. Android registered and rang, but the complete six-case run
-failed. The next gates are native call handling, push wake and transfers.
+directions. The Android suite exited 1 with five of six scenarios passing,
+including wake, accept, decline, mute and unattended transfer. Attended
+transfer stalled during hold. The ledger details the ignored app changes
+and an intermittent WS registration issue on a subsequent focused run.
 
 ## Initial lab release (historical)
 
