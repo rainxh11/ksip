@@ -304,6 +304,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         proxy_send_errors,
         proxy_received,
         proxy_input_burst,
+        admission: ksip::admission::Admission::new(0),
         metrics: Metrics::default(),
     };
     ingress_loop(&mut state);
@@ -334,6 +335,7 @@ struct LoopState {
     proxy_send_errors: u64,
     proxy_received: u64,
     proxy_input_burst: usize,
+    admission: ksip::admission::Admission,
     metrics: Metrics,
 }
 fn service_reload(state: &mut LoopState) {
@@ -821,6 +823,7 @@ fn ingress_loop(state: &mut LoopState) {
             proxy_send_errors,
             proxy_received,
             proxy_input_burst,
+            admission,
             metrics,
             ..
         } = &mut *state;
@@ -830,7 +833,48 @@ fn ingress_loop(state: &mut LoopState) {
                     *proxy_input_burst = proxy_input_burst.saturating_add(1);
                 }
                 let received_at = Instant::now();
+                if !admission.preparse(peer.ip(), elapsed_ms(*clock_start)) {
+                    let count = admission.counters.preparse_limited;
+                    if count == 1 || count.is_multiple_of(1024) {
+                        logger.emit(
+                            Level::Warn,
+                            "SIP",
+                            None,
+                            "UDP preparse limited",
+                            &[("count", count.into())],
+                        );
+                    }
+                    continue;
+                }
                 let parsed = ksip_sip::Message::parse_datagram(&buffer[..size], &limits);
+                let correlated = parsed.as_ref().ok().is_some_and(|message| {
+                    engine
+                        .as_ref()
+                        .is_some_and(|engine| engine.is_correlated(message, peer))
+                });
+                if !admission.allow(peer.ip(), elapsed_ms(*clock_start), correlated) {
+                    let c = &admission.counters;
+                    let dropped = c
+                        .source_limited
+                        .saturating_add(c.global_limited)
+                        .saturating_add(c.table_full)
+                        .saturating_add(c.correlated_limited);
+                    if dropped == 1 || dropped.is_multiple_of(1024) {
+                        logger.emit(
+                            Level::Warn,
+                            "SIP",
+                            None,
+                            "UDP admission limited",
+                            &[
+                                ("source_limited", c.source_limited.into()),
+                                ("global_limited", c.global_limited.into()),
+                                ("table_full", c.table_full.into()),
+                                ("correlated_limited", c.correlated_limited.into()),
+                            ],
+                        );
+                    }
+                    continue;
+                }
                 if let (Some(registrar), Ok(message)) = (registrar.as_mut(), parsed.as_ref())
                     && matches!(message.start_line(), ksip_sip::StartLine::Request { method, .. } if method == "REGISTER")
                 {
@@ -1128,10 +1172,27 @@ fn shutdown(state: LoopState) {
         proxy_send_errors,
         pool,
         metrics,
+        admission,
         logger,
         ..
     } = state;
     stopping.store(true, Ordering::Release);
+    let c = admission.counters;
+    logger.emit(
+        Level::Info,
+        "SIP",
+        None,
+        "UDP admission counters",
+        &[
+            ("admitted", c.admitted.into()),
+            ("correlated", c.correlated.into()),
+            ("source_limited", c.source_limited.into()),
+            ("global_limited", c.global_limited.into()),
+            ("table_full", c.table_full.into()),
+            ("preparse_limited", c.preparse_limited.into()),
+            ("correlated_limited", c.correlated_limited.into()),
+        ],
+    );
     drop(services);
     if let Some(servers) = stream_servers {
         servers.join();

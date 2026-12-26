@@ -829,6 +829,40 @@ impl Engine {
             }
         })
     }
+    /// Identify traffic associated with existing native state for ingress admission.
+    /// This is not an authorization decision; receive still validates every packet.
+    pub fn is_correlated(&self, message: &Message, peer: SocketAddr) -> bool {
+        let Some(key) = Key::from(message) else {
+            return false;
+        };
+        match message.start_line() {
+            StartLine::Response { .. } => self.transactions.iter().any(|t| {
+                t.destination == Some(peer)
+                    && t.branch == key.branch
+                    && t.key.call_id == key.call_id
+                    && t.key.cseq == key.cseq
+                    && t.key.from_tag == key.from_tag
+            }),
+            StartLine::Request { method, uri } => {
+                self.transactions.iter().any(|t| {
+                    t.source == peer
+                        && (t.key == key
+                            || (matches!(method.as_str(), "ACK" | "CANCEL")
+                                && t.key.method == "INVITE"
+                                && key.matches_invite(&t.key)))
+                }) || (matches!(method.as_str(), "ACK" | "BYE" | "INVITE")
+                    && self
+                        .dialog_destination(
+                            &key,
+                            message.transaction_fields().ok().and_then(|f| f.to_tag),
+                            peer,
+                            uri,
+                        )
+                        .is_some())
+            }
+        }
+    }
+
     /// Accept a parsed datagram at a monotonic time in milliseconds.
     pub fn receive(&mut self, message: Message, peer: SocketAddr, now: u64) -> Outcome {
         let mut due = self.expire_dialogs(now);

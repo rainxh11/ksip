@@ -1,4 +1,5 @@
 //! Native SIP ingress, routing workers and local health handling.
+pub mod admission;
 pub mod app;
 pub mod generation;
 pub mod logging;
