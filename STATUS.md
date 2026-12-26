@@ -22,8 +22,12 @@ owners, commands, exit codes and previous failures.
   quota recovery test. REST, PostgreSQL and MariaDB probes passed.
   Browser audio and all six Android cases passed with five media and
   mute checks. During attended transfer the phone replied 403 to an
-  incoming BYE while its own two BYEs received 200. SignalR errors
-  remain. See [release evidence and open requirements](docs/replacement-progress.md#choosing-one-offline-phone).
+  incoming BYE while its own two BYEs received 200. A diagnostic rerun
+  confirmed the crossed BYE and an early UPDATE both received 403 on
+  the consultation leg. The expanded Docker access, topology and
+  parking gates passed 60/60. SignalR errors remain. The strict SIPp
+  comparison still matches 3/4 traces. See
+  [release evidence and open requirements](docs/replacement-progress.md#choosing-one-offline-phone).
   Keep `ksip:late-a4962e4` and the matching guest for rollback.
 - Previous browser-edge release candidate `ksip:late-a4962e4` supports
   a second authenticated mobile device while the first branch rings.

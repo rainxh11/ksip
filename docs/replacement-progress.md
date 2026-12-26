@@ -63,6 +63,26 @@ were running, Asterisk had zero calls and channels and the edge reported
 zero restarts and no logged panic. The Android lab uses one phone. The
 two-device evidence is from separate synthetic WS clients.
 
+The orchestrator repeated `-Scenario 'attended transfer'` with temporary
+numbered call and dialog labels in the ignored test copy. No assertions
+changed. Browser audio, both phone media and mute checks, and transfer
+passed, exit 0. The consultation dialog received an UPDATE between 180
+and 200. The phone returned 403. After REFER 202 on the original dialog,
+the phone issued one BYE on each leg. It then received a BYE on the
+consultation dialog, answered 403 and received 200 for both of its own
+requests. This establishes the message ordering. It does not identify
+the internal client state when it replied. The original test source hash
+was restored. Asterisk ended idle with zero edge restarts.
+
+The orchestrator added the handset-first case in `cf7216b` alongside the
+existing PBX-first case. Running `python3 -Bu scripts/access_server_wire.py`,
+`python3 -Bu scripts/topology_wire.py` and `python3 -Bu scripts/parking_wire.py`
+with the extracted Alpine executable and access guest in separate
+network-disabled Linux containers passed 23/23, 24/24 and 13/13, each
+exit 0. Both orders require the 403 and 200 to reach the proper peers
+with their original Via, CSeq and Call-ID. These checks exercise proxy
+correlation. They do not make the handset accept an incoming BYE or UPDATE.
+
 #### Deferred-call coverage
 
 This crosswalk follows the [deferred acceptance matrix](../ksip-plan/KSIP_Module_Replacement_Plan/10-testing-plan.md).
