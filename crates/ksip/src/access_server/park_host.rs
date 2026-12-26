@@ -167,7 +167,7 @@ impl ParkHost {
             _ => {}
         }
     }
-    fn account(&self, message: &Message) -> Option<&Account> {
+    fn account(&self, message: &Message) -> Option<ParkingTarget<'_>> {
         target_account(
             &self.accounts,
             self.advertised,
@@ -318,8 +318,15 @@ impl ParkHost {
         if endpoint != Endpoint::Udp(self.pbx) {
             return Ok(false);
         }
-        let Some(account) = self.account(&message).cloned() else {
-            return Ok(false);
+        let account = match self.account(&message) {
+            Some(ParkingTarget::Known(account)) => account.clone(),
+            Some(ParkingTarget::Unavailable(reply)) => {
+                ctx.upstream
+                    .send_proxy(&reply)
+                    .map_err(|_| "PBX send failed")?;
+                return Ok(true);
+            }
+            None => return Ok(false),
         };
         let aor = format!("sip:{}@{}", account.alias, self.domain);
         // Prefer an already-connected recipient; this path only owns a uniquely
@@ -690,13 +697,18 @@ impl ParkHost {
         Ok(())
     }
 }
+enum ParkingTarget<'a> {
+    Known(&'a Account),
+    Unavailable(Message),
+}
+
 fn target_account<'a>(
     accounts: &'a [Account],
     advertised: SocketAddr,
     parking_host: &str,
     domain: &str,
     message: &Message,
-) -> Option<&'a Account> {
+) -> Option<ParkingTarget<'a>> {
     let StartLine::Request { method, uri } = message.start_line() else {
         return None;
     };
@@ -732,7 +744,22 @@ fn target_account<'a>(
     {
         return None;
     }
-    accounts.iter().find(|account| account.alias == user)
+    if let Some(account) = accounts.iter().find(|account| account.alias == user) {
+        return Some(ParkingTarget::Known(account));
+    }
+    // The PBX also forks to permanent mobile addresses for browser-only
+    // recipients. End that branch without affecting the live browser branch.
+    // Only the fixed PBX socket can reach this path. Never answer an ACK.
+    let (mobile, tenant) = user.strip_prefix("m-")?.rsplit_once('.')?;
+    if mobile.is_empty() || !accounts.iter().any(|account| account.tenant == tenant) {
+        return None;
+    }
+    let bytes = message
+        .local_response(480, "Temporarily Unavailable")
+        .ok()?;
+    Some(ParkingTarget::Unavailable(
+        Message::parse_datagram(&bytes, &ParseLimits::default()).ok()?,
+    ))
 }
 
 fn map_pbx_response<G>(
@@ -909,6 +936,28 @@ mod tests {
         }];
         let advertised: SocketAddr = "127.0.0.1:5062".parse().unwrap();
         let alias = "m-e2e.mobile.2251399624";
+        let missing = "m-e2e.browser.2251399624";
+        let request = message("ksip", 5062, missing, missing);
+        let unavailable =
+            |m: &Message| match target_account(&accounts, advertised, "ksip", "example.test", m) {
+                Some(ParkingTarget::Unavailable(reply)) => Some(reply),
+                _ => None,
+            };
+        let reply = unavailable(&request).unwrap();
+        assert!(matches!(
+            reply.start_line(),
+            StartLine::Response { status: 480, .. }
+        ));
+        assert!(reply.transaction_fields().unwrap().to_tag.is_some());
+        assert_eq!(unavailable(&request).unwrap(), reply);
+        for method in ["ACK", "CANCEL", "BYE"] {
+            let bytes = String::from_utf8(request.serialize())
+                .unwrap()
+                .replace("INVITE", method);
+            let other = Message::parse_datagram(bytes.as_bytes(), &ParseLimits::default()).unwrap();
+            assert!(unavailable(&other).is_none());
+        }
+        assert!(unavailable(&message("ksip", 5062, alias, alias)).is_none());
         assert!(
             target_account(
                 &accounts,
