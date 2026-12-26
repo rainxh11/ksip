@@ -1782,6 +1782,14 @@ fn media_offer_and_answer_are_staged_before_sip_and_bye_cleans_up() {
     let offer = begin_media_offer(&mut e);
     assert_eq!(offer.phase, MediaPhase::Offer);
     assert!(e.media_pending(offer.id, offer.revision, offer.generation, offer.phase));
+    assert!(e.media_work_current(&offer, 1));
+    let mut spoofed = offer.clone();
+    spoofed.relay_branch.push('x');
+    assert!(!e.media_work_current(&spoofed, 1));
+    let mut spoofed = offer.clone();
+    spoofed.sdp.push(b'x');
+    assert!(!e.media_work_current(&spoofed, 1));
+    assert!(!e.media_work_current(&offer, 2001));
     assert!(e.tick(500).is_empty());
     let relay = sdp_body("10.2.0.12", 30000);
     let sent_invite = e.complete_media(
@@ -1824,6 +1832,7 @@ fn media_offer_and_answer_are_staged_before_sip_and_bye_cleans_up() {
     };
     assert_eq!(answer.phase, MediaPhase::Answer);
     assert_eq!(answer.relay_branch, offer.relay_branch);
+    assert!(e.media_work_current(&answer, 503));
     assert!(
         e.receive(response.clone(), addr("127.0.0.1:5070"), 504)
             .actions
@@ -1848,6 +1857,7 @@ fn media_offer_and_answer_are_staged_before_sip_and_bye_cleans_up() {
         Ok(answer_sdp.clone()),
         506,
     );
+    assert!(!e.media_work_current(&answer, 506));
     assert_eq!(sent(&out[0]).1.body(), answer_sdp);
     let duplicate = e.receive(response, addr("127.0.0.1:5070"), 507);
     assert_eq!(sent(&duplicate.actions[0]).1.body(), answer_sdp);
@@ -1899,6 +1909,7 @@ fn media_cancel_before_offer_send_invalidates_and_schedules_one_delete() {
         if w.phase==MediaPhase::Delete && w.relay_branch == offer.relay_branch)));
     assert!(out.actions.iter().any(|a| matches!(a,Action::Send{bytes,..} if Message::parse_datagram(bytes,&ParseLimits::default()).unwrap().start_line()==&ksip_sip::StartLine::Response{status:487,reason:"Request Terminated".into()})));
     assert!(!e.media_pending(offer.id, offer.revision, offer.generation, offer.phase));
+    assert!(!e.media_work_current(&offer, 2));
     assert!(
         e.complete_media(
             offer.id,

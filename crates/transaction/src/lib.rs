@@ -1123,6 +1123,36 @@ impl Engine {
                 && tx.media_pending.as_ref().is_some_and(|p| p.phase == phase)
         })
     }
+
+    /// Verify the complete native work item before a host admits an effect.
+    /// Call `tick` before this check; the deadline is checked again here.
+    pub fn media_work_current(&self, work: &MediaWork, now: u64) -> bool {
+        self.transactions.iter().any(|tx| {
+            if tx.id != work.id || tx.revision != work.revision || tx.generation != work.generation
+            {
+                return false;
+            }
+            let Some(pending) = tx.media_pending.as_ref() else {
+                return false;
+            };
+            if pending.phase != work.phase || now >= pending.deadline {
+                return false;
+            }
+            let expected = match work.phase {
+                MediaPhase::Offer => media_work(tx, work.phase, &tx.original, tx.source),
+                MediaPhase::Answer => tx
+                    .destination
+                    .and_then(|peer| media_work(tx, work.phase, &pending.message, peer)),
+                MediaPhase::Delete => None,
+            };
+            matches!(expected, Some(Action::Media(expected))
+                if expected.id == work.id && expected.revision == work.revision
+                    && expected.generation == work.generation && expected.phase == work.phase
+                    && expected.call_id == work.call_id && expected.from_tag == work.from_tag
+                    && expected.relay_branch == work.relay_branch && expected.to_tag == work.to_tag
+                    && expected.sdp == work.sdp && expected.source_ip == work.source_ip)
+        })
+    }
     /// Reserve the sole recovery dispatch after the host classifies an eligible
     /// runtime failure and confirms an equivalent security policy. This method
     /// does not itself classify guest failures or approve a fallback component.

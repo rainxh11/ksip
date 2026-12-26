@@ -92,6 +92,42 @@ impl Coordinator {
         branch: &str,
         request: Request,
     ) -> Result<Vec<Completion>, Error> {
+        self.begin_branch_checked(branch, request, false)
+    }
+
+    /// A late answer may cross cancellation only while native state still
+    /// authorizes this exact operation. Caller serializes this check and send
+    /// with native transaction updates on the ingress thread.
+    pub fn begin_fenced_answer(
+        &mut self,
+        engine: &ksip_transaction::Engine,
+        work: &ksip_transaction::MediaWork,
+        request: Request,
+        now: u64,
+    ) -> Result<Vec<Completion>, Error> {
+        if work.phase != ksip_transaction::MediaPhase::Answer
+            || request.action != Action::Answer
+            || request.id != work.id.0
+            || request.revision != work.revision
+            || request.generation != work.generation
+            || request.call_id != work.call_id
+            || request.from_tag != work.from_tag
+            || request.to_tag != work.to_tag
+            || request.sdp != work.sdp
+            || request.source_ip != work.source_ip
+            || !engine.media_work_current(work, now)
+        {
+            return Err(Error::Conflict);
+        }
+        self.begin_branch_checked(&work.relay_branch, request, true)
+    }
+
+    fn begin_branch_checked(
+        &mut self,
+        branch: &str,
+        request: Request,
+        allow_fenced: bool,
+    ) -> Result<Vec<Completion>, Error> {
         let identity = (
             request.id,
             request.revision,
@@ -103,7 +139,7 @@ impl Coordinator {
             request.from_tag.clone(),
             branch.to_owned(),
         );
-        if request.action != Action::Delete && self.fenced.contains(&key) {
+        if request.action != Action::Delete && self.fenced.contains(&key) && !allow_fenced {
             return Err(Error::Conflict);
         }
         let session = Session::Branch(key);
@@ -448,6 +484,40 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn fenced_answer_rejects_work_not_owned_by_native_engine() {
+        let engine = ksip_transaction::Engine::new(ksip_transaction::Config {
+            advertised: "127.0.0.1:5060".parse().unwrap(),
+            trusted_ingress: "127.0.0.1:5061".parse().unwrap(),
+            upstream: "127.0.0.1:5070".parse().unwrap(),
+            alternate: None,
+            domain: "sip.lab.invalid".into(),
+            target_domain: "asterisk-a.invalid".into(),
+            max_transactions: 8,
+        });
+        let mut request = offer(1, "fork");
+        request.action = Action::Answer;
+        request.to_tag = Some("callee".into());
+        let work = ksip_transaction::MediaWork {
+            id: ksip_transaction::TransactionId(request.id),
+            revision: request.revision,
+            generation: request.generation,
+            phase: ksip_transaction::MediaPhase::Answer,
+            call_id: request.call_id.clone(),
+            from_tag: request.from_tag.clone(),
+            relay_branch: "branch".into(),
+            to_tag: request.to_tag.clone(),
+            sdp: request.sdp.clone(),
+            source_ip: request.source_ip,
+        };
+        let mut coordinator = Coordinator::new_fork(settings()).unwrap();
+        assert!(matches!(
+            coordinator.begin_fenced_answer(&engine, &work, request, 0),
+            Err(Error::Conflict)
+        ));
+        assert!(coordinator.branches.is_empty());
     }
 
     #[test]
