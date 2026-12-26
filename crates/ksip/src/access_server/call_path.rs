@@ -103,6 +103,7 @@ pub struct CallPath {
     wss_advertised: Option<SocketAddr>,
     dial_users: BTreeSet<String>,
     accounts: Vec<(String, String, String)>,
+    parking_host: Option<String>,
 }
 
 fn times(now_ms: u64, wall: u64) -> calls::Times {
@@ -143,11 +144,18 @@ fn canonicalize_pbx_target(
     qualified_user: &str,
     advertised: SocketAddr,
     domain: &str,
+    parking_host: Option<&str>,
 ) -> Result<Message, &'static str> {
     let StartLine::Request { method, uri } = message.start_line() else {
         return Err("invalid target");
     };
-    if method != "INVITE" || uri != &format!("sip:{user}@{advertised}") {
+    // Asterisk can dial the permanent mobile address even when the device
+    // has an active registration. Resolve only the exact tenant alias.
+    let parked = user.starts_with("m-")
+        && parking_host.is_some_and(|host| {
+            uri == &format!("sip:{qualified_user}@{host}:{}", advertised.port())
+        });
+    if method != "INVITE" || (!parked && uri != &format!("sip:{user}@{advertised}")) {
         return Err("invalid target");
     }
     let mut result = format!("INVITE sip:{user}@{domain} SIP/2.0\r\n").into_bytes();
@@ -165,8 +173,10 @@ fn canonicalize_pbx_target(
             }
             let to = SipUri::parse(&value[begin + 1..end]).map_err(|_| "invalid target")?;
             if to.scheme != "sip"
-                || (to.user != Some(user) && to.user != Some(qualified_user))
-                || (to.host != domain && to.host != advertised.ip().to_string())
+                || (to.user != Some(qualified_user) && (parked || to.user != Some(user)))
+                || (to.host != domain
+                    && to.host != advertised.ip().to_string()
+                    && !(parked && Some(to.host) == parking_host))
                 || to.port.is_some_and(|p| p != advertised.port())
                 || to.query.is_some()
                 || to.parameters().next().is_some()
@@ -176,7 +186,7 @@ fn canonicalize_pbx_target(
             format!(
                 "{}<sip:{qualified_user}@{}>{}",
                 &value[..begin],
-                to.host,
+                if parked { domain } else { to.host },
                 &value[end + 1..]
             )
         } else {
@@ -402,6 +412,7 @@ impl CallPath {
             ws_advertised: profile.ws_advertised,
             wss_advertised: profile.wss_advertised,
             dial_users: profile.dial_users.iter().cloned().collect(),
+            parking_host: profile.push.as_ref().map(|p| p.parking_host.clone()),
             accounts: profile
                 .accounts
                 .iter()
@@ -856,7 +867,13 @@ impl CallPath {
             let account = self
                 .accounts
                 .iter()
-                .find(|(sip, _, upstream)| sip == &user && (upstream == to || sip == to))
+                .find(|(sip, _, upstream)| {
+                    (sip == &user && (upstream == to || sip == to))
+                        || (self.parking_host.is_some()
+                            && sip.starts_with("m-")
+                            && upstream == &user
+                            && upstream == to)
+                })
                 .ok_or("unknown PBX target")?;
             let matches: Vec<_> = self
                 .proofs
@@ -874,13 +891,13 @@ impl CallPath {
             let qualified_user = account.2.clone();
             let proof = matches.into_iter().next().ok_or("unknown PBX target")?;
             self.current_proof(proof.flow.id, ctx, wall)?;
-            self.track(proof.flow.id, Direction::PbxToWs, &message, now_ms)?;
             let canonical = canonicalize_pbx_target(
                 &message,
                 &proof.sip_user,
                 &qualified_user,
                 self.advertised,
                 &self.domain,
+                self.parking_host.as_deref(),
             )?;
             let mapped = call_wire::initial_pbx(
                 &canonical,
@@ -889,6 +906,7 @@ impl CallPath {
                 &self.advertised.to_string(),
             )
             .map_err(|_| "invalid PBX invite")?;
+            self.track(proof.flow.id, Direction::PbxToWs, &message, now_ms)?;
             (mapped, Some(proof))
         } else {
             (message, None)
@@ -1366,6 +1384,44 @@ mod tests {
         }
     }
     #[test]
+    fn live_mobile_accepts_only_its_configured_permanent_address() {
+        let map = |uri: &str, to: &str, host: Option<&str>| {
+            let source = invite(uri, "caller", to, "UDP");
+            let bytes = String::from_utf8(source.serialize()).unwrap().replace(
+                &format!("To: <sip:{to}@local.sip>"),
+                &format!("To: <sip:{to}@ksip:5062>"),
+            );
+            canonicalize_pbx_target(
+                &parse(bytes.as_bytes()).unwrap(),
+                "m-alice",
+                "m-alice.blue",
+                "127.0.0.1:5062".parse().unwrap(),
+                "local.sip",
+                host,
+            )
+        };
+        let uri = "sip:m-alice.blue@ksip:5062";
+        let canonical = map(uri, "m-alice.blue", Some("ksip")).unwrap();
+        assert!(
+            matches!(canonical.start_line(), StartLine::Request { uri, .. } if uri == "sip:m-alice@local.sip")
+        );
+        assert_eq!(
+            canonical.header_values("to").next(),
+            Some("<sip:m-alice.blue@local.sip>")
+        );
+        for invalid in [
+            "sip:m-alice.red@ksip:5062",
+            "sip:m-alice.blue@ksip:5060",
+            "sip:m-alice.blue@evil:5062",
+            "sip:m-alice.blue@ksip:5062;lr",
+        ] {
+            assert!(map(invalid, "m-alice.blue", Some("ksip")).is_err());
+        }
+        assert!(map(uri, "m-alice.blue", None).is_err());
+        assert!(map(uri, "m-alice", Some("ksip")).is_err());
+        assert!(map(uri, "m-alice.red", Some("ksip")).is_err());
+    }
+    #[test]
     fn pbx_target_is_exact_configured_contact_and_alias() {
         let source = invite(
             "sip:m-alice@127.0.0.1:5060",
@@ -1379,6 +1435,7 @@ mod tests {
             "m-alice.blue",
             "127.0.0.1:5060".parse().unwrap(),
             "local.sip",
+            None,
         )
         .unwrap();
         assert!(
@@ -1390,7 +1447,8 @@ mod tests {
                 "alice",
                 "alice.blue",
                 "127.0.0.1:5060".parse().unwrap(),
-                "local.sip"
+                "local.sip",
+                None
             )
             .is_err()
         );
@@ -1400,7 +1458,8 @@ mod tests {
                 "m-alice",
                 "m-alice.blue",
                 "127.0.0.1:5061".parse().unwrap(),
-                "local.sip"
+                "local.sip",
+                None
             )
             .is_err()
         );
@@ -1411,6 +1470,7 @@ mod tests {
             "m-alice.blue",
             "127.0.0.1:5060".parse().unwrap(),
             "local.sip",
+            None,
         )
         .unwrap();
         assert_eq!(to_user(&transformed), Some("m-alice.blue"));
@@ -1421,7 +1481,8 @@ mod tests {
                 "m-alice",
                 "m-alice.blue",
                 "127.0.0.1:5060".parse().unwrap(),
-                "local.sip"
+                "local.sip",
+                None
             )
             .is_err()
         );
