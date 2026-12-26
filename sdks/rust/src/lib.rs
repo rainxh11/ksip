@@ -125,6 +125,17 @@ pub fn service_completion(
 /// caller and independently authorize and resolve the proposed location.
 #[cfg(feature = "location-lab")]
 pub fn route_location_lab(method: &str, uri: &str) -> LabDecision {
+    #[cfg(feature = "desk-phone-lab")]
+    if method == "SUBSCRIBE" {
+        let target = match uri {
+            "sip:alice@sip.lab.invalid" => Some("sip:alice@events.invalid"),
+            "sip:bob@sip.lab.invalid" => Some("sip:bob@events.invalid"),
+            _ => None,
+        };
+        if let Some(target) = target {
+            return LabDecision::Relay(target);
+        }
+    }
     if method == "INVITE" {
         let target = match uri {
             "sip:alice@sip.lab.invalid" => Some("sip:alice@location.invalid"),
@@ -710,6 +721,48 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[cfg(feature = "desk-phone-lab")]
+    #[test]
+    fn desk_phone_subscriptions_are_exact_and_fail_closed() {
+        for (uri, target) in [
+            ("sip:alice@sip.lab.invalid", "sip:alice@events.invalid"),
+            ("sip:bob@sip.lab.invalid", "sip:bob@events.invalid"),
+        ] {
+            assert_eq!(
+                route_location_lab("SUBSCRIBE", uri),
+                LabDecision::Relay(target)
+            );
+        }
+        for (method, uri) in [
+            ("SUBSCRIBE", "sip:carol@sip.lab.invalid"),
+            ("SUBSCRIBE", "sip:alice@other.invalid"),
+            ("SUBSCRIBE", "sip:Alice@sip.lab.invalid"),
+            ("SUBSCRIBE", "sip:alice@sip.lab.invalid;transport=udp"),
+            ("SUBSCRIBE", "sip:alice@sip.lab.invalid\r\nX: bad"),
+            ("subscribe", "sip:alice@sip.lab.invalid"),
+        ] {
+            assert_eq!(
+                route_location_lab(method, uri),
+                LabDecision::Reply(Reply {
+                    status: 403,
+                    reason: "Forbidden"
+                })
+            );
+        }
+    }
+
+    #[cfg(all(feature = "location-lab", not(feature = "desk-phone-lab")))]
+    #[test]
+    fn location_lab_does_not_enable_subscriptions() {
+        assert_eq!(
+            route_location_lab("SUBSCRIBE", "sip:alice@sip.lab.invalid"),
+            LabDecision::Reply(Reply {
+                status: 403,
+                reason: "Forbidden"
+            })
+        );
     }
 
     #[cfg(all(feature = "proxy-lab", not(feature = "ws-lab")))]
