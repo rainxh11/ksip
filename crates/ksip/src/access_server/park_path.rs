@@ -305,6 +305,73 @@ impl<G> Path<G> {
         Ok((id, actions))
     }
 
+    /// Transform the locally committed branch before dispatch, and retain that
+    /// exact form as the native CANCEL/ACK source. Fail closed with a native 503.
+    pub fn transform_claim(
+        &mut self,
+        id: u64,
+        endpoint: Endpoint,
+        ws_advertised: std::net::SocketAddr,
+        now_ms: u64,
+    ) -> Result<Vec<Action>, Error> {
+        let entry = self.entries.get_mut(&id).ok_or(Error::Missing)?;
+        let Some(qualified) = ksip_sip::SipUri::parse(&entry.identity.aor)
+            .ok()
+            .and_then(|uri| uri.user)
+        else {
+            return Ok(entry.engine.abort_unsent_parked_branch(
+                entry.transaction,
+                entry.revision,
+                now_ms,
+            ));
+        };
+        let suffix = format!(".{}", entry.identity.tenant);
+        let Some(mobile) = qualified
+            .strip_suffix(&suffix)
+            .filter(|u| u.starts_with("m-") && !u.is_empty())
+        else {
+            return Ok(entry.engine.abort_unsent_parked_branch(
+                entry.transaction,
+                entry.revision,
+                now_ms,
+            ));
+        };
+        let actions = entry.engine.transform_parked_branch(
+            entry.transaction,
+            entry.revision,
+            endpoint,
+            qualified,
+            mobile,
+            ws_advertised,
+        );
+        if actions.is_empty() {
+            return Ok(entry.engine.abort_unsent_parked_branch(
+                entry.transaction,
+                entry.revision,
+                now_ms,
+            ));
+        }
+        Ok(actions)
+    }
+    pub fn original_invite(&self, id: u64) -> Option<Message> {
+        let entry = self.entries.get(&id)?;
+        entry.engine.parked_original(entry.transaction)
+    }
+    pub fn dialog_target(
+        &self,
+        id: u64,
+        message: &Message,
+        endpoint: Endpoint,
+        exposed_uri: &str,
+        now_ms: u64,
+    ) -> Option<String> {
+        self.entries.get(&id)?.engine.resolve_exposed_dialog_target(
+            message,
+            endpoint,
+            exposed_uri,
+            now_ms,
+        )
+    }
     /// Route only messages correlated by native transaction/dialog state and the
     /// exact flow lease. Multiple matches fail closed rather than guessing.
     pub fn receive(

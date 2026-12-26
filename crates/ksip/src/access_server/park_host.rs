@@ -58,6 +58,10 @@ struct Call {
     call_id: String,
     wake: String,
     deadline_ms: u64,
+    endpoint: Option<Endpoint>,
+    ws_face: Option<String>,
+    ws_alias: Option<String>,
+    pbx_alias: Option<String>,
     cancel: bool,
 }
 pub struct ParkHost {
@@ -74,6 +78,8 @@ pub struct ParkHost {
     domain: String,
     parking_host: String,
     advertised: SocketAddr,
+    ws_advertised: Option<SocketAddr>,
+    wss_advertised: Option<SocketAddr>,
     pbx: SocketAddr,
     push_timeout: Duration,
 }
@@ -122,6 +128,8 @@ impl ParkHost {
             domain: config.domain.clone(),
             parking_host: push.parking_host.clone(),
             advertised: access.advertised,
+            ws_advertised: access.ws_advertised,
+            wss_advertised: access.wss_advertised,
             pbx: access.upstream,
             push_timeout: Duration::from_millis(push.timeout_ms),
         }))
@@ -196,7 +204,7 @@ impl ParkHost {
         Ok(())
     }
     fn send_path(
-        &self,
+        &mut self,
         ctx: &Context<'_>,
         id: u64,
         actions: Vec<Action>,
@@ -211,8 +219,9 @@ impl ParkHost {
                 .map_err(|_| "missing parked owner")?
             {
                 Send::Datagram { peer, bytes } if peer == self.pbx => {
-                    let m = Message::parse_datagram(&bytes, &ParseLimits::default())
+                    let mut m = Message::parse_datagram(&bytes, &ParseLimits::default())
                         .map_err(|_| "invalid native SIP")?;
+                    m = map_pbx_response(&self.path, &mut self.calls, self.advertised, id, m)?;
                     ctx.upstream.send_proxy(&m).map_err(|_| "PBX send failed")?;
                 }
                 Send::Reliable {
@@ -245,6 +254,24 @@ impl ParkHost {
         }
         Ok(())
     }
+    /// Resolve only an exact host-issued alias against the native dialog's
+    /// pinned endpoint, tags, CSeq and lifetime, before rewriting its URI.
+    fn restore_dialog(
+        &self,
+        message: &Message,
+        endpoint: Endpoint,
+        now_ms: u64,
+    ) -> Result<Option<Message>, &'static str> {
+        restore_parked_dialog(
+            &self.path,
+            &self.calls,
+            self.pbx,
+            self.advertised,
+            message,
+            endpoint,
+            now_ms,
+        )
+    }
     /// Returns false only when the packet belongs to another access call path.
     pub fn receive(
         &mut self,
@@ -259,6 +286,15 @@ impl ParkHost {
             .receive(message.clone(), endpoint, now_ms)
             .map_err(|_| "ambiguous parked call")?
         {
+            self.send_path(ctx, id, outcome.actions)?;
+            return Ok(true);
+        }
+        if let Some(mapped) = self.restore_dialog(&message, endpoint, now_ms)? {
+            let (id, outcome) = self
+                .path
+                .receive(mapped, endpoint, now_ms)
+                .map_err(|_| "ambiguous parked call")?
+                .ok_or("parked dialog correlation failed")?;
             self.send_path(ctx, id, outcome.actions)?;
             return Ok(true);
         }
@@ -427,6 +463,18 @@ impl ParkHost {
             },
             id: FlowId::new(flow.id.get()).ok_or("invalid flow")?,
         };
+        let advertised = if wake.decline {
+            None
+        } else {
+            Some(
+                if flow.secure {
+                    self.wss_advertised
+                } else {
+                    self.ws_advertised
+                }
+                .ok_or("missing advertised websocket")?,
+            )
+        };
         let marker = ksip::push::contact::Wake {
             fingerprint: wake.fingerprint,
             decline: wake.decline,
@@ -443,6 +491,30 @@ impl ParkHost {
                 |id| ctx.flows.is_live(id),
             )
             .map_err(|_| "park claim rejected")?;
+        let actions = if marker.decline {
+            actions
+        } else {
+            let advertised = advertised.ok_or("missing advertised websocket")?;
+            let transformed = self
+                .path
+                .transform_claim(id, endpoint, advertised, now_ms)
+                .map_err(|_| "park branch transform failed")?;
+            if let Some(Action::Send { bytes, .. }) = transformed.first() {
+                let message = Message::parse_datagram(bytes, &ParseLimits::default())
+                    .map_err(|_| "invalid parked branch")?;
+                if matches!(message.start_line(), StartLine::Request { method, .. } if method == "INVITE")
+                {
+                    let call = self.calls.get_mut(&id).ok_or("missing parked call")?;
+                    call.endpoint = Some(endpoint);
+                    call.ws_face = Some(format!(
+                        "sip:{advertised};transport={};lr",
+                        if flow.secure { "wss" } else { "ws" }
+                    ));
+                    call.ws_alias = Some(contact_uri(&message).ok_or("missing parked contact")?);
+                }
+            }
+            transformed
+        };
         self.send_path(ctx, id, actions)?;
         self.cancel(ctx, id)?;
         Ok(())
@@ -565,6 +637,10 @@ impl ParkHost {
                             call_id: staged.call_id,
                             wake: effect,
                             deadline_ms: staged.deadline_ms,
+                            endpoint: None,
+                            ws_face: None,
+                            ws_alias: None,
+                            pbx_alias: None,
                             cancel: false,
                         },
                     );
@@ -659,6 +735,87 @@ fn target_account<'a>(
     accounts.iter().find(|account| account.alias == user)
 }
 
+fn map_pbx_response<G>(
+    path: &park_path::Path<G>,
+    calls: &mut BTreeMap<u64, Call>,
+    advertised: SocketAddr,
+    id: u64,
+    mut message: Message,
+) -> Result<Message, &'static str> {
+    let face = calls.get(&id).and_then(|call| call.ws_face.clone());
+    if let Some(face) = face
+        && matches!(message.start_line(), StartLine::Response { .. })
+        && message
+            .transaction_fields()
+            .is_ok_and(|fields| fields.cseq_method == "INVITE")
+    {
+        let core = format!("sip:{advertised};lr");
+        if message.header_values("record-route").next().is_some() {
+            message = ksip::access::call_wire::map_record_route(&message, &face, &core)
+                .map_err(|_| "invalid parked record route")?;
+        }
+        let original = path.original_invite(id).ok_or("missing original invite")?;
+        message =
+            ksip::access::call_wire::response_pbx(&message, &original, &advertised.to_string())
+                .map_err(|_| "invalid parked response")?;
+        if matches!(
+            message.start_line(),
+            StartLine::Response {
+                status: 200..=299,
+                ..
+            }
+        ) {
+            let alias = contact_uri(&message).ok_or("missing PBX dialog contact")?;
+            calls.get_mut(&id).ok_or("missing parked call")?.pbx_alias = Some(alias);
+        }
+    }
+    Ok(message)
+}
+fn restore_parked_dialog<G>(
+    path: &park_path::Path<G>,
+    calls: &BTreeMap<u64, Call>,
+    pbx: SocketAddr,
+    advertised: SocketAddr,
+    message: &Message,
+    endpoint: Endpoint,
+    now_ms: u64,
+) -> Result<Option<Message>, &'static str> {
+    if !matches!(message.start_line(), StartLine::Request { method, .. } if matches!(method.as_str(), "ACK" | "BYE" | "INVITE"))
+    {
+        return Ok(None);
+    }
+    let mut result = None;
+    for (id, call) in calls {
+        let alias = if endpoint == Endpoint::Udp(pbx) {
+            call.pbx_alias.as_deref()
+        } else if call.endpoint == Some(endpoint) {
+            call.ws_alias.as_deref()
+        } else {
+            None
+        };
+        let Some(alias) = alias else {
+            continue;
+        };
+        let Some(target) = path.dialog_target(*id, message, endpoint, alias, now_ms) else {
+            continue;
+        };
+        let mut mapped = rewrite_target(message, &target).ok_or("invalid parked dialog target")?;
+        if call.endpoint == Some(endpoint) && mapped.header_values("route").next().is_some() {
+            let core = format!("sip:{};lr", advertised);
+            mapped = ksip::access::call_wire::map_proxy_route(
+                &mapped,
+                call.ws_face.as_deref().ok_or("missing WS face")?,
+                &core,
+            )
+            .map_err(|_| "invalid parked dialog route")?;
+        }
+        if result.replace(mapped).is_some() {
+            return Err("ambiguous parked dialog");
+        }
+    }
+    Ok(result)
+}
+
 fn accepts_event(
     retained: &BTreeMap<u64, DeviceEvent>,
     event: &DeviceEvent,
@@ -687,6 +844,32 @@ fn record_disconnected(
             retained.insert(event.device.get().get(), event.clone());
         }
     }
+}
+fn contact_uri(message: &Message) -> Option<String> {
+    let mut values = message.header_values("contact");
+    let value = values.next()?;
+    if values.next().is_some() || value.contains(',') {
+        return None;
+    }
+    let (_, tail) = value.split_once('<')?;
+    let (uri, suffix) = tail.split_once('>')?;
+    if suffix.contains(['<', '>']) || SipUri::parse(uri).is_err() {
+        return None;
+    }
+    Some(uri.to_owned())
+}
+fn rewrite_target(message: &Message, uri: &str) -> Option<Message> {
+    let StartLine::Request { method, .. } = message.start_line() else {
+        return None;
+    };
+    if SipUri::parse(uri).is_err() {
+        return None;
+    }
+    let raw = message.serialize();
+    let end = raw.windows(2).position(|v| v == b"\r\n")?;
+    let mut bytes = format!("{method} {uri} SIP/2.0\r\n").into_bytes();
+    bytes.extend_from_slice(&raw[end + 2..]);
+    Message::parse_datagram(&bytes, &ParseLimits::default()).ok()
 }
 fn caller_uri(message: &Message) -> Option<String> {
     let value = message.header_values("from").next()?;
@@ -776,6 +959,216 @@ mod tests {
             )
             .is_none()
         );
+    }
+    #[test]
+    fn parked_ws_dialog_maps_both_faces_and_tears_down() {
+        use ksip::push::contact::Wake;
+        use ksip_transaction::{
+            deferred::Identity,
+            flow::{FlowId, ReliableTransport},
+        };
+        let aor = "sip:m-e2e.mobile.2251399624@example.test";
+        let contact = "sip:m-e2e.mobile@client.invalid;transport=ws";
+        let flow = NonZeroU64::new(7).unwrap();
+        let pbx: SocketAddr = "127.0.0.1:5090".parse().unwrap();
+        let core: SocketAddr = "127.0.0.1:5062".parse().unwrap();
+        let ws: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let endpoint = Endpoint::Reliable {
+            peer: "127.0.0.1:50000".parse().unwrap(),
+            transport: ReliableTransport::Ws,
+            id: FlowId::new(7).unwrap(),
+        };
+        let mut registrar = Registrar::new(ksip_registrar::Limits::default(), &[aor]).unwrap();
+        let mut devices = Store::new(4).unwrap();
+        let reg = Registration {
+            aor: aor.into(),
+            call_id: "reg".into(),
+            cseq: 1,
+            updates: Changes::Contacts(vec![ContactUpdate {
+                uri: contact.into(),
+                expires: 60,
+                q: 1000,
+                flow: Some(flow.to_string()),
+            }]),
+        };
+        let metadata = BTreeMap::from([(
+            contact.into(),
+            ContactMetadata {
+                flow_id: Some(flow),
+                ..Default::default()
+            },
+        )]);
+        let (_, event) = registrar
+            .register_with_metadata(1, aor, reg, metadata, |_| Ok::<_, ()>(()))
+            .unwrap();
+        let event = devices
+            .confirm(
+                1,
+                Claim {
+                    tenant: "2251399624",
+                    aor,
+                    device_key: "synthetic",
+                    contact,
+                    flow,
+                },
+                event.unwrap().revision,
+                &mut registrar,
+            )
+            .unwrap();
+        let raw = format!(
+            "INVITE {aor} SIP/2.0\r\nVia: SIP/2.0/UDP {pbx};branch=z9hG4bK-pbx\r\nFrom: <sip:caller@pbx.invalid>;tag=caller\r\nTo: <{aor}>\r\nCall-ID: parked-dialog\r\nCSeq: 1 INVITE\r\nContact: <sip:caller@pbx.invalid>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+        );
+        let original = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        let mut engine = Engine::new(Config {
+            advertised: core,
+            trusted_ingress: pbx,
+            upstream: pbx,
+            alternate: None,
+            domain: "example.test".into(),
+            target_domain: "example.test".into(),
+            max_transactions: 4,
+        });
+        assert!(engine.authorize_uri_user("m-e2e.mobile.2251399624"));
+        let admission = engine.receive(original.clone(), pbx, 1000);
+        let (tx, rev) = admission
+            .actions
+            .iter()
+            .find_map(|a| {
+                if let Action::Route { id, revision, .. } = a {
+                    Some((*id, *revision))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let mut path = park_path::Path::new(4).unwrap();
+        let staged = path
+            .stage(
+                engine,
+                tx,
+                rev,
+                Identity {
+                    tenant: "2251399624".into(),
+                    aor: aor.into(),
+                },
+                event.device.get(),
+                event.registration_revision,
+                1001,
+                Arc::new(()),
+            )
+            .ok()
+            .unwrap();
+        let wake = Wake {
+            fingerprint: digest(&staged.call_id),
+            decline: false,
+        };
+        let (id, _) = path
+            .registered(
+                &wake,
+                &event,
+                endpoint,
+                1002,
+                &mut devices,
+                &mut registrar,
+                |_| true,
+            )
+            .unwrap();
+        let branch = path.transform_claim(id, endpoint, ws, 1002).unwrap();
+        let Action::Send { bytes, .. } = &branch[0] else {
+            panic!("branch")
+        };
+        let branch = Message::parse_datagram(bytes, &ParseLimits::default()).unwrap();
+        assert!(
+            branch
+                .header_values("to")
+                .next()
+                .unwrap()
+                .contains("sip:m-e2e.mobile@example.test")
+        );
+        let ws_face = format!("sip:{ws};transport=ws;lr");
+        let mut calls = BTreeMap::from([(
+            id,
+            Call {
+                tenant: "2251399624".into(),
+                aor: aor.into(),
+                call_id: staged.call_id,
+                wake: "wake".into(),
+                deadline_ms: staged.deadline_ms,
+                endpoint: Some(endpoint),
+                ws_face: Some(ws_face.clone()),
+                ws_alias: contact_uri(&branch),
+                pbx_alias: None,
+                cancel: false,
+            },
+        )]);
+        let raw = String::from_utf8(branch.local_response(200, "OK").unwrap())
+            .unwrap()
+            .replace(
+                "Content-Length:",
+                &format!("Contact: <{contact}>\r\nRecord-Route: <{ws_face}>\r\nContent-Length:"),
+            );
+        let response = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        let tag = response
+            .transaction_fields()
+            .unwrap()
+            .to_tag
+            .unwrap()
+            .to_owned();
+        let (_, native) = path.receive(response, endpoint, 1003).unwrap().unwrap();
+        let Action::Send { bytes, .. } = &native.actions[0] else {
+            panic!("response")
+        };
+        let native = Message::parse_datagram(bytes, &ParseLimits::default()).unwrap();
+        let mapped = map_pbx_response(&path, &mut calls, core, id, native).unwrap();
+        assert_eq!(
+            contact_uri(&mapped).as_deref(),
+            Some("sip:m-e2e.mobile.2251399624@127.0.0.1:5062")
+        );
+        assert_eq!(
+            mapped.header_values("record-route").next(),
+            Some("<sip:127.0.0.1:5062;lr>")
+        );
+        let pbx_alias = calls[&id].pbx_alias.as_ref().unwrap();
+        let ack = format!(
+            "ACK {pbx_alias} SIP/2.0\r\nVia: SIP/2.0/UDP {pbx};branch=z9hG4bK-ack\r\nFrom: <sip:caller@pbx.invalid>;tag=caller\r\nTo: <sip:m-e2e.mobile@example.test>;tag={tag}\r\nCall-ID: parked-dialog\r\nCSeq: 1 ACK\r\nRoute: <sip:{core};lr>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+        );
+        let ack = Message::parse_datagram(ack.as_bytes(), &ParseLimits::default()).unwrap();
+        let ack = restore_parked_dialog(&path, &calls, pbx, core, &ack, Endpoint::Udp(pbx), 1004)
+            .unwrap()
+            .unwrap();
+        let (_, sent) = path
+            .receive(ack, Endpoint::Udp(pbx), 1004)
+            .unwrap()
+            .unwrap();
+        assert_eq!(sent.actions.len(), 1);
+        let ws_alias = calls[&id].ws_alias.as_ref().unwrap();
+        let bye = format!(
+            "BYE {ws_alias} SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK-bye\r\nFrom: <sip:m-e2e.mobile@example.test>;tag={tag}\r\nTo: <sip:caller@pbx.invalid>;tag=caller\r\nCall-ID: parked-dialog\r\nCSeq: 2 BYE\r\nRoute: <{ws_face}>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+        );
+        let bye = Message::parse_datagram(bye.as_bytes(), &ParseLimits::default()).unwrap();
+        let bye = restore_parked_dialog(&path, &calls, pbx, core, &bye, endpoint, 1005)
+            .unwrap()
+            .unwrap();
+        let (_, sent) = path.receive(bye, endpoint, 1005).unwrap().unwrap();
+        assert_eq!(sent.actions.len(), 1);
+        let Action::Send { peer, bytes } = &sent.actions[0] else {
+            panic!("BYE")
+        };
+        assert_eq!(*peer, pbx);
+        let sent = Message::parse_datagram(bytes, &ParseLimits::default()).unwrap();
+        assert!(
+            matches!(sent.start_line(),StartLine::Request {method,uri} if method=="BYE" && uri=="sip:caller@pbx.invalid")
+        );
+        let response = Message::parse_datagram(
+            &sent.local_response(200, "OK").unwrap(),
+            &ParseLimits::default(),
+        )
+        .unwrap();
+        let (_, done) = path
+            .receive(response, Endpoint::Udp(pbx), 1006)
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.actions.len(), 1);
     }
     #[test]
     fn disconnect_restores_an_already_pruned_exact_mobile_scope() {

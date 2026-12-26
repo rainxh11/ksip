@@ -145,6 +145,183 @@ impl Engine {
         vec![send(peer, &message)]
     }
 
+    /// Before dispatching the newly committed WS branch, atomically replace only
+    /// its host-owned To, Contact and local Record-Route. The caller supplies
+    /// the exact configured mobile alias/WS listener, never guest-selected data.
+    /// The original PBX request remains intact for native dialog target state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transform_parked_branch(
+        &mut self,
+        id: TransactionId,
+        parked_revision: u64,
+        endpoint: flow::Endpoint,
+        qualified_user: &str,
+        mobile_user: &str,
+        ws_advertised: SocketAddr,
+    ) -> Vec<Action> {
+        let flow::Endpoint::Reliable {
+            peer, transport, ..
+        } = endpoint
+        else {
+            return vec![];
+        };
+        let transport_name = match transport {
+            flow::ReliableTransport::Ws => "ws",
+            flow::ReliableTransport::Wss => "wss",
+            _ => return vec![],
+        };
+        if ws_advertised.port() == 0
+            || mobile_user.is_empty()
+            || mobile_user.len() > 128
+            || !mobile_user
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+            || !qualified_user
+                .strip_prefix(mobile_user)
+                .is_some_and(|suffix| suffix.starts_with('.') && suffix.len() > 1)
+        {
+            return vec![];
+        }
+        let Some(next_revision) = parked_revision.checked_add(1) else {
+            return vec![];
+        };
+        let Some(transformed_revision) = next_revision.checked_add(1) else {
+            return vec![];
+        };
+        let Some(tx) = self.transactions.iter_mut().find(|tx| {
+            tx.id == id
+                && tx.revision == next_revision
+                && tx.operation_attempted
+                && tx.relay_attempted
+                && tx.operation_deadline.is_none()
+                && tx.destination_endpoint == Some(endpoint)
+                && tx.last_status.is_none()
+                && !tx.cancel_pending
+        }) else {
+            return vec![];
+        };
+        let Some(original) = tx.forwarded.as_ref() else {
+            return vec![];
+        };
+        let StartLine::Request { method, uri } = original.start_line() else {
+            return vec![];
+        };
+        if method != "INVITE" || !original.via_chain().is_ok_and(|v| v.len() == 2) {
+            return vec![];
+        }
+        let mut wire = format!("{method} {uri} SIP/2.0\r\n").into_bytes();
+        let mut to_count = 0;
+        let mut contact_count = 0;
+        let mut route_count = 0;
+        for (name, value) in original.headers() {
+            let replacement = if name.eq_ignore_ascii_case("to") || name.eq_ignore_ascii_case("t") {
+                to_count += 1;
+                let Some(open) = value.find('<') else {
+                    return vec![];
+                };
+                let Some(close) = value.find('>') else {
+                    return vec![];
+                };
+                if open >= close || value[close + 1..].contains(['<', '>']) {
+                    return vec![];
+                }
+                let old = &value[open + 1..close];
+                let Ok(parsed) = ksip_sip::SipUri::parse(old) else {
+                    return vec![];
+                };
+                if parsed.scheme != "sip"
+                    || parsed.user != Some(qualified_user)
+                    || parsed.query.is_some()
+                    || parsed.parameters().next().is_some()
+                {
+                    return vec![];
+                }
+                let Some((_, authority)) = old.split_once('@') else {
+                    return vec![];
+                };
+                format!(
+                    "{}<sip:{mobile_user}@{authority}>{}",
+                    &value[..open],
+                    &value[close + 1..]
+                )
+            } else if name.eq_ignore_ascii_case("contact") || name.eq_ignore_ascii_case("m") {
+                contact_count += 1;
+                format!("<sip:{mobile_user}@{ws_advertised};transport={transport_name}>")
+            } else if name.eq_ignore_ascii_case("record-route") {
+                route_count += 1;
+                if value.trim() != format!("<sip:{};lr>", self.config.advertised) {
+                    return vec![];
+                }
+                format!("<sip:{ws_advertised};transport={transport_name};lr>")
+            } else {
+                value.to_owned()
+            };
+            wire.extend_from_slice(name.as_bytes());
+            wire.extend_from_slice(b": ");
+            wire.extend_from_slice(replacement.as_bytes());
+            wire.extend_from_slice(b"\r\n");
+        }
+        if to_count != 1 || contact_count != 1 || route_count != 1 {
+            return vec![];
+        }
+        wire.extend_from_slice(b"\r\n");
+        wire.extend_from_slice(original.body());
+        let Ok(transformed) = Message::parse_datagram(&wire, &ParseLimits::default()) else {
+            return vec![];
+        };
+        if transformed.via_chain().ok() != original.via_chain().ok() {
+            return vec![];
+        }
+        tx.forwarded = Some(transformed.clone());
+        tx.revision = transformed_revision;
+        vec![send(peer, &transformed)]
+    }
+
+    /// The branch was committed locally but no bytes were dispatched. On a
+    /// boundary transformation failure, complete it locally without replay.
+    pub fn abort_unsent_parked_branch(
+        &mut self,
+        id: TransactionId,
+        parked_revision: u64,
+        now: u64,
+    ) -> Vec<Action> {
+        let Some(next) = parked_revision.checked_add(1) else {
+            return vec![];
+        };
+        let Some(tx) = self.transactions.iter_mut().find(|tx| {
+            tx.id == id
+                && tx.revision == next
+                && tx.forwarded.is_some()
+                && tx.last_status.is_none()
+                && !tx.cancel_pending
+                && tx.operation_attempted
+        }) else {
+            return vec![];
+        };
+        let Some(revision) = tx.revision.checked_add(1) else {
+            return vec![];
+        };
+        let Some(Action::Send { peer, bytes }) =
+            local(&tx.original, tx.source, 503, "Service Unavailable")
+        else {
+            return vec![];
+        };
+        tx.forwarded = None;
+        tx.revision = revision;
+        tx.cached = Some(bytes.clone());
+        tx.last_status = Some(503);
+        tx.deadline = now.saturating_add(LIFETIME);
+        tx.server_retransmit = (!tx.source_reliable).then_some(now.saturating_add(T1));
+        vec![Action::Send { peer, bytes }]
+    }
+
+    /// Read the native original while its transaction is retained.
+    pub fn parked_original(&self, id: TransactionId) -> Option<Message> {
+        self.transactions
+            .iter()
+            .find(|tx| tx.id == id && tx.operation_attempted)
+            .map(|tx| tx.original.clone())
+    }
     /// Abort an unpublished wait after local staging fails. No ringing action
     /// from `park_invite` may have been sent before this outcome is committed.
     pub fn abort_parked_invite(
@@ -300,6 +477,289 @@ mod tests {
         .unwrap();
         let outcome = engine.receive_endpoint(response, endpoint(), 5);
         assert!(outcome.actions.iter().any(|a| matches!(sent(a).start_line(), StartLine::Request { method, .. } if method == "CANCEL")));
+    }
+    #[test]
+    fn transformed_branch_is_native_cancel_source_and_preserves_vias() {
+        let raw = String::from_utf8(invite().serialize())
+            .unwrap()
+            .replace("sip:100@sip.lab.invalid", "sip:m-test.t@sip.lab.invalid");
+        let invite = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        let mut e = engine();
+        assert!(e.authorize_uri_user("m-test.t"));
+        let initial = e.receive(invite.clone(), addr("127.0.0.1:5061"), 0);
+        let (id, rev) = initial
+            .actions
+            .iter()
+            .find_map(|a| {
+                if let Action::Route { id, revision, .. } = a {
+                    Some((*id, *revision))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let parked = e.park_invite(id, rev, 1).unwrap();
+        assert_eq!(
+            e.claim_parked_invite(
+                id,
+                parked.revision,
+                endpoint(),
+                "sip:m-test@client.invalid;transport=ws",
+                2
+            )
+            .len(),
+            1
+        );
+        let transformed = e.transform_parked_branch(
+            id,
+            parked.revision,
+            endpoint(),
+            "m-test.t",
+            "m-test",
+            addr("127.0.0.1:8080"),
+        );
+        assert_eq!(transformed.len(), 1);
+        let sent_invite = sent(&transformed[0]);
+        assert!(
+            e.transform_parked_branch(
+                id,
+                parked.revision,
+                endpoint(),
+                "m-test.t",
+                "m-test",
+                addr("127.0.0.1:8080")
+            )
+            .is_empty()
+        );
+        assert!(
+            e.abort_unsent_parked_branch(id, parked.revision, 2)
+                .is_empty()
+        );
+        assert_eq!(sent_invite.via_chain().unwrap().len(), 2);
+        assert!(
+            sent_invite
+                .header_values("to")
+                .next()
+                .unwrap()
+                .contains("sip:m-test@sip.lab.invalid")
+        );
+        assert_eq!(
+            sent_invite.header_values("contact").next().unwrap(),
+            "<sip:m-test@127.0.0.1:8080;transport=ws>"
+        );
+        assert_eq!(e.parked_original(id).unwrap(), invite);
+        let cancel_result = e.receive(invite.derive_cancel().unwrap(), addr("127.0.0.1:5061"), 3);
+        assert_eq!(cancel_result.actions.len(), 1);
+        let provisional = Message::parse_datagram(
+            &sent_invite.local_response(180, "Ringing").unwrap(),
+            &ParseLimits::default(),
+        )
+        .unwrap();
+        let result = e.receive_endpoint(provisional, endpoint(), 4);
+        let cancel = result
+            .actions
+            .iter()
+            .map(sent)
+            .find(
+                |m| matches!(m.start_line(), StartLine::Request {method,..} if method == "CANCEL"),
+            )
+            .unwrap();
+        assert_eq!(
+            cancel.header_values("to").next(),
+            sent_invite.header_values("to").next()
+        );
+        assert_eq!(
+            cancel.via_chain().unwrap()[0],
+            sent_invite.via_chain().unwrap()[0]
+        );
+        let final_response = Message::parse_datagram(
+            &sent_invite
+                .local_response(487, "Request Terminated")
+                .unwrap(),
+            &ParseLimits::default(),
+        )
+        .unwrap();
+        let result = e.receive_endpoint(final_response, endpoint(), 5);
+        let ack = result
+            .actions
+            .iter()
+            .map(sent)
+            .find(
+                |m| matches!(m.start_line(), StartLine::Request { method, .. } if method == "ACK"),
+            )
+            .unwrap();
+        assert!(
+            ack.header_values("to")
+                .next()
+                .unwrap()
+                .contains("<sip:m-test@sip.lab.invalid>")
+        );
+        assert_eq!(
+            ack.via_chain().unwrap()[0],
+            sent_invite.via_chain().unwrap()[0]
+        );
+    }
+    fn established_parked() -> (Engine, Message, String) {
+        let raw = String::from_utf8(invite().serialize())
+            .unwrap()
+            .replace("sip:100@sip.lab.invalid", "sip:m-test.t@sip.lab.invalid");
+        let original = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        let mut e = engine();
+        assert!(e.authorize_uri_user("m-test.t"));
+        let incoming = e.receive(original.clone(), addr("127.0.0.1:5061"), 0);
+        let (id, rev) = incoming
+            .actions
+            .iter()
+            .find_map(|a| {
+                if let Action::Route { id, revision, .. } = a {
+                    Some((*id, *revision))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let parked = e.park_invite(id, rev, 1).unwrap();
+        assert_eq!(
+            e.claim_parked_invite(
+                id,
+                parked.revision,
+                endpoint(),
+                "sip:m-test@client.invalid;transport=ws",
+                2
+            )
+            .len(),
+            1
+        );
+        let branch = e.transform_parked_branch(
+            id,
+            parked.revision,
+            endpoint(),
+            "m-test.t",
+            "m-test",
+            addr("127.0.0.1:8080"),
+        );
+        let branch = sent(&branch[0]);
+        let raw = String::from_utf8(branch.local_response(200, "OK").unwrap())
+            .unwrap()
+            .replace(
+                "Content-Length:",
+                "Contact: <sip:m-test@client.invalid;transport=ws>\r\nContent-Length:",
+            );
+        let response = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        let tag = response
+            .transaction_fields()
+            .unwrap()
+            .to_tag
+            .unwrap()
+            .to_owned();
+        assert_eq!(e.receive_endpoint(response, endpoint(), 3).actions.len(), 1);
+        (e, original, tag)
+    }
+    fn dialog_request(
+        method: &str,
+        uri: &str,
+        from: &str,
+        to: &str,
+        seq: u32,
+        transport: &str,
+        branch: &str,
+    ) -> Message {
+        let text = format!(
+            "{method} {uri} SIP/2.0\r\nVia: SIP/2.0/{transport} source.invalid;branch=z9hG4bK-{branch}\r\nFrom: {from}\r\nTo: {to}\r\nCall-ID: park-test\r\nCSeq: {seq} {method}\r\nRoute: <sip:127.0.0.1:5060;lr>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+        );
+        Message::parse_datagram(text.as_bytes(), &ParseLimits::default()).unwrap()
+    }
+    fn replace_uri(message: &Message, uri: &str) -> Message {
+        let StartLine::Request { method, .. } = message.start_line() else {
+            panic!("request")
+        };
+        let raw = message.serialize();
+        let end = raw.windows(2).position(|x| x == b"\r\n").unwrap();
+        let mut bytes = format!("{method} {uri} SIP/2.0\r\n").into_bytes();
+        bytes.extend_from_slice(&raw[end + 2..]);
+        Message::parse_datagram(&bytes, &ParseLimits::default()).unwrap()
+    }
+    #[test]
+    fn parked_dialog_resolves_pbx_ack_and_bye_to_the_pinned_ws_target() {
+        let (mut e, _, tag) = established_parked();
+        let pbx = flow::Endpoint::Udp(addr("127.0.0.1:5061"));
+        let alias = "sip:m-test.t@127.0.0.1:5060";
+        let from = "<sip:a@client.invalid>;tag=caller";
+        let to = format!("<sip:m-test@sip.lab.invalid>;tag={tag}");
+        let ack = dialog_request("ACK", alias, from, &to, 1, "UDP", "ack");
+        assert!(
+            e.resolve_exposed_dialog_target(&ack, pbx, "sip:wrong@127.0.0.1:5060", 4)
+                .is_none()
+        );
+        assert!(
+            e.resolve_exposed_dialog_target(
+                &ack,
+                flow::Endpoint::Udp(addr("127.0.0.1:5099")),
+                alias,
+                4
+            )
+            .is_none()
+        );
+        let wrong_tag = dialog_request(
+            "ACK",
+            alias,
+            from,
+            "<sip:m-test@sip.lab.invalid>;tag=wrong",
+            1,
+            "UDP",
+            "wrongtag",
+        );
+        assert!(
+            e.resolve_exposed_dialog_target(&wrong_tag, pbx, alias, 4)
+                .is_none()
+        );
+        let target = e
+            .resolve_exposed_dialog_target(&ack, pbx, alias, 4)
+            .unwrap();
+        assert_eq!(target, "sip:m-test@client.invalid;transport=ws");
+        assert_eq!(
+            e.receive_endpoint(replace_uri(&ack, &target), pbx, 4)
+                .actions
+                .len(),
+            1
+        );
+        let bye = dialog_request("BYE", alias, from, &to, 2, "UDP", "bye");
+        let target = e
+            .resolve_exposed_dialog_target(&bye, pbx, alias, 5)
+            .unwrap();
+        let out = e.receive_endpoint(replace_uri(&bye, &target), pbx, 5);
+        assert_eq!(out.actions.len(), 1);
+        let request = sent(&out.actions[0]);
+        let response = Message::parse_datagram(
+            &request.local_response(200, "OK").unwrap(),
+            &ParseLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(e.receive_endpoint(response, endpoint(), 6).actions.len(), 1);
+    }
+    #[test]
+    fn parked_dialog_resolves_ws_bye_to_original_pbx_contact() {
+        let (mut e, _, tag) = established_parked();
+        let alias = "sip:m-test@127.0.0.1:8080;transport=ws";
+        let from = format!("<sip:m-test@sip.lab.invalid>;tag={tag}");
+        let to = "<sip:a@client.invalid>;tag=caller";
+        let bye = dialog_request("BYE", alias, &from, to, 2, "WS", "wsbye");
+        let target = e
+            .resolve_exposed_dialog_target(&bye, endpoint(), alias, 5)
+            .unwrap();
+        assert_eq!(target, "sip:a@client.invalid");
+        let out = e.receive_endpoint(replace_uri(&bye, &target), endpoint(), 5);
+        assert_eq!(out.actions.len(), 1);
+        let request = sent(&out.actions[0]);
+        let response = Message::parse_datagram(
+            &request.local_response(200, "OK").unwrap(),
+            &ParseLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            e.receive(response, addr("127.0.0.1:5061"), 6).actions.len(),
+            1
+        );
     }
     #[test]
     fn confirmed_branch_response_reaches_the_original_pbx() {
