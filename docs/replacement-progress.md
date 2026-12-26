@@ -23,6 +23,38 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### C# proxy acceptance
+
+The C# guest, configuration and lab owners delivered `5fec131`, `c51413d`
+and `23c0acf`. The orchestrator integrated the build, Wasmtime restrictions,
+server selection and captures in `976a0a5`, `43af689` and `6445af4`.
+This extends the SDK evidence within the existing groups. It does not change
+the score or the deployed Saylo policy.
+
+| Linux Docker gate | Observed result |
+|---|---|
+| Clean archive of `43af689`, Forge 0.2.2 workspace commands and separate fixture commands below | Exit 0 for format, strict Clippy, 649 regular tests, 8 real guest tests, 2 real relay tests and 3 RTP flow tests. All 13 skipped in the regular run passed separately. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:cs-43af689 .` | Exit 0. Alpine runtime user `10001:10001`, image `sha256:46ad22e7850e6573916ff8e078edbafe8da558c399af39de8af480ccb4ee8b65`. |
+| [SDK build and composition](../sdks/csharp/README.md), diagnostic and proxy, then `wasm-tools validate --features component-model artifacts/csharp-proxy.wasm` | Exit 0. Both final .NET builds had zero errors and warnings. Native mock tests passed. Tested proxy component SHA-256 was `e168f7e10dd9c58293f4d53202c16e96c03620b66de8bef896a03a908ffb2957`. |
+| `forge run --locked --offline -p ksip-runtime --bin proxy_conformance -- --csharp /fixtures/csharp-proxy.wasm` | Exit 0 for five logical targets, six replies, initialization, strict linker rejection, diagnostic isolation, ACK safety, edits, services and non-UDP relay rejection. |
+| Same Forge command with `--bin proxy_conformance -- /old/proxy.wasm` and `--bin conformance -- --csharp /fixtures/csharp-clock.wasm` | Both exited 0. The original guest and diagnostic trap recovery still passed. |
+| [Diagnostic lab](../lab/csharp/run.sh), same server image | Probe exit 0, 7/7. Strict profile rejected clock imports and the proxy rejected a listener override. Both negative starts returned nonzero with the expected error. |
+| [Proxy lab](../lab/csharp/proxy-run.sh), same server image and validated component | Probe exits 0. Asterisk A 7/7 and B 7/7 including PCMU echo, answer, rejection and cancellation. Serial 4/4 with A's 503 preceding B's INVITE. Controlled peers 6/6 including sibling cancellation, crossed successes and all-negative aggregation. Two denial checks passed separately, 26/26 overall. |
+
+The orchestrator ran the individual Docker Compose commands from PowerShell,
+with all probes inside isolated Linux networks. The shell wrappers were
+syntax checked separately. An initial offline build warned that NuGet audit
+feeds were unavailable. The clean builds used network access. The first
+untrusted probe exited 1 after waiting for a 403 from the native ingress
+filter. With `6445af4` the A suite runs positive calls first and proves
+arrival at KSIP by Call-ID before accepting silence for the untrusted
+source. A trusted request for an unknown user must get 403. Neither may
+reach either PBX. No server behavior changed for this correction. The
+other three suites used the original fixtures. The C# gate covers synthetic
+fixed-peer UDP calls only. The echo test uses direct media.
+
+### Other integrated evidence
+
 - Topology owner and orchestrator, `2a74479` and `2066062`. After
   transaction reaping, live dialog policy records and outstanding native
   reservations protect the alias. A completed call no longer occupies

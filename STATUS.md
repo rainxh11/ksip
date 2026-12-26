@@ -13,6 +13,14 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- The C# SDK now supports a separate opt-in UDP proxy profile. The
+  orchestrator verified clean `43af689` with Linux Docker and Forge
+  v0.2.2. Formatting, strict Clippy, 662 tests and the multistage
+  Alpine build passed. With the updated ingress capture in `6445af4`,
+  both Asterisk targets, serial failover, fork handling and two
+  denied calls passed 26/26. The diagnostic profile passed 7/7.
+  See the [commands and limitations](docs/replacement-progress.md#c-proxy-acceptance).
+  These SDK checks do not change the outstanding reference replay group.
 - Clean `2066062` passed formatting, strict Clippy and 661 tests through
   Forge in Linux Docker. The topology wire suite passed 23/23, including
   two live dialogs after transaction expiry and refusal of wrong-dialog
