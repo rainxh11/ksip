@@ -12,8 +12,14 @@ enum State {
     Pending {
         response: Box<Message>,
         deadline: u64,
+        final_response: Option<Box<Message>>,
     },
-    Ready(Vec<u8>),
+    Ready {
+        bytes: Vec<u8>,
+        original_sdp: Vec<u8>,
+        rewritten_sdp: Vec<u8>,
+        early: bool,
+    },
     Failed,
 }
 
@@ -50,12 +56,79 @@ pub(super) fn stage(
         state: State::Pending {
             response: Box::new(response),
             deadline: now.saturating_add(2000),
+            final_response: None,
         },
     });
     handled(vec![Action::Media(job)])
 }
 
+pub(super) enum Final {
+    Pending,
+    Ready(Vec<u8>, bool),
+    Invalid,
+    Ignored,
+}
+
 impl Answer {
+    pub fn abandon_early(&mut self) -> bool {
+        let early = match &self.state {
+            State::Pending { response, .. } => {
+                matches!(response.start_line(), StartLine::Response { status, .. } if *status < 200)
+            }
+            State::Ready { early, .. } => *early,
+            State::Failed => false,
+        };
+        if early {
+            self.state = State::Failed;
+        }
+        early
+    }
+    pub fn final_response(&mut self, message: Message) -> Final {
+        match &mut self.state {
+            State::Pending {
+                response,
+                final_response,
+                ..
+            } => {
+                if matches!(response.start_line(), StartLine::Response { status, .. } if *status >= 200)
+                {
+                    return Final::Pending;
+                }
+                if !message.body().is_empty() && message.body() != response.body() {
+                    return Final::Invalid;
+                }
+                if final_response.is_none() {
+                    *final_response = Some(Box::new(message));
+                }
+                Final::Pending
+            }
+            State::Ready {
+                bytes,
+                original_sdp,
+                rewritten_sdp,
+                early,
+            } if *early => {
+                if !message.body().is_empty() && message.body() != original_sdp {
+                    return Final::Invalid;
+                }
+                let result = if message.body().is_empty() {
+                    Some(message)
+                } else {
+                    message.with_sdp_body(rewritten_sdp).ok()
+                };
+                match result {
+                    Some(message) => {
+                        *bytes = message.serialize();
+                        *early = false;
+                        Final::Ready(bytes.clone(), true)
+                    }
+                    None => Final::Invalid,
+                }
+            }
+            State::Ready { bytes, .. } => Final::Ready(bytes.clone(), false),
+            State::Failed => Final::Ignored,
+        }
+    }
     pub fn deadline(&self) -> Option<u64> {
         match self.state {
             State::Pending { deadline, .. } => Some(deadline),
@@ -65,7 +138,7 @@ impl Answer {
 
     pub fn replay(&self, peer: SocketAddr) -> Outcome {
         match &self.state {
-            State::Ready(bytes) => handled(vec![Action::Send {
+            State::Ready { bytes, .. } => handled(vec![Action::Send {
                 peer,
                 bytes: bytes.clone(),
             }]),
@@ -74,7 +147,10 @@ impl Answer {
     }
 
     pub fn current(&self, tx: &Transaction, job: &MediaWork, now: u64) -> bool {
-        let State::Pending { response, deadline } = &self.state else {
+        let State::Pending {
+            response, deadline, ..
+        } = &self.state
+        else {
             return false;
         };
         self.id == job.id
@@ -116,7 +192,11 @@ impl Engine {
         {
             return Vec::new();
         }
-        let State::Pending { response, .. } = std::mem::replace(&mut answer.state, State::Failed)
+        let State::Pending {
+            response,
+            final_response,
+            ..
+        } = std::mem::replace(&mut answer.state, State::Failed)
         else {
             return Vec::new();
         };
@@ -125,17 +205,21 @@ impl Engine {
         let dialog = self.dialogs.iter().position(|d| {
             d.media_id == parent && d.generation == generation && d.callee_tag == answer.tag
         });
-        let rewritten = result
-            .ok()
-            .and_then(|body| response.with_sdp_body(&body).ok());
+        let rewritten = result.ok().and_then(|body| {
+            response
+                .with_sdp_body(&body)
+                .ok()
+                .map(|message| (message, body))
+        });
         let mut actions = Vec::new();
-        if let (Some(index), Some(message)) = (dialog, rewritten) {
+        if let (Some(index), Some((message, rewritten_sdp))) = (dialog, rewritten) {
             let StartLine::Response { status, .. } = message.start_line() else {
                 unreachable!("staged an INVITE response")
             };
             let d = &mut self.dialogs[index];
-            d.media_ready = true;
-            if let Some(stream) = self.dialog_events.as_mut() {
+            let early = *status < 200;
+            d.media_ready = !early;
+            if !early && let Some(stream) = self.dialog_events.as_mut() {
                 d.event = stream.confirm(
                     parent,
                     generation,
@@ -146,7 +230,45 @@ impl Engine {
                 );
             }
             let bytes = message.serialize();
-            answer.state = State::Ready(bytes.clone());
+            answer.state = State::Ready {
+                bytes: bytes.clone(),
+                original_sdp: if early {
+                    response.body().to_vec()
+                } else {
+                    Vec::new()
+                },
+                rewritten_sdp: if early { rewritten_sdp } else { Vec::new() },
+                early,
+            };
+            let final_bytes = final_response.and_then(|response| {
+                let status = match response.start_line() {
+                    StartLine::Response { status, .. } => *status,
+                    _ => return None,
+                };
+                let target = contact_target(&response);
+                match answer.final_response(*response) {
+                    Final::Ready(bytes, _) => Some((status, bytes, target)),
+                    _ => None,
+                }
+            });
+            if let Some((status, _, target)) = &final_bytes {
+                d.media_ready = true;
+                if let Some(target) = target {
+                    d.callee_target = target.clone();
+                }
+                if let Some(stream) = self.dialog_events.as_mut() {
+                    d.event = stream.confirm(
+                        parent,
+                        generation,
+                        now,
+                        &d.call_id,
+                        &d.caller_tag,
+                        &d.callee_tag,
+                    );
+                }
+                tx.last_status = Some(*status);
+                tx.deadline = now.saturating_add(LIFETIME);
+            }
             actions = self
                 .fork_response(
                     parent,
@@ -158,6 +280,20 @@ impl Engine {
                     now,
                 )
                 .actions;
+            if let Some((status, bytes, _)) = final_bytes {
+                actions.extend(
+                    self.fork_response(
+                        parent,
+                        status,
+                        handled(vec![Action::Send {
+                            peer: source,
+                            bytes,
+                        }]),
+                        now,
+                    )
+                    .actions,
+                );
+            }
         } else {
             actions.push(failure(id, revision));
             if let Some(index) = dialog {
