@@ -20,6 +20,18 @@ import parking_wire as gate
 import access_server_wire as base
 
 
+def listener_ports(introspection_port, gateway_port):
+    # Linux can allocate the same number independently for TCP and UDP.
+    # The access profile also disallows overlap across protocols.
+    occupied = {base.PBX_PORT, introspection_port, gateway_port}
+    for _ in range(16):
+        udp = base.free_port(socket.SOCK_DGRAM)
+        ws = base.free_port()
+        if udp != ws and occupied.isdisjoint((udp, ws)):
+            return udp, ws
+    raise RuntimeError("could not allocate distinct access listener ports")
+
+
 def run(*args):
     subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
 
@@ -154,7 +166,7 @@ def main(scenario=legacy_scenario, components=("allow.wasm", "deny.wasm"), *,
         gateway = ThreadingHTTPServer((gate.HOST, 0), gate.Gateway)
         threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in (introspection, gateway)]
         for thread in threads: thread.start()
-        udp, ws_port = base.free_port(socket.SOCK_DGRAM), base.free_port()
+        udp, ws_port = listener_ports(introspection.server_port, gateway.server_port)
         cfg = root / "server.toml"
         journal_limit = "" if journal_max_ids is None else f"journal_max_ids={journal_max_ids}"
         cfg.write_text(f'''[server]
