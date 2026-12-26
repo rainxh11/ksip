@@ -351,10 +351,18 @@ fn proxy_group_is_strict_and_host_only() {
     assert_eq!(group.parallel_domain, "parallel.lab.invalid");
     assert_eq!(group.redirect_domain, None);
     let redirect = lab
-        .load(&format!("{VALID}{PROXY}{GROUP}redirect_domain = 'redirect.lab.invalid'\n"))
+        .load(&format!(
+            "{VALID}{PROXY}{GROUP}redirect_domain = 'redirect.lab.invalid'\n"
+        ))
         .unwrap();
     assert_eq!(
-        redirect.proxy.unwrap().group.unwrap().redirect_domain.as_deref(),
+        redirect
+            .proxy
+            .unwrap()
+            .group
+            .unwrap()
+            .redirect_domain
+            .as_deref(),
         Some("redirect.lab.invalid")
     );
     assert!(!group.media_single_dialog);

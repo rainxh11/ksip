@@ -1907,16 +1907,24 @@ impl Engine {
                     })
                     .map(|t| t.id);
                 let is_cancel = key.method == "CANCEL";
-                let redirect_authorized = branch_id.is_some_and(|id| {
-                    self.forks.iter().find(|group| group.primary == id).is_some_and(|group| {
-                        group.redirect_user.as_ref().is_some_and(|user| {
-                            status == 302 && self.transactions.iter()
-                                .find(|tx| tx.id == group.alternate)
-                                .and_then(|tx| tx.destination)
-                                .is_some_and(|alternate| message.authorizes_redirect(user, alternate))
-                        })
-                    })
-                });
+                let redirect_authorized = status == 302
+                    && key.method == "INVITE"
+                    && branch_id.is_some_and(|id| {
+                        self.forks
+                            .iter()
+                            .find(|group| group.primary == id)
+                            .is_some_and(|group| {
+                                group.redirect_user.as_ref().is_some_and(|user| {
+                                    self.transactions
+                                        .iter()
+                                        .find(|tx| tx.id == group.alternate)
+                                        .and_then(|tx| tx.destination)
+                                        .is_some_and(|alternate| {
+                                            message.authorizes_redirect(user, alternate)
+                                        })
+                                })
+                            })
+                    });
                 let outcome = self.response(message, key, peer, now);
                 if is_cancel {
                     outcome
@@ -2863,20 +2871,6 @@ impl Engine {
             StartLine::Response { status, .. } => *status,
             _ => return unhandled(),
         };
-        let redirect_response = (300..400).contains(&status) && self.forks.iter().any(|group| {
-            group.redirect_user.is_some() && self.transactions.iter().any(|tx| {
-                group.contains(tx.id) && tx.destination == Some(peer) && tx.branch == key.branch
-            })
-        });
-        if self.media_enabled
-            && !message.body().is_empty()
-            && status != 503
-            && !redirect_response
-            && !(key.method == "INVITE"
-                && ((180..190).contains(&status) || (200..300).contains(&status)))
-        {
-            return handled(vec![]);
-        }
         if key.method == "UPDATE"
             && let Some(update) = self.transactions.iter().find(|tx| {
                 tx.access_update.is_some() && tx.destination == Some(peer)
@@ -2903,6 +2897,21 @@ impl Engine {
         }) else {
             return handled(vec![]);
         };
+        // Only a matched redirect transaction can consume a 3xx body locally.
+        if self.media_enabled
+            && !message.body().is_empty()
+            && status != 503
+            && !(key.method == "INVITE"
+                && ((180..190).contains(&status)
+                    || (200..300).contains(&status)
+                    || ((300..400).contains(&status)
+                        && self
+                            .forks
+                            .iter()
+                            .any(|group| group.redirect_user.is_some() && group.contains(tx.id)))))
+        {
+            return handled(vec![]);
+        }
         if self.media_enabled
             && !message.body().is_empty()
             && (180..190).contains(&status)

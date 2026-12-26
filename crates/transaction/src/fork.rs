@@ -503,20 +503,31 @@ impl Engine {
         if self.forks.iter().any(|group| group.contains(id)) {
             return vec![];
         }
-        let user = self.transactions.iter().find(|tx| tx.id == id && tx.key.method == "INVITE").and_then(|tx| {
-            match tx.original.start_line() {
+        let user = self
+            .transactions
+            .iter()
+            .find(|tx| tx.id == id && tx.key.method == "INVITE")
+            .and_then(|tx| match tx.original.start_line() {
                 StartLine::Request { uri, .. } => user_for(uri, &self.config.domain, &[]),
                 _ => None,
-            }
-        }).map(str::to_owned);
+            })
+            .map(str::to_owned);
         let Some(user) = user else {
-            return self.complete_route(id, revision, RouteDecision::Reply {
-                status: 403, reason: "Forbidden".into(),
-            }, now);
+            return self.complete_route(
+                id,
+                revision,
+                RouteDecision::Reply {
+                    status: 403,
+                    reason: "Forbidden".into(),
+                },
+                now,
+            );
         };
         let alternate = self.config.alternate;
         let actions = self.fork_start(id, revision, uri, false, now);
-        if let (Some(group), Some(alternate)) = (self.forks.iter_mut().find(|g| g.primary == id), alternate) {
+        if let (Some(group), Some(alternate)) =
+            (self.forks.iter_mut().find(|g| g.primary == id), alternate)
+        {
             group.uri = format!("sip:{user}@{alternate}");
             group.redirect_user = Some(user);
         }
@@ -1033,10 +1044,14 @@ impl Engine {
             return outcome;
         }
         let redirect_mode = self.forks[index].redirect_user.is_some();
-        let consume_redirect = redirect_mode && id == self.forks[index].primary
-            && status == 302 && redirect_authorized
-            && !self.forks[index].cancelled && !self.forks[index].accepted
-            && !self.forks[index].complete && !self.forks[index].alternate_started;
+        let consume_redirect = redirect_mode
+            && id == self.forks[index].primary
+            && status == 302
+            && redirect_authorized
+            && !self.forks[index].cancelled
+            && !self.forks[index].accepted
+            && !self.forks[index].complete
+            && !self.forks[index].alternate_started;
         if consume_redirect {
             self.forks[index].consumed_primary = true;
         } else if redirect_mode && (300..400).contains(&status) {
@@ -1045,8 +1060,12 @@ impl Engine {
             } else {
                 (502, "Bad Gateway")
             };
-            let Some(local) = self.transactions.iter().find(|tx| tx.id == id)
-                .and_then(|tx| tx.original.local_response(code, reason).ok()) else {
+            let Some(local) = self
+                .transactions
+                .iter()
+                .find(|tx| tx.id == id)
+                .and_then(|tx| tx.original.local_response(code, reason).ok())
+            else {
                 return outcome;
             };
             self.forks[index].candidates.push((id, code, local));
@@ -1060,11 +1079,13 @@ impl Engine {
         if status >= 600 {
             self.cancel_other(index, id, now, &mut outcome.actions);
         }
-        if consume_redirect || (!redirect_mode && !self.forks[index].parallel
-            && id == self.forks[index].primary
-            && status == 503
-            && !self.forks[index].cancelled
-            && !self.forks[index].accepted)
+        if consume_redirect
+            || (!redirect_mode
+                && !self.forks[index].parallel
+                && id == self.forks[index].primary
+                && status == 503
+                && !self.forks[index].cancelled
+                && !self.forks[index].accepted)
         {
             self.fork_launch_alternate(index, now, &mut outcome.actions);
         }

@@ -280,6 +280,7 @@ impl Engine {
                         bytes,
                     }]),
                     now,
+                    false,
                 )
                 .actions;
             if let Some((status, bytes, _)) = final_bytes {
@@ -292,6 +293,7 @@ impl Engine {
                             bytes,
                         }]),
                         now,
+                        false,
                     )
                     .actions,
                 );
@@ -310,7 +312,7 @@ impl Engine {
                 && let Some(reply) = local(&tx.original, source, 500, "Server Internal Error")
             {
                 actions.extend(
-                    self.fork_response(parent, 500, handled(vec![reply]), now)
+                    self.fork_response(parent, 500, handled(vec![reply]), now, false)
                         .actions,
                 );
             }

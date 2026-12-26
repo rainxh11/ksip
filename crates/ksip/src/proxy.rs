@@ -416,9 +416,10 @@ fn evaluate_edited_relay(policy: &Policy, job: &Job, user: &str, request: Reques
                 || policy.group.as_ref().is_some_and(|group| {
                     target.uri == format!("sip:{user}@{}", group.serial_domain)
                         || target.uri == format!("sip:{user}@{}", group.parallel_domain)
-                        || group.redirect_domain.as_ref().is_some_and(|domain| {
-                            target.uri == format!("sip:{user}@{domain}")
-                        })
+                        || group
+                            .redirect_domain
+                            .as_ref()
+                            .is_some_and(|domain| target.uri == format!("sip:{user}@{domain}"))
                 })
         },
     );
@@ -526,9 +527,11 @@ fn translate(
         }
         Decision::Relay(target) if target.listener.is_none() => {
             if let Some(group) = group {
-                if group.redirect_domain.as_ref().is_some_and(|domain| {
-                    target.uri == format!("sip:{user}@{domain}")
-                }) {
+                if group
+                    .redirect_domain
+                    .as_ref()
+                    .is_some_and(|domain| target.uri == format!("sip:{user}@{domain}"))
+                {
                     return RouteDecision::Redirect {
                         uri: format!("sip:{user}@{target_domain}"),
                     };

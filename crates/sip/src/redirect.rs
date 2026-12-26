@@ -54,33 +54,59 @@ mod tests {
     fn accepts_only_canonical_single_contacts() {
         let v4 = "192.0.2.10:5060".parse().unwrap();
         let v6 = "[2001:db8::1]:5070".parse().unwrap();
-        for header in ["Contact: sip:123@192.0.2.10:5060\r\n", "m: <sip:123@192.0.2.10:5060>\r\n"] {
+        for header in [
+            "Contact: sip:123@192.0.2.10:5060\r\n",
+            "m: <sip:123@192.0.2.10:5060>\r\n",
+        ] {
             assert!(message("SIP/2.0 302 Moved", header).authorizes_redirect("123", v4));
         }
-        assert!(message("SIP/2.0 302 Moved", "Contact: <sip:123@[2001:db8::1]:5070>\r\n")
-            .authorizes_redirect("123", v6));
-        assert!(!message("SIP/2.0 302 Moved", "Contact: sip:123@[2001:0db8::1]:5070\r\n")
-            .authorizes_redirect("123", v6));
+        assert!(
+            message(
+                "SIP/2.0 302 Moved",
+                "Contact: <sip:123@[2001:db8::1]:5070>\r\n"
+            )
+            .authorizes_redirect("123", v6)
+        );
+        assert!(
+            !message(
+                "SIP/2.0 302 Moved",
+                "Contact: sip:123@[2001:0db8::1]:5070\r\n"
+            )
+            .authorizes_redirect("123", v6)
+        );
     }
 
     #[test]
     fn rejects_ambiguous_expired_and_unauthorized_redirects() {
         let alternate = "192.0.2.10:5060".parse().unwrap();
         for value in [
-            "*", "sip:124@192.0.2.10:5060", "sip:123@192.0.2.11:5060",
-            "sip:123@192.0.2.10:5061", "sip:123@192.0.2.10", "sip:123@192.0.2.10:05060",
-            "sips:123@192.0.2.10:5060", "sip:123:pw@192.0.2.10:5060",
-            "sip:%31%32%33@192.0.2.10:5060", "sip:123@192.0.2.10:5060;transport=udp",
-            "sip:123@192.0.2.10:5060?subject=x", "<sip:123@192.0.2.10:5060>;expires=0",
-            "<sip:123@192.0.2.10:5060>;q=1", "Name <sip:123@192.0.2.10:5060>",
-            "< sip:123@192.0.2.10:5060>", "<<sip:123@192.0.2.10:5060>>",
+            "*",
+            "sip:124@192.0.2.10:5060",
+            "sip:123@192.0.2.11:5060",
+            "sip:123@192.0.2.10:5061",
+            "sip:123@192.0.2.10",
+            "sip:123@192.0.2.10:05060",
+            "sips:123@192.0.2.10:5060",
+            "sip:123:pw@192.0.2.10:5060",
+            "sip:%31%32%33@192.0.2.10:5060",
+            "sip:123@192.0.2.10:5060;transport=udp",
+            "sip:123@192.0.2.10:5060?subject=x",
+            "<sip:123@192.0.2.10:5060>;expires=0",
+            "<sip:123@192.0.2.10:5060>;q=1",
+            "Name <sip:123@192.0.2.10:5060>",
+            "< sip:123@192.0.2.10:5060>",
+            "<<sip:123@192.0.2.10:5060>>",
             "sip:123@192.0.2.10:5060,sip:123@192.0.2.10:5060",
         ] {
             let headers = format!("Contact: {value}\r\n");
-            assert!(!message("SIP/2.0 302 Moved", &headers).authorizes_redirect("123", alternate), "{value}");
+            assert!(
+                !message("SIP/2.0 302 Moved", &headers).authorizes_redirect("123", alternate),
+                "{value}"
+            );
         }
         for headers in [
-            "", "Contact: sip:123@192.0.2.10:5060\r\nm: sip:123@192.0.2.10:5060\r\n",
+            "",
+            "Contact: sip:123@192.0.2.10:5060\r\nm: sip:123@192.0.2.10:5060\r\n",
             "Contact: sip:123@192.0.2.10:5060\r\nExpires: 0\r\n",
             "Contact: sip:123@192.0.2.10:5060\r\neXpIrEs: 3600\r\n",
         ] {
@@ -88,7 +114,10 @@ mod tests {
         }
         let headers = "Contact: sip:123@192.0.2.10:5060\r\n";
         assert!(!message("SIP/2.0 301 Moved", headers).authorizes_redirect("123", alternate));
-        assert!(!message("INVITE sip:123@192.0.2.10:5060 SIP/2.0", headers).authorizes_redirect("123", alternate));
+        assert!(
+            !message("INVITE sip:123@192.0.2.10:5060 SIP/2.0", headers)
+                .authorizes_redirect("123", alternate)
+        );
         assert!(!message("SIP/2.0 302 Moved", headers).authorizes_redirect("", alternate));
         assert!(!message("SIP/2.0 302 Moved", headers).authorizes_redirect("alice", alternate));
     }
