@@ -185,6 +185,33 @@ impl Coordinator {
         self.begin_branch_checked(&work.relay_branch, request, true, None)
     }
 
+    /// Seal and delete only an exact native-proven fork branch whose INVITE
+    /// was never sent. A sent or stale INVITE cannot use this early cleanup.
+    pub fn begin_sealed_cleanup(
+        &mut self,
+        engine: &ksip_transaction::Engine,
+        work: &ksip_transaction::MediaWork,
+        request: Request,
+    ) -> Result<Vec<Completion>, Error> {
+        if request.action != Action::Delete
+            || request.id != work.id.0
+            || request.revision != work.revision
+            || request.generation != work.generation
+            || request.call_id != work.call_id
+            || request.from_tag != work.from_tag
+            || request.to_tag != work.to_tag
+            || request.sdp != work.sdp
+            || request.source_ip != work.source_ip
+            || !engine.media_unsent_fork_cleanup_current(work)
+        {
+            return Err(Error::Conflict);
+        }
+        if !self.seal_branch(&work.call_id, &work.from_tag, &work.relay_branch) {
+            return Err(Error::Invalid);
+        }
+        self.begin_branch_checked(&work.relay_branch, request, false, None)
+    }
+
     fn begin_branch_checked(
         &mut self,
         branch: &str,
@@ -663,6 +690,18 @@ mod tests {
         let mut coordinator = Coordinator::new_fork(settings()).unwrap();
         assert!(matches!(
             coordinator.begin_fenced_answer(&engine, &work, request, 0),
+            Err(Error::Conflict)
+        ));
+        let mut cleanup = work;
+        cleanup.phase = ksip_transaction::MediaPhase::Delete;
+        cleanup.seal_branch = true;
+        cleanup.to_tag = None;
+        cleanup.sdp.clear();
+        let mut request = offer(1, "fork");
+        request.action = Action::Delete;
+        request.sdp.clear();
+        assert!(matches!(
+            coordinator.begin_sealed_cleanup(&engine, &cleanup, request),
             Err(Error::Conflict)
         ));
         assert!(coordinator.branches.is_empty());
