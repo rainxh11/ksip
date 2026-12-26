@@ -61,6 +61,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if config.as_ref().is_some_and(|c| c.websocket.is_some()) {
         return Err("native websocket listeners require browser-edge".into());
     }
+    #[cfg(not(feature = "dns-pin"))]
+    if config.as_ref().is_some_and(|c| c.dispatcher.is_some()) {
+        return Err("dispatcher requires the dns-pin build feature".into());
+    }
+    #[cfg(feature = "dns-pin")]
+    if dns_pin.is_some() && config.as_ref().is_some_and(|c| c.dispatcher.is_some()) {
+        return Err("dispatcher cannot be combined with --dns-pin".into());
+    }
     let address = listen
         .or_else(|| config.as_ref().map(|c| c.listen))
         .unwrap_or("0.0.0.0:5060".parse()?);
@@ -85,6 +93,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
     let logger = Logger::from_env()?;
+    #[cfg(feature = "dns-pin")]
+    let dispatcher = config
+        .as_ref()
+        .and_then(|c| c.dispatcher.as_ref())
+        .map(ksip::dispatcher::Controller::start)
+        .transpose()?;
     #[cfg(feature = "dns-pin")]
     let dns_expiry = dns_pin
         .map(|(address, target)| resolve_upstream(config.as_ref(), address, target, &logger))
@@ -112,6 +126,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .group
                 .as_ref()
                 .is_some_and(|group| conflicts(group.alternate))
+            || config
+                .as_ref()
+                .and_then(|c| c.dispatcher.as_ref())
+                .is_some_and(|d| d.members.iter().any(|m| conflicts(m.expected)))
         {
             return Err("proxy upstream conflicts with listener".into());
         }
@@ -149,7 +167,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 upstream: proxy.upstream,
                 domain: config.domain.clone(),
                 target_domain: proxy.target_domain.clone(),
-                alternate: proxy.group.as_ref().map(|group| group.alternate),
+                alternate: config
+                    .dispatcher
+                    .as_ref()
+                    .map(|d| d.members[1].expected)
+                    .or_else(|| proxy.group.as_ref().map(|group| group.alternate)),
                 max_transactions: 1024,
             });
             let workers = proxy::Workers::new(proxy::WorkerConfig {
@@ -284,28 +306,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         ),
         None => (None, None),
     };
-    let registrar_received = 0_u64;
-    let registrar_send_errors = 0_u64;
-    let clock_start = Instant::now();
-    let proxy_send_errors = 0_u64;
-    let proxy_received = 0_u64;
-    let proxy_input_burst = 0_usize;
-    logger.emit(
-        Level::Info,
-        "SIP",
-        None,
-        "UDP listener started",
-        &[("port", u64::from(socket.local_addr()?.port()).into())],
-    );
-
-    let mut state = LoopState {
-        #[cfg(feature = "dns-pin")]
-        dns_expiry,
-        config,
-        stopping,
-        socket,
-        route_uri,
-        pool,
     #[cfg(feature = "browser-edge")]
     let web = match config.as_ref().and_then(|c| c.websocket.as_ref()) {
         None => None,
@@ -325,6 +325,32 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     };
+    let registrar_received = 0_u64;
+    let registrar_send_errors = 0_u64;
+    let clock_start = Instant::now();
+    let proxy_send_errors = 0_u64;
+    let proxy_received = 0_u64;
+    let proxy_input_burst = 0_usize;
+    logger.emit(
+        Level::Info,
+        "SIP",
+        None,
+        "UDP listener started",
+        &[("port", u64::from(socket.local_addr()?.port()).into())],
+    );
+
+    let mut state = LoopState {
+        #[cfg(feature = "dns-pin")]
+        dns_expiry,
+        #[cfg(feature = "dns-pin")]
+        dispatcher,
+        #[cfg(feature = "dns-pin")]
+        dispatch_reservations: HashMap::new(),
+        config,
+        stopping,
+        socket,
+        route_uri,
+        pool,
         engine,
         proxy_workers,
         generations,
@@ -333,6 +359,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         media,
         media_failures: Cell::new(0),
         registrar,
+        #[cfg(feature = "browser-edge")]
+        web,
         stream_servers,
         stream_input,
         stream_flows: RefCell::new(HashMap::new()),
@@ -353,14 +381,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 struct LoopState {
     #[cfg(feature = "dns-pin")]
     dns_expiry: Option<Instant>,
+    #[cfg(feature = "dns-pin")]
+    dispatcher: Option<ksip::dispatcher::Controller>,
+    #[cfg(feature = "dns-pin")]
+    dispatch_reservations: HashMap<ksip_transaction::TransactionId, u64>,
     config: Option<ksip_config::Config>,
     stopping: Arc<AtomicBool>,
     socket: UdpSocket,
     route_uri: Option<String>,
     pool: Option<WorkerPool>,
     engine: Option<ksip_transaction::Engine>,
-        #[cfg(feature = "browser-edge")]
-        web,
     proxy_workers: Option<proxy::Workers>,
     generations: Option<Manager>,
     reload: Option<crate::reload::Controller>,
@@ -368,6 +398,8 @@ struct LoopState {
     media: Option<RefCell<ksip::media::Coordinator>>,
     media_failures: Cell<u64>,
     registrar: Option<registration::Server>,
+    #[cfg(feature = "browser-edge")]
+    web: Option<WebListeners>,
     stream_servers: Option<ksip::stream::StreamServers>,
     stream_input: Option<ksip::stream::ProxyInput>,
     stream_flows: RefCell<HashMap<SocketAddr, StreamFlow>>,
@@ -398,8 +430,6 @@ fn service_reload(state: &mut LoopState) {
 }
 fn service_timers(state: &mut LoopState) {
     if let (Some(engine), Some(workers), Some(generations)) = (
-    #[cfg(feature = "browser-edge")]
-    web: Option<WebListeners>,
         state.engine.as_mut(),
         state.proxy_workers.as_ref(),
         state.generations.as_ref(),
@@ -618,6 +648,10 @@ fn service_worker_completions(state: &mut LoopState) {
     #[cfg(feature = "dns-pin")]
     let dns_expiry = state.dns_expiry;
     let LoopState {
+        #[cfg(feature = "dns-pin")]
+        dispatcher,
+        #[cfg(feature = "dns-pin")]
+        dispatch_reservations,
         engine,
         proxy_workers,
         generations,
@@ -780,6 +814,83 @@ fn service_worker_completions(state: &mut LoopState) {
                                 now,
                             ),
                         proxy::WorkDecision::Native(decision) => {
+                            #[cfg(feature = "dns-pin")]
+                            if let Some(dispatcher) = dispatcher.as_ref()
+                                && matches!(
+                                    &decision,
+                                    ksip_transaction::RouteDecision::Relay { .. }
+                                )
+                            {
+                                let Some(reservation) = dispatcher.reserve() else {
+                                    let actions = engine.complete_route(
+                                        result.id,
+                                        result.revision,
+                                        ksip_transaction::RouteDecision::Reply {
+                                            status: 503,
+                                            reason: "Service Unavailable".into(),
+                                        },
+                                        now,
+                                    );
+                                    drive_actions(
+                                        engine,
+                                        dispatch,
+                                        socket,
+                                        actions,
+                                        now,
+                                        proxy_send_errors,
+                                    );
+                                    continue;
+                                };
+                                if !engine.select_dispatch_destination(
+                                    result.id,
+                                    result.revision,
+                                    reservation.destination,
+                                    now,
+                                ) {
+                                    dispatcher.release(reservation.token);
+                                    continue;
+                                }
+                                let mut actions = engine.complete_route(
+                                    result.id,
+                                    result.revision,
+                                    decision,
+                                    now,
+                                );
+                                if engine.dispatch_branch_active(result.id) {
+                                    // The restricted dispatcher profile emits exactly one initial UDP send.
+                                    // If the kernel rejects that first send, fail and release before
+                                    // any subsequent action; never replay a successful or ambiguous send.
+                                    let initial = match actions.as_slice() {
+                                        [ksip_transaction::Action::Send { peer, bytes }]
+                                            if *peer == reservation.destination =>
+                                        {
+                                            Some(bytes)
+                                        }
+                                        _ => None,
+                                    };
+                                    if initial.is_some_and(|bytes| {
+                                        socket.send_to(bytes, reservation.destination).is_ok()
+                                    }) {
+                                        dispatch_reservations.insert(result.id, reservation.token);
+                                        actions.clear();
+                                    } else {
+                                        *proxy_send_errors = proxy_send_errors.saturating_add(1);
+                                        actions = engine.dispatch_first_send_failed(result.id, now);
+                                        dispatcher.release(reservation.token);
+                                    }
+                                } else {
+                                    dispatcher.release(reservation.token);
+                                }
+                                drive_actions(
+                                    engine,
+                                    dispatch,
+                                    socket,
+                                    actions,
+                                    now,
+                                    proxy_send_errors,
+                                );
+                                continue;
+                            }
                             engine.complete_route(result.id, result.revision, decision, now)
                         }
                         proxy::WorkDecision::GuestTrap
@@ -841,6 +952,63 @@ fn resolve_upstream(
         &[("ttl_seconds", pin.expires_at.into())],
     );
     Ok(started + Duration::from_secs(pin.expires_at))
+}
+
+#[cfg(feature = "browser-edge")]
+struct WebListeners {
+    listeners: ksip::ws_access::WebSocketServers,
+    flows: ksip::ws_access::Registry,
+}
+
+/// Consume only a bounded batch before returning control to native timers.
+/// Closed events are best effort, so always reap failed flows as well.
+#[cfg(feature = "browser-edge")]
+fn service_web(state: &mut LoopState) {
+    use ksip::ws_access::Incoming;
+    let (Some(web), Some(registrar)) = (&mut state.web, &mut state.registrar) else {
+        return;
+    };
+    let now = state.clock_start.elapsed().as_secs();
+    for id in web.flows.reap() {
+        let _ = registrar.disconnect_flow(id, now);
+    }
+    for _ in 0..32 {
+        let Some(event) = web.listeners.try_recv() else {
+            break;
+        };
+        let Some(incoming) = web.flows.ingest(event) else {
+            continue;
+        };
+        let (id, response) = match incoming {
+            Incoming::Disconnected { id } => {
+                let _ = registrar.disconnect_flow(id, now);
+                continue;
+            }
+            Incoming::LocalOptions { id, message } => (id, process_message(&message).response),
+            Incoming::Register {
+                id,
+                peer,
+                secure,
+                alive,
+                message,
+            } => {
+                state.registrar_received = state.registrar_received.saturating_add(1);
+                let flow = registration::Flow {
+                    id,
+                    peer,
+                    secure,
+                    alive,
+                };
+                let reply = registrar.handle_flow(&message, &message.serialize(), &flow, now);
+                (id, reply.map(|r| r.response))
+            }
+        };
+        if let Some(bytes) = response
+            && web.flows.send(id, bytes).is_err()
+        {
+            state.registrar_send_errors = state.registrar_send_errors.saturating_add(1);
+        }
+    }
 }
 
 fn service_streams(state: &mut LoopState) {
@@ -936,6 +1104,17 @@ fn ingress_loop(state: &mut LoopState) {
     let limits = ParseLimits::default();
     let mut revocation_logged = false;
     while !state.stopping.load(Ordering::Relaxed) {
+        #[cfg(feature = "dns-pin")]
+        if let (Some(dispatcher), Some(engine)) = (&state.dispatcher, &state.engine) {
+            state.dispatch_reservations.retain(|id, token| {
+                if engine.dispatch_branch_active(*id) {
+                    true
+                } else {
+                    dispatcher.release(*token);
+                    false
+                }
+            });
+        }
         if !revocation_logged && state.services.as_ref().is_some_and(|s| s.revoked()) {
             revocation_logged = true;
             state
@@ -947,6 +1126,8 @@ fn ingress_loop(state: &mut LoopState) {
         service_broker(state);
         service_worker_completions(state);
         service_streams(state);
+        #[cfg(feature = "browser-edge")]
+        service_web(state);
         let received = state.socket.recv_from(&mut buffer);
         service_reload(state);
         let LoopState {
@@ -954,63 +1135,6 @@ fn ingress_loop(state: &mut LoopState) {
             socket,
             route_uri,
             pool,
-#[cfg(feature = "browser-edge")]
-struct WebListeners {
-    listeners: ksip::ws_access::WebSocketServers,
-    flows: ksip::ws_access::Registry,
-}
-
-/// Consume only a bounded batch before returning control to native timers.
-/// Closed events are best effort, so always reap failed flows as well.
-#[cfg(feature = "browser-edge")]
-fn service_web(state: &mut LoopState) {
-    use ksip::ws_access::Incoming;
-    let (Some(web), Some(registrar)) = (&mut state.web, &mut state.registrar) else {
-        return;
-    };
-    let now = state.clock_start.elapsed().as_secs();
-    for id in web.flows.reap() {
-        let _ = registrar.disconnect_flow(id, now);
-    }
-    for _ in 0..32 {
-        let Some(event) = web.listeners.try_recv() else {
-            break;
-        };
-        let Some(incoming) = web.flows.ingest(event) else {
-            continue;
-        };
-        let (id, response) = match incoming {
-            Incoming::Disconnected { id } => {
-                let _ = registrar.disconnect_flow(id, now);
-                continue;
-            }
-            Incoming::LocalOptions { id, message } => (id, process_message(&message).response),
-            Incoming::Register {
-                id,
-                peer,
-                secure,
-                alive,
-                message,
-            } => {
-                state.registrar_received = state.registrar_received.saturating_add(1);
-                let flow = registration::Flow {
-                    id,
-                    peer,
-                    secure,
-                    alive,
-                };
-                let reply = registrar.handle_flow(&message, &message.serialize(), &flow, now);
-                (id, reply.map(|r| r.response))
-            }
-        };
-        if let Some(bytes) = response
-            && web.flows.send(id, bytes).is_err()
-        {
-            state.registrar_send_errors = state.registrar_send_errors.saturating_add(1);
-        }
-    }
-}
-
             engine,
             proxy_workers,
             generations,
@@ -1126,8 +1250,6 @@ fn service_web(state: &mut LoopState) {
                         engine,
                         dispatch,
                         socket,
-        #[cfg(feature = "browser-edge")]
-        service_web(state);
                         outcome.actions,
                         now,
                         proxy_send_errors,
@@ -1173,6 +1295,10 @@ fn service_web(state: &mut LoopState) {
                         }
                     }
                     if outcome.handled
+                        || config
+                            .as_ref()
+                            .and_then(|c| c.dispatcher.as_ref())
+                            .is_some_and(|d| d.members.iter().any(|m| m.expected == peer))
                         || config
                             .as_ref()
                             .and_then(|c| c.proxy.as_ref())
@@ -1372,6 +1498,8 @@ fn service_web(state: &mut LoopState) {
 fn shutdown(state: LoopState) {
     let LoopState {
         stopping,
+        #[cfg(feature = "browser-edge")]
+        web,
         stream_servers,
         registrar,
         registrar_received,
@@ -1404,6 +1532,10 @@ fn shutdown(state: LoopState) {
         ],
     );
     drop(services);
+    #[cfg(feature = "browser-edge")]
+    if let Some(web) = web {
+        web.listeners.join();
+    }
     if let Some(servers) = stream_servers {
         servers.join();
     }
@@ -1498,8 +1630,6 @@ fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
 }
 fn elapsed_ms(start: Instant) -> u64 {
     start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
-        #[cfg(feature = "browser-edge")]
-        web,
 }
 fn recover_or_fail(
     engine: &mut ksip_transaction::Engine,
@@ -1532,10 +1662,6 @@ fn recover_or_fail(
     else {
         return failure(engine);
     };
-    #[cfg(feature = "browser-edge")]
-    if let Some(web) = web {
-        web.listeners.join();
-    }
     let generation_id = result.generation.id;
     let queued_at = Instant::now();
     let job = proxy::Job {
