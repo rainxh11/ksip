@@ -9,12 +9,14 @@ over to the replacement roadmap. The current checkout no longer includes the
 CI workflow used for the earlier release.
 
 The orchestrator's latest [replacement ledger](docs/replacement-progress.md)
-credits 29 of 32 source groups (90.625%) and 24 integrated groups (75%).
+credits 30 of 32 source groups (93.75%) and 25 integrated groups (78.125%).
 The optional typed 0.2 profile passed its real-component and process gates
 for a single trusted UDP proxy. The existing 0.1 profile remains the default.
-The orchestrator's clean Docker Forge gate at `13787f5` passed formatting,
-strict Clippy and 577 tests with 13 ignored, exit 0. The same build passed
-20 access cases. All six signed parking reload scenarios passed on the
+The orchestrator's clean Docker Forge gate at `e9084ad` passed formatting,
+strict Clippy and 583 tests with 13 ignored, exit 0. The same build passed
+21 access cases, including overlapping sockets on a single mobile device.
+The `62c2642` process gate passed idle, active and timed-out maintenance
+drains. All six signed parking reload scenarios passed on the
 clean `68365e3` build. The CDR process gate
 passed clean restart and blocked startup after a crash during a call.
 The received-UDP registrar and SIPp call gate passed on the non-root Alpine image built

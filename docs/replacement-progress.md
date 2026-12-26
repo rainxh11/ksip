@@ -17,11 +17,41 @@ P5 specialist services require a deployment-specific review before inclusion.
 | P1 media | 75% | 25% | Branch reservations, WebRTC and codecs, early and late negotiation, real fork teardown and media |
 | P2 access | 100% | 100% | WS and WSS flow transport, revisioned bindings, authenticated registration and NAT, persistent state and disconnect recovery |
 | P3 deferred calls | 100% | 100% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
-| P4 operations | 75% | 25% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
+| P4 operations | 100% | 50% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
 | Saylo | 100% | 100% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
-| **Total** | **90.625%** | **75%** | **29 source groups, 24 integrated groups** |
+| **Total** | **93.75%** | **78.125%** | **30 source groups, 25 integrated groups** |
 
 ## Evidence and boundaries
+
+- Maintenance owner and orchestrator, clean `62c2642`. Built KSIP and
+  its validated proxy guest with the [CDR build commands](../lab/cdr/README.md).
+  `sh lab/maintenance/run.sh` exited 0. Idle SIGTERM stopped normally.
+  During active drain, readiness and new trusted INVITEs returned 503.
+  An untrusted sender got no reply. The existing INVITE retransmission
+  got 200, CANCEL/487/ACK and established BYE succeeded. A short timeout
+  exited nonzero with uncertainty reported. A longer deadline allowed
+  native transaction retention to expire and the server exited 0. This
+  and the separately tested signed restart gate cover maintenance on a
+  single UDP proxy. Worker joins can outlast the application deadline.
+  Multi-node rolling deployment, transparent failover and combined
+  profiles are outside this result.
+- Access owner and orchestrator, `e9084ad`. On frozen `13787f5`, a
+  second registration for the same device while its first socket was
+  still open reproduced a missing inbound INVITE. The clean fixed archive
+  passed 583 tests with 13 ignored plus formatting and strict Clippy.
+  The browser-edge build and `python3 scripts/access_server_wire.py`
+  passed 21/21, exit 0. Only the current binding received the INVITE.
+  Eligibility is checked before policy and at commit. Different valid
+  devices remain ambiguous, and native ACK/BYE survive registration expiry.
+  This reproduces a cause of the observed symptom. The old live diagnostic
+  did not identify which or how many bindings were present.
+- Orchestrator, `68365e3`, non-root Alpine runtime
+  `sha256:666ab84bc236904c7f91340ae64037b85d8e7eff3a8e210b3d3a49e61bef07ed`.
+  `sh lab/services/run.sh` passed all 12 checks, exit 0, with the validated
+  services component from `5788723` and unchanged Rust guest and WIT sources.
+  PostgreSQL and MariaDB both denied writes and yielded HTTP 503 during
+  actual outages. Recovery, REST, routing denials, cancellation, timeout
+  and malformed service proposals passed in an isolated network.
 
 - Access, deferred and orchestration owners. The clean `ed6e1d5` browser
   build failed on the new generation field until `13787f5` connected the
