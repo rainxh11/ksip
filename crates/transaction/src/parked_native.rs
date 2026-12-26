@@ -343,29 +343,23 @@ impl Engine {
         revision: u64,
         now: u64,
     ) -> Vec<Action> {
-        if !self.parked_invite_pending(id, revision, now) {
-            return vec![];
-        }
-        let tx = self
-            .transactions
-            .iter_mut()
-            .find(|tx| tx.id == id)
-            .expect("checked transaction");
-        let Some(next) = tx.revision.checked_add(1) else {
-            return vec![];
+        self.finish_parked_wait(id, revision, now, 503, "Service Unavailable")
+    }
+    /// Complete a published ringing wait when the wake attempt cannot proceed.
+    /// The caller must have dispatched the parked 180 before invoking this.
+    pub fn fail_parked_wake(
+        &mut self,
+        id: TransactionId,
+        revision: u64,
+        now: u64,
+        no_targets: bool,
+    ) -> Vec<Action> {
+        let (status, reason) = if no_targets {
+            (480, "Temporarily Unavailable")
+        } else {
+            (503, "Service Unavailable")
         };
-        let Some(Action::Send { peer, bytes }) =
-            local(&tx.original, tx.source, 503, "Service Unavailable")
-        else {
-            return vec![];
-        };
-        tx.operation_deadline = None;
-        tx.last_status = Some(503);
-        tx.cached = Some(bytes.clone());
-        tx.deadline = now.saturating_add(LIFETIME);
-        tx.server_retransmit = (!tx.source_reliable).then_some(now.saturating_add(T1));
-        tx.revision = next;
-        vec![Action::Send { peer, bytes }]
+        self.finish_parked_wait(id, revision, now, status, reason)
     }
     /// Commit local busy only if the original wait still owns the transaction.
     pub fn decline_parked_invite(
@@ -373,6 +367,17 @@ impl Engine {
         id: TransactionId,
         revision: u64,
         now: u64,
+    ) -> Vec<Action> {
+        self.finish_parked_wait(id, revision, now, 486, "Busy Here")
+    }
+
+    fn finish_parked_wait(
+        &mut self,
+        id: TransactionId,
+        revision: u64,
+        now: u64,
+        status: u16,
+        reason: &'static str,
     ) -> Vec<Action> {
         if !self.parked_invite_pending(id, revision, now) {
             return vec![];
@@ -385,12 +390,12 @@ impl Engine {
         let Some(next) = tx.revision.checked_add(1) else {
             return vec![];
         };
-        let Some(Action::Send { peer, bytes }) = local(&tx.original, tx.source, 486, "Busy Here")
+        let Some(Action::Send { peer, bytes }) = local(&tx.original, tx.source, status, reason)
         else {
             return vec![];
         };
         tx.operation_deadline = None;
-        tx.last_status = Some(486);
+        tx.last_status = Some(status);
         tx.cached = Some(bytes.clone());
         tx.deadline = now.saturating_add(LIFETIME);
         tx.server_retransmit = (!tx.source_reliable).then_some(now.saturating_add(T1));
@@ -1068,6 +1073,80 @@ mod tests {
             )
             .is_empty()
         );
+    }
+    #[test]
+    fn failed_wake_is_cached_retransmitted_and_acknowledged() {
+        for (no_targets, status) in [(true, 480), (false, 503)] {
+            let mut e = engine();
+            let (id, rev) = parked(&mut e);
+            let ringing = sent(&e.receive(invite(), addr("127.0.0.1:5061"), 3).actions[0]);
+            let result = e.fail_parked_wake(id, rev, 10, no_targets);
+            assert_eq!(result.len(), 1);
+            let final_response = sent(&result[0]);
+            assert!(
+                matches!(final_response.start_line(), StartLine::Response { status: s, .. } if *s == status)
+            );
+            assert_eq!(
+                ringing.transaction_fields().unwrap().to_tag,
+                final_response.transaction_fields().unwrap().to_tag
+            );
+            assert!(e.fail_parked_wake(id, rev, 11, no_targets).is_empty());
+            assert_eq!(
+                sent(&e.receive(invite(), addr("127.0.0.1:5061"), 12).actions[0]),
+                final_response
+            );
+            assert_eq!(sent(&e.tick(10 + T1)[0]), final_response);
+            let to = final_response.header_values("to").next().unwrap();
+            let raw = String::from_utf8(invite().serialize())
+                .unwrap()
+                .replace("INVITE sip:", "ACK sip:")
+                .replace("CSeq: 1 INVITE", "CSeq: 1 ACK")
+                .replace("To: <sip:100@sip.lab.invalid>", &format!("To: {to}"));
+            let ack = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+            assert!(
+                e.receive(ack, addr("127.0.0.1:5061"), 10 + T1 + 1)
+                    .actions
+                    .is_empty()
+            );
+            assert!(e.tick(10 + T1 + T2).is_empty());
+        }
+    }
+    #[test]
+    fn failed_wake_rejects_stale_cancelled_expired_and_claimed_waits() {
+        let mut e = engine();
+        let (id, rev) = parked(&mut e);
+        assert!(e.fail_parked_wake(id, rev + 1, 3, true).is_empty());
+        assert!(e.parked_invite_pending(id, rev, 3));
+        e.receive(invite().derive_cancel().unwrap(), addr("127.0.0.1:5061"), 4);
+        assert!(e.fail_parked_wake(id, rev, 5, true).is_empty());
+
+        let mut e = engine();
+        let (id, rev) = parked(&mut e);
+        assert!(e.fail_parked_wake(id, rev, 30_001, true).is_empty());
+
+        let mut e = engine();
+        let (id, rev) = parked(&mut e);
+        let branch = e.claim_parked_invite(
+            id,
+            rev,
+            endpoint(),
+            "sip:100@client.invalid;transport=ws",
+            3,
+        );
+        assert_eq!(branch.len(), 1);
+        let raw = String::from_utf8(sent(&branch[0]).local_response(200, "OK").unwrap())
+            .unwrap()
+            .replace(
+                "Content-Length:",
+                "Contact: <sip:100@client.invalid;transport=ws>\r\nContent-Length:",
+            );
+        let response = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        let success = e.receive_endpoint(response, endpoint(), 4);
+        assert!(matches!(
+            sent(&success.actions[0]).start_line(),
+            StartLine::Response { status: 200, .. }
+        ));
+        assert!(e.fail_parked_wake(id, rev, 5, false).is_empty());
     }
     #[test]
     fn cancel_timeout_and_decline_prevent_late_branch() {
