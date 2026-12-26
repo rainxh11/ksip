@@ -2634,30 +2634,16 @@ fn drive_actions(
     while let Some(action) = actions.pop_front() {
         match action {
             ksip_transaction::Action::Media(work) => {
-                let action = match work.phase {
-                    ksip_transaction::MediaPhase::Offer => ksip_media::Action::Offer,
-                    ksip_transaction::MediaPhase::Answer => ksip_media::Action::Answer,
-                    ksip_transaction::MediaPhase::Delete => ksip_media::Action::Delete,
-                };
                 let id = work.id;
                 let revision = work.revision;
                 let generation = work.generation;
                 let phase = work.phase;
-                let request = ksip_media::Request {
-                    id: id.0,
-                    revision,
-                    generation,
-                    action,
-                    call_id: work.call_id,
-                    from_tag: work.from_tag,
-                    to_tag: work.to_tag,
-                    sdp: work.sdp,
-                    source_ip: work.source_ip,
-                };
-                let result = dispatch
-                    .media
-                    .ok_or(())
-                    .and_then(|media| media.borrow_mut().begin(request).map_err(|_| ()));
+                let result = dispatch.media.ok_or(()).and_then(|media| {
+                    media
+                        .borrow_mut()
+                        .begin_native(engine, &work, now)
+                        .map_err(|_| ())
+                });
                 match result {
                     Ok(completions) => {
                         for completion in completions {
