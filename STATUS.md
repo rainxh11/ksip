@@ -9,16 +9,16 @@ over to the replacement roadmap. The current checkout no longer includes the
 CI workflow used for the earlier release.
 
 The orchestrator's latest [replacement ledger](docs/replacement-progress.md)
-credits 25 of 32 source groups (78.125%) and 17 integrated groups (53.125%).
+credits 26 of 32 source groups (81.25%) and 17 integrated groups (53.125%).
 The orchestrator's clean Docker Forge gate at `5788723` passed formatting,
 strict Clippy and 467 tests with 11 ignored, exit 0. Direct UDP registration
 recovery requires a trusted external generation. Staged relay edits,
 two-Asterisk drain and native RTPengine branch cleanup have separate live
 lab evidence. The private Saylo browser peers decoded audio in both
-directions. The Android suite exited 1 with five of six scenarios passing,
-including wake, accept, decline, mute and unattended transfer. Attended
-transfer stalled during hold. The ledger details the ignored app changes
-and an intermittent WS registration issue on a subsequent focused run.
+directions. Both Android transfers now pass. The latest six-scenario run
+at `5788723` exited 1 with four passes. WebSocket reconnection failed on
+push accept and delayed foreground reject. Earlier passes for these cases
+are recorded separately. Full acceptance still requires a clean run.
 
 ## Initial lab release (historical)
 

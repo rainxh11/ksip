@@ -18,10 +18,44 @@ P5 specialist services require a deployment-specific review before inclusion.
 | P2 access | 100% | 75% | WS and WSS flow transport, revisioned bindings, authenticated registration and NAT, persistent state and disconnect recovery |
 | P3 deferred calls | 75% | 50% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
 | P4 operations | 50% | 0% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
-| Saylo | 75% | 75% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
-| **Total** | **78.125%** | **53.125%** | **25 source groups, 17 integrated groups** |
+| Saylo | 100% | 75% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
+| **Total** | **81.25%** | **53.125%** | **26 source groups, 17 integrated groups** |
 
 ## Evidence and boundaries
+
+- Orchestrator, clean `5788723` image on the isolated VPS. The private
+  `Invoke-KsipCalls.ps1 -Scenario all` run passed browser audio and four of
+  six Android scenarios, exit 1. Both transfers passed their signaling and
+  audio assertions. The attended call sent a hold ACK, connected the
+  consultation leg and verified mute on both legs. Caller and target each
+  received zero packets during mute and 105 and 113 respectively after
+  unmute. Push reject and foreground accept passed. FCM accepted the wake
+  for push accept, but repeated incomplete WebSocket upgrades prevented
+  the device from answering. Foreground reject then timed out waiting for
+  readiness. Asterisk reported zero active channels after the run.
+  Repeated UPDATE requests, a conflicting NOTIFY reply and transaction ACK
+  loss remain visible in this trace. Transfer source gets credit, while
+  acceptance awaits a complete run with teardown checks.
+- Access owner, `651acfa`. A process test reproduced the wrong handling
+  of ACK after BYE. All 12 isolated wire cases passed with native transaction
+  lookup before alias restoration. An unmatched branch still caused
+  retransmission. The correct ACK stopped it. Strict binary Clippy passed.
+- Browser owner, clean `5788723` image. The isolated Docker browser lab
+  passed all nine cases, exit 0, including WS/WSS SIP.js registration,
+  two-way audio, mute, Asterisk answer before second leg, forwarding, DND,
+  both transfers and unauthorized destination denial. The same image
+  passed 20 of 20 SIPp health and parser checks. This lab permits media
+  directly to Asterisk. It does not certify WebRTC through RTPengine.
+- Services owner, clean `5788723`. Twelve of twelve named-service SIP cases
+  passed and upstream SIPp exited 0. REST, PostgreSQL and MariaDB adapters
+  enforced allow and deny decisions. The two database roles rejected writes.
+  Both adapters returned 503 with no completed SELECT during a real database
+  outage. Each allowed call generated a single upstream INVITE branch.
+- SDK owner, clean `5788723` in Docker. Rust and Go policy components passed
+  Wasmtime conformance and 42 of 42 SIPp routing checks. The C# guest passed
+  seven packaged SIPp cases with its clock capability enabled. The default
+  strict profile rejected the clock import as expected. No acceptance
+  credit for typed 0.2 follows from these legacy component tests.
 
 - Orchestrator, clean `5788723` archive. In Linux Docker, `forge fmt --all -- --check`,
   `forge clippy --locked --offline --workspace --all-targets --all-features -- -D warnings`
