@@ -35,6 +35,13 @@ pub struct Claim<'a> {
     pub contact: &'a str,
     pub flow: NonZeroU64,
 }
+/// Browser identity is scoped to a native-owned flow and has no client key.
+pub struct BrowserClaim<'a> {
+    pub tenant: &'a str,
+    pub aor: &'a str,
+    pub contact: &'a str,
+    pub flow: NonZeroU64,
+}
 pub struct DeviceProof {
     pub event: DeviceEvent,
     pub flow: NonZeroU64,
@@ -45,13 +52,18 @@ pub struct DeviceProof {
 struct Entry {
     tenant: String,
     aor: String,
-    device_key: String,
+    device_key: DeviceKey,
     contact: String,
     flow: Option<NonZeroU64>,
     expires_at: u64,
     identity_expires_at: u64,
     revision: u64,
     registration_revision: u64,
+}
+#[derive(Clone, PartialEq, Eq)]
+enum DeviceKey {
+    Mobile(String),
+    Browser(NonZeroU64),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
@@ -95,6 +107,40 @@ impl Store {
         registration_revision: u64,
         registrar: &mut Registrar,
     ) -> Result<DeviceEvent, Error> {
+        let key = DeviceKey::Mobile(claim.device_key.to_owned());
+        self.confirm_key(now, claim, key, registration_revision, registrar)
+    }
+    /// Confirm a browser binding under an opaque, host-assigned flow ID.
+    pub fn confirm_browser(
+        &mut self,
+        now: u64,
+        claim: BrowserClaim<'_>,
+        registration_revision: u64,
+        registrar: &mut Registrar,
+    ) -> Result<DeviceEvent, Error> {
+        let key = DeviceKey::Browser(claim.flow);
+        self.confirm_key(
+            now,
+            Claim {
+                tenant: claim.tenant,
+                aor: claim.aor,
+                device_key: "native-browser",
+                contact: claim.contact,
+                flow: claim.flow,
+            },
+            key,
+            registration_revision,
+            registrar,
+        )
+    }
+    fn confirm_key(
+        &mut self,
+        now: u64,
+        claim: Claim<'_>,
+        key: DeviceKey,
+        registration_revision: u64,
+        registrar: &mut Registrar,
+    ) -> Result<DeviceEvent, Error> {
         let Claim {
             tenant,
             aor,
@@ -119,16 +165,19 @@ impl Store {
             .find(|b| b.binding.uri == contact && b.metadata.flow_id == Some(flow))
             .ok_or(Error::Stale)?;
         let expiry = binding.binding.expires_at;
-        let identity_expires_at = now
-            .checked_add(IDENTITY_RETENTION)
-            .ok_or(Error::Unavailable)?
-            .max(expiry);
+        let identity_expires_at = match &key {
+            DeviceKey::Mobile(_) => now
+                .checked_add(IDENTITY_RETENTION)
+                .ok_or(Error::Unavailable)?
+                .max(expiry),
+            DeviceKey::Browser(_) => expiry,
+        };
         self.entries
             .retain(|_, entry| entry.identity_expires_at > now);
         let existing = self
             .entries
             .iter()
-            .find(|(_, e)| e.tenant == tenant && e.aor == aor && e.device_key == device_key)
+            .find(|(_, e)| e.tenant == tenant && e.aor == aor && e.device_key == key)
             .map(|(id, _)| *id);
         if existing.is_none() && self.entries.len() >= self.capacity {
             return Err(Error::Full);
@@ -147,7 +196,7 @@ impl Store {
             Entry {
                 tenant: tenant.to_owned(),
                 aor: aor.to_owned(),
-                device_key: device_key.to_owned(),
+                device_key: key,
                 contact: contact.to_owned(),
                 flow: Some(flow),
                 expires_at: expiry,
@@ -175,6 +224,37 @@ impl Store {
         claim: Claim<'_>,
         registration_revision: u64,
     ) -> Result<Option<DeviceEvent>, Error> {
+        let key = DeviceKey::Mobile(claim.device_key.to_owned());
+        self.remove_key(now, claim, key, registration_revision)
+    }
+    /// Remove the browser binding belonging to the exact native flow.
+    pub fn remove_browser(
+        &mut self,
+        now: u64,
+        claim: BrowserClaim<'_>,
+        registration_revision: u64,
+    ) -> Result<Option<DeviceEvent>, Error> {
+        let key = DeviceKey::Browser(claim.flow);
+        self.remove_key(
+            now,
+            Claim {
+                tenant: claim.tenant,
+                aor: claim.aor,
+                device_key: "native-browser",
+                contact: claim.contact,
+                flow: claim.flow,
+            },
+            key,
+            registration_revision,
+        )
+    }
+    fn remove_key(
+        &mut self,
+        now: u64,
+        claim: Claim<'_>,
+        key: DeviceKey,
+        registration_revision: u64,
+    ) -> Result<Option<DeviceEvent>, Error> {
         let Claim {
             tenant,
             aor,
@@ -192,7 +272,7 @@ impl Store {
             .find(|(_, e)| {
                 e.tenant == tenant
                     && e.aor == aor
-                    && e.device_key == device_key
+                    && e.device_key == key
                     && e.contact == contact
                     && e.flow == Some(flow)
             })
@@ -234,7 +314,7 @@ impl Store {
                 entry.identity_expires_at > now
                     && entry.tenant == tenant
                     && entry.aor == aor
-                    && entry.device_key == device_key
+                    && matches!(&entry.device_key, DeviceKey::Mobile(key) if key == device_key)
             })
             .map(|(id, entry)| (*id, entry.registration_revision));
         let Some((device, registration_revision)) = found else {
@@ -291,11 +371,15 @@ impl Store {
         let mut events = Vec::with_capacity(affected.len());
         for ((device, entry), registration_revision) in affected.into_iter().zip(revisions) {
             self.revision += 1;
-            let retained = self.entries.get_mut(&device).ok_or(Error::Stale)?;
-            retained.flow = None;
-            retained.identity_expires_at = offline_expiry;
-            retained.revision = self.revision;
-            retained.registration_revision = registration_revision;
+            if matches!(entry.device_key, DeviceKey::Browser(_)) {
+                self.entries.remove(&device).ok_or(Error::Stale)?;
+            } else {
+                let retained = self.entries.get_mut(&device).ok_or(Error::Stale)?;
+                retained.flow = None;
+                retained.identity_expires_at = offline_expiry;
+                retained.revision = self.revision;
+                retained.registration_revision = registration_revision;
+            }
             events.push(DeviceEvent {
                 tenant: entry.tenant,
                 aor: entry.aor,
@@ -645,5 +729,97 @@ mod tests {
             )
             .unwrap();
         assert!(replaced.device != next.device);
+    }
+    #[test]
+    fn browser_flow_is_ephemeral_and_cannot_alias_a_mobile_key() {
+        let aor = "sip:a@lab.invalid";
+        let contact = "sip:a@device.invalid";
+        let flow = NonZeroU64::new(301).unwrap();
+        let next_flow = NonZeroU64::new(302).unwrap();
+        let mut registrar = Registrar::new(Limits::default(), &[aor]).unwrap();
+        let rev = register(&mut registrar, aor, contact, flow, 1, 1);
+        let mut store = Store::new(4).unwrap();
+        let browser = store
+            .confirm_browser(
+                1,
+                BrowserClaim {
+                    tenant: "t",
+                    aor,
+                    contact,
+                    flow,
+                },
+                rev,
+                &mut registrar,
+            )
+            .unwrap();
+        let mobile = store
+            .confirm(
+                1,
+                claim("t", aor, "native-browser", contact, flow),
+                rev,
+                &mut registrar,
+            )
+            .unwrap();
+        assert!(browser.device != mobile.device);
+        assert!(
+            store
+                .recheck(1, &browser, &mut registrar, |f| f == flow)
+                .is_ok()
+        );
+        let refreshed = store
+            .confirm_browser(
+                1,
+                BrowserClaim {
+                    tenant: "t",
+                    aor,
+                    contact,
+                    flow,
+                },
+                rev,
+                &mut registrar,
+            )
+            .unwrap();
+        assert!(refreshed.device == browser.device && refreshed.revision > browser.revision);
+        assert!(matches!(
+            store.recheck(1, &browser, &mut registrar, |_| true),
+            Err(Error::Stale)
+        ));
+        registrar.invalidate_flow(2, flow).unwrap();
+        let events = store.invalidate_flow(2, flow, &mut registrar).unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(!store.entries.contains_key(&browser.device));
+        assert!(store.entries.contains_key(&mobile.device));
+        assert!(matches!(
+            store.recheck(2, &refreshed, &mut registrar, |_| true),
+            Err(Error::Stale)
+        ));
+        let rev2 = register(&mut registrar, aor, contact, next_flow, 2, 3);
+        let next = store
+            .confirm_browser(
+                3,
+                BrowserClaim {
+                    tenant: "t",
+                    aor,
+                    contact,
+                    flow: next_flow,
+                },
+                rev2,
+                &mut registrar,
+            )
+            .unwrap();
+        assert!(next.device != browser.device && next.device != mobile.device);
+        assert!(
+            store
+                .revoke(3, "t", aor, "native-browser")
+                .unwrap()
+                .unwrap()
+                .device
+                == mobile.device
+        );
+        assert!(
+            store
+                .recheck(3, &next, &mut registrar, |f| f == next_flow)
+                .is_ok()
+        );
     }
 }

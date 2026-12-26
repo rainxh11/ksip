@@ -307,6 +307,25 @@ fn safe_provisional(response: &Message) -> Result<Message, Error> {
     out.push_str("Content-Length: 0\r\n\r\n");
     Message::parse_datagram(out.as_bytes(), &ParseLimits::default()).map_err(|_| Error::Invalid)
 }
+fn set_response_expiry(response: &Message, expiry: u64) -> Result<Message, Error> {
+    let StartLine::Response { status, reason } = response.start_line() else {
+        return Err(Error::Invalid);
+    };
+    let mut out = format!("SIP/2.0 {status} {reason}\r\n");
+    for (name, value) in response.headers() {
+        if name.eq_ignore_ascii_case("expires") {
+            continue;
+        }
+        out.push_str(name);
+        out.push_str(": ");
+        out.push_str(value);
+        out.push_str("\r\n");
+    }
+    out.push_str(&format!("Expires: {expiry}\r\n\r\n"));
+    let mut bytes = out.into_bytes();
+    bytes.extend_from_slice(response.body());
+    Message::parse_datagram(&bytes, &ParseLimits::default()).map_err(|_| Error::Invalid)
+}
 impl Owner {
     pub fn new(capacity: usize) -> Result<Self, Error> {
         if capacity == 0 || capacity > 4096 {
@@ -574,8 +593,7 @@ impl Owner {
         entry.forwarded = Some(retry.request.clone());
         Ok(retry)
     }
-    /// Only a correlated successful response with an explicit, single Expires
-    /// header can commit. Unsupported response forms fail closed.
+    /// Only a correlated successful response with a confirmed expiry can commit.
     pub fn complete(
         &mut self,
         context: Context,
@@ -597,44 +615,63 @@ impl Owner {
         if entry.auth_expires_at.is_none_or(|expiry| wall >= expiry) {
             return Err(Error::Denied);
         }
-        let mut granted = unique(response, "expires")?
-            .ok_or(Error::Invalid)?
-            .trim()
-            .parse::<u32>()
-            .map_err(|_| Error::Invalid)?;
+        fn expiry(value: &str) -> Result<u32, Error> {
+            let value = value.trim();
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Error::Invalid);
+            }
+            value.parse::<u32>().map_err(|_| Error::Invalid)
+        }
+        let header_expiry = unique(response, "expires")?.map(expiry).transpose()?;
         let (contact_uri, deregister) = match &entry.registration.updates {
             Changes::Contacts(items) if items.len() == 1 => {
                 (items[0].uri.clone(), items[0].expires == 0)
             }
             _ => return Err(Error::Invalid),
         };
-        if !deregister {
+        let actual_contact = unique(response, "contact")?;
+        let mut contact_expiry = None;
+        if let Some(actual) = actual_contact {
             let expected = unique(entry.forwarded.as_ref().ok_or(Error::Invalid)?, "contact")?
                 .ok_or(Error::Invalid)?;
-            let actual = unique(response, "contact")?.ok_or(Error::Invalid)?;
             fn bracketed_uri(value: &str) -> Option<&str> {
-                let (_, rest) = value.split_once('<')?;
+                let rest = value.strip_prefix('<')?;
                 let (uri, _) = rest.split_once('>')?;
                 Some(uri)
             }
-            if bracketed_uri(expected).is_none() || bracketed_uri(expected) != bracketed_uri(actual)
+            if actual.contains(',')
+                || bracketed_uri(expected).is_none()
+                || bracketed_uri(expected) != bracketed_uri(actual)
             {
                 return Err(Error::Invalid);
             }
             let (_, parameters) = actual.split_once('>').ok_or(Error::Invalid)?;
-            let mut contact_expiry = None;
             for parameter in parameters.split(';').filter(|p| !p.trim().is_empty()) {
                 let (name, value) = parameter.trim().split_once('=').ok_or(Error::Invalid)?;
                 if name.eq_ignore_ascii_case("expires") {
                     if contact_expiry.is_some() {
                         return Err(Error::Invalid);
                     }
-                    contact_expiry = Some(value.parse::<u32>().map_err(|_| Error::Invalid)?);
+                    contact_expiry = Some(expiry(value)?);
                 }
             }
-            if let Some(expiry) = contact_expiry {
-                granted = granted.min(expiry);
+        } else if !deregister {
+            return Err(Error::Invalid);
+        }
+        let granted = if deregister {
+            if header_expiry.is_some_and(|v| v != 0) || contact_expiry.is_some_and(|v| v != 0) {
+                return Err(Error::Invalid);
             }
+            0
+        } else {
+            match (header_expiry, contact_expiry) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) | (None, Some(a)) => a,
+                (None, None) => return Err(Error::Invalid),
+            }
+        };
+        if !deregister && granted == 0 {
+            return Err(Error::Invalid);
         }
         let restored = response_for_client(response, &entry.start.request)?;
         if deregister {
@@ -672,7 +709,9 @@ impl Owner {
                             .ok_or(())?
                     };
                     let contact = format!("<{}>;expires={}", contact_uri, expiry);
-                    wire::restore_register_contact(&restored, &contact).map_err(|_| ())
+                    let response =
+                        wire::restore_register_contact(&restored, &contact).map_err(|_| ())?;
+                    set_response_expiry(&response, expiry).map_err(|_| ())
                 },
             )
             .map_err(|_| Error::Commit)?;
@@ -700,6 +739,33 @@ impl Owner {
                         tenant: &entry.start.expected_tenant,
                         aor: &entry.start.principal,
                         device_key: &binding.device,
+                        contact: &contact_uri,
+                        flow: entry.start.flow,
+                    },
+                    committed.revision,
+                )
+                .map_err(|_| Error::Commit)?,
+            (Some(committed), None) if !deregister => Some(
+                next_devices
+                    .confirm_browser(
+                        now,
+                        device::BrowserClaim {
+                            tenant: &entry.start.expected_tenant,
+                            aor: &entry.start.principal,
+                            contact: &contact_uri,
+                            flow: entry.start.flow,
+                        },
+                        committed.revision,
+                        &mut next_registrar,
+                    )
+                    .map_err(|_| Error::Commit)?,
+            ),
+            (Some(committed), None) => next_devices
+                .remove_browser(
+                    now,
+                    device::BrowserClaim {
+                        tenant: &entry.start.expected_tenant,
+                        aor: &entry.start.principal,
                         contact: &contact_uri,
                         flow: entry.start.flow,
                     },
@@ -999,6 +1065,219 @@ mod tests {
                 &mut devices,
             )
             .is_err()
+        );
+    }
+    #[test]
+    fn browser_registration_emits_flow_scoped_device_and_disconnect_removes_it() {
+        let mut owner = Owner::new(1).unwrap();
+        let live = flow();
+        let mut initial = start(live.clone());
+        initial.push = None;
+        let flow_id = initial.flow;
+        let id = owner
+            .begin(1, initial, "token".into(), |_, _, _, _, _| Ok(()))
+            .unwrap();
+        let sent = forwarded(&owner.authenticated(2, 10, 7, output(id)).unwrap());
+        owner.stage(id, 2, 7, sent.clone()).unwrap();
+        let ok = response(
+            &sent,
+            200,
+            "Contact: <sip:alice@proxy.invalid>;expires=40\r\nExpires: 40\r\n",
+        );
+        let mut registrar =
+            Registrar::new(Limits::default(), &["sip:alice.blue@lab.invalid"]).unwrap();
+        let mut devices = device::Store::new(1).unwrap();
+        let committed = owner
+            .complete(
+                Context {
+                    id,
+                    now: 3,
+                    wall: 11,
+                    revision: 7,
+                    peer: "127.0.0.1:5060".parse().unwrap(),
+                },
+                &ok,
+                &mut registrar,
+                &mut devices,
+            )
+            .unwrap();
+        assert!(committed.publication.is_none());
+        let event = committed.device_event.unwrap();
+        assert!(event.active);
+        assert!(
+            devices
+                .recheck(3, &event, &mut registrar, |id| id == flow_id)
+                .is_ok()
+        );
+        live.store(false, Ordering::Release);
+        let removed = owner
+            .disconnect(4, flow_id, &mut registrar, &mut devices)
+            .unwrap();
+        assert_eq!(removed.devices.len(), 1);
+        assert!(!removed.devices[0].active);
+        assert!(removed.devices[0].device == event.device);
+        assert!(
+            devices
+                .recheck(4, &event, &mut registrar, |_| true)
+                .is_err()
+        );
+        assert!(
+            owner
+                .disconnect(4, flow_id, &mut registrar, &mut devices)
+                .unwrap()
+                .devices
+                .is_empty()
+        );
+    }
+    #[test]
+    fn upstream_contact_only_expiry_is_accepted_and_normalized() {
+        let mut owner = Owner::new(1).unwrap();
+        let mut initial = start(flow());
+        initial.push = None;
+        let id = owner
+            .begin(1, initial, "token".into(), |_, _, _, _, _| Ok(()))
+            .unwrap();
+        let sent = forwarded(&owner.authenticated(2, 10, 7, output(id)).unwrap());
+        owner.stage(id, 2, 7, sent.clone()).unwrap();
+        let ok = response(
+            &sent,
+            200,
+            "Contact: <sip:alice@proxy.invalid>;expires=299\r\n",
+        );
+        let mut registrar =
+            Registrar::new(Limits::default(), &["sip:alice.blue@lab.invalid"]).unwrap();
+        let mut devices = device::Store::new(1).unwrap();
+        let result = owner
+            .complete(
+                Context {
+                    id,
+                    now: 3,
+                    wall: 11,
+                    revision: 7,
+                    peer: "127.0.0.1:5060".parse().unwrap(),
+                },
+                &ok,
+                &mut registrar,
+                &mut devices,
+            )
+            .unwrap();
+        assert_eq!(
+            result.response.header_values("expires").collect::<Vec<_>>(),
+            vec!["59"]
+        );
+        assert_eq!(
+            result.response.header_values("contact").next(),
+            Some("<sip:alice@client.invalid;transport=ws>;expires=59")
+        );
+        assert!(result.device_event.is_some());
+    }
+    #[test]
+    fn upstream_expiry_missing_duplicate_mismatched_or_invalid_is_rejected() {
+        for fields in [
+            "Contact: <sip:alice@proxy.invalid>\r\n",
+            "Contact: <sip:alice@proxy.invalid>;expires=30;expires=40\r\n",
+            "Contact: <sip:alice@proxy.invalid>;expires=bad\r\n",
+            "Contact: <sip:other@proxy.invalid>;expires=30\r\n",
+            "Contact: <sip:alice@proxy.invalid>;expires=30\r\nExpires: 30\r\nExpires: 30\r\n",
+            "Contact: <sip:alice@proxy.invalid>;expires=0\r\n",
+        ] {
+            let mut owner = Owner::new(1).unwrap();
+            let id = begin(&mut owner, flow());
+            let sent = forwarded(&owner.authenticated(2, 10, 7, output(id)).unwrap());
+            owner.stage(id, 2, 7, sent.clone()).unwrap();
+            let ok = response(&sent, 200, fields);
+            let mut registrar =
+                Registrar::new(Limits::default(), &["sip:alice.blue@lab.invalid"]).unwrap();
+            let mut devices = device::Store::new(1).unwrap();
+            assert!(
+                owner
+                    .complete(
+                        Context {
+                            id,
+                            now: 3,
+                            wall: 11,
+                            revision: 7,
+                            peer: "127.0.0.1:5060".parse().unwrap()
+                        },
+                        &ok,
+                        &mut registrar,
+                        &mut devices
+                    )
+                    .is_err()
+            );
+            assert!(
+                registrar
+                    .lookup(3, "sip:alice.blue@lab.invalid")
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+    #[test]
+    fn browser_unregister_deactivates_device_without_push_publication() {
+        let mut owner = Owner::new(1).unwrap();
+        let live = flow();
+        let mut initial = start(live.clone());
+        initial.push = None;
+        let id = owner
+            .begin(1, initial, "token".into(), |_, _, _, _, _| Ok(()))
+            .unwrap();
+        let sent = forwarded(&owner.authenticated(2, 10, 7, output(id)).unwrap());
+        owner.stage(id, 2, 7, sent.clone()).unwrap();
+        let mut registrar =
+            Registrar::new(Limits::default(), &["sip:alice.blue@lab.invalid"]).unwrap();
+        let mut devices = device::Store::new(1).unwrap();
+        let context = Context {
+            id,
+            now: 3,
+            wall: 11,
+            revision: 7,
+            peer: "127.0.0.1:5060".parse().unwrap(),
+        };
+        let ok = response(
+            &sent,
+            200,
+            "Contact: <sip:alice@proxy.invalid>;expires=40\r\nExpires: 40\r\n",
+        );
+        let active = owner
+            .complete(context, &ok, &mut registrar, &mut devices)
+            .unwrap()
+            .device_event
+            .unwrap();
+        let mut end = start(live);
+        end.push = None;
+        let raw = String::from_utf8(end.request.serialize())
+            .unwrap()
+            .replace("CSeq: 3 REGISTER", "CSeq: 4 REGISTER")
+            .replace("expires=60", "expires=0");
+        end.request = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        let next_id = owner
+            .begin(4, end, "token".into(), |_, _, _, _, _| Ok(()))
+            .unwrap();
+        let sent = forwarded(&owner.authenticated(5, 12, 7, output(next_id)).unwrap());
+        owner.stage(next_id, 5, 7, sent.clone()).unwrap();
+        let ok = response(&sent, 200, "");
+        let removed = owner
+            .complete(
+                Context {
+                    id: next_id,
+                    now: 6,
+                    wall: 13,
+                    ..context
+                },
+                &ok,
+                &mut registrar,
+                &mut devices,
+            )
+            .unwrap();
+        assert_eq!(removed.response.header_values("expires").next(), Some("0"));
+        assert!(removed.publication.is_none());
+        let inactive = removed.device_event.unwrap();
+        assert!(!inactive.active && inactive.device == active.device);
+        assert!(
+            devices
+                .recheck(6, &active, &mut registrar, |_| true)
+                .is_err()
         );
     }
     #[test]
