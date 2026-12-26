@@ -20,6 +20,9 @@ pub struct StartupPin {
     pub expires_at: u64,
 }
 impl StartupPin {
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
     pub fn current(&self, now: u64) -> Result<SocketAddr, Error> {
         if now >= self.expires_at {
             return Err(Error::Expired);
