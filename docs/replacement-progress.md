@@ -14,14 +14,70 @@ P5 specialist services require a deployment-specific review before inclusion.
 | P0 protocol | 100% | 75% | UDP admission, reference replay, inbound TCP and mTLS, outbound streams and dialog affinity |
 | P0 host | 100% | 100% | Staged relay edits, typed event ABI, deployment conformance, sustained overload and fuzzing |
 | P1 dispatch and operations | 75% | 75% | Registry and probes, live selection and drain, topology and dialog events, CDR and admin |
-| P1 media | 75% | 50% | Branch reservations, WebRTC and codecs, early and late negotiation, real fork teardown and media |
+| P1 media | 75% | 75% | Branch reservations, WebRTC and codecs, early and late negotiation, real fork teardown and media |
 | P2 access | 100% | 100% | WS and WSS flow transport, revisioned bindings, authenticated registration and NAT, persistent state and disconnect recovery |
 | P3 deferred calls | 100% | 100% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
 | P4 operations | 100% | 75% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
 | Saylo | 100% | 100% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
-| **Total** | **93.75%** | **84.38%** | **30 source groups, 27 integrated groups** |
+| **Total** | **93.75%** | **87.50%** | **30 source groups, 28 integrated groups** |
 
 ## Evidence and boundaries
+
+- Native fork and host owners, `ecf8333`, `92f03f1`, `e9d979e` and
+  `17d9187`. An explicit `proxy.group.media_single_dialog` assertion
+  allows two trusted direct UDP endpoints with RTPengine. Native
+  reservations, deadlines, completion checks and cached replies are
+  independent for up to eight tags per branch. Overflow returns a media
+  failure without forwarding raw SDP. Ordinary ungrouped routing still
+  uses its original relay identity. Expired tickets cannot fall through
+  to ordinary relay dispatch. The first release attempt failed to compile
+  because a worker read a private field. A read-only accessor now exposes
+  whether the relay operation was definitely unsent. Docker Forge
+  transaction tests passed 153/153, strict Clippy exited 0.
+
+- Orchestrator and lab owner, [two-target media lab](../lab/media-fork/README.md),
+  `35d5077`, `8a5106f`, `f8b8dbc` and `8780b97`. The first running
+  candidate passed cancellation but failed the late second answer test
+  (exit 1). With a shared NG call ID, the caller lost its media sink after
+  the second BYE. Each branch now has an independent relay call ID based
+  on its native Via branch. SIP headers keep the original Call-ID.
+  The probe observes each NG operation and verifies absence of both
+  sessions after native retention. It issues no delete commands.
+
+  Clean `f8b8dbc` Alpine build with `KSIP_FEATURES=browser-edge` and
+  UID/GID 10001, image ID
+  `sha256:3d3b18b551386a60dce801b7922432b3beb5049db6530840ba7fa143e9374dd0`.
+  The SDK image lacked the offline wit-bindgen index. Rebuilt the guest
+  in Linux Docker with `forge build --manifest-path sdks/rust/Cargo.toml --locked --release --target wasm32-unknown-unknown --features proxy-lab`,
+  then `wasm-tools component new` and `wasm-tools validate --features component-model`,
+  exit 0. Component SHA-256
+  `d68d8e0d15bbdd1be3aa5e7460c17da17d4018d72989c468b958386478c7a729`.
+  The four runs used the same binary and component with isolated
+  `docker compose -f lab/media-fork/compose.yml up --no-build --pull never --abort-on-container-exit --exit-code-from probe`
+  projects, each removed after completion. The fourth scenario used the
+  updated probe in `8780b97`. Fixture tests passed 5/5.
+
+  | KSIP_MEDIA_FORK_SCENARIO | Probe exit | Observed behavior |
+  |---|---:|---|
+  | baseline | 0 | CANCEL, 487 and ACK on the losing branch. After its deletion the winning PCMU stream continued. Caller and peer received 1,617 and 1,616 packets. |
+  | late-200 | 0 | Second 200 at least 400 ms after CANCEL. Both dialogs delivered two-way PCMU and independent ACK/BYE. First retained media after second ended. |
+  | overlap | 0 | Both finals sent within 50 ms and received before either ACK. Both dialogs completed with media and teardown. |
+  | caller-cancel | 0 | Two branch CANCELs and 487 ACKs, one upstream 487 and no relay answer on either branch. |
+
+  This earns the real fork teardown group. Source stays at three groups.
+  Early SDP in 18x and a late offer answered in ACK remain incomplete.
+  The SIP endpoints are synthetic. This does not establish media through
+  a downstream forking proxy, WebRTC on forks, Asterisk fork media, or
+  failover of relay sessions.
+
+- Orchestrator, clean `6286a1b`. The first full run on `f8b8dbc` exited
+  101 because `media_late_proof` expected fork metadata for a plain
+  Relay decision. The corrected test drives both routing decisions and
+  checks the NG identities separately. This revision changed only the
+  test. Repeated the full workspace and separate Forge commands in the
+  table below. Formatting, strict Clippy and all tests exited 0 under
+  Linux Docker with 0xtlt Forge 0.2.2. 637 standard tests plus 8 component,
+  2 relay and 3 RTP tests passed, 650 total.
 
 - Saylo orchestrator, `6895c92`. Local and VPS image IDs matched
   `sha256:672aeccc5442cc8de1e3e20c91daac7914ea6698a977ccf241e1fa49395b120e`
@@ -139,9 +195,8 @@ P5 specialist services require a deployment-specific review before inclusion.
   branches. Focused Docker Forge tests passed 11 fork, 53 engine and
   17 host media cases (exit 0). The [fork lab](../lab/media-fork/README.md)
   passed 4 fixture checks and failed closed against an older server.
-  These checks simulate admission. Forked media remains disabled pending
-  independent SDP answers and ACK routing for concurrent or extra To
-  tags, and real winner and loser teardown through RTPengine.
+  Those checks simulated admission. The later live gate above supersedes
+  this earlier result for the two-direct-endpoint profile.
 - Saylo orchestrator, `db4dc57`. With zero active PBX calls, replaced
   only the KSIP edge on the private VPS. The first startup rejected the
   expired credential snapshot. Running the existing refresh helper

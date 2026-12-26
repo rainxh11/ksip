@@ -8,10 +8,16 @@ earlier table below covers a narrower lab release. Its scores do not carry
 over to the replacement roadmap. The current checkout no longer includes the
 CI workflow used for the earlier release.
 
-The orchestrator credits 30 of 32 source groups (93.75%) and 27 integrated
-groups (84.38%). See the [ledger](docs/replacement-progress.md) for scope,
+The orchestrator credits 30 of 32 source groups (93.75%) and 28 integrated
+groups (87.50%). See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- Clean `6286a1b` passed formatting, strict Clippy and all 650 Forge tests
+  in Linux Docker. The [fork media lab](lab/media-fork/README.md) ran the
+  same server code built at `f8b8dbc`. All four scenarios passed against
+  RTPengine, including overlapping answers, a late second 200 after CANCEL
+  and independent teardown. The opt-in profile requires two trusted direct
+  SIP endpoints. It does not enable forked WebRTC or downstream proxies.
 - Clean `6895c92` passed Linux Docker formatting, strict Clippy and
   631 standard tests with Forge 0.2.2. All 13 component and relay tests
   passed separately. The Alpine binary passed 73 process scenarios
@@ -31,14 +37,14 @@ owners, commands, exit codes and previous failures.
   Earlier runs also showed intermittent audio loss and a rejected early
   UPDATE.
 - Chromium and a synthetic PCMU peer exchanged audio via KSIP and
-  RTPengine at `5a77aa2`. Media on forked SIP calls remains disabled.
-  The two-Asterisk lab and the browser media lab exercise separate paths.
+  RTPengine at `5a77aa2`. The two-Asterisk lab and the browser media
+  lab exercise separate paths. The private VPS remains on `6895c92`.
 - Signed generation recovery, the CDR outbox and received-tuple registration
   have scoped single-owner evidence. Recovery relies on external fencing.
   The outbox requires reconciliation after an uncertain write.
 
 Open gates include the strict post-CANCEL 180 replay difference, broader
-topology protection, multi-branch media with late successful responses
+topology protection, early media and late SDP offers answered in ACK
 and rolling recovery of clustered state across versions.
 
 ## Initial lab release (historical)

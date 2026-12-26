@@ -65,6 +65,7 @@ See the [Rust](sdks/rust/README.md), [Go](sdks/go/README.md) and
 [C#](sdks/csharp/README.md) SDK guides for their Docker checks and limitations.
 
 For integrated scenarios, see the [two-registrar lab](lab/cluster-sip/README.md),
+[forked calls with RTPengine](lab/media-fork/README.md),
 [access route privacy checks](lab/topology/README.md) and
 [rolling upgrade and rollback lab](lab/maintenance/README.md).
 
