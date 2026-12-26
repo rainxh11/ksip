@@ -7,10 +7,12 @@ selected groups of laboratory checks across multiple releases. It did
 not measure the complete module catalog, every Saylo route or a single
 deployable release. There is no defensible whole-project percentage yet.
 
-### Physical phones required for the first cutover
+### Desk phones deferred until production server access
 
-The [phone scope](docs/adr/desk-phone-subscriptions.md) now includes
-physical deployment tests. This table counts four specific route families.
+At the operator's request, resume Saylo `kamailio-events` integration and
+physical phone testing when the operator provides the production server.
+These checks remain in the [first-cutover scope](docs/adr/desk-phone-subscriptions.md).
+The deferral leaves the four route families below unaccepted.
 Source credit means the narrow direction and package are implemented
 in KSIP. Acceptance here requires the actual Saylo path on a physical
 phone. The [synthetic gate](lab/desk-phones/README.md) is separate.
@@ -27,8 +29,8 @@ The new image from `98ad2c1` passed 19/19 synthetic UDP phone checks
 and 45/45 access regressions. All 927 Rust tests passed in Docker,
 including 12 isolated host tests and six live RTPengine tests. Both
 Rust SDK policy configurations passed five tests each.
-The event provider, phone model and
-tenant-specific upstream REGISTER path still need deployment validation.
+Deployment validation still covers the event provider, phone models
+and tenant-specific upstream REGISTER path.
 See the [run record](docs/replacement-progress.md#desk-phone-subscription-relay).
 No real user's phone or feature settings were changed.
 

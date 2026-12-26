@@ -5,6 +5,11 @@ subscription routes in the first Saylo cutover. This moves the relevant
 P5 behaviors into the acceptance requirements for the first deployment.
 Keep the original project plan as design input.
 
+The operator subsequently deferred Saylo `kamailio-events` integration
+and physical phone testing until they provide the production server.
+Retain the first-cutover requirements and the synthetic evidence while
+this work is deferred. Physical acceptance remains open.
+
 ## Decision
 
 The [initial lab](../../lab/desk-phones/README.md) uses the existing
