@@ -441,6 +441,155 @@ mod tests {
             .unwrap();
         client(request, stream).map(|v| v.0).map_err(|_| ())
     }
+
+    #[test]
+    fn dart_style_upgrades_accept_shuffled_fragmented_headers() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(16);
+        let server = Server::start(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            Arc::new(AtomicU64::new(1)),
+            tx,
+            stop.clone(),
+        )
+        .unwrap();
+        let mut seed = 0x4b534950_u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for attempt in 0..64 {
+            // Dart's dart:io client adds Cache-Control and, by default, an
+            // extension offer. No Origin is sent unless the caller supplies one.
+            let host = format!("host: {}\r\n", server.local_addr());
+            let mut headers = vec![
+                host.as_str(),
+                "connection: Upgrade\r\n",
+                "upgrade: websocket\r\n",
+                "sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+                "sec-websocket-version: 13\r\n",
+                "sec-websocket-protocol: sip\r\n",
+                "cache-control: no-cache\r\n",
+                "sec-websocket-extensions: permessage-deflate; client_max_window_bits\r\n",
+                "user-agent: Dart/3.0 (dart:io)\r\n",
+            ];
+            for i in (1..headers.len()).rev() {
+                let j = random() as usize % (i + 1);
+                headers.swap(i, j);
+            }
+            let wire = format!("GET /ws HTTP/1.1\r\n{}\r\n", headers.concat());
+            let mut stream = TcpStream::connect(server.local_addr()).unwrap();
+            stream.set_nodelay(true).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut pos = 0;
+            let mut delayed = false;
+            while pos < wire.len() {
+                let end = (pos + 1 + random() as usize % 17).min(wire.len());
+                stream.write_all(&wire.as_bytes()[pos..end]).unwrap();
+                pos = end;
+                if attempt == 0 && !delayed {
+                    delayed = true;
+                    thread::sleep(Duration::from_millis(1200));
+                }
+                if attempt % 4 == 0 {
+                    thread::sleep(Duration::from_micros(500));
+                }
+            }
+            let mut response = Vec::new();
+            while !response.ends_with(b"\r\n\r\n") && response.len() < 8192 {
+                let mut byte = [0_u8; 1];
+                assert_eq!(
+                    stream.read(&mut byte).unwrap(),
+                    1,
+                    "EOF in upgrade response at attempt {attempt}"
+                );
+                response.push(byte[0]);
+            }
+            let response = String::from_utf8(response).unwrap().to_ascii_lowercase();
+            assert!(
+                response.starts_with("http/1.1 101 "),
+                "attempt {attempt}: {response}"
+            );
+            assert!(response.contains("sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo=\r\n"));
+            assert!(response.contains("sec-websocket-protocol: sip\r\n"));
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Event::Open { .. }
+            ));
+            drop(stream);
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Event::Closed { .. }
+            ));
+        }
+        stop.store(true, Ordering::Release);
+        server.join();
+    }
+
+    #[test]
+    fn incomplete_upgrade_closes_at_bounded_deadline() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(4);
+        let server = Server::start(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            Arc::new(AtomicU64::new(1)),
+            tx,
+            stop.clone(),
+        )
+        .unwrap();
+        let mut stream = TcpStream::connect(server.local_addr()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let started = Instant::now();
+        stream
+            .write_all(b"GET /ws HTTP/1.1\r\nHost: localhost\r\n")
+            .unwrap();
+        let mut byte = [0_u8; 1];
+        assert_eq!(stream.read(&mut byte).unwrap(), 0);
+        assert!(started.elapsed() >= Duration::from_millis(2500));
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        stop.store(true, Ordering::Release);
+        server.join();
+    }
+
+    #[test]
+    fn missing_sip_subprotocol_returns_complete_bad_request() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let server = Server::start(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            Arc::new(AtomicU64::new(1)),
+            tx,
+            stop.clone(),
+        )
+        .unwrap();
+        let mut stream = TcpStream::connect(server.local_addr()).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream.write_all(b"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").unwrap();
+        let mut response = Vec::new();
+        while !response.ends_with(b"\r\n\r\n") && response.len() < 8192 {
+            let mut byte = [0_u8; 1];
+            assert_eq!(
+                stream.read(&mut byte).unwrap(),
+                1,
+                "EOF before HTTP headers completed"
+            );
+            response.push(byte[0]);
+        }
+        assert!(response.starts_with(b"HTTP/1.1 400 "));
+        stop.store(true, Ordering::Release);
+        server.join();
+    }
     #[test]
     fn native_wire_affinity_keepalive_and_disconnect() {
         let stop = Arc::new(AtomicBool::new(false));
