@@ -13,7 +13,9 @@ $compose run --rm --no-deps probe drain
 $compose stop a
 $compose run --rm --no-deps probe b
 $compose stop b
+sleep 4
 $compose start a
+sleep 4
 $compose run --rm --no-deps probe a
 $compose stop a b
 $compose run --rm --no-deps probe none

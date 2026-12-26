@@ -36,14 +36,17 @@ def drain_test(sock):
     control('resume b')
     control('drain a')
     sock.sendto(initial, server)  # a retransmission must remain associated with the old transaction
-    switched = False; held_final = False; next_attempt = 0; attempts = {}
+    switched = False; held_final = False; next_attempt = 0; attempts = {}; active = None; active_deadline = 0
     deadline = time.monotonic() + 14
     while time.monotonic() < deadline and not (switched and held_final):
         now = time.monotonic()
-        if not switched and now >= next_attempt:
+        if active is not None and now >= active_deadline:
+            raise AssertionError('INVITE outcome unknown; refusing a new call')
+        if not switched and active is None and now >= next_attempt:
             token = uuid.uuid4().hex; new_call = token + '@lab.invalid'; new_branch = 'z9hG4bK-' + token
             attempts[new_call] = new_branch
             sock.sendto(request(new_call, new_branch), server)
+            active = new_call; active_deadline = now + 3
             next_attempt = now + .35
         sock.settimeout(.2)
         try: data, peer = sock.recvfrom(8192)
@@ -56,6 +59,7 @@ def drain_test(sock):
             held_final = True
         elif received in attempts and status >= 200:
             sock.sendto(request(received, attempts[received], 'ACK', header(msg, 'To')), server)
+            if received == active: active = None
             if status == 486:
                 assert header(msg, 'X-Backend') == 'b'
                 switched = True
@@ -74,7 +78,8 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
     while time.monotonic() < deadline:
         token = uuid.uuid4().hex; call = token + '@lab.invalid'; branch = 'z9hG4bK-' + token
         sock.sendto(request(call, branch), server)
-        until = time.monotonic() + 1
+        until = time.monotonic() + 3
+        got_final = False
         while time.monotonic() < until:
             sock.settimeout(max(.01, until - time.monotonic()))
             try: data, peer = sock.recvfrom(8192)
@@ -83,6 +88,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             if peer != server or header(msg, 'Call-ID') != call: continue
             status = int(msg.split(' ', 2)[1])
             if status < 200: continue
+            got_final = True
             to = header(msg, 'To')
             if to: sock.sendto(request(call, branch, 'ACK', to), server)
             target = header(msg, 'X-Backend')
@@ -92,5 +98,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             if status == 486 and target == wanted:
                 print('PASS selected', target, flush=True); sys.exit(0)
             break
+        if not got_final:
+            raise AssertionError('INVITE outcome unknown; refusing a new call')
         time.sleep(.2)
 raise SystemExit('timed out waiting for selected backend ' + wanted)
