@@ -3,6 +3,7 @@ use ksip_sip::{Message as SipMessage, ParseLimits};
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::{
+    cell::Cell,
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{
@@ -14,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tungstenite::{
-    Message, accept_hdr_with_config,
+    HandshakeError, Message, accept_hdr_with_config,
     handshake::server::{ErrorResponse, Request, Response},
     http::{HeaderValue, StatusCode},
 };
@@ -131,6 +132,68 @@ pub enum Event {
 pub struct Server {
     address: SocketAddr,
     thread: JoinHandle<()>,
+    counters: Arc<HandshakeCounters>,
+}
+
+#[derive(Default)]
+struct HandshakeCounters {
+    accepted: AtomicU64,
+    upgraded: AtomicU64,
+    rejected: AtomicU64,
+    timeout_or_interrupted: AtomicU64,
+    invalid: AtomicU64,
+    io_failure: AtomicU64,
+    other_failure: AtomicU64,
+    capacity_saturation: AtomicU64,
+    accept_failure: AtomicU64,
+    worker_start_failure: AtomicU64,
+    post_upgrade_failure: AtomicU64,
+}
+
+/// Bounded aggregate counters for one listener; concurrent reads are not atomic as a group.
+/// Counts saturate at `u64::MAX` and contain no client metadata.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HandshakeSnapshot {
+    pub accepted: u64,
+    pub upgraded: u64,
+    /// Complete requests denied by the configured path, origin, or SIP subprotocol policy.
+    pub rejected: u64,
+    /// Would-block/interrupted handshakes or timed-out I/O; not necessarily proof of the deadline.
+    pub timeout_or_interrupted: u64,
+    /// Invalid HTTP/WebSocket protocol, encoding or bounded-size input.
+    pub invalid: u64,
+    pub io_failure: u64,
+    pub other_failure: u64,
+    /// Transitions into the listener's worker limit, not a count of rejected clients.
+    pub capacity_saturation: u64,
+    pub accept_failure: u64,
+    pub worker_start_failure: u64,
+    /// Upgrade completed, but socket setup, ID allocation or open-event enqueue failed.
+    pub post_upgrade_failure: u64,
+}
+
+fn increment(counter: &AtomicU64) {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+        Some(n.saturating_add(1))
+    });
+}
+
+impl HandshakeCounters {
+    fn snapshot(&self) -> HandshakeSnapshot {
+        HandshakeSnapshot {
+            accepted: self.accepted.load(Ordering::Relaxed),
+            upgraded: self.upgraded.load(Ordering::Relaxed),
+            rejected: self.rejected.load(Ordering::Relaxed),
+            timeout_or_interrupted: self.timeout_or_interrupted.load(Ordering::Relaxed),
+            invalid: self.invalid.load(Ordering::Relaxed),
+            io_failure: self.io_failure.load(Ordering::Relaxed),
+            other_failure: self.other_failure.load(Ordering::Relaxed),
+            capacity_saturation: self.capacity_saturation.load(Ordering::Relaxed),
+            accept_failure: self.accept_failure.load(Ordering::Relaxed),
+            worker_start_failure: self.worker_start_failure.load(Ordering::Relaxed),
+            post_upgrade_failure: self.post_upgrade_failure.load(Ordering::Relaxed),
+        }
+    }
 }
 impl Server {
     /// Supply one shared, initially nonzero ID allocator across reliable transports.
@@ -166,13 +229,33 @@ impl Server {
         let listener = TcpListener::bind(address)?;
         let address = listener.local_addr()?;
         listener.set_nonblocking(true)?;
+        let counters = Arc::new(HandshakeCounters::default());
+        let thread_counters = Arc::clone(&counters);
         let thread = thread::Builder::new()
             .name("ksip-ws-accept".into())
-            .spawn(move || accept_loop(listener, tls, ids, events, stopping, Arc::new(origins)))?;
-        Ok(Self { address, thread })
+            .spawn(move || {
+                accept_loop(
+                    listener,
+                    tls,
+                    ids,
+                    events,
+                    stopping,
+                    Arc::new(origins),
+                    thread_counters,
+                )
+            })?;
+        Ok(Self {
+            address,
+            thread,
+            counters,
+        })
     }
     pub fn local_addr(&self) -> SocketAddr {
         self.address
+    }
+    /// Read this listener's bounded, aggregate handshake counters.
+    pub fn handshake_snapshot(&self) -> HandshakeSnapshot {
+        self.counters.snapshot()
     }
     /// Set the shared stop flag before joining.
     pub fn join(self) {
@@ -187,8 +270,10 @@ fn accept_loop(
     events: SyncSender<Event>,
     stopping: Arc<AtomicBool>,
     origins: Arc<Vec<String>>,
+    counters: Arc<HandshakeCounters>,
 ) {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let mut saturated = false;
     while !stopping.load(Ordering::Acquire) {
         let mut i = 0;
         while i < workers.len() {
@@ -199,25 +284,48 @@ fn accept_loop(
             }
         }
         if workers.len() >= MAX_CONNECTIONS {
+            if !saturated {
+                increment(&counters.capacity_saturation);
+                saturated = true;
+            }
             thread::sleep(Duration::from_millis(10));
             continue;
         }
+        saturated = false;
         match listener.accept() {
             Ok((stream, peer)) => {
+                increment(&counters.accepted);
                 let (tls, ids, events, stopping) =
                     (tls.clone(), ids.clone(), events.clone(), stopping.clone());
                 let origins = origins.clone();
-                if let Ok(worker) = thread::Builder::new()
-                    .name("ksip-ws-peer".into())
-                    .spawn(move || serve(stream, peer, tls, ids, events, stopping, origins))
+                let worker_counters = Arc::clone(&counters);
+                if let Ok(worker) =
+                    thread::Builder::new()
+                        .name("ksip-ws-peer".into())
+                        .spawn(move || {
+                            serve(
+                                stream,
+                                peer,
+                                tls,
+                                ids,
+                                events,
+                                stopping,
+                                (origins, worker_counters),
+                            )
+                        })
                 {
                     workers.push(worker);
+                } else {
+                    increment(&counters.worker_start_failure);
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(10))
             }
-            Err(_) => thread::sleep(Duration::from_millis(10)),
+            Err(_) => {
+                increment(&counters.accept_failure);
+                thread::sleep(Duration::from_millis(10));
+            }
         }
     }
     for worker in workers {
@@ -272,15 +380,19 @@ fn serve(
     ids: Arc<AtomicU64>,
     events: SyncSender<Event>,
     stopping: Arc<AtomicBool>,
-    origins: Arc<Vec<String>>,
+    listener: (Arc<Vec<String>>, Arc<HandshakeCounters>),
 ) {
+    let (origins, counters) = listener;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let secure = tls.is_some();
     let io: Box<dyn Io> = match tls {
         Some(tls) => match rustls::ServerConnection::new(tls) {
             Ok(conn) => Box::new(rustls::StreamOwned::new(conn, stream)),
-            Err(_) => return,
+            Err(_) => {
+                increment(&counters.other_failure);
+                return;
+            }
         },
         None => Box::new(stream),
     };
@@ -288,20 +400,59 @@ fn serve(
         inner: io,
         deadline: Some(Instant::now() + Duration::from_secs(3)),
     };
-    let Ok(mut socket) = accept_hdr_with_config(
+    let rejected = Cell::new(false);
+    let result = accept_hdr_with_config(
         bounded_io,
-        |req: &Request, response: Response| handshake(req, response, &origins),
+        |req: &Request, response: Response| {
+            let result = handshake(req, response, &origins);
+            rejected.set(result.is_err());
+            result
+        },
         Some(ws_config()),
-    ) else {
-        return;
+    );
+    let mut socket = match result {
+        Ok(socket) => {
+            increment(&counters.upgraded);
+            socket
+        }
+        Err(error) => {
+            let counter = if rejected.get() {
+                &counters.rejected
+            } else {
+                match error {
+                    HandshakeError::Interrupted(_) => &counters.timeout_or_interrupted,
+                    HandshakeError::Failure(tungstenite::Error::Io(ref e))
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ) =>
+                    {
+                        &counters.timeout_or_interrupted
+                    }
+                    HandshakeError::Failure(tungstenite::Error::Io(_)) => &counters.io_failure,
+                    HandshakeError::Failure(
+                        tungstenite::Error::Protocol(_)
+                        | tungstenite::Error::Capacity(_)
+                        | tungstenite::Error::Utf8(_)
+                        | tungstenite::Error::HttpFormat(_)
+                        | tungstenite::Error::AttackAttempt,
+                    ) => &counters.invalid,
+                    _ => &counters.other_failure,
+                }
+            };
+            increment(counter);
+            return;
+        }
     };
     socket.get_mut().deadline = None;
     if socket.get_mut().inner.poll_timeout().is_err() {
+        increment(&counters.post_upgrade_failure);
         return;
     }
     let Ok(id) = ids.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
         if n == 0 { None } else { n.checked_add(1) }
     }) else {
+        increment(&counters.post_upgrade_failure);
         return;
     };
     let alive = Arc::new(AtomicBool::new(true));
@@ -316,6 +467,7 @@ fn serve(
         })
         .is_err()
     {
+        increment(&counters.post_upgrade_failure);
         return;
     }
     let mut window = Instant::now();
@@ -527,6 +679,11 @@ mod tests {
                 Event::Closed { .. }
             ));
         }
+        let counters = server.handshake_snapshot();
+        assert_eq!(counters.accepted, 64);
+        assert_eq!(counters.upgraded, 64);
+        assert_eq!(counters.rejected, 0);
+        assert_eq!(counters.timeout_or_interrupted, 0);
         stop.store(true, Ordering::Release);
         server.join();
     }
@@ -555,6 +712,10 @@ mod tests {
         assert_eq!(stream.read(&mut byte).unwrap(), 0);
         assert!(started.elapsed() >= Duration::from_millis(2500));
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let counters = server.handshake_snapshot();
+        assert_eq!(counters.accepted, 1);
+        assert_eq!(counters.timeout_or_interrupted, 1);
+        assert_eq!(counters.upgraded, 0);
         stop.store(true, Ordering::Release);
         server.join();
     }
@@ -587,6 +748,133 @@ mod tests {
             response.push(byte[0]);
         }
         assert!(response.starts_with(b"HTTP/1.1 400 "));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while server.handshake_snapshot().rejected == 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let counters = server.handshake_snapshot();
+        assert_eq!(counters.accepted, 1);
+        assert_eq!(counters.rejected, 1);
+        assert_eq!(counters.upgraded, 0);
+        stop.store(true, Ordering::Release);
+        server.join();
+    }
+
+    #[test]
+    fn handshake_counters_are_saturating_and_listener_local() {
+        let max = AtomicU64::new(u64::MAX);
+        increment(&max);
+        assert_eq!(max.load(Ordering::Relaxed), u64::MAX);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(4);
+        let first = Server::start(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            Arc::new(AtomicU64::new(1)),
+            tx,
+            stop.clone(),
+        )
+        .unwrap();
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let second = Server::start(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            Arc::new(AtomicU64::new(1)),
+            tx,
+            stop.clone(),
+        )
+        .unwrap();
+        let client = connect(first.local_addr(), true).unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::Open { .. }
+        ));
+        assert_eq!(first.handshake_snapshot().upgraded, 1);
+        assert_eq!(second.handshake_snapshot(), HandshakeSnapshot::default());
+        drop(client);
+        stop.store(true, Ordering::Release);
+        first.join();
+        second.join();
+    }
+
+    #[test]
+    fn malformed_upgrade_is_counted_without_request_data() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let server = Server::start(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            Arc::new(AtomicU64::new(1)),
+            tx,
+            stop.clone(),
+        )
+        .unwrap();
+        let mut stream = TcpStream::connect(server.local_addr()).unwrap();
+        stream.write_all(b"POST /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: sip\r\n\r\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while server.handshake_snapshot().invalid == 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let counters = server.handshake_snapshot();
+        assert_eq!(counters.accepted, 1);
+        assert_eq!(counters.invalid, 1);
+        assert_eq!(counters.rejected, 0);
+        assert_eq!(counters.upgraded, 0);
+        stop.store(true, Ordering::Release);
+        server.join();
+    }
+
+    #[test]
+    fn full_open_event_queue_is_counted_after_upgrade() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = mpsc::sync_channel(0);
+        let server = Server::start(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            Arc::new(AtomicU64::new(1)),
+            tx,
+            stop.clone(),
+        )
+        .unwrap();
+        let client = connect(server.local_addr(), true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while server.handshake_snapshot().post_upgrade_failure == 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let counters = server.handshake_snapshot();
+        assert_eq!(counters.accepted, 1);
+        assert_eq!(counters.upgraded, 1);
+        assert_eq!(counters.post_upgrade_failure, 1);
+        drop(client);
+        stop.store(true, Ordering::Release);
+        server.join();
+    }
+
+    #[test]
+    fn worker_capacity_transition_is_counted_once_while_saturated() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let server = Server::start(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            Arc::new(AtomicU64::new(1)),
+            tx,
+            stop.clone(),
+        )
+        .unwrap();
+        let connections = (0..MAX_CONNECTIONS)
+            .map(|_| TcpStream::connect(server.local_addr()).unwrap())
+            .collect::<Vec<_>>();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while server.handshake_snapshot().capacity_saturation == 0 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let snapshot = server.handshake_snapshot();
+        assert_eq!(snapshot.accepted, MAX_CONNECTIONS as u64);
+        assert_eq!(snapshot.capacity_saturation, 1);
+        thread::sleep(Duration::from_millis(40));
+        assert_eq!(server.handshake_snapshot().capacity_saturation, 1);
+        drop(connections);
         stop.store(true, Ordering::Release);
         server.join();
     }
