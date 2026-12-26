@@ -8,6 +8,11 @@ earlier table below covers a narrower lab release. Its scores do not carry
 over to the replacement roadmap. The current checkout no longer includes the
 CI workflow used for the earlier release.
 
+The orchestrator's latest [replacement ledger](docs/replacement-progress.md)
+credits 12 of 32 source groups (37.5%) and four integrated groups (12.5%).
+The private Saylo lab has provisioned three accounts. None of its six call
+scenarios has passed yet.
+
 ## Initial lab release (historical)
 
 The first release is a thin, independently implemented proxy and registrar.
