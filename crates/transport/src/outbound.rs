@@ -75,6 +75,55 @@ impl OutboundFlow {
         events: SyncSender<Event>,
         stopping: Arc<AtomicBool>,
     ) -> io::Result<Self> {
+        Self::start_inner(peer, mode, admission, limits, ids, events, stopping, None)
+    }
+
+    /// Allow a clean connected flow to remain idle while retaining the frame deadline.
+    /// The idle deadline starts after TCP connection or verified TLS establishment.
+    #[allow(clippy::too_many_arguments)] // Explicit ownership and limits at the I/O boundary.
+    pub fn start_with_idle_timeout(
+        peer: SocketAddr,
+        mode: Mode,
+        admission: Arc<Admission>,
+        limits: Limits,
+        ids: Arc<AtomicU64>,
+        events: SyncSender<Event>,
+        stopping: Arc<AtomicBool>,
+        idle_timeout: Duration,
+    ) -> io::Result<Self> {
+        if idle_timeout.is_zero()
+            || std::time::Instant::now()
+                .checked_add(idle_timeout)
+                .is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid outbound idle timeout",
+            ));
+        }
+        Self::start_inner(
+            peer,
+            mode,
+            admission,
+            limits,
+            ids,
+            events,
+            stopping,
+            Some(idle_timeout),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // Shared setup preserves the original start policy.
+    fn start_inner(
+        peer: SocketAddr,
+        mode: Mode,
+        admission: Arc<Admission>,
+        limits: Limits,
+        ids: Arc<AtomicU64>,
+        events: SyncSender<Event>,
+        stopping: Arc<AtomicBool>,
+        idle_timeout: Option<Duration>,
+    ) -> io::Result<Self> {
         limits.validate()?;
         if peer.port() == 0 || peer.ip().is_unspecified() || peer.ip().is_multicast() {
             return Err(io::Error::new(
@@ -112,15 +161,19 @@ impl OutboundFlow {
                     alive: worker_alive,
                     ready: Arc::clone(&worker_ready),
                 };
-                let result =
-                    Connection::connect_reserved(peer, permit, limits).and_then(|connection| {
-                        match mode {
-                            Mode::Tcp => Ok(connection),
-                            Mode::Tls {
-                                server_name,
-                                config,
-                            } => connection.into_tls_client(&server_name, config),
+                let result = Connection::connect_reserved(peer, permit, limits)
+                    .and_then(|connection| match mode {
+                        Mode::Tcp => Ok(connection),
+                        Mode::Tls {
+                            server_name,
+                            config,
+                        } => connection.into_tls_client(&server_name, config),
+                    })
+                    .and_then(|mut connection| {
+                        if let Some(timeout) = idle_timeout {
+                            connection.enable_idle_timeout(timeout)?;
                         }
+                        Ok(connection)
                     });
                 if let Ok(mut connection) = result {
                     worker_ready.store(true, Ordering::Release);

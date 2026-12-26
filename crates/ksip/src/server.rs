@@ -897,6 +897,8 @@ impl StreamFlow {
         }
     }
 }
+const OUTBOUND_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
 struct OutboundState {
     peer: SocketAddr,
     tls: bool,
@@ -942,11 +944,11 @@ impl OutboundState {
         };
         let (sender, events) = std::sync::mpsc::sync_channel(64);
         let limits = Limits {
-            read_timeout: Duration::from_secs(300),
+            read_timeout: Duration::from_secs(5),
             ..Limits::default()
         };
         let admission = Arc::new(Admission::new(1)?);
-        let flow = OutboundFlow::start(
+        let flow = OutboundFlow::start_with_idle_timeout(
             peer,
             mode.clone(),
             Arc::clone(&admission),
@@ -954,6 +956,7 @@ impl OutboundState {
             Arc::clone(&ids),
             sender.clone(),
             Arc::clone(&stopping),
+            OUTBOUND_IDLE_TIMEOUT,
         )?;
         Ok(Self {
             peer,
@@ -983,7 +986,7 @@ impl OutboundState {
             return;
         }
         self.retry_at = Instant::now() + Duration::from_secs(1);
-        self.pending = ksip_transport::outbound::OutboundFlow::start(
+        self.pending = ksip_transport::outbound::OutboundFlow::start_with_idle_timeout(
             self.peer,
             self.mode.clone(),
             Arc::clone(&self.admission),
@@ -991,6 +994,7 @@ impl OutboundState {
             Arc::clone(&self.ids),
             self.sender.clone(),
             Arc::clone(&self.stopping),
+            OUTBOUND_IDLE_TIMEOUT,
         )
         .ok();
     }
