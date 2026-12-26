@@ -1,8 +1,26 @@
 # C# component feasibility
 
-C# remains experimental. Two opt-in profiles use the restricted clock linker.
+C# remains experimental. Three opt-in profiles use the restricted clock linker.
 The diagnostic profile accepts local replies only. The proxy profile also
 allows stateful UDP routing in an isolated lab.
+
+## WebSocket access policy
+
+The opt-in `csharp-access` profile runs a combined C# component on the existing
+browser edge. Its startup contract requires the router, deferred admission and
+resume, late-fork and live-fork interfaces. A missing mobile interface fails
+activation. The default linker and the other C# profiles keep their original
+restrictions. The access profile reuses the clock linker and the existing C#
+memory, epoch and fuel bounds. It denies guest edits and service calls. The
+guest may propose a target for WS, WSS or UDP. The access owner authenticates
+the peer and checks the exact authorized target and transaction revision.
+
+The configuration requires WebSocket access and limits workers to two, queue
+capacity to 16 and pending registration capacity to 16. It excludes reload
+and separate service, proxy and registrar modes. To change releases, drain
+traffic and restart with the matching component and host configuration. Keep
+the previous image and configuration together for rollback. This profile
+does not establish production throughput, full PBX behavior or device delivery.
 
 ## Stateful proxy decision
 

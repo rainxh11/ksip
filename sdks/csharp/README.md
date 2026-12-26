@@ -1,9 +1,22 @@
 # Experimental C# routing SDK
 
-Choose `csharp-clock` for local diagnostic replies or `csharp-proxy` for
-stateful UDP routing. Both require an explicit host profile. The default
-strict linker rejects clock imports. Neither profile qualifies for a
-production rollout.
+Choose `csharp-clock` for local diagnostic replies, `csharp-proxy` for
+stateful UDP routing or `csharp-access` for a browser-edge component with
+mobile policy. All require an explicit host profile. The default strict
+linker rejects clock imports. These profiles are experimental.
+
+The access profile requires a browser-edge server build, WebSocket access,
+at most two workers, queue and pending capacities of at most 16 and a
+component exporting the router plus all three interfaces in
+`wit/deferred/policy.wit`. It disables guest edits, service calls and reload.
+The diagnostic and proxy examples below only export the original router.
+See [the access decision](../../docs/adr/csharp.md) for the host boundary.
+With a combined fixture granting `m-alice.blue@local.sip`, run the following
+inside the Linux Forge development container.
+
+```sh
+forge run --locked -p ksip-runtime --bin failure_conformance -- --csharp-access-deferred /path/to/fixture.wasm
+```
 
 ## Build the Docker tools and diagnostic guest
 
@@ -49,11 +62,11 @@ serial or parallel calls. See the [packet tests](../../lab/csharp/README.md).
 
 ## Limits
 
-Both C# profiles allow monotonic `now` and `resolution`. Wall-clock and
+All C# profiles allow monotonic `now` and `resolution`. Wall-clock and
 poll calls trap. Neither exposes the host filesystem, environment, sockets
 or stdio. The .NET GC needs a monotonic clock during initialization.
 Each invocation has 128 MiB aggregate memory, 100 million fuel and a
-500 ms epoch deadline. Both profiles allow at most two workers and forbid
+500 ms epoch deadline. All profiles allow at most two workers and forbid
 staged edits. The proxy also limits the queue to 16 and excludes reload,
 services, registration, stream transports, dynamic dispatch and native
 media control. See the [decision record](../../docs/adr/csharp.md).

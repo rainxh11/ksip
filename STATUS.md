@@ -7,6 +7,39 @@ selected groups of laboratory checks across multiple releases. It did
 not measure the complete module catalog, every Saylo route or a single
 deployable release. There is no defensible whole-project percentage yet.
 
+### C# browser access profile, 2026-12-26
+
+The KSIP orchestrator reviewed the configuration and runtime changes and
+integrated the separate C# access guest. The opt-in `csharp-access` profile
+uses the existing read-only clock linker with bounded WebSocket access and
+mandatory deferred, late and live fork interfaces. The strict linker still
+rejects the C# guest. This is a scoped lab result.
+
+| Area | Reviewed source | Local acceptance |
+|---|---:|---:|
+| Config, runtime and browser edge | 100% | 100% of 433 enabled tests |
+| External C# policy | 100% | 74/74 assertions |
+| SIP wire and Compose fixtures | 100% | 68/68 checks |
+| **Local scope total** | **100%** | **575/575 enabled checks** |
+
+Linux Docker with 0xtlt Forge v0.2.2 ran `forge fmt --all -- --check`,
+`forge test --locked -p ksip-config -p ksip-runtime -p ksip --features browser-edge`
+and the same package selection with `forge clippy --locked` and
+`--all-targets -- -D warnings`. All exited 0. Eleven fixture-dependent
+tests were ignored by the Rust suite and are excluded from the totals.
+An intermediate network-disabled run failed the media crash test's
+private-interface lookup. The complete rerun passed on a Docker bridge.
+The SIP wire tests ran with networking disabled.
+
+`docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:saylo-csharp .`
+and `forge run --locked -p ksip-runtime --bin failure_conformance -- --csharp-access-deferred /out/wire.wasm`
+exited 0. The external guest tests covered 23 access checks, 18 dialog and
+cleanup checks, 10 device scenarios, seven live and six late fork scenarios,
+and four checks against synthetic identity and PBX peers with real MariaDB.
+The external C# project holds the deployment, test selection and local logs.
+The next gate is interoperability with the actual Saylo services and devices.
+No production cutover, media or carrier acceptance is implied.
+
 ### Desk phones deferred until production server access
 
 At the operator's request, resume Saylo `kamailio-events` integration and

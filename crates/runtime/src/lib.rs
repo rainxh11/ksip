@@ -539,6 +539,30 @@ enum Profile {
     Strict,
     CsharpDiagnostic,
     CsharpProxy,
+    CsharpAccess,
+}
+
+impl Profile {
+    fn permits_invocation(
+        self,
+        edits: bool,
+        services: bool,
+        relay: bool,
+        protocol: Transport,
+    ) -> bool {
+        match self {
+            Self::Strict => true,
+            Self::CsharpDiagnostic => !edits && !services && !relay,
+            Self::CsharpProxy => {
+                !edits && !services && (!relay || matches!(protocol, Transport::Udp))
+            }
+            Self::CsharpAccess => {
+                !edits
+                    && !services
+                    && matches!(protocol, Transport::Udp | Transport::Ws | Transport::Wss)
+            }
+        }
+    }
 }
 
 /// A compiled but unprivileged router component.
@@ -568,6 +592,13 @@ impl Runtime {
     /// This shares the diagnostic clock linker and grants no additional imports.
     pub fn compile_csharp_proxy(bytes: &[u8]) -> Result<Self> {
         Self::compile_profile(bytes, Profile::CsharpProxy)
+    }
+
+    /// Opt in to read-only C# access policy and typed deferred/fork exports.
+    /// Relay proposals still require native authorization and transaction checks.
+    /// This uses the diagnostic clock linker and grants no additional imports.
+    pub fn compile_csharp_access(bytes: &[u8]) -> Result<Self> {
+        Self::compile_profile(bytes, Profile::CsharpAccess)
     }
 
     fn compile_profile(bytes: &[u8], profile: Profile) -> Result<Self> {
@@ -812,12 +843,9 @@ impl Runtime {
         completion_size: usize,
     ) -> std::result::Result<(Result<Decision, types::HostError>, Request, bool), InvocationFailure>
     {
-        if self.profile != Profile::Strict
-            && (edits
-                || services
-                || (allow_relay
-                    && (self.profile != Profile::CsharpProxy
-                        || !matches!(request.metadata.protocol, Transport::Udp))))
+        if !self
+            .profile
+            .permits_invocation(edits, services, allow_relay, request.metadata.protocol)
         {
             return Err(wasmtime::format_err!("unsupported C# invocation capability").into());
         }
@@ -914,6 +942,34 @@ mod tests {
             edit_rejected: false,
             active: true,
             clock_origin: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn csharp_access_invocations_are_read_only_and_transport_aware() {
+        for protocol in [
+            Transport::Udp,
+            Transport::Tcp,
+            Transport::Tls,
+            Transport::Ws,
+            Transport::Wss,
+        ] {
+            let allowed = matches!(protocol, Transport::Udp | Transport::Ws | Transport::Wss);
+            assert_eq!(
+                Profile::CsharpAccess.permits_invocation(false, false, true, protocol),
+                allowed
+            );
+            assert_eq!(
+                Profile::CsharpAccess.permits_invocation(false, false, false, protocol),
+                allowed
+            );
+            assert!(!Profile::CsharpAccess.permits_invocation(true, false, true, protocol));
+            assert!(!Profile::CsharpAccess.permits_invocation(false, true, true, protocol));
+            assert!(!Profile::CsharpDiagnostic.permits_invocation(false, false, true, protocol));
+            assert_eq!(
+                Profile::CsharpProxy.permits_invocation(false, false, true, protocol),
+                matches!(protocol, Transport::Udp)
+            );
         }
     }
 

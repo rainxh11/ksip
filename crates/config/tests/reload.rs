@@ -15,6 +15,73 @@ const MEDIA: &str = "[media]\nendpoint='172.29.83.14:2223'\nrelay_ip='172.29.83.
 const ACCESS: &str = "[server]\nlisten='127.0.0.1:5060'\nworkers=1\nqueue_capacity=16\n[routing]\ncomponent='router.wasm'\n[application]\ndomain='sip.lab.invalid'\n[websocket]\nws_listen='127.0.0.1:8080'\n[access]\ndial_users=['11']\nws_advertised='127.0.0.1:8080'\nadvertised='127.0.0.1:5060'\nupstream='127.0.0.1:5062'\nallowed_sip_domain='sip.lab.invalid'\nupstream_realm='pbx.lab.invalid'\ncredential_snapshot='digest.json'\ncredential_max_age_seconds=60\npending_capacity=64\nregistration_timeout_ms=3000\n[[access.accounts]]\nsip_user='alice'\nidentity_name='alice'\ntenant_code='tenant1'\nupstream_username='alice.tenant1'\n[access.introspection]\nendpoint='127.0.0.1:8081'\npath='/connect/introspect'\ntenant_header='tenant1'\nbasic_secret_ref='env:KSIP_AUTH_KEY'\nissuer='https://identity.lab.invalid'\naudience='api-client'\ntimeout_ms=2000\ntrusted_isolated_network=true\n";
 
 #[test]
+fn csharp_access_is_explicit_bounded_and_exclusive() {
+    let lab = Lab::new();
+    let strict = ACCESS.replace("pending_capacity=64", "pending_capacity=16");
+    assert!(!lab.config(&strict).unwrap().csharp_access);
+    let profile = strict.replace(
+        "component='router.wasm'",
+        "component='router.wasm'\nprofile='csharp-access'",
+    );
+    let config = lab.config(&profile).unwrap();
+    assert!(config.csharp_access && !config.csharp_clock && config.access.is_some());
+    assert!(
+        lab.config(&profile.replace("workers=1", "workers=2"))
+            .is_ok()
+    );
+    assert!(
+        lab.config(&profile.replace("pending_capacity=16", "pending_capacity=1"))
+            .is_ok()
+    );
+
+    fs::write(lab.dir.join("cert.pem"), b"synthetic certificate").unwrap();
+    fs::write(lab.dir.join("key.key"), b"synthetic key").unwrap();
+    let wss = profile
+        .replace(
+            "ws_listen='127.0.0.1:8080'",
+            "wss_listen='127.0.0.1:8080'\ncertificate='cert.pem'\nprivate_key='key.key'",
+        )
+        .replace("ws_advertised=", "wss_advertised=");
+    assert!(lab.config(&wss).unwrap().csharp_access);
+
+    for bad in [
+        profile.replace("workers=1", "workers=0"),
+        profile.replace("workers=1", "workers=3"),
+        profile.replace("queue_capacity=16", "queue_capacity=0"),
+        profile.replace("queue_capacity=16", "queue_capacity=17"),
+        profile.replace("pending_capacity=16", "pending_capacity=0"),
+        profile.replace("pending_capacity=16", "pending_capacity=17"),
+        profile.replace("profile='csharp-access'", "profile='csharp-clock'"),
+        profile.replace("profile='csharp-access'", "profile='csharp-proxy'"),
+        profile.replace("profile='csharp-access'", "profile='scoped-v02'"),
+        profile.replace(
+            "profile='csharp-access'",
+            "profile='csharp-access'\nallow_edits=true",
+        ),
+        profile.replace("[websocket]\nws_listen='127.0.0.1:8080'\n", ""),
+        profile.split("[access]").next().unwrap().to_string(),
+        format!("{profile}{RELOAD}"),
+        format!("{profile}{RELOAD}fallback_on_trap=true\n"),
+        format!("{profile}{MEDIA}"),
+        format!(
+            "{profile}[proxy]\nadvertised='127.0.0.1:5060'\ntrusted_ingress='127.0.0.1:5061'\nupstream='127.0.0.1:5070'\ntarget_domain='asterisk-a.invalid'\n"
+        ),
+        format!(
+            "{profile}[registrar]\ncredentials='users.ha1'\nnonce_ttl_seconds=30\nadvertised='127.0.0.1:5060'\n"
+        ),
+        format!("{profile}[stream]\ntcp_listen='127.0.0.1:5090'\n"),
+        format!("{profile}[outbound]\ntransport='tcp'\n"),
+        format!(
+            "{profile}[services]\nrest='127.0.0.1:8083'\npostgres='127.0.0.1:8084'\nmariadb='127.0.0.1:8085'\n"
+        ),
+        format!("{profile}[maintenance]\ntimeout_ms=1000\n"),
+        format!("{profile}[routing.scoped_grants]\nrelay=true\n"),
+    ] {
+        assert!(lab.config(&bad).is_err(), "accepted {bad}");
+    }
+}
+
+#[test]
 fn access_reload_accepts_legacy_only_without_fallback_or_fence() {
     let lab = Lab::new();
     assert!(lab.config(&format!("{ACCESS}{RELOAD}")).is_ok());

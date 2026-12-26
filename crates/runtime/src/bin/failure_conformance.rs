@@ -339,8 +339,28 @@ fn live_fork(directory: &std::ffi::OsStr) -> Result<()> {
 
 /// Validate the actual access component, including the private-target build,
 /// without opening a socket or printing any configured addresses.
-fn access_deferred(path: &std::ffi::OsStr) -> Result<()> {
-    let runtime = load(path)?;
+fn access_deferred(path: &std::ffi::OsStr, csharp: bool) -> Result<()> {
+    let runtime = if csharp {
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(8 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        if Runtime::compile_csharp_diagnostic(&bytes).is_ok()
+            || Runtime::compile_csharp_proxy(&bytes).is_ok()
+        {
+            bail!("C# access guest unexpectedly accepted by another profile");
+        }
+        let runtime = Runtime::compile_csharp_access(&bytes)?;
+        if !runtime.has_deferred_policy()
+            || !runtime.has_late_fork_policy()
+            || !runtime.has_live_fork_policy()
+        {
+            bail!("C# access guest lacks required deferred/fork exports");
+        }
+        runtime
+    } else {
+        load(path)?
+    };
     let config = init(1);
     let mut admission = Admission {
         generation: 1,
@@ -436,7 +456,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() != 2 {
         bail!(
-            "usage: failure_conformance FAILURE_COMPONENT TEST_COMPONENT | --parking DIRECTORY | --deferred DIRECTORY | --late-fork DIRECTORY | --live-fork DIRECTORY | --access-deferred COMPONENT"
+            "usage: failure_conformance FAILURE_COMPONENT TEST_COMPONENT | --parking DIRECTORY | --deferred DIRECTORY | --late-fork DIRECTORY | --live-fork DIRECTORY | --access-deferred COMPONENT | --csharp-access-deferred COMPONENT"
         );
     }
     if args[0] == "--parking" {
@@ -452,7 +472,10 @@ fn main() -> Result<()> {
         return live_fork(&args[1]);
     }
     if args[0] == "--access-deferred" {
-        return access_deferred(&args[1]);
+        return access_deferred(&args[1], false);
+    }
+    if args[0] == "--csharp-access-deferred" {
+        return access_deferred(&args[1], true);
     }
     let failure = load(&args[0])?;
     let fixture = load(&args[1])?;

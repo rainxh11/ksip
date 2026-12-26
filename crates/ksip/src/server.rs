@@ -169,7 +169,9 @@ pub(crate) fn run_with_args(
                     .map_err(|_| "typed component validation failed")?;
             (None, Some(generation))
         } else {
-            let runtime = if csharp_proxy {
+            let runtime = if config.csharp_access {
+                ksip_runtime::Runtime::compile_csharp_access(component)
+            } else if csharp_proxy {
                 ksip_runtime::Runtime::compile_csharp_proxy(component)
             } else if config.csharp_clock {
                 ksip_runtime::Runtime::compile_csharp_diagnostic(&config.component)

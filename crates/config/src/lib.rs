@@ -35,6 +35,8 @@ pub struct Config {
     pub scoped_grants: Option<ScopedGrantsConfig>,
     /// Enables the restricted C# clock linker for an explicitly selected profile.
     pub csharp_clock: bool,
+    /// Enables the restricted C# linker for the access profile only.
+    pub csharp_access: bool,
     /// Trusted, explicitly configured forwarding fixture; absent means no proxy.
     pub proxy: Option<Proxy>,
     /// Host-only registrar configuration and precomputed credentials.
@@ -482,6 +484,7 @@ enum Profile {
     Strict,
     CsharpClock,
     CsharpProxy,
+    CsharpAccess,
     ScopedV02,
 }
 #[derive(Deserialize, Serialize)]
@@ -1172,6 +1175,31 @@ impl Config {
         {
             return Err(ConfigError("incompatible C# proxy profile configuration"));
         }
+        let csharp_access = matches!(raw.routing.profile, Profile::CsharpAccess);
+        if csharp_access
+            && (raw
+                .access
+                .as_ref()
+                .is_none_or(|access| access.pending_capacity > 16)
+                || raw.server.workers > 2
+                || raw.server.queue_capacity > 16
+                || raw.websocket.is_none()
+                || raw.routing.allow_edits
+                || raw.proxy.is_some()
+                || raw.registrar.is_some()
+                || raw.stream.is_some()
+                || raw.outbound.is_some()
+                || raw.reload.is_some()
+                || raw.services.is_some()
+                || raw.media.is_some()
+                || raw.media_recovery.is_some()
+                || raw.media_webrtc.is_some()
+                || raw.dispatcher.is_some()
+                || raw.cdr.is_some()
+                || raw.maintenance.is_some())
+        {
+            return Err(ConfigError("incompatible C# access profile configuration"));
+        }
         if let Some(cdr) = &raw.cdr
             && (raw.proxy.as_ref().is_none_or(|p| p.group.is_some())
                 || raw.access.is_some()
@@ -1575,6 +1603,7 @@ impl Config {
                 allow_edits: raw.routing.allow_edits,
                 scoped_grants,
                 csharp_clock,
+                csharp_access,
                 proxy,
                 registrar,
                 stream,

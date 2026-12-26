@@ -32,7 +32,7 @@ pub(super) fn inspect(
     let mut live_fork = false;
     for (name, _) in ty.exports(engine) {
         if name.starts_with("ksip:deferred/") {
-            if profile != Profile::Strict {
+            if !matches!(profile, Profile::Strict | Profile::CsharpAccess) {
                 bail!("unsupported deferred policy export");
             }
             match name {
@@ -42,6 +42,9 @@ pub(super) fn inspect(
                 _ => bail!("unsupported deferred policy export"),
             }
         }
+    }
+    if profile == Profile::CsharpAccess && !(found && late_fork && live_fork) {
+        bail!("C# access requires deferred, late-fork and live-fork exports");
     }
     if late_fork && !found {
         bail!("late-fork requires deferred policy");
@@ -146,17 +149,17 @@ fn valid_continuation(init: &Initialization, saved: &Continuation) -> bool {
 }
 
 impl Runtime {
-    /// Whether the strict router exports the supported deferred policy.
+    /// Whether the router exports the supported deferred policy.
     pub fn has_deferred_policy(&self) -> bool {
         self.deferred.is_some()
     }
 
-    /// Whether the strict deferred policy also authorizes a second branch.
+    /// Whether the deferred policy also authorizes a second branch.
     pub fn has_late_fork_policy(&self) -> bool {
         self.late_fork.is_some()
     }
 
-    /// Whether the strict deferred policy authorizes simultaneous live branches.
+    /// Whether the deferred policy authorizes simultaneous live branches.
     pub fn has_live_fork_policy(&self) -> bool {
         self.live_fork.is_some()
     }
@@ -360,6 +363,17 @@ mod tests {
     }
 
     #[test]
+    fn csharp_access_requires_all_mobile_interfaces_even_for_a_plain_router() {
+        let engine = Engine::default();
+        let component = Component::new(&engine, wat::parse_str("(component)").unwrap()).unwrap();
+        let pre = Linker::<State>::new(&engine)
+            .instantiate_pre(&component)
+            .unwrap();
+        assert!(inspect(&component, &engine, &pre, Profile::Strict).is_ok());
+        assert!(inspect(&component, &engine, &pre, Profile::CsharpAccess).is_err());
+    }
+
+    #[test]
     fn named_callbacks_with_wrong_signatures_are_rejected_before_publication() {
         let engine = Engine::default();
         let wat = format!(
@@ -376,7 +390,9 @@ mod tests {
         let pre = Linker::<State>::new(&engine)
             .instantiate_pre(&component)
             .unwrap();
-        assert!(inspect(&component, &engine, &pre, Profile::Strict).is_err());
+        for profile in [Profile::Strict, Profile::CsharpAccess] {
+            assert!(inspect(&component, &engine, &pre, profile).is_err());
+        }
     }
     #[test]
     fn late_fork_wrong_signature_is_rejected() {
@@ -430,7 +446,9 @@ mod tests {
             let pre = Linker::<State>::new(&engine)
                 .instantiate_pre(&component)
                 .unwrap();
-            assert!(inspect(&component, &engine, &pre, Profile::Strict).is_err());
+            for profile in [Profile::Strict, Profile::CsharpAccess] {
+                assert!(inspect(&component, &engine, &pre, profile).is_err());
+            }
         }
     }
 
@@ -454,6 +472,7 @@ mod tests {
                 .to_string()
                 .contains("unsupported deferred policy export")
         );
+        assert!(inspect(&component, &engine, &pre, Profile::CsharpAccess).is_err());
     }
 
     #[test]
@@ -475,6 +494,8 @@ mod tests {
             let pre = linker.instantiate_pre(&component).unwrap();
             assert!(inspect(&component, &engine, &pre, Profile::Strict).is_err());
             assert!(inspect(&component, &engine, &pre, Profile::CsharpDiagnostic).is_err());
+            assert!(inspect(&component, &engine, &pre, Profile::CsharpProxy).is_err());
+            assert!(inspect(&component, &engine, &pre, Profile::CsharpAccess).is_err());
         }
     }
 }
