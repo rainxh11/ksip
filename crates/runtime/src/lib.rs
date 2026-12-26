@@ -6,6 +6,9 @@ use wasmtime::component::{Component, Linker, Resource, ResourceType};
 use wasmtime::{Config, Engine, ResourceLimiter, Store};
 use wasmtime::{Result, bail};
 
+mod deferred;
+pub use deferred::{Admission, Continuation, RegistrationEvent, Resolution, Trigger};
+
 mod scoped;
 pub use scoped::{ScopedGrants, ScopedRuntime};
 
@@ -542,6 +545,7 @@ enum Profile {
 pub struct Runtime {
     engine: Engine,
     pre: bindings::RouterPre<State>,
+    deferred: Option<deferred::bindings::DeferredPolicyIndices>,
     _ticker: Ticker,
     profile: Profile,
 }
@@ -582,11 +586,13 @@ impl Runtime {
             add_diagnostic_clocks(&mut linker)?;
         }
         let pre = linker.instantiate_pre(&component)?;
+        let deferred = deferred::inspect(&component, &engine, &pre, profile)?;
         let pre = bindings::RouterPre::new(pre)?;
         let ticker = Ticker::start(engine.clone())?;
         Ok(Self {
             engine,
             pre,
+            deferred,
             _ticker: ticker,
             profile,
         })
