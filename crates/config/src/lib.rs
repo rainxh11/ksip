@@ -144,6 +144,55 @@ pub struct RegistrarConfig {
     pub credentials: ksip_registrar::auth::Credentials,
     pub nonce_ttl_seconds: u32,
     pub advertised: SocketAddr,
+    pub persistence: Option<RegistrarPersistence>,
+}
+
+/// Host-only snapshot settings. Generation is an independent trusted boot fence.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistrarPersistence {
+    pub directory: String,
+    pub key_ref: String,
+    pub expected_generation: u64,
+    pub allowed: Vec<DurableContact>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DurableContact {
+    pub aor: String,
+    pub contact: String,
+}
+fn valid_durable_contact(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix("sip:") else {
+        return false;
+    };
+    let mut parts = rest.split(';');
+    let Some((user, host)) = parts.next().and_then(|v| v.rsplit_once('@')) else {
+        return false;
+    };
+    if user.is_empty()
+        || user.len() > 128
+        || !user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.!*+'~".contains(&b))
+    {
+        return false;
+    }
+    if let Some(param) = parts.next()
+        && (!param.eq_ignore_ascii_case("transport=udp") || parts.next().is_some())
+    {
+        return false;
+    }
+    let Ok(address) = host.parse::<SocketAddr>() else {
+        return false;
+    };
+    address.port() != 0
+        && match address.ip() {
+            IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast(),
+            IpAddr::V6(ip) => {
+                !ip.is_unspecified() && !ip.is_multicast() && ip.to_ipv4_mapped().is_none()
+            }
+        }
 }
 
 /// Host-only endpoint configuration for the restricted forwarding fixture.
@@ -298,6 +347,7 @@ struct RawRegistrar {
     credentials: String,
     nonce_ttl_seconds: u32,
     advertised: SocketAddr,
+    persistence: Option<RegistrarPersistence>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -523,10 +573,47 @@ fn load_registrar(
         )?;
         let credentials = ksip_registrar::auth::Credentials::parse(&bytes, realm)
             .map_err(|_| ConfigError("invalid registrar credentials"))?;
+        if let Some(p) = &setting.persistence {
+            let path = Path::new(&p.directory);
+            let key = p
+                .key_ref
+                .strip_prefix("env:")
+                .ok_or(ConfigError("invalid registrar persistence"))?;
+            let aors = credentials.aors();
+            let mut seen = std::collections::BTreeSet::new();
+            if !path.is_absolute()
+                || p.directory.len() > 1024
+                || path
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+                || key.is_empty()
+                || key.len() > 128
+                || !key
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_uppercase() || b == b'_')
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                || p.allowed.is_empty()
+                || p.allowed.len() > 512
+                || p.allowed.iter().any(|item| {
+                    !aors.contains(&item.aor)
+                        || item.contact.len() > 512
+                        || !valid_durable_contact(&item.contact)
+                        || !item.contact.is_ascii()
+                        || item.contact.bytes().any(|b| b <= 32 || b == 127)
+                        || !seen.insert((item.aor.as_str(), item.contact.as_str()))
+                })
+            {
+                return Err(ConfigError("invalid registrar persistence"));
+            }
+        }
         Ok(RegistrarConfig {
             credentials,
             nonce_ttl_seconds: setting.nonce_ttl_seconds,
             advertised,
+            persistence: setting.persistence,
         })
     }
 }
@@ -809,6 +896,21 @@ impl Config {
         if raw.registrar.is_some() && (raw.proxy.is_some() || csharp_clock) {
             return Err(ConfigError("incompatible registrar configuration"));
         }
+        if raw
+            .registrar
+            .as_ref()
+            .is_some_and(|r| r.persistence.is_some())
+            && (raw.websocket.is_some()
+                || raw.stream.is_some()
+                || raw.outbound.is_some()
+                || raw.access.is_some()
+                || raw.reload.is_some()
+                || raw.services.is_some()
+                || raw.media.is_some()
+                || raw.dispatcher.is_some())
+        {
+            return Err(ConfigError("incompatible registrar persistence"));
+        }
         if raw.outbound.is_some()
             && (raw.proxy.as_ref().is_none_or(|proxy| proxy.group.is_some())
                 || raw.registrar.is_some()
@@ -1037,5 +1139,47 @@ mod outbound_tests {
             .is_err()
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod durable_config_tests {
+    use super::*;
+    #[test]
+    fn durable_profile_is_opt_in_and_requires_scoped_numeric_contacts() {
+        let good = "credentials='users.ha1'\nnonce_ttl_seconds=30\nadvertised='127.0.0.1:5060'\n[persistence]\ndirectory='/tmp/ksip-private'\nkey_ref='env:KSIP_STATE_KEY'\nexpected_generation=0\nallowed=[{aor='sip:alice@sip.lab.invalid',contact='sip:alice@127.0.0.1:5061'}]";
+        let dir = std::env::temp_dir().join(format!("ksip-durable-config-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("users.ha1"), "alice:sip.lab.invalid:3ebb10d34efb8026740b4762f71a19367e06e4a78bafc98ffe2db7a640aef5fc\n").unwrap();
+        let parse = |s: &str| toml::from_str::<RawRegistrar>(s).unwrap();
+        assert!(load_registrar(&dir.join("server.toml"), parse(good), "sip.lab.invalid").is_ok());
+        std::fs::write(dir.join("router.wasm"), b"synthetic component").unwrap();
+        let full = format!(
+            "[server]\nlisten='127.0.0.1:5060'\nworkers=1\nqueue_capacity=8\n[routing]\ncomponent='router.wasm'\n[application]\ndomain='sip.lab.invalid'\n[registrar]\n{}",
+            good.replace("[persistence]", "[registrar.persistence]")
+        );
+        std::fs::write(dir.join("server.toml"), &full).unwrap();
+        let config = Config::load(&dir.join("server.toml")).unwrap();
+        assert!(config.registrar.unwrap().persistence.is_some());
+        let guest = String::from_utf8(config.config_json).unwrap();
+        assert!(!guest.contains("KSIP_STATE_KEY") && !guest.contains("127.0.0.1:5061"));
+        std::fs::write(
+            dir.join("server.toml"),
+            format!("{full}\n[websocket]\nws_listen='127.0.0.1:8080'\n"),
+        )
+        .unwrap();
+        assert!(Config::load(&dir.join("server.toml")).is_err());
+        for bad in [
+            good.replace("/tmp/ksip-private", "relative"),
+            good.replace("env:KSIP_STATE_KEY", "plaintext"),
+            good.replace("alice@127.0.0.1:5061", "alice@pbx.invalid:5061"),
+            good.replace("alice@sip.lab.invalid", "other@sip.lab.invalid"),
+            good.replace("127.0.0.1:5061", "0.0.0.0:5061"),
+        ] {
+            assert!(
+                load_registrar(&dir.join("server.toml"), parse(&bad), "sip.lab.invalid").is_err()
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

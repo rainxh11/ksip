@@ -24,6 +24,8 @@ enum PrepareError {
     InvalidResponse,
     Allocation,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurableError;
 struct Cached {
     peer: SocketAddr,
     request_digest: [u8; 32],
@@ -48,6 +50,14 @@ pub struct FlowReply {
     /// Delivered once, outside the registrar owner; retransmissions have no event.
     pub event: Option<CommittedRegistration>,
 }
+/// Candidate state remains invisible until the matching durable acknowledgement.
+pub struct DurableCandidate {
+    registrar: Registrar,
+    aor: String,
+    required_uri: Option<String>,
+    peer: SocketAddr,
+    digest: [u8; 32],
+}
 pub struct ResolvedFlow {
     pub uri: String,
     pub id: NonZeroU64,
@@ -71,6 +81,7 @@ pub struct Server {
     flows: BTreeMap<NonZeroU64, FlowState>,
     registrar: Registrar,
     cache: Vec<Cached>,
+    durable_udp: Option<Vec<(String, String)>>,
 }
 impl Server {
     pub fn new(
@@ -92,7 +103,167 @@ impl Server {
             flows: BTreeMap::new(),
             registrar,
             cache: Vec::new(),
+            durable_udp: None,
         })
+    }
+    /// Enable only explicitly approved direct UDP contacts; this profile cannot
+    /// be combined with connection-based registrations.
+    pub fn enable_durable_udp(
+        &mut self,
+        allowed: Vec<(String, String)>,
+    ) -> Result<(), &'static str> {
+        if allowed.is_empty() || allowed.len() > 512 {
+            return Err("invalid durable contacts");
+        }
+        self.durable_udp = Some(allowed);
+        Ok(())
+    }
+    fn durable_allowed(&self, aor: &str, uri: &str) -> bool {
+        self.durable_udp
+            .as_ref()
+            .is_some_and(|allowed| allowed.iter().any(|(a, c)| a == aor && c == uri))
+    }
+    fn direct_peer(uri: &str) -> Option<SocketAddr> {
+        let (_, host) = uri.strip_prefix("sip:")?.rsplit_once('@')?;
+        host.split(';').next()?.parse().ok()
+    }
+    /// Process against a candidate registrar, leaving committed state untouched.
+    /// Caller must withhold a success reply and commit the candidate only after
+    /// the storage worker durably acknowledges its exact snapshot.
+    pub fn prepare_durable(
+        &mut self,
+        message: &Message,
+        raw: &[u8],
+        peer: SocketAddr,
+        now: u64,
+    ) -> Option<(Vec<u8>, Option<DurableCandidate>)> {
+        let digest: [u8; 32] = Sha256::digest(raw).into();
+        self.cache.retain(|item| item.expires_at > now);
+        if let Some(cached) = self
+            .cache
+            .iter()
+            .find(|item| item.peer == peer && item.request_digest == digest)
+        {
+            return Some((cached.response.clone(), None));
+        }
+        let original = self.registrar.clone();
+        let response = self.handle(message, raw, peer, now);
+        let candidate = std::mem::replace(&mut self.registrar, original);
+        let response = response?;
+        let mutation = if response.starts_with(b"SIP/2.0 200 ") {
+            let fields = message.register_fields(&self.domain, peer).ok()?;
+            let required_uri = match fields.contact {
+                RegisterContact::Binding { uri, expires } if expires > 0 => Some(uri.to_owned()),
+                _ => None,
+            };
+            Some(DurableCandidate {
+                registrar: candidate,
+                aor: format!("sip:{}@{}", fields.user, self.domain),
+                required_uri,
+                peer,
+                digest,
+            })
+        } else {
+            None
+        };
+        Some((response, mutation))
+    }
+    /// Rebuild expiry values at acknowledgement time before publishing state.
+    pub fn commit_durable(
+        &mut self,
+        mut candidate: DurableCandidate,
+        response: &[u8],
+        now: u64,
+    ) -> Result<Vec<u8>, DurableError> {
+        let bindings = candidate
+            .registrar
+            .lookup(now, &candidate.aor)
+            .map_err(|_| DurableError)?;
+        if candidate
+            .required_uri
+            .as_ref()
+            .is_some_and(|uri| !bindings.iter().any(|binding| &binding.uri == uri))
+        {
+            return Err(DurableError);
+        }
+        let parsed =
+            Message::parse_datagram(response, &ParseLimits::default()).map_err(|_| DurableError)?;
+        let StartLine::Response {
+            status: 200,
+            reason,
+        } = parsed.start_line()
+        else {
+            return Err(DurableError);
+        };
+        let mut rendered = format!("SIP/2.0 200 {reason}\r\n");
+        for (name, value) in parsed.headers() {
+            if name.eq_ignore_ascii_case("contact") || name.eq_ignore_ascii_case("m") {
+                continue;
+            }
+            rendered.push_str(name);
+            rendered.push_str(": ");
+            rendered.push_str(value);
+            rendered.push_str("\r\n");
+        }
+        for binding in &bindings {
+            rendered.push_str(&format!(
+                "Contact: <{}>;expires={}\r\n",
+                binding.uri,
+                binding.expires_at - now
+            ));
+        }
+        rendered.push_str("\r\n");
+        let response = rendered.into_bytes();
+        Message::parse_datagram(&response, &ParseLimits::default()).map_err(|_| DurableError)?;
+        let cache = self
+            .cache
+            .iter_mut()
+            .find(|item| item.peer == candidate.peer && item.request_digest == candidate.digest)
+            .ok_or(DurableError)?;
+        cache.response = response.clone();
+        let retention = bindings
+            .iter()
+            .map(|b| b.expires_at - now)
+            .min()
+            .unwrap_or(CACHE_SECONDS)
+            .min(CACHE_SECONDS);
+        cache.expires_at = now.saturating_add(retention);
+        self.registrar = candidate.registrar;
+        Ok(response)
+    }
+    pub fn encode_durable(
+        &self,
+        candidate: &DurableCandidate,
+        now: u64,
+        wall: u64,
+        generation: u64,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, DurableError> {
+        let mut bytes = zeroize::Zeroizing::new(Vec::new());
+        let stats = candidate
+            .registrar
+            .write_snapshot(now, wall, generation, &mut *bytes, |aor, uri| {
+                self.durable_allowed(aor, uri)
+            })
+            .map_err(|_| DurableError)?;
+        if stats.skipped != 0 {
+            return Err(DurableError);
+        }
+        Ok(bytes)
+    }
+    pub fn recover_durable(
+        &mut self,
+        bytes: &[u8],
+        now: u64,
+        wall: u64,
+        generation: u64,
+    ) -> Result<(), DurableError> {
+        let allowed = self.durable_udp.as_ref().ok_or(DurableError)?;
+        self.registrar
+            .restore_snapshot(now, wall, generation, bytes, |aor, uri| {
+                allowed.iter().any(|(a, c)| a == aor && c == uri)
+            })
+            .map_err(|_| DurableError)?;
+        Ok(())
     }
     /// Remove all bindings and authentication state for a closed connection.
     pub fn disconnect_flow(
@@ -354,25 +525,37 @@ impl Server {
     }
     /// Check that an authenticated registration still contains this exact source flow.
     pub fn source_active(&mut self, aor: &str, contact: &str, peer: SocketAddr, now: u64) -> bool {
+        let direct = self.durable_allowed(aor, contact) && Self::direct_peer(contact) == Some(peer);
         self.registrar.lookup(now, aor).is_ok_and(|bindings| {
             bindings.iter().any(|binding| {
                 binding.uri == contact
-                    && binding
+                    && (binding
                         .flow
                         .as_deref()
                         .and_then(|flow| flow.parse::<SocketAddr>().ok())
                         == Some(peer)
+                        || (binding.flow.is_none() && direct))
             })
         })
     }
     /// Resolve the highest-priority live host-validated flow for a local AoR.
     pub fn resolve(&mut self, aor: &str, now: u64) -> Option<Resolved> {
+        let allowed = self.durable_udp.clone();
         self.registrar
             .lookup(now, aor)
             .ok()?
             .into_iter()
             .find_map(|binding| {
-                let peer = binding.flow.as_deref()?.parse::<SocketAddr>().ok()?;
+                let peer = match binding.flow.as_deref() {
+                    Some(flow) => flow.parse::<SocketAddr>().ok()?,
+                    None if allowed.as_ref().is_some_and(|items| {
+                        items.iter().any(|(a, uri)| a == aor && uri == &binding.uri)
+                    }) =>
+                    {
+                        Self::direct_peer(&binding.uri)?
+                    }
+                    None => return None,
+                };
                 Some(Resolved {
                     uri: binding.uri,
                     peer,
@@ -465,12 +648,20 @@ impl Server {
         let changes = match fields.contact {
             RegisterContact::Query => Changes::Contacts(Vec::new()),
             RegisterContact::Wildcard => Changes::Wildcard,
-            RegisterContact::Binding { uri, expires } => Changes::Contacts(vec![ContactUpdate {
-                uri: uri.to_owned(),
-                expires,
-                q: 1000,
-                flow: Some(peer.to_string()),
-            }]),
+            RegisterContact::Binding { uri, expires } => {
+                if self.durable_udp.is_some()
+                    && (!self.durable_allowed(&principal, uri)
+                        || Self::direct_peer(uri) != Some(peer))
+                {
+                    return local(message, 403, "Forbidden");
+                }
+                Changes::Contacts(vec![ContactUpdate {
+                    uri: uri.to_owned(),
+                    expires,
+                    q: 1000,
+                    flow: self.durable_udp.is_none().then(|| peer.to_string()),
+                }])
+            }
         };
         let registration = Registration {
             aor: principal.clone(),
@@ -887,6 +1078,95 @@ mod tests {
         );
         assert!(result.starts_with(b"SIP/2.0 200 "));
         assert!(!result.windows(b"Contact:".len()).any(|v| v == b"Contact:"));
+    }
+    #[test]
+    fn durable_candidate_is_hidden_until_commit_and_recovery_preserves_source_scope() {
+        let peer: SocketAddr = "127.0.0.1:5061".parse().unwrap();
+        let uri = "sip:alice@127.0.0.1:5061";
+        let aor = "sip:alice@sip.lab.invalid";
+        let credentials = || {
+            Credentials::parse(
+                format!(
+                    "alice:sip.lab.invalid:{}\n",
+                    hash("alice:sip.lab.invalid:synthetic-password")
+                )
+                .as_bytes(),
+                "sip.lab.invalid",
+            )
+            .unwrap()
+        };
+        let allowed = || vec![(aor.to_owned(), uri.to_owned())];
+        let mut server = Server::new("sip.lab.invalid".into(), credentials(), 30).unwrap();
+        server.enable_durable_udp(allowed()).unwrap();
+        let contact = "Contact: <sip:alice@127.0.0.1:5061>;expires=60\r\n";
+        let n = challenge(&mut server, peer, 0, 1, "challenge-durable", contact);
+        let packet = request(2, "durable", contact, Some(&authorization(&n, None)));
+        let message = Message::parse_datagram(&packet, &ParseLimits::default()).unwrap();
+        let (reply, candidate) = server.prepare_durable(&message, &packet, peer, 1).unwrap();
+        assert!(reply.starts_with(b"SIP/2.0 200 "));
+        let candidate = candidate.unwrap();
+        assert!(!server.source_active(aor, uri, peer, 1));
+        let bytes = server.encode_durable(&candidate, 1, 1000, 1).unwrap();
+        let mut recovered = Server::new("sip.lab.invalid".into(), credentials(), 30).unwrap();
+        recovered.enable_durable_udp(allowed()).unwrap();
+        recovered.recover_durable(&bytes, 0, 1001, 1).unwrap();
+        assert!(recovered.source_active(aor, uri, peer, 0));
+        assert!(!recovered.source_active(aor, uri, "127.0.0.1:5062".parse().unwrap(), 0));
+        assert_eq!(recovered.resolve(aor, 0).unwrap().peer, peer);
+        server.commit_durable(candidate, &reply, 1).unwrap();
+        assert!(server.source_active(aor, uri, peer, 1));
+    }
+    #[test]
+    fn durable_ack_recomputes_expiry_and_never_acknowledges_expired_binding() {
+        let peer: SocketAddr = "127.0.0.1:5061".parse().unwrap();
+        let aor = "sip:alice@sip.lab.invalid";
+        let uri = "sip:alice@127.0.0.1:5061";
+        let credentials = || {
+            Credentials::parse(
+                format!(
+                    "alice:sip.lab.invalid:{}\n",
+                    hash("alice:sip.lab.invalid:synthetic-password")
+                )
+                .as_bytes(),
+                "sip.lab.invalid",
+            )
+            .unwrap()
+        };
+        let mut server = Server::new("sip.lab.invalid".into(), credentials(), 30).unwrap();
+        server
+            .enable_durable_udp(vec![(aor.into(), uri.into())])
+            .unwrap();
+        let contact = "Contact: <sip:alice@127.0.0.1:5061>;expires=5\r\n";
+        let n = challenge(&mut server, peer, 0, 1, "expiry-c", contact);
+        let packet = request(2, "expiry-r", contact, Some(&authorization(&n, None)));
+        let message = Message::parse_datagram(&packet, &ParseLimits::default()).unwrap();
+        let (reply, candidate) = server.prepare_durable(&message, &packet, peer, 1).unwrap();
+        let reply = server
+            .commit_durable(candidate.unwrap(), &reply, 3)
+            .unwrap();
+        assert!(String::from_utf8_lossy(&reply).contains(";expires=3"));
+        assert_eq!(server.handle(&message, &packet, peer, 3).unwrap(), reply);
+        assert!(
+            server
+                .handle(&message, &packet, peer, 6)
+                .unwrap()
+                .starts_with(b"SIP/2.0 403 ")
+        );
+        let mut server = Server::new("sip.lab.invalid".into(), credentials(), 30).unwrap();
+        server
+            .enable_durable_udp(vec![(aor.into(), uri.into())])
+            .unwrap();
+        let short = "Contact: <sip:alice@127.0.0.1:5061>;expires=1\r\n";
+        let n = challenge(&mut server, peer, 0, 1, "short-c", short);
+        let packet = request(2, "short-r", short, Some(&authorization(&n, None)));
+        let message = Message::parse_datagram(&packet, &ParseLimits::default()).unwrap();
+        let (reply, candidate) = server.prepare_durable(&message, &packet, peer, 1).unwrap();
+        assert!(
+            server
+                .commit_durable(candidate.unwrap(), &reply, 2)
+                .is_err()
+        );
+        assert!(!server.source_active(aor, uri, peer, 2));
     }
     #[test]
     fn bad_source_wrong_digest_and_stale_sequence_fail_closed() {

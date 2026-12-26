@@ -15,7 +15,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -287,7 +287,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     drop(prepared);
 
-    let registrar = config
+    let mut registrar = config
         .as_ref()
         .and_then(|config| {
             config.registrar.as_ref().map(|registrar| {
@@ -299,6 +299,21 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             })
         })
         .transpose()?;
+    let recovery_clock = Instant::now();
+    let durability = match (
+        registrar.as_mut(),
+        config
+            .as_ref()
+            .and_then(|c| c.registrar.as_ref())
+            .and_then(|r| r.persistence.as_ref()),
+    ) {
+        (Some(registrar), Some(settings)) => Some(DurableRegistrar::start(
+            registrar,
+            settings,
+            recovery_clock,
+        )?),
+        _ => None,
+    };
     let services = match config.as_ref().and_then(|config| config.services) {
         Some(services) => Some(crate::continuations::Coordinator::new(
             services,
@@ -367,7 +382,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let registrar_received = 0_u64;
     let registrar_send_errors = 0_u64;
-    let clock_start = Instant::now();
+    let clock_start = if durability.is_some() {
+        recovery_clock
+    } else {
+        Instant::now()
+    };
     let proxy_send_errors = 0_u64;
     let proxy_received = 0_u64;
     let proxy_input_burst = 0_usize;
@@ -399,6 +418,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         media,
         media_failures: Cell::new(0),
         registrar,
+        durability,
         #[cfg(feature = "browser-edge")]
         web,
         stream_servers,
@@ -416,9 +436,166 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         metrics: Metrics::default(),
     };
     ingress_loop(&mut state);
+    let storage_failed = state.durability.as_ref().is_some_and(|d| d.failed);
     shutdown(state);
-    Ok(())
+    if storage_failed {
+        Err("registrar storage failed".into())
+    } else {
+        Ok(())
+    }
 }
+struct DurablePending {
+    generation: u64,
+    candidate: registration::DurableCandidate,
+    response: Vec<u8>,
+    peer: SocketAddr,
+    deadline: Instant,
+}
+struct DurableRegistrar {
+    worker: ksip::registrar_storage::Worker,
+    generation: u64,
+    pending: Option<DurablePending>,
+    last_wall: u64,
+    failed: bool,
+}
+fn wall_seconds() -> Result<u64, &'static str> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|t| t.as_secs())
+        .map_err(|_| "invalid registrar clock")
+}
+impl DurableRegistrar {
+    fn start(
+        registrar: &mut registration::Server,
+        settings: &ksip_config::RegistrarPersistence,
+        start: Instant,
+    ) -> Result<Self, &'static str> {
+        let key_name = settings
+            .key_ref
+            .strip_prefix("env:")
+            .ok_or("invalid registrar secret reference")?;
+        let secret = zeroize::Zeroizing::new(
+            std::env::var(key_name).map_err(|_| "missing registrar secret")?,
+        );
+        let key = zeroize::Zeroizing::new(secret.as_bytes().to_vec());
+        let worker =
+            ksip::registrar_storage::Worker::start(PathBuf::from(&settings.directory), key)
+                .map_err(|_| "registrar storage unavailable")?;
+        registrar.enable_durable_udp(
+            settings
+                .allowed
+                .iter()
+                .map(|entry| (entry.aor.clone(), entry.contact.clone()))
+                .collect(),
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let snapshot = loop {
+            match worker
+                .try_recv()
+                .map_err(|_| "registrar storage unavailable")?
+            {
+                Some(ksip::registrar_storage::Completion::Ready(Ok(snapshot))) => break snapshot,
+                Some(_) => return Err("invalid registrar storage"),
+                None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
+                None => return Err("registrar storage startup timeout"),
+            }
+        };
+        let wall = wall_seconds()?;
+        let generation = match snapshot {
+            None if settings.expected_generation == 0 => 0,
+            Some(snapshot)
+                if snapshot.generation == settings.expected_generation
+                    && snapshot.generation != 0 =>
+            {
+                registrar
+                    .recover_durable(
+                        &snapshot.bytes,
+                        start.elapsed().as_secs(),
+                        wall,
+                        snapshot.generation,
+                    )
+                    .map_err(|_| "registrar snapshot recovery failed")?;
+                snapshot.generation
+            }
+            _ => return Err("registrar generation fence mismatch"),
+        };
+        Ok(Self {
+            worker,
+            generation,
+            pending: None,
+            last_wall: wall,
+            failed: false,
+        })
+    }
+}
+fn service_durability(state: &mut LoopState) {
+    let Some(durable) = state.durability.as_mut() else {
+        return;
+    };
+    match durable.worker.try_recv() {
+        Ok(None) => {
+            if durable
+                .pending
+                .as_ref()
+                .is_some_and(|p| Instant::now() >= p.deadline)
+            {
+                durable.failed = true;
+                state.stopping.store(true, Ordering::Release);
+            }
+        }
+        Ok(Some(ksip::registrar_storage::Completion::Stored {
+            operation,
+            generation,
+            result: Ok(()),
+        })) => {
+            let Some(pending) = durable
+                .pending
+                .take()
+                .filter(|p| p.generation == generation && operation == generation)
+            else {
+                durable.failed = true;
+                state.stopping.store(true, Ordering::Release);
+                return;
+            };
+            let Some(registrar) = state.registrar.as_mut() else {
+                durable.failed = true;
+                state.stopping.store(true, Ordering::Release);
+                return;
+            };
+            let response = match registrar.commit_durable(
+                pending.candidate,
+                &pending.response,
+                state.clock_start.elapsed().as_secs(),
+            ) {
+                Ok(response) => response,
+                Err(_) => {
+                    durable.failed = true;
+                    state.stopping.store(true, Ordering::Release);
+                    return;
+                }
+            };
+            durable.generation = generation;
+            state.logger.emit(
+                Level::Info,
+                "SIP",
+                None,
+                "Registrar snapshot committed",
+                &[("generation", generation.into())],
+            );
+            if state.socket.send_to(&response, pending.peer).is_err() {
+                state.registrar_send_errors = state.registrar_send_errors.saturating_add(1);
+            }
+        }
+        _ => {
+            durable.failed = true;
+            state
+                .logger
+                .emit(Level::Error, "SIP", None, "Registrar storage failed", &[]);
+            state.stopping.store(true, Ordering::Release);
+        }
+    }
+}
+
 struct LoopState {
     #[cfg(feature = "dns-pin")]
     dns_expiry: Option<Instant>,
@@ -439,6 +616,7 @@ struct LoopState {
     media: Option<RefCell<ksip::media::Coordinator>>,
     media_failures: Cell<u64>,
     registrar: Option<registration::Server>,
+    durability: Option<DurableRegistrar>,
     #[cfg(feature = "browser-edge")]
     web: Option<WebListeners>,
     stream_servers: Option<ksip::stream::StreamServers>,
@@ -1430,6 +1608,10 @@ fn ingress_loop(state: &mut LoopState) {
         service_media(state);
         service_broker(state);
         service_worker_completions(state);
+        service_durability(state);
+        if state.stopping.load(Ordering::Acquire) {
+            break;
+        }
         service_outbound(state);
         service_streams(state);
         #[cfg(feature = "browser-edge")]
@@ -1438,6 +1620,7 @@ fn ingress_loop(state: &mut LoopState) {
         service_reload(state);
         let LoopState {
             config,
+            stopping,
             socket,
             route_uri,
             pool,
@@ -1449,6 +1632,7 @@ fn ingress_loop(state: &mut LoopState) {
             media_failures,
             services,
             registrar,
+            durability,
             logger,
             clock_start,
             registrar_received,
@@ -1517,12 +1701,58 @@ fn ingress_loop(state: &mut LoopState) {
                     && matches!(message.start_line(), ksip_sip::StartLine::Request { method, .. } if method == "REGISTER")
                 {
                     *registrar_received = registrar_received.saturating_add(1);
-                    if let Some(response) = registrar.handle(
-                        message,
-                        &buffer[..size],
-                        peer,
-                        clock_start.elapsed().as_secs(),
-                    ) && socket.send_to(&response, peer).is_err()
+                    let now = clock_start.elapsed().as_secs();
+                    if let Some(durable) = durability.as_mut() {
+                        if durable.pending.is_some() {
+                            continue;
+                        }
+                        if let Some((response, candidate)) =
+                            registrar.prepare_durable(message, &buffer[..size], peer, now)
+                        {
+                            if let Some(candidate) = candidate {
+                                let staged =
+                                    durable.generation.checked_add(1).and_then(|generation| {
+                                        let wall = wall_seconds().ok()?;
+                                        if wall < durable.last_wall {
+                                            return None;
+                                        }
+                                        let bytes = registrar
+                                            .encode_durable(&candidate, now, wall, generation)
+                                            .ok()?;
+                                        durable.last_wall = wall;
+                                        let deadline = Instant::now() + Duration::from_secs(5);
+                                        durable
+                                            .worker
+                                            .submit(generation, generation, bytes, deadline)
+                                            .ok()?;
+                                        Some(DurablePending {
+                                            generation,
+                                            candidate,
+                                            response,
+                                            peer,
+                                            deadline,
+                                        })
+                                    });
+                                if let Some(pending) = staged {
+                                    durable.pending = Some(pending);
+                                } else {
+                                    durable.failed = true;
+                                    logger.emit(
+                                        Level::Error,
+                                        "SIP",
+                                        None,
+                                        "Registrar storage failed",
+                                        &[],
+                                    );
+                                    stopping.store(true, Ordering::Release);
+                                }
+                            } else if socket.send_to(&response, peer).is_err() {
+                                *registrar_send_errors = registrar_send_errors.saturating_add(1);
+                            }
+                        }
+                    } else if let Some(response) =
+                        registrar.handle(message, &buffer[..size], peer, now)
+                        && socket.send_to(&response, peer).is_err()
                     {
                         *registrar_send_errors = registrar_send_errors.saturating_add(1);
                     }

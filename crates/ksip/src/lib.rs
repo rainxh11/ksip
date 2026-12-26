@@ -13,6 +13,7 @@ pub mod outbox;
 pub mod proxy;
 pub mod push;
 pub mod registration;
+pub mod registrar_storage;
 pub mod services;
 pub mod stream;
 pub mod upstream_auth;
