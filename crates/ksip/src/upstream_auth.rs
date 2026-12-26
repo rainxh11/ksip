@@ -224,6 +224,63 @@ fn directive(input: &str, names: &mut HashSet<String>) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn rewrite(
+    request: &Message,
+    method: &str,
+    uri: &str,
+    old_branch: &str,
+    branch: &str,
+    cseq: u32,
+    auth_name: &str,
+    authorization: &str,
+) -> Result<Message, Error> {
+    let mut wire = format!("{method} {uri} SIP/2.0\r\n");
+    let mut top = true;
+    for (name, value) in request.headers() {
+        if name.eq_ignore_ascii_case("via") || name.eq_ignore_ascii_case("v") {
+            if top {
+                let (first, rest) = value.split_once(',').map_or((value, ""), |(a, b)| (a, b));
+                let mut parts = first.split(';');
+                let mut new_via = parts.next().ok_or(Error::InvalidRequest)?.to_owned();
+                let mut replaced = false;
+                for p in parts {
+                    new_via.push(';');
+                    if let Some((key, val)) = p.split_once('=')
+                        && key.trim().eq_ignore_ascii_case("branch")
+                        && val.trim() == old_branch
+                    {
+                        new_via.push_str("branch=");
+                        new_via.push_str(branch);
+                        replaced = true;
+                        continue;
+                    }
+                    new_via.push_str(p);
+                }
+                if !replaced {
+                    return Err(Error::InvalidRequest);
+                }
+                if !rest.is_empty() {
+                    new_via.push(',');
+                    new_via.push_str(rest);
+                }
+                wire.push_str(&format!("{name}: {new_via}\r\n"));
+                top = false;
+            } else {
+                wire.push_str(&format!("{name}: {value}\r\n"));
+            }
+        } else if name.eq_ignore_ascii_case("cseq") {
+            wire.push_str(&format!("{name}: {cseq} {method}\r\n"));
+        } else {
+            wire.push_str(&format!("{name}: {value}\r\n"));
+        }
+    }
+    wire.push_str(&format!("{auth_name}: {authorization}\r\n\r\n"));
+    let mut bytes = wire.into_bytes();
+    bytes.extend_from_slice(request.body());
+    Message::parse_datagram(&bytes, &ParseLimits::default()).map_err(|_| Error::InvalidRequest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -344,61 +401,4 @@ mod tests {
             .is_ok()
         );
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn rewrite(
-    request: &Message,
-    method: &str,
-    uri: &str,
-    old_branch: &str,
-    branch: &str,
-    cseq: u32,
-    auth_name: &str,
-    authorization: &str,
-) -> Result<Message, Error> {
-    let mut wire = format!("{method} {uri} SIP/2.0\r\n");
-    let mut top = true;
-    for (name, value) in request.headers() {
-        if name.eq_ignore_ascii_case("via") || name.eq_ignore_ascii_case("v") {
-            if top {
-                let (first, rest) = value.split_once(',').map_or((value, ""), |(a, b)| (a, b));
-                let mut parts = first.split(';');
-                let mut new_via = parts.next().ok_or(Error::InvalidRequest)?.to_owned();
-                let mut replaced = false;
-                for p in parts {
-                    new_via.push(';');
-                    if let Some((key, val)) = p.split_once('=')
-                        && key.trim().eq_ignore_ascii_case("branch")
-                        && val.trim() == old_branch
-                    {
-                        new_via.push_str("branch=");
-                        new_via.push_str(branch);
-                        replaced = true;
-                        continue;
-                    }
-                    new_via.push_str(p);
-                }
-                if !replaced {
-                    return Err(Error::InvalidRequest);
-                }
-                if !rest.is_empty() {
-                    new_via.push(',');
-                    new_via.push_str(rest);
-                }
-                wire.push_str(&format!("{name}: {new_via}\r\n"));
-                top = false;
-            } else {
-                wire.push_str(&format!("{name}: {value}\r\n"));
-            }
-        } else if name.eq_ignore_ascii_case("cseq") {
-            wire.push_str(&format!("{name}: {cseq} {method}\r\n"));
-        } else {
-            wire.push_str(&format!("{name}: {value}\r\n"));
-        }
-    }
-    wire.push_str(&format!("{auth_name}: {authorization}\r\n\r\n"));
-    let mut bytes = wire.into_bytes();
-    bytes.extend_from_slice(request.body());
-    Message::parse_datagram(&bytes, &ParseLimits::default()).map_err(|_| Error::InvalidRequest)
 }

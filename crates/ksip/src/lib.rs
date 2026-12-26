@@ -1,13 +1,21 @@
 //! Native SIP ingress, routing workers and local health handling.
+pub mod access;
 pub mod admission;
 pub mod app;
+#[cfg(feature = "dns-pin")]
+pub mod dispatcher;
 pub mod generation;
+pub mod introspection;
 pub mod logging;
 pub mod media;
 pub mod proxy;
+pub mod push;
 pub mod registration;
 pub mod services;
 pub mod stream;
+pub mod upstream_auth;
+#[cfg(feature = "browser-edge")]
+pub mod ws_access;
 use ksip_sip::{Message, ParseLimits, StartLine};
 use std::net::SocketAddr;
 use std::time::Duration;
