@@ -39,6 +39,15 @@ class AuditTests(unittest.TestCase):
         self.assertEqual((counts["cases_passed"], counts["update_403_lines"],
                           counts["bye_403_lines"]), (6, 1, 1))
 
+    def test_colored_client_markers(self):
+        text = complete_log() + "LAB SIP out 403 8 UPDATE\nLAB SIP out 403 9 BYE\n"
+        colored = text.replace("LAB SIP", "\x1b[38;5;244mLAB SIP").replace(" REFER", " REFER\x1b[0m")
+        counts = self.check_log(colored, True)
+        self.assertEqual((counts["matched_transfers"], counts["audio_mute_checks"]), (2, 5))
+        self.assertEqual((counts["update_403_lines"], counts["bye_403_lines"]), (1, 1))
+        self.check_log(colored.replace("in 202 123", "in 202 124"), False)
+        self.check_log(colored + "Signal\x1b[0mR connection error\n", False)
+
     def test_failures_and_signalr_are_global(self):
         for failure in ("E2E FAIL x", "E2E MEDIA FAIL x", "Some tests failed",
                         "error and ERROR in SignalR", "SIGNALR error error"):

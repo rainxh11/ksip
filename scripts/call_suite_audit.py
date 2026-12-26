@@ -12,7 +12,7 @@ CASES = (
 TRANSFERS = {"unattended transfer", "attended transfer"}
 CALLER_AUDIO = TRANSFERS | {"push accept", "foreground accept"}
 MAX_LINE = 65536
-SIGNALR_ERROR = re.compile(r"signalr.*error|error.*signalr", re.IGNORECASE)
+SGR = re.compile(r"\x1b\[[0-9;:]*m")
 REFER_OUT = re.compile(r"\bLAB SIP out req ([0-9]{1,32}) REFER\b")
 REFER_IN = re.compile(r"\bLAB SIP in 202 ([0-9]{1,32}) REFER\b")
 UPDATE_403 = re.compile(r"\bLAB SIP out 403 [0-9]+ UPDATE\b")
@@ -23,7 +23,8 @@ FINAL = re.compile(r"(?:\d+:\d+(?::\d+)?\s+\+\d+(?:\s+-\d+)?:\s+)?All tests pass
 def audit(stream):
     counts = {"browser_pass": 0, "cases_started": 0, "cases_passed": 0,
               "final_pass": 0, "explicit_failures": 0, "signalr_error_lines": 0,
-              "update_403_lines": 0, "bye_403_lines": 0, "invalid_lines": 0}
+              "update_403_lines": 0, "bye_403_lines": 0, "invalid_lines": 0,
+              "matched_transfers": 0, "audio_mute_checks": 0}
     seen = set()
     active = None
     caller = target = referred = False
@@ -37,8 +38,10 @@ def audit(stream):
             counts["invalid_lines"] += 1
             invalid = True
             break
-        text = line.rstrip("\r\n")
-        counts["signalr_error_lines"] += bool(SIGNALR_ERROR.search(text))
+        # Flutter can put a color escape directly before the SIP marker.
+        text = SGR.sub("", line.rstrip("\r\n"))
+        folded = text.casefold()
+        counts["signalr_error_lines"] += "signalr" in folded and "error" in folded
         counts["update_403_lines"] += bool(UPDATE_403.search(text))
         counts["bye_403_lines"] += bool(BYE_403.search(text))
         counts["explicit_failures"] += bool(re.search(r"E2E (?:MEDIA )?FAIL\b|Some tests failed", text))
@@ -68,6 +71,8 @@ def audit(stream):
                     invalid = True
                 else:
                     counts["cases_passed"] += 1
+                    counts["matched_transfers"] += case in TRANSFERS
+                    counts["audio_mute_checks"] += int(case in CALLER_AUDIO) + int(case == "attended transfer")
                 active = None
         elif FINAL.fullmatch(text):
             counts["final_pass"] += 1
