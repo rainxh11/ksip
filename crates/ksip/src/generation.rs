@@ -58,6 +58,12 @@ impl Generation {
             _ => None,
         }
     }
+    /// A live reload must preserve a required mobile authorization step.
+    /// Existing waits still use the exact generation they acquired at lookup.
+    pub fn has_deferred_policy(&self) -> bool {
+        self.legacy_runtime()
+            .is_some_and(Runtime::has_deferred_policy)
+    }
     pub fn profile(&self) -> RoutingProfile {
         match &self.runtime {
             GenerationRuntime::Legacy(_) => RoutingProfile::Legacy,
@@ -212,6 +218,7 @@ impl Manager {
         }
         let active = &self.versions.entries[&self.versions.current];
         if active.profile() != candidate.profile()
+            || (active.has_deferred_policy() && !candidate.has_deferred_policy())
             || !same_configuration(&active.init, &candidate.init)
         {
             return Err(GenerationError::IncompatibleConfiguration);

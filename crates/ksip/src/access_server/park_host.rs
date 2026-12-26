@@ -70,6 +70,8 @@ struct Call {
     aor: String,
     call_id: String,
     wake: Option<String>,
+    // Keyed by native wait ID. Retain only until the wait is closed.
+    saved: Option<ksip_runtime::Continuation>,
     deadline_ms: u64,
     endpoint: Option<Endpoint>,
     ws_face: Option<String>,
@@ -462,7 +464,7 @@ impl ParkHost {
         let caller = caller_uri(&message).ok_or("invalid caller")?;
         if self
             .policy
-            .submit_offline_inbound_with_generation(
+            .submit_parking(
                 id,
                 revision,
                 &canonical,
@@ -474,6 +476,7 @@ impl ParkHost {
                 }),
                 start + Duration::from_millis(deadline_ms),
                 generation.clone(),
+                Some(event.registration_revision),
             )
             .is_err()
         {
@@ -592,9 +595,23 @@ impl ParkHost {
         let job = self.next;
         self.next += 1;
         let deadline_ms = resume.deadline_ms.min(now_ms.saturating_add(2_000));
+        let saved = self
+            .calls
+            .get(&resume.id)
+            .and_then(|call| call.saved.clone());
+        let trigger = policy::ParkingResume {
+            registration_revision: device.registration_revision,
+            cause: if baseline.is_some() {
+                ksip_runtime::Trigger::Registration
+            } else {
+                ksip_runtime::Trigger::Wake
+            },
+            expires: start + Duration::from_millis(resume.deadline_ms),
+            saved,
+        };
         if self
             .policy
-            .submit_inbound_with_generation(
+            .submit_registered(
                 job,
                 resume.revision,
                 &resume.request,
@@ -603,6 +620,7 @@ impl ParkHost {
                 Some(&resume.user),
                 start + Duration::from_millis(deadline_ms),
                 resume.generation,
+                Some(trigger),
             )
             .is_err()
         {
@@ -755,17 +773,20 @@ impl ParkHost {
         self.cancel(ctx, id)?;
         Ok(())
     }
-    fn try_offline_result(&mut self) -> Option<policy::Completion> {
+    fn try_offline_result(
+        &mut self,
+    ) -> Option<(policy::Completion, Option<ksip_runtime::Continuation>)> {
         #[cfg(test)]
         if super::hold_offline_results() {
             return None;
         }
-        self.policy.try_recv()
+        self.policy.try_recv_parking()
     }
     fn cancel(&mut self, ctx: &mut Context<'_>, id: u64) -> Result<(), &'static str> {
         let Some(call) = self.calls.get_mut(&id) else {
             return Ok(());
         };
+        call.saved = None;
         if call.cancel {
             return Ok(());
         }
@@ -814,16 +835,21 @@ impl ParkHost {
                 .get(id)
                 .is_some_and(|event| event.active && event.revision == *revision)
         });
-        while let Some(done) = self.try_offline_result() {
+        while let Some((done, saved)) = self.try_offline_result() {
             if let Some(job) = self.resumes.remove(&done.id) {
-                let allowed = done.revision == job.revision && done.allow;
+                let allowed = done.revision == job.revision && done.allow && saved.is_none();
                 self.finish_resume(ctx, job, allowed, now_ms)?;
                 continue;
             }
             let Some(mut p) = self.pending.remove(&done.id) else {
                 continue;
             };
-            if !p.waiting || done.revision != p.revision || now_ms >= p.deadline_ms || !done.allow {
+            if !p.waiting
+                || done.revision != p.revision
+                || now_ms >= p.deadline_ms
+                || !done.allow
+                || p.generation.has_deferred_policy() != saved.is_some()
+            {
                 let actions = p.engine.complete_route(
                     p.transaction,
                     p.revision,
@@ -896,6 +922,7 @@ impl ParkHost {
                                 aor: p.identity.aor,
                                 call_id: staged.call_id,
                                 wake: None,
+                                saved,
                                 deadline_ms: staged.deadline_ms,
                                 endpoint: None,
                                 ws_face: None,
@@ -955,6 +982,7 @@ impl ParkHost {
                             aor: p.identity.aor,
                             call_id: staged.call_id,
                             wake: Some(effect),
+                            saved,
                             deadline_ms: staged.deadline_ms,
                             endpoint: None,
                             ws_face: None,
@@ -1533,6 +1561,7 @@ mod tests {
                 aor: aor.into(),
                 call_id: staged.call_id,
                 wake: Some("wake".into()),
+                saved: None,
                 deadline_ms: staged.deadline_ms,
                 endpoint: Some(endpoint),
                 ws_face: Some(ws_face.clone()),

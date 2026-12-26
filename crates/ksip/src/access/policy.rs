@@ -1,7 +1,10 @@
-//! Bounded, fail-closed prior-ABI policy evaluation for authenticated WS traffic.
+//! Bounded, fail-closed routing and deferred policy for authenticated WS traffic.
 //! No SIP, network, or registrar effect is performed by this worker.
 use crate::generation::Generation;
-use ksip_runtime::{Decision, Initialization, Metadata, Request, Runtime, Transport};
+use ksip_runtime::{
+    Admission, Continuation, Decision, Initialization, Metadata, RegistrationEvent, Request,
+    Resolution, Runtime, Transport, Trigger,
+};
 use ksip_sip::{Message, SipUri, StartLine};
 use std::{
     collections::HashSet,
@@ -46,18 +49,36 @@ pub struct OfflineMobile<'a> {
     pub sip_user: &'a str,
     pub tenant: &'a str,
 }
+/// Native proof for one preflighted wait. No binding address, push secret
+/// or client-supplied continuation can be passed to a guest.
+pub struct ParkingResume {
+    pub registration_revision: u64,
+    pub cause: Trigger,
+    pub expires: Instant,
+    pub saved: Option<Continuation>,
+}
+enum Route {
+    Outgoing,
+    Incoming,
+    Offline(Option<u64>),
+    Resume(ParkingResume),
+}
+enum Grant {
+    Allow,
+    Defer(Continuation),
+}
 struct Job {
     id: u64,
     revision: u64,
     deadline: Instant,
     method: &'static str,
     uri: String,
-    inbound: bool,
-    offline: bool,
+    route: Route,
     generation: Arc<Generation>,
 }
 struct ResultItem {
     completion: Completion,
+    saved: Option<Continuation>,
     deadline: Instant,
 }
 struct Policy {
@@ -148,18 +169,26 @@ impl PolicyWorker {
                         if thread_stop.load(Ordering::Acquire) {
                             return;
                         }
-                        let allow = Instant::now() < job.deadline
-                            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let grant = if Instant::now() < job.deadline {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 evaluate(&policy, &job)
                             }))
-                            .unwrap_or(false)
-                            && Instant::now() < job.deadline;
+                            .ok()
+                            .flatten()
+                            .filter(|_| Instant::now() < job.deadline)
+                        } else {
+                            None
+                        };
                         if output
                             .try_send(ResultItem {
                                 completion: Completion {
                                     id: job.id,
                                     revision: job.revision,
-                                    allow,
+                                    allow: grant.is_some(),
+                                },
+                                saved: match grant {
+                                    Some(Grant::Defer(saved)) => Some(saved),
+                                    _ => None,
                                 },
                                 deadline: job.deadline,
                             })
@@ -204,7 +233,9 @@ impl PolicyWorker {
     /// Called by the serialized access owner after a verified legacy activation.
     pub fn set_generation(&self, generation: Arc<Generation>) -> Result<(), SubmitError> {
         let mut active = self.active.write().map_err(|_| SubmitError::Unavailable)?;
-        if !compatible(&active, &generation) {
+        if !compatible(&active, &generation)
+            || (active.has_deferred_policy() && !generation.has_deferred_policy())
+        {
             return Err(SubmitError::Invalid);
         }
         *active = generation;
@@ -283,8 +314,7 @@ impl PolicyWorker {
             deadline,
             method,
             uri,
-            inbound: false,
-            offline: false,
+            route: Route::Outgoing,
             generation,
         })
     }
@@ -327,8 +357,44 @@ impl PolicyWorker {
         deadline: Instant,
         generation: Arc<Generation>,
     ) -> Result<(), SubmitError> {
+        self.submit_registered(
+            id,
+            revision,
+            request,
+            peer,
+            authenticated,
+            active_user,
+            deadline,
+            generation,
+            None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_registered(
+        &self,
+        id: u64,
+        revision: u64,
+        request: &Message,
+        peer: SocketAddr,
+        authenticated: bool,
+        active_user: Option<&str>,
+        deadline: Instant,
+        generation: Arc<Generation>,
+        resume: Option<ParkingResume>,
+    ) -> Result<(), SubmitError> {
         self.check_generation(&generation)?;
         let now = Instant::now();
+        if let Some(p) = &resume
+            && (p.expires < deadline
+                || p.expires.saturating_duration_since(now) > Duration::from_secs(30)
+                || p.registration_revision == 0
+                || p.saved.is_some() != generation.has_deferred_policy()
+                || p.saved.as_ref().is_some_and(|s| {
+                    s.state.len() > 256 || s.schema != generation.init.state_schema
+                }))
+        {
+            return Err(SubmitError::Invalid);
+        }
         if deadline <= now {
             return Err(SubmitError::Expired);
         }
@@ -368,8 +434,7 @@ impl PolicyWorker {
             deadline,
             method: "INVITE",
             uri: format!("sip:{user}@{}", self.domain),
-            inbound: true,
-            offline: false,
+            route: resume.map_or(Route::Incoming, Route::Resume),
             generation,
         })
     }
@@ -410,7 +475,35 @@ impl PolicyWorker {
         deadline: Instant,
         generation: Arc<Generation>,
     ) -> Result<(), SubmitError> {
+        self.submit_parking(
+            id,
+            revision,
+            request,
+            peer,
+            authenticated,
+            offline,
+            deadline,
+            generation,
+            None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_parking(
+        &self,
+        id: u64,
+        revision: u64,
+        request: &Message,
+        peer: SocketAddr,
+        authenticated: bool,
+        offline: Option<OfflineMobile<'_>>,
+        deadline: Instant,
+        generation: Arc<Generation>,
+        registration_revision: Option<u64>,
+    ) -> Result<(), SubmitError> {
         self.check_generation(&generation)?;
+        if generation.has_deferred_policy() && registration_revision.is_none() {
+            return Err(SubmitError::Invalid);
+        }
         let now = Instant::now();
         if deadline <= now {
             return Err(SubmitError::Expired);
@@ -454,8 +547,7 @@ impl PolicyWorker {
             deadline,
             method: "INVITE",
             uri: uri.clone(),
-            inbound: true,
-            offline: true,
+            route: Route::Offline(registration_revision),
             generation,
         })
     }
@@ -484,13 +576,22 @@ impl PolicyWorker {
     }
     /// Owner must still validate revision and deadline when applying the result.
     pub fn try_recv(&self) -> Option<Completion> {
+        self.try_recv_parking().map(|(mut result, saved)| {
+            // Ordinary routing cannot consume a typed wait grant.
+            result.allow &= saved.is_none();
+            result
+        })
+    }
+    pub fn try_recv_parking(&self) -> Option<(Completion, Option<Continuation>)> {
         let item = self.receiver.try_recv().ok()?;
         let mut pending = self.pending.lock().ok()?;
         pending.remove(&item.completion.id);
-        Some(Completion {
-            allow: item.completion.allow && Instant::now() < item.deadline,
+        let allow = item.completion.allow && Instant::now() < item.deadline;
+        let completion = Completion {
+            allow,
             ..item.completion
-        })
+        };
+        Some((completion, if allow { item.saved } else { None }))
     }
 }
 impl Drop for PolicyWorker {
@@ -502,23 +603,24 @@ impl Drop for PolicyWorker {
         }
     }
 }
-fn evaluate(policy: &Policy, job: &Job) -> bool {
+fn evaluate(policy: &Policy, job: &Job) -> Option<Grant> {
     if !policy.grant {
-        return false;
+        return None;
     }
+    let inbound = !matches!(job.route, Route::Outgoing);
     let request = Request {
         metadata: Metadata {
             method: job.method.into(),
             request_uri: job.uri.clone(),
             source_address: String::new(),
-            listener: if job.offline {
+            listener: if matches!(job.route, Route::Offline(_)) {
                 "pbx-offline".into()
-            } else if job.inbound {
+            } else if inbound {
                 "pbx-inbound".into()
             } else {
                 String::new()
             },
-            protocol: if job.inbound {
+            protocol: if inbound {
                 Transport::Udp
             } else {
                 Transport::Ws
@@ -529,12 +631,50 @@ fn evaluate(policy: &Policy, job: &Job) -> bool {
         headers: vec![],
         body: vec![],
     };
-    let expected = if job.inbound {
-        &job.uri
-    } else {
-        &policy.target
-    };
-    job.generation.legacy_runtime().is_some_and(|runtime| matches!(runtime.invoke_for_proxy(&job.generation.init, request), Ok(Ok(Decision::Relay(target))) if target.uri == *expected && target.listener.is_none()))
+    let expected = if inbound { &job.uri } else { &policy.target };
+    let runtime = job.generation.legacy_runtime()?;
+    let init = &job.generation.init;
+    if !matches!(runtime.invoke_for_proxy(init, request), Ok(Ok(Decision::Relay(target))) if target.uri == *expected && target.listener.is_none())
+        || Instant::now() >= job.deadline
+    {
+        return None;
+    }
+    if !runtime.has_deferred_policy() {
+        return Some(Grant::Allow);
+    }
+    match &job.route {
+        Route::Offline(revision) => {
+            let input = Admission {
+                generation: job.generation.id,
+                request_uri: job.uri.clone(),
+                revision: job.revision,
+                registration_revision: (*revision)?,
+            };
+            runtime.admit_deferred(init, &input).ok()?.map(Grant::Defer)
+        }
+        Route::Resume(proof) => {
+            let input = RegistrationEvent {
+                generation: job.generation.id,
+                request_uri: job.uri.clone(),
+                revision: job.revision,
+                registration_revision: proof.registration_revision,
+                cause: proof.cause,
+                remaining_ms: proof
+                    .expires
+                    .checked_duration_since(Instant::now())?
+                    .as_millis()
+                    .try_into()
+                    .ok()?,
+                saved: proof.saved.clone()?,
+            };
+            matches!(
+                runtime.resume_deferred(init, &input),
+                Ok(Resolution::Append)
+            )
+            .then_some(Grant::Allow)
+        }
+        Route::Incoming | Route::Outgoing => Some(Grant::Allow),
+    }
 }
 
 #[cfg(test)]
