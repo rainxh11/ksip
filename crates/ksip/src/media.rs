@@ -148,6 +148,11 @@ impl Coordinator {
             ksip_transaction::MediaPhase::Delete if work.seal_branch => {
                 self.begin_sealed_cleanup(engine, work, request, now)
             }
+            ksip_transaction::MediaPhase::Delete
+                if work.to_tag.is_some() && engine.fork_media_cleanup_current(work) =>
+            {
+                self.begin_branch(&work.relay_branch, request)
+            }
             _ => Err(Error::Conflict),
         }
     }

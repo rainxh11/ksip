@@ -489,6 +489,44 @@ fn accepted_branch_fences_a_sibling_whose_offer_has_not_completed() {
             )
             .is_empty()
     );
+    let tag = answer.to_tag.as_ref().unwrap();
+    let bye = parse(&format!(
+        "BYE sip:111@winner.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-winner-bye\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:111@sip.lab.invalid>;tag={tag}\r\nCall-ID: media-winner\r\nCSeq: 2 BYE\r\nRoute: <sip:127.0.0.1:5060;lr>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+    ));
+    let forwarded = engine.receive(bye, ingress, 6);
+    let [Action::Send { bytes, .. }] = &forwarded.actions[..] else {
+        panic!("expected BYE")
+    };
+    let bye = Message::parse_datagram(bytes, &ksip_sip::ParseLimits::default()).unwrap();
+    let response = Message::parse_datagram(
+        &bye.local_response(200, "OK").unwrap(),
+        &ksip_sip::ParseLimits::default(),
+    )
+    .unwrap();
+    let outcome = engine.receive(response, destination, 7);
+    let tagged = outcome
+        .actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Media(work) if work.phase == MediaPhase::Delete => Some(work.clone()),
+            _ => None,
+        })
+        .expect("expected tagged cleanup");
+    assert_eq!(tagged.to_tag.as_ref(), Some(tag));
+    assert!(!tagged.seal_branch);
+    assert_ne!(tagged.id, winner.id);
+    assert_eq!(engine.fork_media_cleanup_parent(&tagged), Some(winner.id));
+    assert!(engine.fork_media_cleanup_current(&tagged));
+    engine.complete_media(
+        tagged.id,
+        tagged.revision,
+        tagged.generation,
+        tagged.phase,
+        Ok(Vec::new()),
+        8,
+    );
+    assert!(!engine.fork_media_cleanup_current(&tagged));
+    assert_eq!(engine.quiescence_snapshot().fork_media_reservations, 2);
 }
 
 #[test]

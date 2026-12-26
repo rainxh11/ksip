@@ -351,6 +351,12 @@ impl Book {
     pub fn len(&self) -> usize {
         self.slots.len()
     }
+
+    pub fn contains(&self, parent: TransactionId, generation: u64) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.branch.parent == parent && slot.branch.generation == generation)
+    }
 }
 
 #[cfg(test)]

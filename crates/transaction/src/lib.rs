@@ -1172,7 +1172,7 @@ impl Engine {
                 let mut actions = self
                     .fork_response(id, status, handled(actions), now)
                     .actions;
-                self.ticket_unsent_fork_cleanups(&mut actions);
+                self.ticket_fork_cleanups(&mut actions);
                 return actions;
             }
             return actions;
@@ -1220,7 +1220,7 @@ impl Engine {
                     .actions,
             );
         }
-        self.ticket_unsent_fork_cleanups(&mut actions);
+        self.ticket_fork_cleanups(&mut actions);
         actions
     }
     /// State-only fence for queued media jobs; advance the clock with `tick` first.
@@ -1296,20 +1296,52 @@ impl Engine {
         self.fork_media_ownership.parent(work)
     }
 
-    fn ticket_unsent_fork_cleanups(&mut self, actions: &mut [Action]) {
+    /// Verify a tagged or branch-wide pending cleanup ticket exactly.
+    pub fn fork_media_cleanup_current(&self, work: &MediaWork) -> bool {
+        self.fork_media_ownership.current(work)
+    }
+
+    fn ticket_fork_cleanups(&mut self, actions: &mut [Action]) {
         for action in actions.iter_mut() {
             let Action::Media(work) = action else {
                 continue;
             };
-            if work.phase != MediaPhase::Delete
-                || !work.seal_branch
-                || self.fork_media_ownership.current(work)
-            {
+            if work.phase != MediaPhase::Delete || self.fork_media_ownership.current(work) {
                 continue;
             }
             let parent = work.id;
             let revision = work.revision;
             let generation = work.generation;
+            if !work.seal_branch {
+                if !self.fork_media_ownership.contains(parent, generation) {
+                    continue;
+                }
+                let Some(id) = self.fork_media_ownership.cleanup_id(
+                    parent,
+                    generation,
+                    work.to_tag.as_deref(),
+                ) else {
+                    *action = Action::MediaFailure {
+                        id: parent,
+                        revision,
+                        phase: MediaPhase::Delete,
+                    };
+                    continue;
+                };
+                let mut ticket = work.clone();
+                ticket.id = id;
+                ticket.revision = 1;
+                if self.fork_media_ownership.issue(parent, ticket.clone()) {
+                    *action = Action::Media(ticket);
+                } else {
+                    *action = Action::MediaFailure {
+                        id: parent,
+                        revision,
+                        phase: MediaPhase::Delete,
+                    };
+                }
+                continue;
+            }
             if !self.media_unsent_fork_cleanup_current(work)
                 || !self.fork_media_ownership.seal(parent, generation)
             {
@@ -1671,7 +1703,7 @@ impl Engine {
         let mut due = self.expire_dialogs(now);
         let mut outcome = self.receive_inner(message, peer, now);
         due.append(&mut outcome.actions);
-        self.ticket_unsent_fork_cleanups(&mut due);
+        self.ticket_fork_cleanups(&mut due);
         outcome.actions = due;
         outcome
     }
@@ -2866,8 +2898,27 @@ impl Engine {
             let Some(to_tag) = fields.to_tag else {
                 return handled(vec![]);
             };
+            let fork_owned = self.fork_media_ownership.contains(tx.id, tx.generation);
+            if fork_owned
+                && !self
+                    .fork_media_ownership
+                    .register_tag(tx.id, tx.generation, to_tag)
+            {
+                return handled(vec![Action::MediaFailure {
+                    id: tx.id,
+                    revision: tx.revision,
+                    phase: MediaPhase::Answer,
+                }]);
+            }
             if let Some(known) = &tx.media_to_tag {
                 if known != to_tag || tx.media_pending.is_some() || tx.media_failed {
+                    if fork_owned && known != to_tag {
+                        return handled(vec![Action::MediaFailure {
+                            id: tx.id,
+                            revision: tx.revision,
+                            phase: MediaPhase::Answer,
+                        }]);
+                    }
                     return handled(vec![]);
                 }
                 return handled(
@@ -3436,7 +3487,7 @@ impl Engine {
                 self.transactions.iter().map(|t| t.id).collect();
             self.forks.retain(|g| live.contains(&g.primary));
         }
-        self.ticket_unsent_fork_cleanups(&mut actions);
+        self.ticket_fork_cleanups(&mut actions);
         actions
     }
     pub fn next_deadline(&self) -> Option<u64> {
