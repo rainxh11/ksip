@@ -7,6 +7,33 @@ selected groups of laboratory checks across multiple releases. It did
 not measure the complete module catalog, every Saylo route or a single
 deployable release. There is no defensible whole-project percentage yet.
 
+### Physical phones required for the first cutover
+
+The [phone scope](docs/adr/desk-phone-subscriptions.md) now includes
+physical deployment tests. This table counts four specific route families.
+Source credit means the narrow direction and package are implemented
+in KSIP. Acceptance here requires the actual Saylo path on a physical
+phone. The [synthetic gate](lab/desk-phones/README.md) is separate.
+
+| Desk phone route | Reviewed source | Physical acceptance |
+|---|---:|---:|
+| BLF via dialog subscriptions | 1/1 (100%) | 0/1 (0%) |
+| Presence subscription relay | 1/1 (100%) | 0/1 (0%) |
+| DND and forwarding feature synchronization | 0/1 (0%) | 0/1 (0%) |
+| Mailbox notification delivery | 0/1 (0%) | 0/1 (0%) |
+| **Total for these phone routes** | **2/4 (50%)** | **0/4 (0%)** |
+
+The new image from `98ad2c1` passed 19/19 synthetic UDP phone checks
+and 45/45 access regressions. All 927 Rust tests passed in Docker,
+including 12 isolated host tests and six live RTPengine tests. Both
+Rust SDK policy configurations passed five tests each.
+The event provider, phone model and
+tenant-specific upstream REGISTER path still need deployment validation.
+See the [run record](docs/replacement-progress.md#desk-phone-subscription-relay).
+No real user's phone or feature settings were changed.
+
+### Earlier candidate from 8cbb8dd
+
 | Candidate lab scope | Reviewed source | Acceptance |
 |---|---:|---:|
 | Five planned runner profiles | 5/5 (100%) | 5/5 (100%) |
@@ -33,7 +60,7 @@ verified the proxy preserved both responses. The previous VPS edge was
 restored and verified idle.
 
 Open work includes handset compatibility, private reference comparisons,
-desk-phone subscription requirements, sustained capacity, a long soak,
+desk-phone deployment checks, sustained capacity, a long soak,
 deployment [security review](docs/security-boundaries.md), trusted
 release provenance and production recovery procedures. Review shadow
 decisions and obtain operational approval before a canary. The laboratory

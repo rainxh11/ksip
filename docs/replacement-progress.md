@@ -28,6 +28,76 @@ production approval or claim of complete Kamailio equivalence.
 
 ## Evidence and boundaries
 
+### Desk phone subscription relay
+
+The operator added physical phones to the first cutover on 2026-12-26.
+See the [decision](adr/desk-phone-subscriptions.md) and [reproduction
+commands](../lab/desk-phones/README.md). Terra 6.1 implemented the guest
+fixture, configuration, event header parsing, transaction helper and
+synthetic peers. The orchestrator integrated the native relay, registrar
+revision checks, bounded policy worker, ingress and completion handling,
+then expanded and ran the probes. A separate review identified the
+registration refresh and timeout problems. The registrar configuration
+already excludes maintenance drain. Subscription replies and tagged
+requests now participate in native correlated admission.
+
+- Guest `5440267` passed both SDK profiles, five tests each, with
+  `sh lab/desk-phones/build.sh` in the pinned Rust SDK image, exit 0.
+- Release source `98ad2c1` built with Forge 0.2.2 using
+  `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:desk-events .`,
+  exit 0. The Alpine image was 41,058,283 bytes with image ID
+  `sha256:8b884bee8a9ae685d5ce32d9b66caeec9425cb5a8c66e51c09fd3eaa33625188`.
+  `sh scripts/check_runtime.sh browser-edge` in the read-only runtime
+  with all capabilities dropped passed as 10001:10001.
+- `KSIP_LAB_SERVER_IMAGE=ksip:desk-events sh lab/desk-phones/run.sh`
+  exited 0. `artifacts/desk-XXOeBCIA` contains 19 passing markers.
+  The gate includes pending NOTIFY before acceptance, same-phone
+  registration refresh, rejected stale traffic after unregister and
+  re-register, ten byte-identical retries and replay of the cached 408.
+  The first fixture lost the REGISTER challenge because the received-UDP
+  registrar prohibits response amplification. The fixture now pads its
+  request. The production limit stays in place.
+- On the extracted binary, loopback Docker runs of
+  `scripts/edge_crossed_bye_wire.py`, `lab/access-server/replay_capacity_wire.py`
+  and `scripts/access_server_wire.py` with the existing access fixture
+  exited 0 with 18, four and 23 checks respectively. The private client
+  runs below predate this binary.
+- A first lint run failed on argument count and a complex return type.
+  A later compile caught a partial move in timeout handling. The final
+  `forge fmt --all -- --check` and
+  `forge clippy --locked --offline --workspace --all-features --all-targets -- -D warnings`
+  exited 0. A media test needs a private interface, so the initial
+  network-disabled package run failed. The repeated package run on a
+  Docker bridge passed 408 tests. This subset is included in the full
+  `forge test --offline --locked --workspace --all-features --quiet`
+  run with 909 ordinary tests, exit 0.
+- The [separate fixture commands](#replay-fixture-commands) passed 12
+  isolated host and six real RTPengine tests, each command exiting 0.
+  Together with the ordinary workspace run this gives 927 distinct
+  passing Rust tests. Deferred churn ended with nine zero resource
+  counters. The ringing flow remained live for 22 seconds. Both fork
+  cases preserved winner media after losing-branch deletion. The
+  controlled one-hour no-BYE expiry test confirmed media stopped and
+  the relay session was absent. Both relay projects were removed.
+- [Offline inventory](release-inventory.md) generation and verification
+  exited 0 with five passing tests. The new inventory covers this binary,
+  the Alpine package database, root lockfile, desk-phone lab component
+  and access test policy. Its SHA-256 is
+  `6b9f2e0c67608b055a21fd8aac07b02ff46f209a61bb206e418bd625dcb025f8`.
+  The runtime and desk policy hashes matched the independent wire run.
+- The 20:34 Terra low review removed the unreferenced standalone probe
+  tag and an empty guest volume. Docker's rounded image usage fell by
+  about 10 MB. Protected releases, active jobs and shared caches remained.
+
+The copied private Compose definition does not declare the feature-event
+provider. The restored lab had 19 containers and no matching provider
+name. This does not exclude a remote or differently named service.
+The legacy path includes upstream Asterisk registration confirmation,
+tenant-specific watch target translation and an authenticated feature
+service with state supplied by provisioning. These remain separate gates.
+No physical handset, live BLF state, MWI or DND key synchronization was
+credited. A denied feature-event request is a negative control only.
+
 ### One candidate across the public and private labs
 
 On 2026-12-26 Terra 6.1 and the orchestrator integrated the
