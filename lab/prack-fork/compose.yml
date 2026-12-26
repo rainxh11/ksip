@@ -1,0 +1,112 @@
+services:
+  asterisk-a: &asterisk
+    image: ksip-media-asterisk:20.22.0
+    user: "1000:1000"
+    group_add: ["${KSIP_PRACK_FORK_GID:?}"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ${KSIP_PRACK_FORK_SOURCE:?}/pjsip.conf:/etc/asterisk/pjsip.conf:ro
+      - ${KSIP_PRACK_FORK_SOURCE}/${KSIP_PRACK_FORK_A_DIALPLAN:?}:/etc/asterisk/extensions.conf:ro
+      - ${KSIP_PRACK_FORK_BASE_ASTERISK:?}/rtp.conf:/etc/asterisk/rtp.conf:ro
+      - ${KSIP_PRACK_FORK_ARTIFACTS:?}:/barriers:ro
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'core show uptime' | grep -q 'System uptime'"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks: {lab: {ipv4_address: 172.29.108.11}}
+  asterisk-b:
+    <<: *asterisk
+    volumes:
+      - ${KSIP_PRACK_FORK_SOURCE}/pjsip.conf:/etc/asterisk/pjsip.conf:ro
+      - ${KSIP_PRACK_FORK_SOURCE}/${KSIP_PRACK_FORK_B_DIALPLAN:?}:/etc/asterisk/extensions.conf:ro
+      - ${KSIP_PRACK_FORK_BASE_ASTERISK}/rtp.conf:/etc/asterisk/rtp.conf:ro
+      - ${KSIP_PRACK_FORK_ARTIFACTS}:/barriers:ro
+    networks: {lab: {ipv4_address: 172.29.108.12}}
+  ksip:
+    image: ${KSIP_PRACK_FORK_SERVER_IMAGE:-ksip:lab}
+    user: "10001:10001"
+    command: ["--config", "/lab/server.toml"]
+    environment: {NO_COLOR: "1"}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - type: bind
+        source: ${KSIP_PRACK_FORK_SOURCE}/server.toml
+        target: /lab/server.toml
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${KSIP_PRACK_FORK_HOST_COMPONENT:?}
+        target: /lab/router.wasm
+        read_only: true
+        bind: {create_host_path: false}
+    depends_on:
+      asterisk-a: {condition: service_healthy}
+      asterisk-b: {condition: service_healthy}
+    networks: {lab: {ipv4_address: 172.29.108.10}}
+  capture-a:
+    image: ksip-dev:0.2.2
+    user: "0:${KSIP_PRACK_FORK_GID:?}"
+    entrypoint: ["python3", "/base-fault/capture.py", "peer"]
+    network_mode: service:asterisk-a
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ${KSIP_PRACK_FORK_BASE_FAULT:?}:/base-fault:ro
+      - type: bind
+        source: ${KSIP_PRACK_FORK_ARTIFACTS}/a.pcap
+        target: /artifacts/peer.pcap
+        bind: {create_host_path: false}
+    depends_on: {asterisk-a: {condition: service_healthy}}
+  capture-b:
+    image: ksip-dev:0.2.2
+    user: "0:${KSIP_PRACK_FORK_GID:?}"
+    entrypoint: ["python3", "/base-fault/capture.py", "peer"]
+    network_mode: service:asterisk-b
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ${KSIP_PRACK_FORK_BASE_FAULT}:/base-fault:ro
+      - type: bind
+        source: ${KSIP_PRACK_FORK_ARTIFACTS}/b.pcap
+        target: /artifacts/peer.pcap
+        bind: {create_host_path: false}
+    depends_on: {asterisk-b: {condition: service_healthy}}
+  probe:
+    image: ksip-dev:0.2.2
+    user: "${KSIP_PRACK_FORK_UID:?}:${KSIP_PRACK_FORK_GID:?}"
+    entrypoint: ["python3", "/lab/probe.py"]
+    environment: {PYTHONDONTWRITEBYTECODE: "1", WINNER: "${KSIP_PRACK_FORK_WINNER:?}"}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ${KSIP_PRACK_FORK_SOURCE}:/lab:ro
+      - ${KSIP_PRACK_FORK_BASE_FAULT}:/base-fault:ro
+      - ${KSIP_PRACK_FORK_ARTIFACTS}:/artifacts
+    depends_on: [ksip, capture-a, capture-b]
+    networks: {lab: {ipv4_address: 172.29.108.20}}
+  audit:
+    image: ksip-dev:0.2.2
+    user: "${KSIP_PRACK_FORK_UID:?}:${KSIP_PRACK_FORK_GID:?}"
+    entrypoint: ["python3", "/lab/audit.py"]
+    command: ["--a-pcap", "/artifacts/a.pcap", "--b-pcap", "/artifacts/b.pcap", "--winner", "${KSIP_PRACK_FORK_WINNER}", "--out", "/artifacts/audit.json"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ${KSIP_PRACK_FORK_SOURCE}:/lab:ro
+      - ${KSIP_PRACK_FORK_BASE_FAULT}:/base-fault:ro
+      - ${KSIP_PRACK_FORK_ARTIFACTS}:/artifacts
+networks:
+  lab:
+    internal: true
+    ipam: {config: [{subnet: 172.29.108.0/24}]}
