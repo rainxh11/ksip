@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 pub mod deferred;
 mod dialog_target;
 pub mod digest_retry;
+pub mod edited_relay;
 mod emission;
 pub mod flow;
 mod fork;
@@ -138,9 +139,23 @@ struct PendingMedia {
 }
 #[derive(Debug, Clone)]
 pub enum RouteDecision {
-    Relay { uri: String },
-    Fork { uri: String, parallel: bool },
-    Reply { status: u16, reason: String },
+    Relay {
+        uri: String,
+    },
+    /// A staged, untrusted message. The native owner revalidates all edits.
+    EditedRelay {
+        uri: String,
+        edited: edited_relay::StagedRequest,
+        generation: u64,
+    },
+    Fork {
+        uri: String,
+        parallel: bool,
+    },
+    Reply {
+        status: u16,
+        reason: String,
+    },
     Failed,
 }
 #[derive(Debug, Default)]
@@ -1838,6 +1853,14 @@ impl Engine {
         if self.transactions.iter().any(|t| t.id == id && t.reserved) {
             return vec![];
         }
+        let (decision, staged) = match decision {
+            RouteDecision::EditedRelay {
+                uri,
+                edited,
+                generation,
+            } => (RouteDecision::Relay { uri }, Some((edited, generation))),
+            other => (other, None),
+        };
         let decision = match decision {
             RouteDecision::Fork { uri, parallel } => {
                 return self.fork_start(id, revision, uri, parallel, now);
@@ -1853,6 +1876,12 @@ impl Engine {
         }) else {
             return vec![];
         };
+        if staged
+            .as_ref()
+            .is_some_and(|(_, generation)| *generation != tx.generation)
+        {
+            return vec![];
+        }
         let reply = |tx: &mut Transaction, status, reason: &str| -> Vec<Action> {
             let Some(Action::Send { peer, bytes }) = local(&tx.original, tx.source, status, reason)
             else {
@@ -1896,11 +1925,44 @@ impl Engine {
                 {
                     return reply(tx, 403, "Forbidden");
                 }
+                let (source, outgoing_uri) = match staged.as_ref() {
+                    None => (&tx.original, uri.as_str()),
+                    Some((edited, _)) => {
+                        let original_uri = match tx.original.start_line() {
+                            StartLine::Request { uri, .. } => uri,
+                            _ => return reply(tx, 403, "Forbidden"),
+                        };
+                        let edited_uri = match edited.0.start_line() {
+                            StartLine::Request { uri, .. } => uri,
+                            _ => return reply(tx, 403, "Forbidden"),
+                        };
+                        let source_user =
+                            user_for(edited_uri, &self.config.domain, &self.trusted_uri_users);
+                        let target_user = self.config.target_domain.as_ref().and_then(|domain| {
+                            user_for(edited_uri, domain, &self.trusted_uri_users)
+                        });
+                        if tx.admission.is_some()
+                            || Some(tx.source) != self.config.trusted_ingress
+                            || !edited_relay::valid(&tx.original, &edited.0)
+                            || (source_user != initial_user && target_user != initial_user)
+                        {
+                            return reply(tx, 403, "Forbidden");
+                        }
+                        (
+                            &edited.0,
+                            if edited_uri == original_uri {
+                                uri.as_str()
+                            } else {
+                                edited_uri.as_str()
+                            },
+                        )
+                    }
+                };
                 let record_route = format!("sip:{};lr", self.config.advertised);
-                match tx.original.forward_request_on(
+                match source.forward_request_on(
                     &self.config.advertised.to_string(),
                     &tx.branch,
-                    Some(&uri),
+                    Some(outgoing_uri),
                     Some(&record_route),
                     tx.egress_via(),
                 ) {
