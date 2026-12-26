@@ -75,6 +75,57 @@ def topology_inbound_invite(ws, pbx, server_port):
     check("topology preserves PBX-originated INVITE and teardown")
 
 
+def topology_concurrent_dialogs(ws, pbx):
+    """Exercise real aliases, including a valid token from the wrong dialog."""
+    active = []
+    for user in ("private-a", "private-b"):
+        invite = request("INVITE", 1, target="sip:100@local.sip")
+        ws.send(invite)
+        raw, peer = pbx.recvfrom(65535)
+        forwarded = raw.decode()
+        assert forwarded.startswith("INVITE ")
+        assert "browser.invalid" not in forwarded
+        visible, = fields(forwarded, "Record-Route")
+        target = f"sip:{user}@{HOST}:{PBX_PORT};transport=udp"
+        pbx.sendto(pbx_reply(forwarded, 200, f"Record-Route: {visible}\r\nContact: <{target}>\r\n"), peer)
+        response = receive_final(ws)
+        assert target not in response
+        call_id, = fields(response, "Call-ID")
+        assert fields(invite, "Call-ID") == [call_id]
+        route, = fields(response, "Record-Route")
+        assert route.startswith("<sip:r")
+        ws.send(dialog_request("ACK", 1, response, call_id))
+        ack, sender = pbx.recvfrom(65535)
+        assert sender == peer and ack.decode().startswith(f"ACK {target} SIP/2.0\r\n")
+        assert not fields(ack.decode(), "Route")
+        active.append((response, call_id, route, target, peer))
+    # Outlive both INVITE transactions. Only the dialogs should keep their
+    # route aliases usable once the 32-second response window has closed.
+    time.sleep(33)
+    response, call_id, route, _, _ = active[0]
+    other = active[1][2]
+    assert route != other
+    for invalid, label in (
+        (other, "valid alias from a different active dialog"),
+        (f"{route}, {route}", "loop through a repeated route"),
+        (f"{route}\r\nRoute: {other}", "second Route header"),
+    ):
+        bye = dialog_request("BYE", 2, response, call_id)
+        assert fields(bye, "Route") == [route]
+        ws.send(bye.replace(route, invalid))
+        no_pbx(pbx)
+        check(label + " refused")
+    for response, call_id, _, target, peer in active:
+        ws.send(dialog_request("BYE", 2, response, call_id))
+        raw, sender = pbx.recvfrom(65535)
+        bye = raw.decode()
+        assert sender == peer and bye.startswith(f"BYE {target} SIP/2.0\r\n")
+        assert fields(bye, "Call-ID") == [call_id] and not fields(bye, "Route")
+        pbx.sendto(pbx_reply(bye, 200), peer)
+        assert fields(receive_final(ws), "Call-ID") == [call_id]
+    check("both dialogs restore their private contacts after INVITE transaction expiry")
+
+
 def topology_cancel(ws, pbx):
     invite = request("INVITE", 31, target="sip:100@local.sip")
     ws.send(invite)
@@ -243,6 +294,7 @@ trusted_isolated_network = true
                 client.send(hostile)
                 no_pbx(pbx)
                 check("unsupported multihop initial route rejected")
+                topology_concurrent_dialogs(client, pbx)
                 call(client, pbx, "topology INVITE, 2xx ACK and BYE", hold=True)
                 call(client, pbx, "crossed BYEs restore their own private Via branches", crossed=True)
                 topology_inbound_invite(client, pbx, udp)
