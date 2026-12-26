@@ -48,6 +48,29 @@ binding. This can leave a PBX contact until its own expiry.
   journal fails closed. Gateway acceptance cannot prove handset delivery.
   Operators still need a reconciliation and retention procedure.
 
+## In-dialog requests
+
+The access owner retains each real Contact and exposes a proxy address
+on the opposite leg. A request using that address must resolve to a
+single matching dialog on the original endpoint. A WS or WSS Contact
+may add or omit the bare outbound flag `ob` during a re-INVITE. The
+transport, host and port must still match. This does not implement
+general SIP Outbound routing or authorize a replacement connection.
+
+Only the configured PBX may send a bodyless UPDATE on an admitted
+WebSocket leg. A unique tagged provisional response can establish the
+early target before the final INVITE response and ACK. The Contact on
+UPDATE, when present, must match the retained target. Changing the
+target, adding SDP, or using an ambiguous fork is denied. The alias
+lookup precedes the native transaction comparison. A matching retry
+receives the cached response without a second WebSocket delivery.
+
+Non-success INVITE ACK matching uses the original transaction even
+after BYE retires the dialog. A transfer notification retry must match
+both a previously admitted notification and its live transaction.
+The [loopback wire lab](../../lab/access-server/README.md) exercises
+these boundaries and rejects changed requests on the same branch.
+
 ## Consequences
 
 The single-owner model keeps policy decisions separate from SIP timers,
