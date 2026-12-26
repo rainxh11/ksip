@@ -135,6 +135,10 @@ The runner invokes the following checks with networking disabled.
     with 503 and no gateway traffic. The second consumes exactly the last
     two entries for the wake and matching cancel. Both verify the offline
     audit tool refuses to read a journal held by the real KSIP process.
+    A ninth case starts with three entries free. The gateway drops the
+    first wake's reply. A competing wake gets 503 without dispatch, then
+    the first caller cancels and receives 200 and 487. Exactly the first
+    wake and its cancellation are recorded.
     The runner also executes [six offline checks](test_journal_audit.py).
     See the [operator procedure](../../docs/push-journal.md).
 

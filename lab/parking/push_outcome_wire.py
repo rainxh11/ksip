@@ -190,6 +190,46 @@ def capacity_scenario(slots):
     return run
 
 
+def competing_wake(root, key, process, logpath, udp, ws_port, pbx, clients):
+    # A lost reply leaves one wake ID and one protected cancellation slot.
+    # Two physical entries remain, but a second wake cannot have both.
+    journal = root / "push.journal"
+    before = journal.read_text().splitlines()
+    assert len(before) == 4093
+    address = (gate.HOST, udp)
+    first, second = (secrets.token_hex(12) + "@parking.invalid" for _ in range(2))
+    fingerprint = hashlib.sha256(first.encode()).hexdigest()
+    pending = gate.pbx_invite(udp, first, "z9hG4bK-" + secrets.token_hex(8))
+    other = gate.pbx_invite(udp, second, "z9hG4bK-" + secrets.token_hex(8))
+
+    def reply(payload):
+        if payload["call_id"] == first and payload["event_type"] == "invite":
+            return None
+        return ACCEPT
+
+    gate.Gateway.call_reply = staticmethod(reply)
+    try:
+        pbx.sendto(pending.encode(), address)
+        ringing, _ = receive(pbx, gate.status_for(180, "INVITE", first), first, 487)
+        gate.wait_event("invite", first)
+        pbx.sendto(other.encode(), address)
+        denied, peer = receive(pbx, gate.status_for(503, "INVITE", second), second, 503)
+        pbx.sendto(gate.pbx_non2xx_ack(other, denied).encode(), peer)
+        pbx.sendto(gate.pbx_cancel(pending).encode(), address)
+        receive(pbx, gate.status_for(200, "CANCEL", first), first, 487)
+        ended, peer = receive(pbx, gate.status_for(487, "INVITE", first), first, 487)
+        assert base.fields(ringing, "To") == base.fields(ended, "To")
+        pbx.sendto(gate.pbx_non2xx_ack(pending, ended).encode(), peer)
+        gate.wait_event("cancel", first)
+        assert len(gate.events("invite", first)) == len(gate.events("cancel", first)) == 1
+        assert not gate.events(call_id=second)
+        assert journal.read_text().splitlines() == before + ["wake:" + fingerprint, "cancel:" + fingerprint]
+        assert process.poll() is None
+        print("PASS competing wake cannot consume uncertain call cancellation capacity", flush=True)
+    finally:
+        gate.Gateway.call_reply = None
+
+
 def journal_failure(root, key, process, logpath, udp, ws_port, pbx, clients):
     journal = root / "push.journal"
     original = journal.read_bytes()
@@ -295,6 +335,10 @@ def main():
                 gate.Gateway.requests.clear()
                 gate.Gateway.error = None
             shared.main(capacity_scenario(slots), ("allow.wasm",), initial_records=4095 - slots)
+        with gate.Gateway.lock:
+            gate.Gateway.requests.clear()
+            gate.Gateway.error = None
+        shared.main(competing_wake, ("allow.wasm",), initial_records=4092)
         run_failed_writer()
         run_crash_recovery()
     finally:
