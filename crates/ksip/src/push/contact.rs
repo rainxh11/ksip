@@ -37,6 +37,9 @@ pub struct Parsed {
     pub unregister: bool,
     /// Contact with pn-* values removed; never forward the original Contact.
     pub sanitized_contact: String,
+    /// Private routing preferences, retained only by the native registration owner.
+    pub q: u16,
+    pub methods: Vec<String>,
 }
 fn single<'a>(m: &'a Message, name: &'a str) -> Result<Option<&'a str>, Error> {
     let mut values = m.header_values(name);
@@ -86,6 +89,55 @@ fn uri_value(s: &str, max: usize) -> bool {
         i += 1;
     }
     true
+}
+fn qvalue(value: &str) -> Result<u16, Error> {
+    let (whole, fraction) = value
+        .split_once('.')
+        .map_or((value, None), |(w, f)| (w, Some(f)));
+    if !matches!(whole, "0" | "1") {
+        return Err(Error::Invalid);
+    }
+    let fraction = fraction.unwrap_or("");
+    if fraction.len() > 3
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+        || (whole == "1" && fraction.bytes().any(|b| b != b'0'))
+    {
+        return Err(Error::Invalid);
+    }
+    let mut result = 0u16;
+    for b in fraction.bytes() {
+        result = result * 10 + u16::from(b - b'0');
+    }
+    for _ in fraction.len()..3 {
+        result *= 10;
+    }
+    Ok(if whole == "1" { 1000 } else { result })
+}
+fn methods(value: &str) -> Result<Vec<String>, Error> {
+    let list = if let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        inner
+    } else {
+        if value.contains(',') {
+            return Err(Error::Invalid);
+        }
+        value
+    };
+    let mut result = Vec::new();
+    for method in list.split(',').map(str::trim) {
+        if method.is_empty()
+            || method.len() > 32
+            || !method.is_ascii()
+            || !method
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-.!%*_+`'~".contains(&b))
+            || result.len() == 16
+            || result.iter().any(|m| m == method)
+        {
+            return Err(Error::Invalid);
+        }
+        result.push(method.to_owned());
+    }
+    Ok(result)
 }
 fn device_value(value: &str) -> Result<String, Error> {
     let id = value
@@ -140,6 +192,8 @@ pub fn parse(message: &Message) -> Result<Parsed, Error> {
             wake: None,
             unregister: true,
             sanitized_contact: "*".into(),
+            q: 1000,
+            methods: Vec::new(),
         });
     }
     let inner = contact.strip_prefix('<').ok_or(Error::Unsupported)?;
@@ -194,6 +248,8 @@ pub fn parse(message: &Message) -> Result<Parsed, Error> {
     let mut header_names = HashSet::new();
     let mut device = None;
     let mut contact_expiry = None;
+    let mut q = 1000;
+    let mut allowed_methods = Vec::new();
     for part in suffix.split(';').skip(1) {
         let part = part.trim();
         let (name, value) = part
@@ -206,6 +262,8 @@ pub fn parse(message: &Message) -> Result<Parsed, Error> {
             other if other.starts_with("pn-") => return Err(Error::Unsupported),
             "+sip.instance" => device = Some(device_value(value.ok_or(Error::Invalid)?)?),
             "expires" => contact_expiry = Some(decimal(value.ok_or(Error::Invalid)?)?),
+            "q" => q = qvalue(value.ok_or(Error::Invalid)?)?,
+            "methods" => allowed_methods = methods(value.ok_or(Error::Invalid)?)?,
             "reg-id" => {
                 if decimal(value.ok_or(Error::Invalid)?)? == 0 {
                     return Err(Error::Invalid);
@@ -286,6 +344,8 @@ pub fn parse(message: &Message) -> Result<Parsed, Error> {
         }),
         unregister,
         sanitized_contact: sanitized,
+        q,
+        methods: allowed_methods,
     })
 }
 
@@ -388,6 +448,56 @@ mod tests {
         ] {
             assert!(parse(&request(&contact, &extra)).is_err());
         }
+    }
+    #[test]
+    fn contact_routing_preferences_are_strict_and_bounded() {
+        for (value, expected) in [
+            ("0", 0),
+            ("0.", 0),
+            ("0.1", 100),
+            ("0.025", 25),
+            ("1.000", 1000),
+        ] {
+            let contact =
+                format!("<sip:a@client.invalid>;expires=60;q={value};methods=\"INVITE, OPTIONS\"");
+            let parsed = parse(&request(&contact, "")).unwrap();
+            assert_eq!(parsed.q, expected);
+            assert_eq!(parsed.methods, ["INVITE", "OPTIONS"]);
+        }
+        let parsed = parse(&request(
+            "<sip:a@client.invalid>;expires=60;methods=INVITE",
+            "",
+        ))
+        .unwrap();
+        assert_eq!(parsed.q, 1000);
+        assert_eq!(parsed.methods, ["INVITE"]);
+        for suffix in [
+            "q=",
+            "q=.5",
+            "q=01",
+            "q=1.001",
+            "q=0.1234",
+            "q=0.1;q=0.2",
+            "methods=",
+            "methods=\"\"",
+            "methods=INVITE,OPTIONS",
+            "methods=\"INVITE,\"",
+            "methods=\"INVITE,,OPTIONS\"",
+            "methods=\"INVITE,INVITE\"",
+            "methods=\"INVITE;OPTIONS\"",
+            "methods=\"INVITE\";METHODS=ACK",
+            "methods=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "q=0.5,<sip:b@client.invalid>",
+        ] {
+            let contact = format!("<sip:a@client.invalid>;expires=60;{suffix}");
+            assert!(parse(&request(&contact, "")).is_err(), "{suffix}");
+        }
+        let too_many = (0..17)
+            .map(|i| format!("M{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let contact = format!("<sip:a@client.invalid>;expires=60;methods=\"{too_many}\"");
+        assert!(parse(&request(&contact, "")).is_err());
     }
     #[test]
     fn oversized_and_unregistration_wake_rejected() {

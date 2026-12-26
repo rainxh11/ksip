@@ -109,6 +109,7 @@ pub struct Start {
 struct Entry {
     start: Start,
     registration: Registration,
+    methods: Vec<String>,
     auth_consumed: bool,
     auth_expires_at: Option<u64>,
     transformed: Option<Message>,
@@ -385,12 +386,14 @@ impl Owner {
                 return Err(Error::Invalid);
             }
         }
+        let private_contact = push::contact::parse(&start.request).map_err(|_| Error::Invalid)?;
         start.request = sanitize_register(&start.request)?;
         let tx = start
             .request
             .transaction_fields()
             .map_err(|_| Error::Invalid)?;
-        let (contact, _) = parse_contact(&start.request, start.flow)?;
+        let (mut contact, _) = parse_contact(&start.request, start.flow)?;
+        contact.q = private_contact.q;
         let registration = Registration {
             aor: start.principal.clone(),
             call_id: tx.call_id.to_owned(),
@@ -413,6 +416,7 @@ impl Owner {
             Entry {
                 start,
                 registration,
+                methods: private_contact.methods,
                 auth_consumed: false,
                 auth_expires_at: None,
                 transformed: None,
@@ -542,6 +546,7 @@ impl Owner {
                 ContactMetadata {
                     flow_id: Some(entry.start.flow),
                     received: Some(entry.start.peer),
+                    methods: entry.methods.clone(),
                     ..Default::default()
                 },
             );
@@ -1580,6 +1585,98 @@ mod tests {
             registrar
                 .lookup(3, "sip:alice.blue@lab.invalid")
                 .unwrap()
+                .is_empty()
+        );
+    }
+    #[test]
+    fn confirmed_contacts_keep_private_preferences_for_routing() {
+        let mut owner = Owner::new(2).unwrap();
+        let mut registrar =
+            Registrar::new(Limits::default(), &["sip:alice.blue@lab.invalid"]).unwrap();
+        let mut devices = device::Store::new(4).unwrap();
+        for (flow_id, preference, methods) in [(9, "0.2", "INVITE"), (10, "0.8", "OPTIONS")] {
+            let now = 1 + (flow_id - 9) * 4;
+            let mut initial = start(flow());
+            initial.flow = NonZeroU64::new(flow_id).unwrap();
+            initial.push = None;
+            let raw = String::from_utf8(initial.request.serialize())
+                .unwrap()
+                .replace(
+                    "Call-ID: synthetic",
+                    &format!("Call-ID: synthetic-{flow_id}"),
+                )
+                .replace(
+                    "alice@client.invalid",
+                    &format!("alice{flow_id}@client.invalid"),
+                )
+                .replace(
+                    ";expires=60",
+                    &format!(";expires=60;q={preference};methods=\"{methods}\""),
+                );
+            initial.request =
+                Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+            let id = owner
+                .begin(now, initial, "token".into(), |_, _, _, _, _| Ok(()))
+                .unwrap();
+            let transformed = owner.authenticated(now + 1, 10, 7, output(id)).unwrap();
+            let sent = forwarded(&transformed);
+            let wire = String::from_utf8(sent.serialize()).unwrap();
+            assert!(!wire.contains(";q="));
+            assert!(!wire.contains(";methods="));
+            owner.stage(id, now + 1, 7, sent.clone()).unwrap();
+            assert_eq!(
+                registrar
+                    .lookup(now + 1, "sip:alice.blue@lab.invalid")
+                    .unwrap()
+                    .len(),
+                (flow_id - 9) as usize
+            );
+            let ok = response(
+                &sent,
+                200,
+                "Contact: <sip:alice@proxy.invalid>;expires=40\r\nExpires: 40\r\n",
+            );
+            let done = owner
+                .complete(
+                    Context {
+                        id,
+                        now: now + 2,
+                        wall: 11,
+                        revision: 7,
+                        peer: "127.0.0.1:5060".parse().unwrap(),
+                    },
+                    &ok,
+                    &mut registrar,
+                    &mut devices,
+                )
+                .unwrap();
+            let reply = String::from_utf8(done.response.serialize()).unwrap();
+            assert!(!reply.contains(";q="));
+            assert!(!reply.contains(";methods="));
+        }
+        let all = registrar
+            .snapshot(7, "sip:alice.blue@lab.invalid", None)
+            .unwrap();
+        assert_eq!(
+            all.bindings.iter().map(|b| b.binding.q).collect::<Vec<_>>(),
+            [800, 200]
+        );
+        let invite = registrar
+            .snapshot(7, "sip:alice.blue@lab.invalid", Some("INVITE"))
+            .unwrap();
+        assert_eq!(invite.bindings.len(), 1);
+        assert_eq!(invite.bindings[0].binding.q, 200);
+        assert_eq!(invite.bindings[0].metadata.methods, ["INVITE"]);
+        let options = registrar
+            .snapshot(7, "sip:alice.blue@lab.invalid", Some("OPTIONS"))
+            .unwrap();
+        assert_eq!(options.bindings.len(), 1);
+        assert_eq!(options.bindings[0].binding.q, 800);
+        assert!(
+            registrar
+                .snapshot(7, "sip:alice.blue@lab.invalid", Some("BYE"))
+                .unwrap()
+                .bindings
                 .is_empty()
         );
     }
