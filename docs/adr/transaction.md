@@ -87,6 +87,11 @@ PRACK transactions and their cached replies.
 The [two-PBX lab](../../lab/prack-fork/README.md) checks both winner
 directions. The [UDP wire probe](../../scripts/prack_fork_wire.py)
 also covers two successful dialogs, serial launch and redirection.
+The [UDP fork media profile](rtpengine.md#prack-after-an-early-answer)
+also supports bodyless PRACK. Learning from a reliable 183 with SDP
+waits for the committed relay rewrite. The caller request sequence
+retains the highest admitted PRACK CSeq for that dialog, while the ACK
+still uses the original INVITE CSeq. A sibling has its own sequence.
 Drain calls using reliable provisional responses before rolling back
 to a release that only handles single-backend PRACK.
 

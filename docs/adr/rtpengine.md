@@ -237,5 +237,23 @@ original SDP or omit the body. A final arriving during relay processing
 waits for the same result. A changed SDP fails closed. A negative final
 retires the early mapping and invalidates its cached provisional response.
 The [two-target lab](../../lab/media-fork/README.md) exercises early media,
-crossed successes, late answers and cleanup. This scope excludes PRACK
-negotiation, downstream forking proxies and migration of relay sessions.
+crossed successes, late answers and cleanup. Downstream forking proxies
+and migration of relay sessions remain outside this profile.
+
+### PRACK after an early answer
+
+For an offered UDP INVITE in the single-dialog-per-peer fork profile,
+a reliable provisional with SDP can establish an early route only after
+the relay answer commits and the rewritten response survives branch
+selection. Pending, abandoned and failed answers confer no route. Native
+[PRACK correlation](transaction.md#reliable-responses-from-multiple-backends)
+requires the peer, dialog identity and sequence of the emitted response.
+RSeq and caller CSeq can coincide on the two branches.
+
+An identical retransmission reuses the cached rewritten response. A
+subsequent reliable provisional with the same SDP uses the committed
+rewrite with its own headers. Changed SDP cannot trigger another answer
+or replay an earlier 183. Finalization drops the early reply and SDP
+state. A PRACK and its response must both be bodyless in this profile.
+They cannot negotiate another offer or issue any relay command. Drain
+reliable early dialogs before reverting to a signaling-only release.
