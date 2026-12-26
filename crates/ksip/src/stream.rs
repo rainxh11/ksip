@@ -63,10 +63,21 @@ impl StreamServers {
         config: &StreamConfig,
         stopping: Arc<AtomicBool>,
     ) -> io::Result<(Self, ProxyInput)> {
+        Self::start_proxy_with_ids(config, stopping, Arc::new(AtomicU64::new(1)))
+    }
+    /// Share a nonzero, monotonically allocated flow-ID namespace with other listeners.
+    pub fn start_proxy_with_ids(
+        config: &StreamConfig,
+        stopping: Arc<AtomicBool>,
+        ids: Arc<AtomicU64>,
+    ) -> io::Result<(Self, ProxyInput)> {
+        if ids.load(Ordering::Acquire) == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "zero flow ID"));
+        }
         let (sender, receiver) = mpsc::sync_channel(256);
         let proxy = ProxySender {
             sender,
-            next_id: Arc::new(AtomicU64::new(1)),
+            next_id: ids,
         };
         Ok((
             Self::start_inner(config, stopping, Some(proxy))?,
@@ -244,7 +255,9 @@ fn serve_proxy(
     };
     let Ok(id) = proxy
         .next_id
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |id| {
+            if id == 0 { None } else { id.checked_add(1) }
+        })
     else {
         return;
     };
@@ -314,6 +327,49 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpStream;
+
+    #[test]
+    fn proxy_listeners_share_nonzero_flow_ids() {
+        let config = StreamConfig {
+            tcp_listen: Some("127.0.0.1:0".parse().unwrap()),
+            tls: None,
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        assert!(
+            StreamServers::start_proxy_with_ids(
+                &config,
+                Arc::clone(&stop),
+                Arc::new(AtomicU64::new(0))
+            )
+            .is_err()
+        );
+        let ids = Arc::new(AtomicU64::new(1));
+        let (first, a) =
+            StreamServers::start_proxy_with_ids(&config, Arc::clone(&stop), Arc::clone(&ids))
+                .unwrap();
+        let (second, b) =
+            StreamServers::start_proxy_with_ids(&config, Arc::clone(&stop), Arc::clone(&ids))
+                .unwrap();
+        let _first_peer = TcpStream::connect(first.addresses()[0]).unwrap();
+        let _second_peer = TcpStream::connect(second.addresses()[0]).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let (mut first_id, mut second_id) = (None, None);
+        while first_id.is_none() || second_id.is_none() {
+            if let Some(ProxyEvent::Open { id, .. }) = a.try_recv() {
+                first_id = Some(id);
+            }
+            if let Some(ProxyEvent::Open { id, .. }) = b.try_recv() {
+                second_id = Some(id);
+            }
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_ne!(first_id, second_id);
+        assert!(first_id.unwrap() > 0 && second_id.unwrap() > 0);
+        stop.store(true, Ordering::Release);
+        first.join();
+        second.join();
+    }
 
     fn request(method: &str, uri: &str, via: &str) -> Vec<u8> {
         format!("{method} {uri} SIP/2.0\r\nVia: SIP/2.0/{via} 127.0.0.1:5061;branch=z9hG4bK-test\r\nFrom: <sip:a@localhost>;tag=1\r\nTo: <sip:b@localhost>\r\nCall-ID: lab\r\nCSeq: 1 {method}\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n").into_bytes()
