@@ -101,6 +101,24 @@ fn retransmission_is_suppressed_and_timeout_is_cached() {
     );
     assert_eq!(e.tick(32500).len(), 1);
 }
+
+#[test]
+fn originating_generation_stays_live_until_its_dialog_expires() {
+    let mut e = engine();
+    e.set_active_generation(7);
+    let (id, _, forwarded) = route(&mut e);
+    assert!(e.transaction_or_dialog_live(id, 7, 10));
+    assert!(!e.transaction_or_dialog_live(id, 8, 10));
+    e.receive(response(&forwarded, 200, "OK"), addr("127.0.0.1:5070"), 20);
+    e.tick(32_021);
+    assert!(e.transaction_generation(id).is_none());
+    assert!(e.transaction_or_dialog_live(id, 7, 32_021));
+    assert!(!e.transaction_or_dialog_live(TransactionId(id.0 + 1), 7, 32_021));
+    assert!(!e.transaction_or_dialog_live(id, 8, 32_021));
+    assert!(!e.transaction_or_dialog_live(id, 7, 3_600_020));
+    e.tick(3_600_020);
+    assert!(!e.transaction_or_dialog_live(id, 7, 3_600_020));
+}
 #[test]
 fn cancel_pending_invalidates_revision() {
     let mut e = engine();

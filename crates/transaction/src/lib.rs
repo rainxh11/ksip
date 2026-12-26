@@ -948,6 +948,17 @@ impl Engine {
             .find(|t| t.id == id)
             .map(|t| t.generation)
     }
+
+    /// Check one native transaction and the dialogs it originated. Callers
+    /// must select the owning engine/flow and advance its timers first.
+    pub fn transaction_or_dialog_live(&self, id: TransactionId, generation: u64, now: u64) -> bool {
+        self.transactions
+            .iter()
+            .any(|tx| tx.id == id && tx.generation == generation)
+            || self.dialogs.iter().any(|dialog| {
+                dialog.media_id == id && dialog.generation == generation && now < dialog.expires
+            })
+    }
     /// Select an explicitly configured next hop for an unchanged pending initial
     /// transaction. The caller owns any reservation and must release it if the
     /// subsequent completion does not start a branch.
