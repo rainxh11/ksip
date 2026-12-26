@@ -64,6 +64,7 @@ enum Route {
     Incoming,
     Offline(Option<u64>),
     Resume(ParkingResume),
+    LiveFork(u64),
 }
 enum Grant {
     Allow,
@@ -237,6 +238,8 @@ impl PolicyWorker {
         let mut active = self.active.write().map_err(|_| SubmitError::Unavailable)?;
         if !compatible(&active, &generation)
             || (active.has_deferred_policy() && !generation.has_deferred_policy())
+            || (active.has_late_fork_policy() && !generation.has_late_fork_policy())
+            || (active.has_live_fork_policy() && !generation.has_live_fork_policy())
         {
             return Err(SubmitError::Invalid);
         }
@@ -384,9 +387,52 @@ impl PolicyWorker {
         generation: Arc<Generation>,
         resume: Option<ParkingResume>,
     ) -> Result<(), SubmitError> {
+        self.submit_registered_route(
+            id, revision, request, peer, authenticated, active_user, deadline, generation,
+            resume.map_or(Route::Incoming, Route::Resume),
+        )
+    }
+
+    /// Authorize an additional live branch using the transaction's pinned policy.
+    /// The owner must recheck transaction and registration revisions before commit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_live_fork(
+        &self,
+        id: u64,
+        revision: u64,
+        request: &Message,
+        peer: SocketAddr,
+        authenticated: bool,
+        active_user: Option<&str>,
+        deadline: Instant,
+        generation: Arc<Generation>,
+        registration_revision: u64,
+    ) -> Result<(), SubmitError> {
+        if registration_revision == 0 || !generation.has_live_fork_policy() {
+            return Err(SubmitError::Invalid);
+        }
+        self.submit_registered_route(
+            id, revision, request, peer, authenticated, active_user, deadline, generation,
+            Route::LiveFork(registration_revision),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_registered_route(
+        &self,
+        id: u64,
+        revision: u64,
+        request: &Message,
+        peer: SocketAddr,
+        authenticated: bool,
+        active_user: Option<&str>,
+        deadline: Instant,
+        generation: Arc<Generation>,
+        route: Route,
+    ) -> Result<(), SubmitError> {
         self.check_generation(&generation)?;
         let now = Instant::now();
-        if let Some(p) = &resume
+        if let Route::Resume(p) = &route
             && (p.expires < deadline
                 || (p.late_fork
                     && (!generation.has_late_fork_policy()
@@ -430,6 +476,8 @@ impl PolicyWorker {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
             || active_user != Some(user)
+            || (matches!(route, Route::LiveFork(_))
+                && uri != &format!("sip:{user}@{}", self.domain))
         {
             return Err(SubmitError::Invalid);
         }
@@ -439,7 +487,7 @@ impl PolicyWorker {
             deadline,
             method: "INVITE",
             uri: format!("sip:{user}@{}", self.domain),
-            route: resume.map_or(Route::Incoming, Route::Resume),
+            route,
             generation,
         })
     }
@@ -644,6 +692,19 @@ fn evaluate(policy: &Policy, job: &Job) -> Option<Grant> {
     {
         return None;
     }
+    if let Route::LiveFork(registration_revision) = &job.route {
+        let input = Admission {
+            generation: job.generation.id,
+            request_uri: job.uri.clone(),
+            revision: job.revision,
+            registration_revision: *registration_revision,
+        };
+        return matches!(
+            runtime.authorize_live_fork(init, &input),
+            Ok(Resolution::Append)
+        )
+        .then_some(Grant::Allow);
+    }
     if !runtime.has_deferred_policy() {
         return Some(Grant::Allow);
     }
@@ -700,6 +761,7 @@ fn evaluate(policy: &Policy, job: &Job) -> Option<Grant> {
             Some(Grant::Allow)
         }
         Route::Incoming | Route::Outgoing => Some(Grant::Allow),
+        Route::LiveFork(_) => None,
     }
 }
 
@@ -720,6 +782,55 @@ mod tests {
             assert!(Instant::now() < deadline, "policy worker timed out");
             std::thread::yield_now();
         }
+    }
+    #[test]
+    #[ignore = "requires components from lab/parking/build-generations.sh"]
+    fn live_fork_requires_both_grants_and_preserves_exports() {
+        let dir = std::path::PathBuf::from(std::env::var_os("KSIP_PARKING_GENERATION_OUTPUT").unwrap());
+        let init = Initialization {
+            generation: 1,
+            config_json: b"{}".to_vec(),
+            config_digest: "fixture".into(),
+            state_schema: 1,
+        };
+        let stage = |name: &str, id| {
+            Generation::stage(&std::fs::read(dir.join(format!("{name}.wasm"))).unwrap(), &init, id).unwrap()
+        };
+        let allow = stage("typed-live-allow", 1);
+        let deny = stage("typed-live-deny", 2);
+        let trap = stage("typed-live-trap", 3);
+        let late = stage("typed-fork-allow", 4);
+        let deferred = stage("typed-allow", 5);
+        let worker = PolicyWorker::new(Config {
+            runtime: Arc::new(Runtime::compile(&std::fs::read(dir.join("typed-live-allow.wasm")).unwrap()).unwrap()),
+            initialization: Arc::new(init),
+            workers: 1,
+            capacity: 4,
+            domain: "local.sip".into(),
+            upstream: "127.0.0.1:5090".parse().unwrap(),
+            grant: true,
+        }).unwrap();
+        assert_eq!(worker.set_generation(late.clone()), Err(SubmitError::Invalid));
+        assert_eq!(worker.set_generation(deferred), Err(SubmitError::Invalid));
+        let request = message("INVITE", "sip:m-alice.blue@local.sip");
+        let peer = "127.0.0.1:5090".parse().unwrap();
+        let deadline = || Instant::now() + Duration::from_secs(3);
+        for (id, generation, expected) in [(1, allow.clone(), true), (2, deny, false), (3, trap, false)] {
+            worker.submit_live_fork(id, 7, &request, peer, true, Some("m-alice.blue"), deadline(), generation, 9).unwrap();
+            let timeout = deadline();
+            let (completion, saved) = loop {
+                if let Some(result) = worker.try_recv_parking() { break result; }
+                assert!(Instant::now() < timeout, "policy worker timed out");
+                std::thread::yield_now();
+            };
+            assert_eq!(completion, Completion { id, revision: 7, allow: expected });
+            assert!(saved.is_none());
+        }
+        assert_eq!(worker.submit_live_fork(4, 7, &request, peer, true, Some("m-alice.blue"), deadline(), late, 9), Err(SubmitError::Invalid));
+        assert_eq!(worker.submit_live_fork(4, 7, &request, peer, true, Some("m-alice.blue"), deadline(), allow.clone(), 0), Err(SubmitError::Invalid));
+        assert_eq!(worker.submit_live_fork(4, 7, &request, peer, false, Some("m-alice.blue"), deadline(), allow.clone(), 9), Err(SubmitError::Invalid));
+        let noncanonical = message("INVITE", "sip:m-alice.blue@LOCAL.SIP");
+        assert_eq!(worker.submit_live_fork(4, 7, &noncanonical, peer, true, Some("m-alice.blue"), deadline(), allow, 9), Err(SubmitError::Invalid));
     }
     #[test]
     #[ignore = "requires the two test components from lab/parking/build-generations.sh"]
