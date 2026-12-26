@@ -23,6 +23,77 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+- Orchestrator, clean archive `4c2cf9c`. The initial format gate at
+  `0782f93` exited 1 on module order. Linux Docker `forge fmt --all`
+  corrected it. These commands ran with 0xtlt Forge 0.2.2 in
+  `ksip-dev:0.2.2` on the corrected archive. All exited 0.
+
+  | Command | Result |
+  |---|---|
+  | `forge fmt --all -- --check` | Clean |
+  | `forge clippy --locked --offline --workspace --all-targets --all-features -- -D warnings` | Clean |
+  | `forge test --locked --offline --workspace --all-features --quiet` | 603 passed, 13 reserved for separate runs |
+  | `forge test --offline --locked -p ksip -p ksip-ws-edge --all-features -- --ignored --test-threads=1` | 8 passed with actual components |
+  | `forge test --offline --locked -p ksip-media --lib -- --ignored --test-threads=1` | 2 passed with the relay in `lab/media/compose.yml` |
+  | `forge test --offline --locked -p ksip-media --test rtp_flow -- --ignored --test-threads=1` | 3 passed with `lab/media/rtp-flow.compose.yml` |
+  | `forge build --offline --locked -p ksip --features browser-edge` | Built the server for the process checks below |
+  | `python3 scripts/access_server_wire.py` | 21/21 |
+  | `python3 scripts/topology_wire.py` | 14/14 |
+  | `python3 scripts/parking_wire.py` | 13/13 |
+  | `python3 lab/parking/reload_wire.py` | 6/6 |
+
+  Total 616 Forge tests and 54 separate process scenarios. The isolated
+  component run used the validated location, host conformance, WS policy
+  and parking allow/deny artifacts from `5788723` with unchanged Rust SDK
+  and WIT sources. Relay tests used internal Compose networks that were
+  removed after testing. The PCMU and PCMA tests exchanged actual RTP.
+  Tests drove branch creation, cancellation and losing-branch cleanup
+  directly while checking that the winning branch retained media.
+- Media owners, `7ed0088`, `0fcf9e3`, `3d4b911` and `5a77aa2`.
+  Native media dispatch checks ownership and retains bounded evidence
+  of unsent work. Ambiguous delivery cannot release a reservation as
+  unsent. Enabling SIP forks with media still requires end-to-end evidence
+  for early SDP, extra dialog tags, multiple late 2xx, fanout bounds and
+  cleanup on real downstream targets.
+- Topology owner, `0782f93`. The opt-in `access.hide_via_topology`
+  profile reserves capacity before admission and hides lower Via hops.
+  Correlation and the pinned peer guard restoration, including CANCEL
+  and authenticated retries. Extra forged Via hops fail closed. This
+  profile excludes push and parking. Record-Route, From, To, Call-ID and
+  SDP remain visible. The broader topology group remains open.
+- Cluster owner, `ef77e35`, [single-host bridge](../lab/cluster-sip/README.md).
+  The process tests cover local peer identity, allowed scopes, atomic
+  checkpoints and invalidation on peer loss. Recovery requires an external
+  epoch fence and a fresh authoritative snapshot. The bridge has no live
+  SIP registrar integration. Cross-node delivery, failover and rolling
+  deployment remain open.
+- Orchestrator, private VPS, clean `e9084ad`. The multistage
+  `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:access .`
+  produced Alpine 3.24.3, UID/GID 10001, image ID
+  `sha256:2a241fbbcfa1dae5691b8f9a665ff8b3bc00cafbd0541a23b987a233af755a12`.
+  The VPS matched the local image. Only the edge was recreated after
+  checking for active calls. This deployment predates the later Via,
+  cluster and maintenance changes.
+
+  The ignored Saylo harness ran `Invoke-KsipCalls.ps1 -Scenario all`,
+  exit 0. Browser peers exchanged audio. Headless Android passed 6/6
+  covering foreground answer and decline, FCM wake answer and decline,
+  and attended and unattended transfers. Both transfers passed audio
+  and mute checks. On wake answer the caller received 95, 0 and 97
+  packets before, during and after mute. FCM accepted two invitations
+  and two cancellations. Four PBX re-INVITEs completed 100/200/ACK.
+  Android returned 403 on an early UPDATE.
+
+  Without a restart, `Invoke-KsipCalls.ps1 -Scenario 'attended transfer'`
+  exited 0 with audio and mute on both legs and two successful PBX
+  re-INVITEs. Crossed BYEs saw 491 and 403. Both runs ended with zero
+  active Asterisk calls and channels. Across the runs, 9/9 WebSocket
+  handshakes succeeded with no registration, contact-update or ambiguous
+  destination warnings. Some secondary-destination calls were denied.
+  The successful rerun leaves the earlier intermittent Android inbound
+  audio failure unexplained. The private fixture changes and earlier
+  failures are retained below for comparison.
+
 - Media owners and orchestrator, [browser media lab](../lab/media-browser/README.md).
   Clean `2ae348c` passed twice. After the host switched to native media
   work dispatch, clean `5a77aa2` passed on the multistage non-root Alpine

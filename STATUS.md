@@ -8,42 +8,33 @@ earlier table below covers a narrower lab release. Its scores do not carry
 over to the replacement roadmap. The current checkout no longer includes the
 CI workflow used for the earlier release.
 
-The orchestrator's latest [replacement ledger](docs/replacement-progress.md)
-credits 30 of 32 source groups (93.75%) and 26 integrated groups (81.25%).
-On clean `5a77aa2`, a Chromium caller and a synthetic PCMU endpoint
-decoded audio in both directions via KSIP and RTPengine. The relay
-released the session after BYE. Media on forked calls remains disabled.
-The optional typed 0.2 profile passed its real-component and process gates
-for a single trusted UDP proxy. The existing 0.1 profile remains the default.
-The orchestrator's clean Docker Forge gate at `e9084ad` passed formatting,
-strict Clippy and 583 tests with 13 ignored, exit 0. The same build passed
-21 access cases, including overlapping sockets on a single mobile device.
-The `62c2642` process gate passed idle, active and timed-out maintenance
-drains. All six signed parking reload scenarios passed on the
-clean `68365e3` build. The CDR process gate
-passed clean restart and blocked startup after a crash during a call.
-The received-UDP registrar and SIPp call gate passed on the non-root Alpine image built
-from `546da83`. Strict reference replay still differs on the 180 sent
-after caller cancellation. The preceding combined revision `5457664`
-passed 19 access scenarios, 13 parking scenarios and the isolated UDP CDR
-process gate. The synthetic ledger cannot guarantee billing completeness.
-Direct UDP registration
-recovery requires a trusted external generation. Staged relay edits,
-two-Asterisk drain and native RTPengine branch cleanup have separate live
-lab evidence. The private Saylo browser peers decoded audio in both
-directions. Both `596b1ab` and `6330d2b` passed all six Android scenarios
-with zero active Asterisk calls afterward. The newer release completed
-all three observed PBX re-INVITEs. The ledger records the private fixture
-changes, invalid WebSocket key handling and client-side early UPDATE denial.
-The `c6f7c66` diagnostic build identified a second problem. Asterisk
-removed the dynamic contact on a same-second expiry update. With matched
-rows enabled in the private Asterisk DSN, the same build passed browser
-audio and all six Android scenarios in one run. Both wake scenarios
-registered twice in a single second, with zero registration errors.
-Both wakes passed again on repeat. The repeat suite finished 5/6 because
-Android had no inbound audio statistics during the attended-transfer call.
-An isolated transfer retry later failed before ringing with an ambiguous
-PBX destination. Reproducibility remains an open gate.
+The orchestrator credits 30 of 32 source groups (93.75%) and 26 integrated
+groups (81.25%). See the [ledger](docs/replacement-progress.md) for scope,
+owners, commands, exit codes and previous failures.
+
+- Clean `4c2cf9c` passed Linux Docker formatting and strict Clippy with
+  Forge 0.2.2. All 603 standard tests passed. All 13 tests requiring
+  components or real relays passed in separate runs. The same revision
+  passed 54 process scenarios for access, Via privacy, parked calls and
+  signed reloads. These checks ran independently of the private VPS.
+- The private Saylo VPS runs the non-root Alpine build of `e9084ad`.
+  Browser audio and all six Android cases passed in one run. A second
+  attended transfer passed without restarting KSIP. Both runs ended
+  with zero active Asterisk calls and channels. Earlier runs showed
+  intermittent inbound audio loss. Client rejection of an early UPDATE
+  and errors on crossing BYEs still need investigation.
+- Chromium and a synthetic PCMU peer exchanged audio via KSIP and
+  RTPengine at `5a77aa2`. Media on forked SIP calls remains disabled.
+  The two-Asterisk lab and the browser media lab exercise separate paths.
+- Signed generation recovery, maintenance drain, the CDR outbox and
+  received-tuple registration have scoped single-owner evidence.
+  Recovery relies on external fencing. The outbox requires reconciliation
+  after an uncertain write. Cluster snapshots have process tests only.
+
+Next gates include the strict post-CANCEL 180 replay difference, complete
+topology protection, multi-branch media and late successful responses,
+and remote registration delivery and failure recovery on two live servers.
+The VPS still needs a repeatability run on a release containing those changes.
 
 ## Initial lab release (historical)
 
