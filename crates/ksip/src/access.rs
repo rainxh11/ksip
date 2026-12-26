@@ -1,4 +1,5 @@
 //! Pending upstream registrations. Network I/O and authentication stay with the caller.
+pub mod registration;
 pub mod wire;
 use ksip_registrar::{Changes, CommittedRegistration, ContactMetadata, Registrar, Registration};
 use ksip_sip::{Message, StartLine};
