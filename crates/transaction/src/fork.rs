@@ -291,6 +291,203 @@ impl Engine {
         vec![send(peer, &message)]
     }
 
+    /// Commit two distinct, host-authorized live WS contacts as one fork.
+    /// The caller must recheck authorization, registrar bindings and flow liveness
+    /// synchronously before calling and dispatch actions only after this returns.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fork_live_invite(
+        &mut self,
+        id: TransactionId,
+        revision: u64,
+        qualified_user: &str,
+        mobile_user: &str,
+        legs: [(flow::Endpoint, &str, SocketAddr); 2],
+        now: u64,
+    ) -> Vec<Action> {
+        if self.media_enabled
+            || self.config.alternate.is_some()
+            || self.transactions.len() >= self.config.max_transactions
+            || self.forks.iter().any(|group| group.contains(id))
+            || legs[0].1 == legs[1].1
+            || legs[0].0.peer() == legs[1].0.peer()
+            || legs[0].0.flow() == legs[1].0.flow()
+        {
+            return vec![];
+        }
+        let Some(next_id) = self.next_id.checked_add(1) else {
+            return vec![];
+        };
+        let Some(primary) = self.transactions.iter().find(|tx| {
+            tx.id == id
+                && tx.revision == revision
+                && tx.key.method == "INVITE"
+                && Some(tx.source) == self.config.trusted_ingress
+                && tx.admission.is_none()
+                && tx.forwarded.is_none()
+                && tx.last_status.is_none()
+                && tx.operation_deadline.is_none()
+                && !tx.operation_attempted
+                && !tx.relay_attempted
+                && !tx.cancel_pending
+                && !tx.cancel_sent
+                && !tx.timed_out
+                && !tx.timer_c_cancelled
+                && !tx.reserved
+                && now < tx.deadline
+        }) else {
+            return vec![];
+        };
+        let Some(next_revision) = revision.checked_add(1) else {
+            return vec![];
+        };
+        let new_endpoints = legs
+            .iter()
+            .filter(|(endpoint, _, _)| !self.reliable_endpoints.contains(endpoint))
+            .count();
+        if self.reliable_endpoints.len().saturating_add(new_endpoints) > 128 {
+            return vec![];
+        }
+        let sibling_id = TransactionId(self.next_id);
+        let branch = self.branch(sibling_id);
+        let route = self.proxy_uri();
+        let mut messages = Vec::with_capacity(2);
+        for (index, (endpoint, contact, advertised)) in legs.iter().enumerate() {
+            let flow::Endpoint::Reliable {
+                peer,
+                transport: flow::ReliableTransport::Ws | flow::ReliableTransport::Wss,
+                id: flow_id,
+            } = *endpoint
+            else {
+                return vec![];
+            };
+            if !ksip_sip::valid_uri(contact, "INVITE")
+                || peer.port() == 0
+                || peer == self.config.advertised
+                || Some(peer) == self.config.trusted_ingress
+                || self.disconnected_endpoints.contains(endpoint)
+                || self
+                    .reliable_endpoints
+                    .iter()
+                    .any(|e| (e.peer() == peer || e.flow() == Some(flow_id)) && *e != *endpoint)
+                || (!self.reliable_endpoints.contains(endpoint) && self.references_peer(peer))
+            {
+                return vec![];
+            }
+            let branch_name = if index == 0 { &primary.branch } else { &branch };
+            let Ok(wire) = primary.original.forward_request_on(
+                &self.config.advertised.to_string(),
+                branch_name,
+                Some(contact),
+                Some(&route),
+                endpoint.via_transport(),
+            ) else {
+                return vec![];
+            };
+            let Some(message) = parked_native::mapped_parked_message(
+                &wire,
+                *endpoint,
+                qualified_user,
+                mobile_user,
+                *advertised,
+                self.config.advertised,
+            ) else {
+                return vec![];
+            };
+            messages.push(message);
+        }
+        let (endpoint, contact, _) = legs[1];
+        let peer = endpoint.peer();
+        let message = &messages[1];
+        let sibling = Transaction {
+            id: sibling_id,
+            generation: primary.generation,
+            revision: 1,
+            key: primary.key.clone(),
+            original: primary.original.clone(),
+            source: primary.source,
+            source_endpoint: primary.source_endpoint,
+            source_reliable: primary.source_reliable,
+            destination: Some(peer),
+            destination_endpoint: Some(endpoint),
+            admission: None,
+            received_proof: None,
+            branch,
+            forwarded: Some(message.clone()),
+            digest: None,
+            cached: None,
+            last_status: None,
+            deadline: primary.deadline,
+            retransmit: None,
+            interval: T1,
+            cancel_pending: false,
+            cancel_sent: false,
+            cancel_message: None,
+            cancel_retransmit: None,
+            cancel_deadline: None,
+            cancel_invite_deadline: None,
+            cancel_interval: T1,
+            server_retransmit: None,
+            server_interval: T1,
+            timed_out: false,
+            timer_c_cancelled: false,
+            reserved: false,
+            refresh: None,
+            access_update: None,
+            early_access_update_cseq: 0,
+            early_access_tag: None,
+            early_access_ambiguous: false,
+            recovery_attempted: false,
+            relay_attempted: true,
+            operation_attempted: false,
+            operation_deadline: None,
+            media_pending: None,
+            media_offered: false,
+            media_failed: false,
+            media_cleanup_at: None,
+            media_deleted: false,
+            media_to_tag: None,
+            delayed: None,
+            fork_answers: Vec::new(),
+        };
+        let group = ForkGroup {
+            primary: id,
+            alternate: sibling_id,
+            parallel: true,
+            alternate_started: true,
+            cancelled: false,
+            accepted: false,
+            complete: false,
+            cached: primary.cached.clone(),
+            provisional_owner: None,
+            uri: contact.to_owned(),
+            candidates: Vec::new(),
+            expires: now.saturating_add(2 * TIMER_C + 3 * LIFETIME),
+        };
+        self.next_id = next_id;
+        for (endpoint, _, _) in legs {
+            if !self.reliable_endpoints.contains(&endpoint) {
+                self.reliable_endpoints.push(endpoint);
+            }
+        }
+        let primary = self
+            .transactions
+            .iter_mut()
+            .find(|tx| tx.id == id)
+            .expect("staged primary");
+        primary.destination = Some(legs[0].0.peer());
+        primary.destination_endpoint = Some(legs[0].0);
+        primary.forwarded = Some(messages[0].clone());
+        primary.relay_attempted = true;
+        primary.revision = next_revision;
+        primary.retransmit = None;
+        self.transactions.push(sibling);
+        self.forks.push(group);
+        vec![
+            send(legs[0].0.peer(), &messages[0]),
+            send(legs[1].0.peer(), &messages[1]),
+        ]
+    }
+
     pub(super) fn fork_start(
         &mut self,
         id: TransactionId,

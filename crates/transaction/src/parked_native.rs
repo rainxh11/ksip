@@ -523,6 +523,119 @@ mod tests {
             now,
         )
     }
+    fn live_routing(e: &mut Engine) -> (TransactionId, u64) {
+        let raw = String::from_utf8(invite().serialize())
+            .unwrap()
+            .replace("sip:100@sip.lab.invalid", "sip:m-test.t@sip.lab.invalid");
+        assert!(e.authorize_uri_user("m-test.t"));
+        e.receive(
+            Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap(),
+            addr("127.0.0.1:5061"),
+            0,
+        )
+        .actions
+        .iter()
+        .find_map(|a| match a {
+            Action::Route { id, revision, .. } => Some((*id, *revision)),
+            _ => None,
+        })
+        .unwrap()
+    }
+
+    fn live_legs() -> [(flow::Endpoint, &'static str, SocketAddr); 2] {
+        [
+            (
+                endpoint(),
+                "sip:m-test@first.invalid;transport=ws",
+                addr("127.0.0.1:8080"),
+            ),
+            (
+                second_endpoint(),
+                "sip:m-test@second.invalid;transport=wss",
+                addr("127.0.0.1:8081"),
+            ),
+        ]
+    }
+
+    #[test]
+    fn live_fork_commits_two_mapped_branches_in_order() {
+        let mut e = engine();
+        let (id, revision) = live_routing(&mut e);
+        let actions = e.fork_live_invite(id, revision, "m-test.t", "m-test", live_legs(), 1);
+        assert_eq!(actions.len(), 2);
+        let first = sent(&actions[0]);
+        let second = sent(&actions[1]);
+        assert!(matches!(&actions[0], Action::Send { peer, .. } if *peer == endpoint().peer()));
+        assert!(
+            matches!(&actions[1], Action::Send { peer, .. } if *peer == second_endpoint().peer())
+        );
+        assert!(
+            matches!(first.start_line(), StartLine::Request { uri, .. } if uri == live_legs()[0].1)
+        );
+        assert!(
+            matches!(second.start_line(), StartLine::Request { uri, .. } if uri == live_legs()[1].1)
+        );
+        assert_ne!(
+            first.via_chain().unwrap()[0],
+            second.via_chain().unwrap()[0]
+        );
+        assert_eq!(
+            first.header_values("contact").next(),
+            Some("<sip:m-test@127.0.0.1:8080;transport=ws>")
+        );
+        assert_eq!(
+            second.header_values("contact").next(),
+            Some("<sip:m-test@127.0.0.1:8081;transport=wss>")
+        );
+        assert_eq!(e.transactions.len(), 2);
+        assert_eq!(e.transactions[0].revision, revision + 1);
+        assert_eq!(e.transactions[0].generation, e.transactions[1].generation);
+        assert_eq!(e.forks.len(), 1);
+        assert!(e.forks[0].parallel && e.forks[0].alternate_started);
+        assert!(
+            e.fork_live_invite(id, revision, "m-test.t", "m-test", live_legs(), 2)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn live_fork_rejects_atomically_and_leaves_route_available() {
+        let mut e = engine();
+        let (id, revision) = live_routing(&mut e);
+        let next_id = e.next_id;
+        let deadline = e.transactions[0].deadline;
+        let mut duplicate_flow = live_legs();
+        duplicate_flow[1].0 = endpoint();
+        let mut duplicate_contact = live_legs();
+        duplicate_contact[1].1 = duplicate_contact[0].1;
+        let mut invalid_listener = live_legs();
+        invalid_listener[1].2 = addr("127.0.0.1:0");
+        for (rev, qualified, legs, now) in [
+            (revision + 1, "m-test.t", live_legs(), 1),
+            (revision, "wrong.t", live_legs(), 1),
+            (revision, "m-test.t", duplicate_flow, 1),
+            (revision, "m-test.t", duplicate_contact, 1),
+            (revision, "m-test.t", invalid_listener, 1),
+            (revision, "m-test.t", live_legs(), deadline),
+        ] {
+            assert!(
+                e.fork_live_invite(id, rev, qualified, "m-test", legs, now)
+                    .is_empty()
+            );
+            assert_eq!(e.next_id, next_id);
+            assert_eq!(e.transactions.len(), 1);
+            assert_eq!(e.transactions[0].revision, revision);
+            assert!(e.transactions[0].forwarded.is_none());
+            assert!(e.forks.is_empty());
+            assert!(!e.reliable_endpoints.contains(&endpoint()));
+            assert!(!e.reliable_endpoints.contains(&second_endpoint()));
+        }
+        assert!(
+            !e.complete_route(id, revision, RouteDecision::Failed, 1)
+                .is_empty()
+        );
+    }
+
     #[test]
     fn append_stages_distinct_mapped_branch_and_preserves_primary() {
         let mut e = engine();
