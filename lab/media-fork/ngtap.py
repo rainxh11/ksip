@@ -28,12 +28,14 @@ def packet(data, src, dst):
             if command in ('offer', 'answer', 'delete') and isinstance(branch, str) and len(branch) <= 128:
                 if len(pending) >= 32:
                     pending.clear()
-                pending[cookie] = (command, branch)
+                pending[cookie] = (command, branch, value.get('call-id') == 'ksip-fork-' + branch,
+                                   'to-tag' in value)
         elif src == '172.29.98.13' and dst == '172.29.98.10' and cookie in pending:
-            command, branch = pending.pop(cookie)
+            command, branch, isolated, tagged = pending.pop(cookie)
             result = value.get('result')
             if result in ('ok', 'error'):
-                out.sendto(json.dumps({'command': command, 'branch': branch, 'result': result}).encode(), ('172.29.98.20', 19002))
+                out.sendto(json.dumps({'command': command, 'branch': branch, 'result': result,
+                                       'isolated': isolated, 'tagged': tagged}).encode(), ('172.29.98.20', 19002))
     except (ValueError, UnicodeError, json.JSONDecodeError):
         return
 

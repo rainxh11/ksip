@@ -60,6 +60,15 @@ def ng_query(call_id):
         return json.loads(payload)
 
 
+def relay_id(branch):
+    return 'ksip-fork-' + branch
+
+
+def absent(branch):
+    result = ng_query(relay_id(branch))
+    return result.get('result') == 'error' and 'unknown call-id' in result.get('error-reason', '').lower()
+
+
 class Lab:
     def __init__(self):
         self.sip = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -104,6 +113,7 @@ class Lab:
                 if message.get('ready') is True:
                     self.tap_ready = True
                 elif message.get('command') in ('offer', 'answer', 'delete'):
+                    assert message.get('isolated') is True, 'shared or unexpected relay call identity'
                     self.operations.append(message)
 
     def wait(self, condition, error, timeout=8):
@@ -128,6 +138,19 @@ class Lab:
 
     def operation(self, command, branch):
         return any(o.get('command') == command and o.get('branch') == branch and o.get('result') == 'ok' for o in self.operations)
+
+    def teardown(self, a, b, both):
+        for branch, answered in [(a, True), (b, both)]:
+            self.wait(lambda: any(o['command'] == 'delete' and o['branch'] == branch
+                                  and not o['tagged'] and o['result'] == 'ok' for o in self.operations),
+                      'sealed branch cleanup missing', 38)
+            ops = [(o['command'], o['tagged'], o['result']) for o in self.operations if o['branch'] == branch]
+            expected = [('offer', False, 'ok')]
+            if answered:
+                expected.extend([('answer', True, 'ok'), ('delete', True, 'ok')])
+            expected.append(('delete', False, 'ok'))
+            assert ops == expected, f'unexpected relay operations {ops}'
+            assert absent(branch), 'relay session survives final cleanup'
 
 
 def main():
@@ -157,6 +180,8 @@ def main():
     a, b = control('a'), control('b')
     assert a['branch'] != b['branch'] and a['port'] != b['port'], 'fork branches did not receive independent offers'
     lab.wait(lambda: lab.operation('offer', a['branch']) and lab.operation('offer', b['branch']), 'successful branch-specific NG offers not observed')
+    for leg in (a, b):
+        assert ng_query(relay_id(leg['branch'])).get('result') == 'ok', 'missing independent offer'
     control('a', '180'); control('b', '180')
     lab.wait(lambda: lab.reply(180, 'INVITE'), 'no provisional response')
     scenario = os.environ.get('KSIP_MEDIA_FORK_SCENARIO', 'baseline')
@@ -207,7 +232,8 @@ def main():
             assert any(e['event'] == 'ACK' and ';tag=fork-' + name in e['to']
                        for e in state['timeline']), 'dialog ACK identity mismatch'
         assert not lab.operation('delete', a['branch']) and not lab.operation('delete', b['branch']), 'answered branch deleted before BYE'
-        assert ng_query(call[0]).get('result') == 'ok', 'relay session missing after both answers'
+        assert second_port != lab.port, 'two answered branches share a caller port'
+        assert all(ng_query(relay_id(leg['branch'])).get('result') == 'ok' for leg in (a, b)), 'relay session missing after both answers'
         lab.port = second_port
         lab.wait(lambda: lab.loser >= 10 and control('b')['received'] >= 10, 'second bidirectional media missing')
         lab.sip.sendto(request('BYE', call, f'z9hG4bK-bye-b-{nonce}', second_to,
@@ -218,7 +244,8 @@ def main():
             for text in lab.responses), 'second dialog BYE/200 missing')
         lab.wait(lambda: lab.operation('delete', b['branch']), 'second branch delete missing', 38)
         assert not lab.operation('delete', a['branch']), 'remaining branch deleted prematurely'
-        assert ng_query(call[0]).get('result') == 'ok', 'remaining relay session lost'
+        assert ng_query(relay_id(a['branch'])).get('result') == 'ok', 'remaining relay session lost'
+        assert absent(b['branch']), 'second relay session survived BYE'
         lab.port = media_port(final)
         before = (lab.winner, control('a')['received'])
         lab.wait(lambda: lab.winner > before[0] + 10 and control('a')['received'] > before[1] + 10,
@@ -230,7 +257,7 @@ def main():
             and field(text, 'To') == dialog_to and field(text, 'Call-ID') == call[0] for text in lab.responses),
             'remaining dialog BYE/200 missing')
         lab.wait(lambda: lab.operation('delete', a['branch']), 'remaining branch delete missing', 38)
-        lab.wait(lambda: 'unknown call-id' in ng_query(call[0]).get('error-reason', '').lower(), 'relay call remains after both BYEs')
+        lab.teardown(a['branch'], b['branch'], True)
         for name in ('a', 'b'):
             state = control(name)
             assert sum(e['event'] == 'BYE' for e in state['timeline']) == 1, 'unexpected BYE count'
@@ -250,19 +277,13 @@ def main():
     lab.wait(lambda: control('b')['sent'] >= 20, 'loser did not probe deleted relay port')
     lab.wait(lambda: lab.winner > before[0] + 10 and control('a')['received'] > before[1] + 10, 'winner media stopped after loser cleanup')
     assert lab.loser == 0 and control('b')['received'] == 0, 'unanswered loser unexpectedly carried RTP'
-    assert ng_query(call[0]).get('result') == 'ok', 'winner relay session lost'
+    assert ng_query(relay_id(a['branch'])).get('result') == 'ok', 'winner relay session lost'
+    assert absent(b['branch']), 'loser relay session survived branch delete'
     print(f'PASS two offers, loser CANCEL/487/delete, ongoing winner PCMU caller-rx={lab.winner} peer-rx={control("a")["received"]}', flush=True)
     lab.sip.sendto(request('BYE', call, f'z9hG4bK-bye-{nonce}', dialog_to, target.group(1), route, cseq=2), KSIP)
     lab.wait(lambda: lab.reply(200, 'BYE') and 'BYE' in control('a')['events'], 'winner BYE/200 missing')
     lab.wait(lambda: lab.operation('delete', a['branch']), 'successful winner branch NG delete not observed', 38)
-    end = time.monotonic() + 8
-    while time.monotonic() < end:
-        result = ng_query(call[0])
-        if result.get('result') == 'error' and 'unknown call-id' in result.get('error-reason', '').lower():
-            break
-        lab.step()
-    else:
-        raise AssertionError('relay call remains after winner BYE')
+    lab.teardown(a['branch'], b['branch'], False)
     print('PASS winner BYE/200, branch delete and relay call absence', flush=True)
 
 
