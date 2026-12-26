@@ -9,6 +9,16 @@ socket with a nonzero port; the default is `127.0.0.1:5090`. Set it explicitly
 to the isolated lab's PBX address. The policy worker must be configured with the
 same domain and socket, and requires an explicit grant.
 
+Set `KSIP_WS_DEFERRED=1` in the SDK container to include the
+[typed mobile policy](../../wit/deferred/policy.wit). The default build
+retains the earlier router ABI. The typed build also needs
+`wit/deferred/policy.wit`. The build script stages a combined world in a
+temporary directory. The guest retains versioned admission state and checks
+the qualified mobile URI, generation, revisions, schema and remaining
+time before authorizing one registered binding. The native host selects
+and revalidates that binding. Test the compiled file in the KSIP development
+container with `forge run --offline --locked -p ksip-runtime --bin failure_conformance -- --access-deferred PATH`.
+
 From the repository root, in a Linux shell:
 
 ```sh

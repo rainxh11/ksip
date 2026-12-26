@@ -85,8 +85,49 @@ now fail at delivery. Drain active calls and waits before replacing the
 process, including on rollback. Keep the matching previous image and
 policy together. Rolling back to a host without this check also removes
 the second authorization. This profile handles one identified offline
-device. It does not add a typed continuation event or append branches
-to an arbitrary active fork.
+device. It cannot append branches to an arbitrary active fork.
+
+## Typed registration continuations
+
+A strict routing component can additionally export
+[`ksip:deferred/policy@0.1.0`](../../wit/deferred/policy.wit). The two
+normal routing grants above remain required. The optional interface
+allows the guest to remember its decision across a wait and to distinguish
+an authenticated wake from a registration that won the lookup race.
+
+1. After the offline grant, `admit` receives the generation, canonical
+   Request-URI, native transaction revision and registration baseline.
+   Returning no continuation refuses the wait. The schema must match
+   initialization and the state must fit in 256 bytes. An invalid
+   continuation or refusal produces 403 without a push.
+2. The host holds that state under its existing wait ID and generation
+   lease. After registration and the inbound grant, `resume` receives
+   the saved state, generation, URI, wait revision, current registration
+   revision, trigger and remaining wait time in milliseconds. Its only
+   choices are append and deny. A denial or error with a current proof
+   follows the existing 503 and cancellation path.
+3. A grant authorizes only the single binding proposed by the owner.
+   No flow, Contact, transaction handle, credential or alternate target
+   crosses the interface. The owner repeats the native checks before
+   delivering a branch and releases the saved state on wait closure.
+
+Each callback runs in a new initialized Wasmtime instance with the strict
+runtime limits. No request resource is active. Two invocations can occur
+within one policy job and share its two-second acceptance deadline.
+The guest cannot extend the native wait, resume a terminal transaction
+or replay committed effects. A policy trap cannot trigger legacy fallback.
+
+The first typed generation can activate while older waits drain using
+their original policy. Live replacement of a typed generation by a
+component lacking the interface is rejected before publication. Unknown
+versions and malformed exports in this namespace are rejected at load.
+For process replacement, verify the image and component together. An
+older host can ignore an extra component export. The access deployment
+must retain a matching host and guest for rollback.
+
+The interface covers a local mobile registration event. It does not
+provide durable wait recovery, guest-selected deadlines, rearming,
+multi-device selection or terminal callbacks.
 
 ## In-dialog requests
 
