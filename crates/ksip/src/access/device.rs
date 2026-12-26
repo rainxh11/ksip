@@ -58,6 +58,7 @@ struct Entry {
     expires_at: u64,
     identity_expires_at: u64,
     revision: u64,
+    confirmed_revision: u64,
     registration_revision: u64,
 }
 #[derive(Clone, PartialEq, Eq)]
@@ -249,6 +250,7 @@ impl Store {
                 expires_at: expiry,
                 identity_expires_at,
                 revision,
+                confirmed_revision: revision,
                 registration_revision,
             },
         );
@@ -439,6 +441,32 @@ impl Store {
         self.last_now = now;
         Ok(events)
     }
+    /// Return the current inactive event for the most recently confirmed eligible
+    /// mobile identity in scope. The caller must separately verify registrar
+    /// state and pin the selected event under its serialization boundary.
+    pub fn latest_inactive(&self, now: u64, tenant: &str, aor: &str) -> Option<DeviceEvent> {
+        if now < self.last_now || !valid(tenant, 128) || !valid(aor, 512) {
+            return None;
+        }
+        self.entries
+            .iter()
+            .filter(|(_, entry)| {
+                entry.tenant == tenant
+                    && entry.aor == aor
+                    && entry.flow.is_none()
+                    && entry.identity_expires_at > now
+                    && matches!(&entry.device_key, DeviceKey::Mobile(key) if valid(key, 256))
+            })
+            .max_by_key(|(_, entry)| entry.confirmed_revision)
+            .map(|(device, entry)| DeviceEvent {
+                tenant: entry.tenant.clone(),
+                aor: entry.aor.clone(),
+                device: *device,
+                revision: entry.revision,
+                registration_revision: entry.registration_revision,
+                active: false,
+            })
+    }
     /// Verify an exact retained offline mobile event. This checks the stored
     /// registration revision only; callers must separately recheck any registrar
     /// state needed for their operation under the same owner boundary.
@@ -585,6 +613,80 @@ mod tests {
             contact,
             flow,
         }
+    }
+    #[test]
+    fn latest_inactive_uses_confirmation_order_and_current_scoped_proof() {
+        let aor = "sip:a@lab.invalid";
+        let first_contact = "sip:a@one.invalid";
+        let second_contact = "sip:a@two.invalid";
+        let first_flow = NonZeroU64::new(401).unwrap();
+        let second_flow = NonZeroU64::new(402).unwrap();
+        let refreshed_flow = NonZeroU64::new(403).unwrap();
+        let mut registrar = Registrar::new(Limits::default(), &[aor]).unwrap();
+        let mut store = Store::new(4).unwrap();
+        let rev = register(&mut registrar, aor, first_contact, first_flow, 1, 1);
+        let first = store
+            .confirm(
+                1,
+                claim("t", aor, "one", first_contact, first_flow),
+                rev,
+                &mut registrar,
+            )
+            .unwrap();
+        let rev = register(&mut registrar, aor, second_contact, second_flow, 2, 2);
+        let second = store
+            .confirm(
+                2,
+                claim("t", aor, "two", second_contact, second_flow),
+                rev,
+                &mut registrar,
+            )
+            .unwrap();
+        assert!(store.latest_inactive(2, "t", aor).is_none());
+        registrar.invalidate_flow(3, second_flow).unwrap();
+        let second_offline = store
+            .invalidate_flow(3, second_flow, &mut registrar)
+            .unwrap()
+            .remove(0);
+        registrar.invalidate_flow(4, first_flow).unwrap();
+        let first_offline = store
+            .invalidate_flow(4, first_flow, &mut registrar)
+            .unwrap()
+            .remove(0);
+        let selected = store.latest_inactive(4, "t", aor).unwrap();
+        assert!(selected == second_offline && selected.device == second.device);
+        assert!(store.recheck_inactive(4, &selected));
+        assert!(store.latest_inactive(3, "t", aor).is_none());
+        assert!(store.latest_inactive(4, "other", aor).is_none());
+        assert!(store.latest_inactive(4, "t", "sip:b@lab.invalid").is_none());
+        assert!(store.latest_inactive(4, "", aor).is_none());
+
+        let rev = register(&mut registrar, aor, first_contact, refreshed_flow, 3, 5);
+        let refreshed = store
+            .confirm_existing_mobile(
+                5,
+                claim("t", aor, "one", first_contact, refreshed_flow),
+                rev,
+                &mut registrar,
+            )
+            .unwrap();
+        assert!(refreshed.device == first.device);
+        assert!(!store.recheck_inactive(5, &first_offline));
+        registrar.invalidate_flow(6, refreshed_flow).unwrap();
+        let refreshed_offline = store
+            .invalidate_flow(6, refreshed_flow, &mut registrar)
+            .unwrap()
+            .remove(0);
+        let selected = store.latest_inactive(6, "t", aor).unwrap();
+        assert!(selected == refreshed_offline && store.recheck_inactive(6, &selected));
+        store.revoke(7, "t", aor, "one").unwrap();
+        assert!(!store.recheck_inactive(7, &selected));
+        assert!(store.latest_inactive(7, "t", aor).unwrap() == second_offline);
+        assert!(
+            store
+                .latest_inactive(3 + IDENTITY_RETENTION, "t", aor)
+                .is_none()
+        );
     }
     #[test]
     fn proof_rechecks_scope_revision_expiry_and_flow() {
@@ -1008,6 +1110,7 @@ mod tests {
             .unwrap();
         assert!(!store.recheck_inactive(2, browser_offline));
         assert!(store.recheck_inactive(2, mobile_offline));
+        assert!(store.latest_inactive(2, "t", aor).unwrap() == *mobile_offline);
         assert!(!store.entries.contains_key(&browser.device));
         assert!(store.entries.contains_key(&mobile.device));
         assert!(matches!(
@@ -1037,6 +1140,7 @@ mod tests {
                 .device
                 == mobile.device
         );
+        assert!(store.latest_inactive(3, "t", aor).is_none());
         assert!(
             store
                 .recheck(3, &next, &mut registrar, |f| f == next_flow)
