@@ -95,6 +95,7 @@ pub struct Job {
     via_branch: Option<String>,
     wire_call_id: Option<String>,
     policy: Option<Policy>,
+    reconcile_delete: bool,
 }
 pub enum Begin {
     Dispatch(Job),
@@ -123,11 +124,46 @@ struct Session {
     to_tag: Option<String>,
     sealed: bool,
 }
+impl Session {
+    fn confirmed_delete(&self, request: &Request) -> bool {
+        if request.action != Action::Delete || request.to_tag.is_none() {
+            return false;
+        }
+        let mut offer = false;
+        let mut answer = false;
+        for record in &self.records {
+            if same_identity(&record.request, request) {
+                continue;
+            }
+            if record.deferred
+                || record.request.id != request.id
+                || record.request.generation != request.generation
+                || record.request.call_id != request.call_id
+                || record.request.from_tag != request.from_tag
+                || record.result.as_ref().is_none_or(|completion| {
+                    completion.unsent
+                        || !matches!(&completion.result, Ok(Some(body)) if !body.is_empty())
+                })
+            {
+                return false;
+            }
+            match record.request.action {
+                Action::Offer if !offer && record.request.to_tag.is_none() => offer = true,
+                Action::Answer if !answer && record.request.to_tag == request.to_tag => {
+                    answer = true
+                }
+                _ => return false,
+            }
+        }
+        offer && answer && self.to_tag == request.to_tag
+    }
+}
 pub struct Sessions {
     config: Config,
     sessions: HashMap<SessionKey, Session>,
     nonce: u64,
     fork_mode: bool,
+    independent: bool,
 }
 #[derive(Clone, Copy)]
 pub struct Client {
@@ -188,6 +224,7 @@ impl Sessions {
             sessions: HashMap::new(),
             nonce: hasher.finish(),
             fork_mode: false,
+            independent: true,
         })
     }
     /// Reserve a unique operation before external I/O. Caller handles queue limits.
@@ -382,6 +419,8 @@ impl Sessions {
         if deferred {
             Ok(Begin::Deferred)
         } else {
+            let reconcile_delete =
+                self.independent && !self.fork_mode && session.confirmed_delete(&request);
             Ok(Begin::Dispatch(Job {
                 request: Box::new(request),
                 token,
@@ -390,6 +429,7 @@ impl Sessions {
                 via_branch: None,
                 wire_call_id: None,
                 policy,
+                reconcile_delete,
             }))
         }
     }
@@ -429,14 +469,20 @@ impl Sessions {
                 .find(|r| r.deferred && r.result.is_none())
         {
             record.deferred = false;
+            let request = record.request.clone();
+            let token = record.token;
+            let policy = record.policy.clone();
+            let reconcile_delete =
+                self.independent && !self.fork_mode && session.confirmed_delete(&request);
             next = Some(Job {
-                request: Box::new(record.request.clone()),
-                token: record.token,
-                cookie: format!("k{:016x}{:016x}", self.nonce, record.token),
+                request: Box::new(request),
+                token,
+                cookie: format!("k{:016x}{token:016x}", self.nonce),
                 config: self.config,
                 via_branch: None,
                 wire_call_id: None,
-                policy: record.policy.clone(),
+                policy,
+                reconcile_delete,
             });
         }
         Some(Finished { completion, next })
@@ -558,6 +604,7 @@ impl BranchSessions {
             }
             let mut session = Sessions::new(self.config)?;
             session.fork_mode = self.fork_mode;
+            session.independent = false;
             let mut result = session.begin_with_policy(request, policy)?;
             if let Begin::Dispatch(job) = &mut result {
                 job.via_branch = Some(branch.to_owned());
@@ -711,6 +758,19 @@ struct NgReply {
     error_reason: Option<String>,
     warning: Option<String>,
 }
+#[derive(Serialize)]
+struct NgQuery<'a> {
+    command: &'static str,
+    #[serde(rename = "call-id")]
+    call_id: &'a str,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NgAbsent {
+    result: String,
+    #[serde(rename = "error-reason")]
+    error_reason: String,
+}
 impl Client {
     pub fn new(config: Config) -> Result<Self, Error> {
         if !valid_config(config) {
@@ -718,10 +778,25 @@ impl Client {
         }
         Ok(Self { config })
     }
-    /// Exactly one UDP send; any failure after send is indeterminate and never retried.
+    /// Send each effect once. A narrowly eligible uncertain delete may be
+    /// reconciled by one read-only query; no allocating or deleting effect repeats.
     pub fn execute(&self, job: Job) -> Completion {
         let (result, unsent) = match self.prepare(&job) {
-            Ok((socket, packet)) => (self.exchange(&job, socket, &packet), false),
+            Ok((socket, packet)) => {
+                let result = self.exchange(&job, socket, &packet);
+                let result = if result == Err(Error::Indeterminate)
+                    && job.reconcile_delete
+                    && job.request.action == Action::Delete
+                    && job.via_branch.is_none()
+                    && job.wire_call_id.is_none()
+                    && self.deleted_call_absent(&job)
+                {
+                    Ok(None)
+                } else {
+                    result
+                };
+                (result, false)
+            }
             Err(error) => (Err(error), true),
         };
         Completion {
@@ -808,6 +883,10 @@ impl Client {
         if packet.len() > MAX_PACKET {
             return Err(Error::Invalid);
         }
+        Ok((self.socket()?, packet))
+    }
+
+    fn socket(&self) -> Result<UdpSocket, Error> {
         let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))
             .map_err(|_| Error::Unavailable)?;
         socket
@@ -816,7 +895,39 @@ impl Client {
         socket
             .set_read_timeout(Some(Duration::from_millis(self.config.timeout_ms)))
             .map_err(|_| Error::Unavailable)?;
-        Ok((socket, packet))
+        socket
+            .set_write_timeout(Some(Duration::from_millis(self.config.timeout_ms)))
+            .map_err(|_| Error::Unavailable)?;
+        Ok(socket)
+    }
+
+    fn deleted_call_absent(&self, job: &Job) -> bool {
+        // The reserved job cookie includes the unpredictable session nonce.
+        // One query per one-shot job gives a fresh cookie in a disjoint namespace.
+        let cookie = format!("q{}", job.cookie);
+        let Ok(body) = serde_json::to_vec(&NgQuery {
+            command: "query",
+            call_id: &job.request.call_id,
+        }) else {
+            return false;
+        };
+        let mut packet = cookie.as_bytes().to_vec();
+        packet.push(b' ');
+        packet.extend(body);
+        let Ok(socket) = self.socket() else {
+            return false;
+        };
+        if socket.send(&packet).ok() != Some(packet.len()) {
+            return false;
+        }
+        let mut response = vec![0; MAX_PACKET + 1];
+        let Ok(length) = socket.recv(&mut response) else {
+            return false;
+        };
+        if length > MAX_PACKET {
+            return false;
+        }
+        absent_reply(&response[..length], &cookie)
     }
     fn exchange(
         &self,
@@ -888,6 +999,18 @@ impl Client {
         .map_err(|_| Error::Indeterminate)?;
         Ok(Some(rewritten))
     }
+}
+
+fn absent_reply(packet: &[u8], cookie: &str) -> bool {
+    let prefix = format!("{cookie} ");
+    let Some(body) = packet.strip_prefix(prefix.as_bytes()) else {
+        return false;
+    };
+    // serde's struct decoder also accepts positional sequences; only the
+    // observed NG JSON object is authoritative for this reconciliation.
+    body.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'{')
+        && serde_json::from_slice::<NgAbsent>(body)
+            .is_ok_and(|reply| reply.result == "error" && reply.error_reason == "Unknown call-id")
 }
 
 /// Strict synthetic single-audio PCMU SDP. All connection addresses are bound
@@ -1864,5 +1987,400 @@ mod tests {
         sessions.finish(c).unwrap();
         assert!(!sessions.forget_deleted("call-1", "caller"));
         assert!(sessions.forget_unsent("call-1", "caller"));
+    }
+
+    fn confirmed_plain(c: Config) -> Sessions {
+        let mut sessions = Sessions::new(c).unwrap();
+        let ip = "10.2.0.4".parse().unwrap();
+        for (action, revision) in [(Action::Offer, 1), (Action::Answer, 2)] {
+            let mut request = request(action, 1, ip);
+            request.revision = revision;
+            let Begin::Dispatch(job) = sessions.begin(request).unwrap() else {
+                panic!("expected operation")
+            };
+            sessions.finish(successful(job)).unwrap();
+        }
+        sessions
+    }
+
+    fn tagged_delete() -> Request {
+        let mut delete = request(Action::Delete, 1, "10.2.0.4".parse().unwrap());
+        // Native answer and subsequent dialog delete can share a revision.
+        delete.revision = 2;
+        delete.to_tag = Some("callee".into());
+        delete
+    }
+
+    #[test]
+    fn confirmed_plain_delete_query_preserves_immediate_and_deferred_job_identity() {
+        let (c, _) = config();
+        let mut sessions = confirmed_plain(c);
+        let delete = tagged_delete();
+        let Begin::Dispatch(job) = sessions.begin(delete.clone()).unwrap() else {
+            panic!("expected delete")
+        };
+        assert!(job.reconcile_delete);
+        assert!(job.request.as_ref() == &delete);
+        assert!(job.cookie.starts_with('k'));
+        let completion = Client::fail_unsent(job);
+        assert_eq!(
+            (completion.id, completion.revision, completion.generation),
+            (1, 2, 1)
+        );
+        assert!(sessions.finish(completion).is_some());
+
+        let mut sessions = Sessions::new(c).unwrap();
+        let ip = "10.2.0.4".parse().unwrap();
+        let Begin::Dispatch(offer) = sessions.begin(request(Action::Offer, 1, ip)).unwrap() else {
+            panic!()
+        };
+        sessions.finish(successful(offer)).unwrap();
+        let mut answer = request(Action::Answer, 1, ip);
+        answer.revision = 2;
+        let Begin::Dispatch(answer) = sessions.begin(answer).unwrap() else {
+            panic!()
+        };
+        assert!(matches!(
+            sessions.begin(delete.clone()),
+            Ok(Begin::Deferred)
+        ));
+        let job = sessions.finish(successful(answer)).unwrap().next.unwrap();
+        assert!(job.reconcile_delete);
+        assert!(job.request.as_ref() == &delete);
+        let completion = Client::fail_unsent(job);
+        assert_eq!(
+            (completion.id, completion.revision, completion.generation),
+            (1, 2, 1)
+        );
+        assert!(sessions.finish(completion).is_some());
+    }
+
+    #[test]
+    fn delete_query_requires_matching_owner_tag_and_successful_sent_prior_effects() {
+        let (c, _) = config();
+        for case in 0..7 {
+            let mut sessions = confirmed_plain(c);
+            let mut delete = tagged_delete();
+            let session = sessions.sessions.values_mut().next().unwrap();
+            match case {
+                0 => delete.id += 1,
+                1 => delete.generation += 1,
+                2 => delete.to_tag = None,
+                3 => {
+                    session.records.pop();
+                    session.to_tag = None;
+                }
+                4 => session.records[0].result.as_mut().unwrap().unsent = true,
+                5 => session.records[1].result.as_mut().unwrap().result = Err(Error::Indeterminate),
+                6 => session.records[0].result.as_mut().unwrap().result = Ok(None),
+                _ => unreachable!(),
+            }
+            let Begin::Dispatch(job) = sessions.begin(delete).unwrap() else {
+                panic!()
+            };
+            assert!(
+                !job.reconcile_delete,
+                "unexpected eligibility in case {case}"
+            );
+        }
+        let mut sessions = confirmed_plain(c);
+        let mut delete = tagged_delete();
+        delete.to_tag = Some("other".into());
+        assert!(matches!(sessions.begin(delete), Err(Error::Conflict)));
+    }
+
+    #[test]
+    fn deferred_cleanup_after_incomplete_or_failed_media_cannot_query() {
+        let (c, _) = config();
+        let ip = "10.2.0.4".parse().unwrap();
+        for answer_pending in [false, true] {
+            for succeeded in [false, true] {
+                if answer_pending && succeeded {
+                    continue;
+                }
+                let mut sessions = Sessions::new(c).unwrap();
+                let Begin::Dispatch(mut job) =
+                    sessions.begin(request(Action::Offer, 1, ip)).unwrap()
+                else {
+                    panic!()
+                };
+                if answer_pending {
+                    sessions.finish(successful(job)).unwrap();
+                    let mut answer = request(Action::Answer, 1, ip);
+                    answer.revision = 2;
+                    let Begin::Dispatch(answer) = sessions.begin(answer).unwrap() else {
+                        panic!()
+                    };
+                    job = answer;
+                }
+                assert!(matches!(
+                    sessions.begin(tagged_delete()),
+                    Ok(Begin::Deferred)
+                ));
+                let completion = if succeeded {
+                    successful(job)
+                } else {
+                    Client::fail_unsent(job)
+                };
+                let delete = sessions.finish(completion).unwrap().next.unwrap();
+                assert!(!delete.reconcile_delete);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_and_fork_branch_delete_jobs_never_query_including_deferred_cleanup() {
+        let (c, _) = config();
+        let ip = "10.2.0.4".parse().unwrap();
+        for fork in [false, true] {
+            for deferred in [false, true] {
+                let mut branches = if fork {
+                    BranchSessions::new_fork(c)
+                } else {
+                    BranchSessions::new(c)
+                }
+                .unwrap();
+                let Begin::Dispatch(offer) = branches
+                    .begin("branch-a", request(Action::Offer, 1, ip))
+                    .unwrap()
+                else {
+                    panic!()
+                };
+                branches.finish(successful(offer)).unwrap();
+                let mut answer = request(Action::Answer, 1, ip);
+                answer.revision = 2;
+                let Begin::Dispatch(answer) = branches.begin("branch-a", answer).unwrap() else {
+                    panic!()
+                };
+                let job = if deferred {
+                    assert!(matches!(
+                        branches.begin("branch-a", tagged_delete()),
+                        Ok(Begin::Deferred)
+                    ));
+                    branches.finish(successful(answer)).unwrap().next.unwrap()
+                } else {
+                    branches.finish(successful(answer)).unwrap();
+                    let Begin::Dispatch(delete) =
+                        branches.begin("branch-a", tagged_delete()).unwrap()
+                    else {
+                        panic!()
+                    };
+                    delete
+                };
+                assert!(!job.reconcile_delete);
+                assert_eq!(job.via_branch.as_deref(), Some("branch-a"));
+            }
+        }
+    }
+
+    #[test]
+    fn absence_reply_requires_exact_object_cookie_delimiter_and_fields() {
+        let cookie = "qk0123456789abcdef0000000000000001";
+        let absent = r#"{"result":"error","error-reason":"Unknown call-id"}"#;
+        assert!(absent_reply(
+            format!("{cookie} {absent}").as_bytes(),
+            cookie
+        ));
+        for body in [
+            r#"["error","Unknown call-id"]"#,
+            r#"{"result":"ok","error-reason":"Unknown call-id"}"#,
+            r#"{"result":"error","error-reason":"Unknown call-ID"}"#,
+            r#"{"result":"error","error-reason":"Unknown call-id","sdp":null}"#,
+            r#"{"result":"error","error-reason":"Unknown call-id","warning":null}"#,
+            r#"{"result":"error","error-reason":"Unknown call-id","extra":0}"#,
+            r#"{"result":"error","result":"error","error-reason":"Unknown call-id"}"#,
+            r#"{"result":"error","error-reason":"Unknown call-id","error-reason":"Unknown call-id"}"#,
+            r#"{"result":"error"}"#,
+            r#"{"result":"error","error-reason":null}"#,
+            r#"{"result":"error","error-reason":"Unknown call-id"}{}"#,
+            "{}",
+            "not-json",
+        ] {
+            assert!(!absent_reply(format!("{cookie} {body}").as_bytes(), cookie));
+        }
+        for prefix in [
+            format!("{cookie}x "),
+            format!("{cookie}\t"),
+            format!(" {cookie} "),
+            "wrong ".into(),
+        ] {
+            assert!(!absent_reply(
+                format!("{prefix}{absent}").as_bytes(),
+                cookie
+            ));
+        }
+    }
+
+    fn reconciled_delete(reply: Option<(&'static str, bool)>) -> Completion {
+        let (c, daemon) = config();
+        let mut sessions = confirmed_plain(c);
+        let Begin::Dispatch(job) = sessions.begin(tagged_delete()).unwrap() else {
+            panic!()
+        };
+        let token = job.token;
+        let server = thread::spawn(move || {
+            let mut packet = [0; MAX_PACKET + 1];
+            let (length, _delete_peer) = daemon.recv_from(&mut packet).unwrap();
+            let (cookie, body) = std::str::from_utf8(&packet[..length])
+                .unwrap()
+                .split_once(' ')
+                .unwrap();
+            let delete_cookie = cookie.to_owned();
+            assert!(delete_cookie.starts_with('k'));
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(body).unwrap()["command"],
+                "delete"
+            );
+            // Leave the successful DELETE reply missing; only read-only query
+            // may follow. It cannot leak tags, SDP or negotiation metadata.
+            let (length, query_peer) = daemon.recv_from(&mut packet).unwrap();
+            let (cookie, body) = std::str::from_utf8(&packet[..length])
+                .unwrap()
+                .split_once(' ')
+                .unwrap();
+            assert_eq!(cookie, format!("q{delete_cookie}"));
+            assert_ne!(cookie, delete_cookie);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(body).unwrap(),
+                serde_json::json!({"command":"query","call-id":"call-1"})
+            );
+            if let Some((body, matched)) = reply {
+                let cookie = if matched { cookie } else { "wrong" };
+                daemon
+                    .send_to(format!("{cookie} {body}").as_bytes(), query_peer)
+                    .unwrap();
+            }
+            assert!(
+                daemon.recv_from(&mut packet).is_err(),
+                "unexpected repeat delete/query"
+            );
+        });
+        let completion = Client::new(c).unwrap().execute(job);
+        assert_eq!(
+            (
+                completion.id,
+                completion.revision,
+                completion.generation,
+                completion.action
+            ),
+            (1, 2, 1, Action::Delete)
+        );
+        assert_eq!(completion.token, token);
+        assert!(!completion.unsent);
+        let result = completion.result.clone();
+        sessions.finish(completion.clone()).unwrap();
+        assert_eq!(sessions.forget_deleted("call-1", "caller"), result.is_ok());
+        server.join().unwrap();
+        completion
+    }
+
+    #[test]
+    fn lost_confirmed_plain_delete_reply_resolves_only_after_exact_absent_query() {
+        let completion = reconciled_delete(Some((
+            r#"{"result":"error","error-reason":"Unknown call-id"}"#,
+            true,
+        )));
+        assert_eq!(completion.result, Ok(None));
+    }
+
+    #[test]
+    fn ambiguous_positive_malformed_wrong_cookie_or_missing_query_stays_pinned() {
+        for reply in [
+            Some((r#"{"result":"ok"}"#, true)),
+            Some((
+                r#"{"result":"error","error-reason":"Unknown call-id"}"#,
+                false,
+            )),
+            Some((r#"{"result":"error","error-reason":"Other error"}"#, true)),
+            Some((r#"["error","Unknown call-id"]"#, true)),
+            Some((
+                r#"{"result":"error","error-reason":"Unknown call-id","warning":null}"#,
+                true,
+            )),
+            Some((
+                r#"{"result":"error","result":"error","error-reason":"Unknown call-id"}"#,
+                true,
+            )),
+            Some(("malformed", true)),
+            None,
+        ] {
+            assert_eq!(reconciled_delete(reply).result, Err(Error::Indeterminate));
+        }
+    }
+
+    #[test]
+    fn successful_or_explicit_remote_error_delete_does_not_query() {
+        for rejected in [false, true] {
+            let (c, daemon) = config();
+            let mut sessions = confirmed_plain(c);
+            let Begin::Dispatch(job) = sessions.begin(tagged_delete()).unwrap() else {
+                panic!()
+            };
+            assert!(job.reconcile_delete);
+            let server = thread::spawn(move || {
+                let mut packet = [0; MAX_PACKET];
+                let (length, peer) = daemon.recv_from(&mut packet).unwrap();
+                let (cookie, body) = std::str::from_utf8(&packet[..length])
+                    .unwrap()
+                    .split_once(' ')
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(body).unwrap()["command"],
+                    "delete"
+                );
+                let reply = if rejected {
+                    r#"{"result":"error","error-reason":"Rejected"}"#
+                } else {
+                    r#"{"result":"ok"}"#
+                };
+                daemon
+                    .send_to(format!("{cookie} {reply}").as_bytes(), peer)
+                    .unwrap();
+                assert!(daemon.recv_from(&mut packet).is_err(), "unexpected query");
+            });
+            let completion = Client::new(c).unwrap().execute(job);
+            assert_eq!(
+                completion.result,
+                if rejected {
+                    Err(Error::RemoteError)
+                } else {
+                    Ok(None)
+                }
+            );
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn eligible_delete_preparation_failure_or_worker_rejection_cannot_query() {
+        let (c, daemon) = config();
+        for rejected in [false, true] {
+            let mut sessions = confirmed_plain(c);
+            let Begin::Dispatch(job) = sessions.begin(tagged_delete()).unwrap() else {
+                panic!()
+            };
+            assert!(job.reconcile_delete);
+            let completion = if rejected {
+                Client::fail_unsent(job)
+            } else {
+                Client::new(Config {
+                    timeout_ms: c.timeout_ms + 1,
+                    ..c
+                })
+                .unwrap()
+                .execute(job)
+            };
+            assert!(completion.unsent);
+            assert_eq!(
+                completion.result,
+                if rejected {
+                    Err(Error::Unavailable)
+                } else {
+                    Err(Error::Invalid)
+                }
+            );
+        }
+        let mut packet = [0; MAX_PACKET];
+        assert!(daemon.recv_from(&mut packet).is_err());
     }
 }

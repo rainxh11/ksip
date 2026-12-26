@@ -2,9 +2,9 @@
 
 This slice uses a fixed private IPv4 RTPengine NG UDP endpoint and the NG JSON
 format. Each command has a fresh cookie, one UDP send, bounded packet and
-response sizes, and a bounded timeout. A response after an uncertain send is
-not retried; indeterminate sessions remain retained rather than being silently
-replayed. Worker queue rejection is recorded as definitely unsent. The
+response sizes, and a bounded timeout. KSIP never repeats an offer, answer
+or delete after an uncertain send. An unresolved operation keeps its
+reservation. Worker queue rejection is recorded as definitely unsent. The
 listener-owned session table sequences deferred deletion after an in-flight
 operation and bounds retained sessions.
 
@@ -31,8 +31,31 @@ The media profile is mutually exclusive with registrar, guest
 edits, named services and signed reload. Queued work invalidated by CANCEL or
 timeout must be suppressed before the worker sends it. During shutdown, queued
 work is stopped rather than starting new cleanup; RTPengine's external expiry
-is needed for any allocations that remain. An ambiguous delete remains in the
-journal until process restart.
+is needed for any allocations that remain. Any delete that remains ambiguous
+after the checks below stays in the in-memory journal until process restart.
+
+## Lost confirmation of a delete
+
+When a sent delete has an indeterminate result, KSIP can check the
+relay once for an independent session. The journal must establish a
+successful offer and a successful answer for the same transaction,
+generation and dialog tags. A pending delete is assessed when released
+for dispatch. Branch-specific calls and unresolved negotiations do not
+qualify. A definitive error from the relay is preserved.
+
+The worker sends one read-only NG query containing just the command and
+the original Call-ID to the configured endpoint. Its cookie uses the
+one-shot job identifier and session nonce with a separate prefix. A
+second network wait can add up to one query timeout to this worker's
+normal response wait. The SIP owner remains free to process other work.
+
+Only a matching reply containing exactly the JSON object fields
+`result = "error"` and `error-reason = "Unknown call-id"` establishes
+absence. This releases the reservation for that session. A live call,
+timeout, mismatched cookie, additional fields or malformed payload leaves
+the delete uncertain and the key unavailable. There is no new allocation
+or second delete in the recovery path. This check assumes a fixed trusted
+private relay and does not reconstruct state after a process restart.
 
 ## Expiry and definite non-delivery
 
