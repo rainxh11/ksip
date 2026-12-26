@@ -1413,7 +1413,7 @@ fn changed_final_sdp_fails_closed_and_cleans_early_tag() {
 
 #[test]
 fn negative_final_cleans_early_tag_without_confirming_dialog() {
-    let (mut engine, _, _ingress, peer, request) = same_branch_fixture();
+    let (mut engine, invite, ingress, peer, request) = same_branch_fixture();
     let staged = engine.receive(tagged_answer(&request, "loser", 183), peer, 3);
     let [Action::Media(answer)] = &staged.actions[..] else {
         panic!("early answer")
@@ -1428,12 +1428,26 @@ fn negative_final_cleans_early_tag_without_confirming_dialog() {
         4,
     );
     let negative = request.local_response(486, "Busy Here").unwrap();
+    assert!(
+        engine
+            .receive(invite.clone(), ingress, 4)
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Send { bytes, .. } if bytes.starts_with(b"SIP/2.0 183 ")))
+    );
     let result = engine.receive(
         Message::parse_datagram(&negative, &ksip_sip::ParseLimits::default()).unwrap(),
         peer,
         5,
     );
     assert!(result.actions.iter().any(|a| matches!(a, Action::Media(work) if work.phase == MediaPhase::Delete && work.to_tag.as_deref() == Some("loser"))));
+    assert!(
+        !engine
+            .receive(invite, ingress, 6)
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Send { bytes, .. } if bytes.starts_with(b"SIP/2.0 183 ")))
+    );
     assert!(engine.dialogs.is_empty());
 }
 

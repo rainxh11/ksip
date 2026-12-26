@@ -10,6 +10,7 @@ pub(crate) struct ForkGroup {
     pub accepted: bool,
     pub complete: bool,
     pub cached: Option<Vec<u8>>,
+    provisional_owner: Option<TransactionId>,
     pub uri: String,
     pub candidates: Vec<(TransactionId, u16, Vec<u8>)>,
     pub expires: u64,
@@ -329,6 +330,7 @@ impl Engine {
             accepted: false,
             complete: false,
             cached,
+            provisional_owner: None,
             uri,
             candidates: vec![],
             expires: now.saturating_add(2 * TIMER_C + 3 * LIFETIME),
@@ -519,8 +521,19 @@ impl Engine {
                 _ => None,
             }) {
                 self.forks[index].cached = Some(bytes);
+                self.forks[index].provisional_owner = Some(id);
             }
             return outcome;
+        }
+        // A sibling may still be ringing. Never replay a provisional SDP
+        // for the branch whose relay address has just been torn down.
+        if self.forks[index].provisional_owner == Some(id)
+            && (status >= 300 || outcome.actions.iter().any(
+                |action| matches!(action, Action::Media(work) if work.phase == MediaPhase::Delete)
+            ))
+        {
+            self.forks[index].cached = None;
+            self.forks[index].provisional_owner = None;
         }
         let Some(bytes) = outcome.actions.iter().find_map(|a| match a {
             Action::Send { peer, bytes } if *peer == source => Some(bytes.clone()),
@@ -530,6 +543,7 @@ impl Engine {
         };
         if status < 300 {
             self.forks[index].accepted = true;
+            self.forks[index].provisional_owner = None;
             self.forks[index].cached = Some(bytes.clone());
             if let Some(tx) = self
                 .transactions
@@ -593,6 +607,7 @@ impl Engine {
                 && let Some((_, _, response)) = self.forks[index].best().cloned()
             {
                 self.forks[index].cached = Some(response.clone());
+                self.forks[index].provisional_owner = None;
                 if let Some(tx) = self
                     .transactions
                     .iter_mut()

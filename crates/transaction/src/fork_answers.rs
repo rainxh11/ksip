@@ -90,16 +90,18 @@ impl Answer {
                 final_response,
                 ..
             } => {
-                if matches!(response.start_line(), StartLine::Response { status, .. } if *status >= 200)
+                if final_response.is_some()
+                    || matches!(response.start_line(), StartLine::Response { status, .. } if *status >= 200)
                 {
                     return Final::Pending;
                 }
-                if !message.body().is_empty() && message.body() != response.body() {
+                if !message.body().is_empty()
+                    && (message.body() != response.body()
+                        || message.with_sdp_body(message.body()).is_err())
+                {
                     return Final::Invalid;
                 }
-                if final_response.is_none() {
-                    *final_response = Some(Box::new(message));
-                }
+                *final_response = Some(Box::new(message));
                 Final::Pending
             }
             State::Ready {
