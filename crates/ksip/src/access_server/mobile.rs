@@ -138,7 +138,8 @@ impl Mobile {
             PushClient::isolated_lab(config.endpoint, &profile.allowed_sip_domain, key)
         }
         .map_err(|_| Error::Invalid)?;
-        let journal = FileJournal::open(&config.journal_path).map_err(|_| Error::Unavailable)?;
+        let journal = FileJournal::open_with_capacity(&config.journal_path, config.journal_max_ids)
+            .map_err(|_| Error::Unavailable)?;
         let worker = Worker::new(client).map_err(|_| Error::Unavailable)?;
         Ok(Some(Self {
             tenant,
@@ -152,6 +153,9 @@ impl Mobile {
             calls: HashSet::new(),
             owner: push::publication::Owner::new(worker, journal),
         }))
+    }
+    pub(super) fn journal_usage(&self) -> push::journal::Usage {
+        self.owner.journal_usage()
     }
     /// Includes ordinary REGISTER requests. The caller must use the returned
     /// sanitized message and original digest for transaction matching.

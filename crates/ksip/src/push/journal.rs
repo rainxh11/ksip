@@ -1,15 +1,15 @@
 //! Single-writer durable reservation journal. Records contain effect IDs only.
 //! Every accepted record is synchronized before its completion is published.
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashSet},
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, Read, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
     sync::mpsc::{self, Receiver, SyncSender, TrySendError},
     thread::{self, JoinHandle},
 };
-use sha2::{Digest, Sha256};
 
 const MAX_IDS: usize = 4096;
 const MAX_CAPACITY: usize = 1_048_576;
@@ -21,6 +21,22 @@ pub enum Error {
     Full,
     Unavailable,
 }
+/// Aggregate resource pressure. Counts include IDs still awaiting sync.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Usage {
+    pub records: usize,
+    pub held: usize,
+    pub limit: usize,
+    pub bytes_available: u64,
+    pub failed: bool,
+}
+impl Usage {
+    /// A native wake and its matching cancel require 70 and 72 bytes.
+    pub fn has_wake_space(self) -> bool {
+        self.records + self.held + 2 <= self.limit && self.bytes_available >= 142
+    }
+}
+
 pub struct Completion {
     pub id: String,
     pub result: Result<(), Error>,
@@ -42,7 +58,8 @@ pub struct FileJournal {
 struct KnownIds(BTreeSet<[u8; 32]>);
 impl KnownIds {
     fn contains(&self, id: &str) -> bool {
-        self.0.contains(&<[u8; 32]>::from(Sha256::digest(id.as_bytes())))
+        self.0
+            .contains(&<[u8; 32]>::from(Sha256::digest(id.as_bytes())))
     }
     fn insert(&mut self, id: &str) -> bool {
         self.0.insert(Sha256::digest(id.as_bytes()).into())
@@ -56,33 +73,26 @@ impl KnownIds {
 fn read_records(file: &mut File, max_ids: usize, max_file: u64) -> io::Result<(KnownIds, u64)> {
     let mut reader = BufReader::new(file);
     let mut known = KnownIds::default();
-    let mut record = [0u8; 129];
-    let mut len = 0usize;
+    let mut record = Vec::with_capacity(130);
     let mut bytes = 0u64;
-    let mut byte = [0u8; 1];
-    while reader.read(&mut byte)? != 0 {
-        bytes += 1;
+    loop {
+        record.clear();
+        let count = (&mut reader).take(130).read_until(b'\n', &mut record)?;
+        if count == 0 {
+            break;
+        }
+        bytes += count as u64;
         if bytes > max_file {
             return Err(io::Error::other("invalid journal file"));
         }
-        if byte[0] == b'\n' {
-            let id_len = if len > 0 && record[len - 1] == b'\r' { len - 1 } else { len };
-            let id = std::str::from_utf8(&record[..id_len])
-                .map_err(|_| io::Error::other("invalid journal record"))?;
-            if !valid_id(id) || known.len() >= max_ids || !known.insert(id) {
-                return Err(io::Error::other("invalid journal record"));
-            }
-            len = 0;
-        } else {
-            if len == record.len() {
-                return Err(io::Error::other("invalid journal record"));
-            }
-            record[len] = byte[0];
-            len += 1;
+        let line = record
+            .strip_suffix(b"\n")
+            .ok_or_else(|| io::Error::other("incomplete journal record"))?;
+        let id = std::str::from_utf8(line.strip_suffix(b"\r").unwrap_or(line))
+            .map_err(|_| io::Error::other("invalid journal record"))?;
+        if !valid_id(id) || known.len() >= max_ids || !known.insert(id) {
+            return Err(io::Error::other("invalid journal record"));
         }
-    }
-    if len != 0 {
-        return Err(io::Error::other("incomplete journal"));
     }
     Ok((known, bytes))
 }
@@ -110,7 +120,10 @@ impl FileJournal {
     /// Open a journal with a bounded lifetime capacity of 4096 to 1048576 IDs.
     pub fn open_with_capacity(path: &Path, max_ids: usize) -> io::Result<Self> {
         if !(MAX_IDS..=MAX_CAPACITY).contains(&max_ids) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid journal capacity"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid journal capacity",
+            ));
         }
         let max_file = (max_ids as u64) * 129;
         let parent = path
@@ -187,9 +200,14 @@ impl FileJournal {
             worker: Some(worker),
         })
     }
-    /// Return recorded IDs, reserved cancel slots, configured capacity, and failure state.
-    pub fn usage(&self) -> (usize, usize, usize, bool) {
-        (self.known.len(), self.cancel_slots.len(), self.max_ids, self.failed)
+    pub fn usage(&self) -> Usage {
+        Usage {
+            records: self.known.len(),
+            held: self.cancel_slots.len(),
+            limit: self.max_ids,
+            bytes_available: self.max_ids as u64 * 129 - self.journal_bytes - self.cancel_bytes,
+            failed: self.failed,
+        }
     }
     /// Nonblocking. Full/disconnected admission never submits a disk write.
     pub fn reserve(&mut self, id: &str) -> Result<(), Error> {
@@ -211,11 +229,18 @@ impl FileJournal {
         }
         let consumes_slot = self.cancel_slots.contains(id);
         let added_slots = usize::from(wake_cancel.is_some()) + 1 - usize::from(consumes_slot);
-        let consumed_bytes = if consumes_slot { id.len() as u64 + 1 } else { 0 };
-        let new_cancel_bytes = wake_cancel.as_ref().map_or(0, |cancel| cancel.len() as u64 + 1);
+        let consumed_bytes = if consumes_slot {
+            id.len() as u64 + 1
+        } else {
+            0
+        };
+        let new_cancel_bytes = wake_cancel
+            .as_ref()
+            .map_or(0, |cancel| cancel.len() as u64 + 1);
         if self.known.len() + self.cancel_slots.len() + added_slots > self.max_ids
-            || self.journal_bytes + self.cancel_bytes + id.len() as u64 + 1
-                + new_cancel_bytes - consumed_bytes > (self.max_ids as u64) * 129
+            || self.journal_bytes + self.cancel_bytes + id.len() as u64 + 1 + new_cancel_bytes
+                - consumed_bytes
+                > (self.max_ids as u64) * 129
             || self.outstanding >= QUEUE
         {
             return Err(Error::Full);
@@ -434,10 +459,25 @@ mod tests {
         fs::write(&path, b"first\r\nsecond\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let mut journal = FileJournal::open_with_capacity(&path, MAX_IDS + 1).unwrap();
-        assert_eq!(journal.usage(), (2, 0, MAX_IDS + 1, false));
+        assert_eq!(
+            journal.usage(),
+            Usage {
+                records: 2,
+                held: 0,
+                limit: MAX_IDS + 1,
+                bytes_available: (MAX_IDS as u64 + 1) * 129 - 14,
+                failed: false,
+            }
+        );
         assert_eq!(journal.reserve("first"), Err(Error::Duplicate));
         drop(journal);
-        for invalid in [b"first\r\nfirst\n".as_slice(), b"incomplete\r", b"bad\rvalue\n", b"\n", b"\xff\n"] {
+        for invalid in [
+            b"first\r\nfirst\n".as_slice(),
+            b"incomplete\r",
+            b"bad\rvalue\n",
+            b"\n",
+            b"\xff\n",
+        ] {
             fs::write(&path, invalid).unwrap();
             assert!(FileJournal::open(&path).is_err());
         }
@@ -463,6 +503,43 @@ mod tests {
         assert_eq!(recv(&mut journal).result, Ok(()));
         drop(journal);
         assert!(FileJournal::open(&path).is_ok());
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn crlf_byte_limit_protects_the_cancel_even_with_unused_record_slots() {
+        let dir = directory();
+        let path = dir.join("effects");
+        // 4094 maximum-width IDs, with 116 extra CR bytes: 142 bytes free.
+        let mut content = String::new();
+        for i in 0..4094 {
+            content.push_str(&format!("{i:0128}"));
+            if i < 116 {
+                content.push('\r');
+            }
+            content.push('\n');
+        }
+        fs::write(&path, &content).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let mut j = FileJournal::open(&path).unwrap();
+        assert_eq!(j.usage().bytes_available, 142);
+        assert!(j.usage().has_wake_space());
+        j.reserve(&effect("wake", 'a')).unwrap();
+        assert_eq!(j.usage().bytes_available, 0);
+        assert_eq!(j.usage().held, 1);
+        j.reserve(&effect("cancel", 'a')).unwrap();
+        assert_eq!(j.usage().held, 0);
+        assert_eq!(recv(&mut j).result, Ok(()));
+        assert_eq!(recv(&mut j).result, Ok(()));
+        drop(j);
+        assert_eq!(FileJournal::open(&path).unwrap().usage().bytes_available, 0);
+
+        content.insert(content.len() - 1, '\r');
+        fs::write(&path, content).unwrap();
+        let mut j = FileJournal::open(&path).unwrap();
+        assert!(!j.usage().has_wake_space());
+        assert_eq!(j.reserve(&effect("wake", 'a')), Err(Error::Full));
+        assert_eq!(j.usage().records, 4094);
+        drop(j);
         fs::remove_dir_all(dir).unwrap();
     }
     #[test]

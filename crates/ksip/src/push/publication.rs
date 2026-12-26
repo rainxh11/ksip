@@ -133,6 +133,9 @@ impl<A: Authenticator + 'static> Owner<A> {
             pending: std::collections::HashMap::new(),
         }
     }
+    pub fn journal_usage(&self) -> super::journal::Usage {
+        self.journal.usage()
+    }
     /// Call only for this exact authorized registrar commit, after checking the
     /// native flow and transaction revision. IDs must be globally unique and
     /// stable across restart; unresolved IDs cannot be automatically retried.

@@ -72,6 +72,90 @@ fn deferred_churn_drain() -> Result<(), Failure> {
     Ok(())
 }
 
+// Log once at startup and once when each new high-water mark is reached.
+// A temporary cancellation hold must not cause a stream of repeated alerts.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum JournalPressure {
+    Normal,
+    High,
+    Critical,
+    NoWakeSpace,
+    Failed,
+}
+
+impl JournalPressure {
+    fn measure(usage: push::journal::Usage) -> Self {
+        if usage.failed {
+            return Self::Failed;
+        }
+        if !usage.has_wake_space() {
+            return Self::NoWakeSpace;
+        }
+        let used = (usage.records + usage.held) * 100;
+        let bytes = usage.limit as u64 * 129;
+        if used >= 95 * usage.limit || usage.bytes_available * 100 <= 5 * bytes {
+            Self::Critical
+        } else if used >= 80 * usage.limit || usage.bytes_available * 100 <= 20 * bytes {
+            Self::High
+        } else {
+            Self::Normal
+        }
+    }
+
+    fn report(logger: &Logger, peak: &mut Option<Self>, usage: push::journal::Usage) {
+        let pressure = Self::measure(usage);
+        if peak.is_some_and(|previous| pressure <= previous) {
+            return;
+        }
+        *peak = Some(pressure);
+        let (level, message) = match pressure {
+            Self::Normal => (Level::Info, "Push journal ready"),
+            Self::High => (Level::Warn, "Push journal at 80 percent"),
+            Self::Critical => (Level::Warn, "Push journal at 95 percent"),
+            Self::NoWakeSpace => (Level::Error, "Push journal cannot reserve another wake"),
+            Self::Failed => (Level::Error, "Push journal write failed"),
+        };
+        logger.emit(
+            level,
+            "SIPWS",
+            None,
+            message,
+            &[
+                ("records", (usage.records as u64).into()),
+                ("held", (usage.held as u64).into()),
+                ("limit", (usage.limit as u64).into()),
+                ("bytes_available", usage.bytes_available.into()),
+            ],
+        );
+    }
+}
+
+#[test]
+fn journal_pressure_tracks_both_capacity_limits_and_write_failure() {
+    use JournalPressure::*;
+    let mut usage = push::journal::Usage {
+        records: 7999,
+        held: 0,
+        limit: 10000,
+        bytes_available: 300000,
+        failed: false,
+    };
+    assert!(JournalPressure::measure(usage) == Normal);
+    usage.held = 1;
+    assert!(JournalPressure::measure(usage) == High);
+    usage.records = 9499;
+    assert!(JournalPressure::measure(usage) == Critical);
+    usage.records = 0;
+    usage.bytes_available = 258000;
+    assert!(JournalPressure::measure(usage) == High);
+    usage.bytes_available = 64500;
+    assert!(JournalPressure::measure(usage) == Critical);
+    usage.bytes_available = 141;
+    assert!(JournalPressure::measure(usage) == NoWakeSpace);
+    usage.failed = true;
+    assert!(JournalPressure::measure(usage) == Failed);
+}
+
 const HANDSHAKE_LOG_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
@@ -886,9 +970,13 @@ pub fn run(
     );
     let start = Instant::now();
     let mut handshakes = HandshakeReporter::default();
+    let mut journal_peak = None;
     let result = loop {
         if stopping.load(Ordering::Acquire) {
             break Ok(());
+        }
+        if let Some(mobile) = &owner.mobile {
+            JournalPressure::report(logger, &mut journal_peak, mobile.journal_usage());
         }
         if let Err(error) = owner.service(&listeners, start, logger) {
             break Err(error);
