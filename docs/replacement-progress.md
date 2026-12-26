@@ -23,6 +23,65 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Second mobile branch on a ringing parked call
+
+The new [late-fork policy](adr/upstream-access.md#a-second-registered-mobile-device)
+is opt-in. The orchestrator defined the WIT in `8a5fded`. The native
+transaction owner implemented staging and aggregation in `855cc92` and
+the independent test owner added `0f3ef7a`. The runtime and guest owners
+implemented `33b4dbf` and `e80455b`. The wire owner added `f05cb0a`.
+The orchestrator integrated the access path in `8c52d86`, corrected
+the listener and registration races in `595940f` and `a4962e4`, and
+strengthened conformance and process checks in `ad785a2`, `2bd1770`
+and `50d4b9a`.
+
+| Orchestrator verification in Linux Docker with 0xtlt Forge v0.2.2 | Result |
+|---|---|
+| `forge test --offline --locked -p ksip-transaction --test late_parked` | Four passed on a shared listener. Switching WS and WSS to separate ports exposed three failures, exit 101. After checking the primary against its own listener, 4/4 passed, exit 0. |
+| SDK owner, `sh lab/parking/build-generations.sh` and `sh lab/ws-upstream-policy/build.sh` | 15 synthetic components and three access variants built and validated. Use separate targets for the two guest projects with the same package name. An initial shared target produced the wrong build. Enabling late-fork without deferred routing was rejected. |
+| `forge run --locked --offline -p ksip-runtime --bin failure_conformance --` with `--late-fork DIR`, `--deferred DIR` and `--access-deferred COMPONENT` | Exit 0 for each, including both the loopback and private PBX policies. Verified explicit denial, missing export, unreachable instruction trap, fresh resume, registration-only trigger, namespace, state and generation checks. |
+| `forge fmt --all -- --check`, `forge clippy --locked --offline --workspace --all-features --all-targets -- -D warnings` | Passed on `a4962e4`, exit 0. Corrected three early-return lints during integration. |
+| `forge test --offline --locked --workspace --all-features --quiet` | 668 passed, 14 ignored, exit 0 using the Docker bridge. The initial network-disabled run stopped on two media tests that use a UDP route to discover a non-loopback local address. |
+| `forge test --locked --offline -p ksip -p ksip-ws-edge --all-features -- --ignored --test-threads=1 --nocapture` | Nine passed, exit 0 without networking. The existing offline submit test requires the base access guest. Using the typed guest there first returned Invalid, exit 101. The separate forced fork tests used the real opt-in access guest. |
+| `forge test --offline --locked -p ksip-media` with `--lib` and `--test rtp_flow`, each with `-- --ignored --test-threads=1 --nocapture` | Two real RTPengine relay checks and three flow checks passed, exit 0. The losing branch received zero packets after teardown while the winner continued. Both isolated labs were removed. These five tests bring the combined total to 682. |
+| [Held-result fixture](../lab/parking/README.md#typed-admission-and-resume) using `access_server::registration_admission_race` | With device B registering before A's approval returned, A initially received no INVITE, exit 101. A sibling had advanced the AoR revision. After exact device and flow revalidation, all 13 cases passed with the synthetic guest and again with the real loopback guest, exit 0. Includes first success, CANCEL, timeout and disconnect after Wasm approved B. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:late-a4962e4 .` | Exit 0. Alpine UID/GID 10001. Image `sha256:02a2343f25d984ae22bac602846e57b3404c0b1082afdad3debb05cf8197cfb1`. Extracted binary SHA-256 `554af02bf32e80b7c12ae09f184e344195f67f50320b58ba85a8c0c8a4edf1de`. |
+| Network-disabled process gates on that executable | `typed_wire.py` passed 16/16. `late_fork_wire.py` passed 9/9 with both synthetic and loopback access authorization. In `5acbbbf` the extended synthetic gate passed 10/10 with an explicit Request-URI check and a third successful device registration that could not create another branch. Each exited 0. Initial fixture issues involved using a refresh to enroll a new handset and comparing the unqualified WS To against the qualified PBX To. Signed downgrade rejection and the old call's pinned decision after a valid upgrade both passed. |
+
+The orchestrator verified the private PBX target and archive hash and
+updated only the idle Saylo edge. The first activation check failed.
+The rollback container logged an invalid access credential snapshot.
+After running the lab's existing snapshot refresh script, the earlier
+image started normally. After another refresh the new image also
+started. The configured maximum snapshot age remains 300 seconds.
+The host and guest rollback pair is `ksip:typed-2a99c16` and its prior
+policy. The new access policy SHA-256 is
+`8f3e7dc659a2ec8dbc62c7ae36e549c0889a1c3b090b10eb603127c4a9115cee`.
+
+The unchanged private `Invoke-KsipCalls.ps1 -Scenario all` run exited 0
+on this pair. Browser-to-browser audio and six headless Android cases
+passed. Both transfer REFERs received 202. The consultation INVITE
+followed the 200 and ACK for the hold re-INVITE. The phone returned 403
+to an early UPDATE after 180 and before the consultation 200. Two copies
+of that 200 received two ACKs. Both attended BYEs received 200. Push
+and foreground rejection returned 486. Both acceptance cases passed.
+Five bidirectional audio and mute checks passed including both attended
+legs. The client still logged SignalR errors. This suite used one phone.
+The two-device assertions come from the separate network-disabled gate.
+
+After teardown, image and policy hashes matched, the non-root edge had
+zero restarts or logged panics, 19 lab containers were running and
+Asterisk had zero active channels and calls. The rollback image and
+guest hashes matched the previous pair. Test sources, credentials and
+raw captures remain outside Git.
+
+The tests exercise two mobile branches on the same parked INVITE with
+PBX-owned media. They cover part of DEF-08 and DEF-09. Multiple initial
+offline wake targets, an additional branch on an already two-way
+dispatcher fork and relay-managed late append remain open. No new
+acceptance group is credited. The earlier strict SIPp comparison remains
+open and was not repeated on this build.
+
 ### Typed deployment and reload validation
 
 The orchestrator found that finding nested export names did not ensure
@@ -44,7 +103,7 @@ unchanged.
 | Isolated services Compose lab with the corrected image, prebuilt services guest and the stages of `lab/services/run.sh` | Probe exited 0 with 12 passes. Exercised routes 100–109, real PostgreSQL, MariaDB and REST, denied writes, cancellation, timeout, malformed replies and 503. Both database outage probes failed closed without a completed SELECT. Removed the temporary project and lab volumes. |
 
 The orchestrator verified the image and guest hashes and replaced only
-the idle edge in the private Saylo lab. The current image is
+the idle edge in the private Saylo lab. That release was
 `ksip:typed-2a99c16`. The rollback image `ksip:typed-5dbc748` uses the
 same guest with SHA-256
 `5a4215e08d3c0d2a907d4606bc9961ec3dec720a77255ae1c498b73a9d8a9f3d`.

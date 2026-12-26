@@ -13,6 +13,21 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- Current browser-edge release candidate `ksip:late-a4962e4` supports
+  a second authenticated mobile device while the first branch rings.
+  The optional policy must grant the branch. The Docker release passed
+  668 ordinary tests and 14 separate fixtures, 13 forced race cases,
+  nine late-fork cases with each of two policy builds, an additional
+  three-device limit check and the 16 earlier typed continuation checks.
+  The private Saylo edge now runs this image. Retain `ksip:typed-2a99c16`
+  and the previous guest for rollback. After credential refresh, the
+  unchanged browser audio and six headless Android cases passed. The
+  phone still returned 403 to an early UPDATE and logged SignalR errors.
+  Asterisk finished with zero active channels and calls. See the
+  [release and race evidence](docs/replacement-progress.md#second-mobile-branch-on-a-ringing-parked-call).
+  This covers a two-device access call. General N-way additions to
+  ongoing dispatcher or media forks and multiple initial push targets
+  remain open.
 - The runtime, guest, conformance and wire owners and the orchestrator
   added optional typed Wasm admission and registration resume for one
   mobile binding. The host rejects an incompatible signed callback before
@@ -22,15 +37,14 @@ owners, commands, exit codes and previous failures.
   MariaDB and REST probes passed. Both SIPp suites passed 5/5. Strict
   replay still matches 3/4 traces because KSIP forwards an eligible
   INVITE 180 after CANCEL 200 that the reference suppresses.
-  The private Saylo edge runs `ksip:typed-2a99c16`, with
-  `ksip:typed-5dbc748` retained for rollback. The first run lacked
+  The previous Saylo release was `ksip:typed-2a99c16`, with
+  `ksip:typed-5dbc748` available for rollback. The first run lacked
   Android inbound audio reports before either transfer. An isolated
   repeat passed browser audio, all six Android cases and five audio
   and mute checks without test changes. The early UPDATE 403, client
   SignalR errors and intermittent startup remain open. See the
   [release evidence](docs/replacement-progress.md#typed-deployment-and-reload-validation).
-  Remaining work includes multiple eligible devices, late additions to
-  existing forks, guest deadlines, rearming and terminal events.
+  Guest deadlines, rearming and terminal events remain open.
 - The parking owners and orchestrator fixed a missed registration during
   offline authorization. The prior logic returned 403. The new path
   connects one eligible device without a push. Clean `2a6a655` passed
