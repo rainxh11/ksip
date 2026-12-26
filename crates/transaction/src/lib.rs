@@ -15,6 +15,8 @@ mod emission;
 pub mod flow;
 mod fork;
 mod fork_answers;
+#[cfg(test)]
+mod fork_challenge_tests;
 mod fork_media_ownership;
 #[cfg(test)]
 mod fork_media_tests;

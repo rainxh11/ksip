@@ -22,14 +22,27 @@ impl ForkGroup {
     pub fn terminal(&self, id: TransactionId) -> bool {
         self.candidates.iter().any(|(branch, _, _)| *branch == id)
     }
-    pub fn best(&self) -> Option<&(TransactionId, u16, Vec<u8>)> {
-        self.candidates.iter().min_by_key(|(_, status, _)| {
-            if *status >= 600 {
-                (0, *status)
-            } else {
-                (status / 100, *status)
+    // RFC 3261 §16.7 steps 6 and 7. Prefer a global refusal, then the
+    // lowest class. Within 4xx prefer responses that guide resubmission.
+    // Retain branch caches unchanged for downstream ACK matching.
+    fn negative_final(&self) -> Option<Vec<u8>> {
+        let (selected, status, bytes) = self.candidates.iter().min_by_key(|(_, status, _)| {
+            let class = if *status >= 600 { 0 } else { status / 100 };
+            let actionable = matches!(status, 401 | 407 | 415 | 420 | 484);
+            (class, !actionable, *status)
+        })?;
+        if !matches!(status, 401 | 407) {
+            return Some(bytes.clone());
+        }
+        let limits = ParseLimits::default();
+        let mut response = Message::parse_datagram(bytes, &limits).ok()?;
+        for (branch, code, other) in &self.candidates {
+            if branch != selected && matches!(code, 401 | 407) {
+                let other = Message::parse_datagram(other, &limits).ok()?;
+                response = response.with_additional_challenges(&other, &limits).ok()?;
             }
-        })
+        }
+        Some(response.serialize())
     }
 }
 
@@ -1016,7 +1029,16 @@ impl Engine {
         if done {
             self.forks[index].complete = true;
             if !self.forks[index].accepted
-                && let Some((_, _, response)) = self.forks[index].best().cloned()
+                && let Some(response) = self.forks[index].negative_final().or_else(|| {
+                    // A truncated challenge set can cause an incomplete credential
+                    // retry. Generate one cacheable local failure instead.
+                    self.transactions
+                        .iter()
+                        .find(|tx| tx.id == self.forks[index].primary)?
+                        .original
+                        .local_response(502, "Bad Gateway")
+                        .ok()
+                })
             {
                 self.forks[index].cached = Some(response.clone());
                 self.forks[index].provisional_owner = None;
