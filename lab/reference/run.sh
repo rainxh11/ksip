@@ -4,7 +4,7 @@ set -eu
 root=$(pwd)
 mkdir -p "$root/artifacts"
 out=$(mktemp -d "$root/artifacts/reference-run.XXXXXXXX")
-project="ksip-ref-$$"
+project="ksip-ref-$(printf '%s' "${out##*.}" | tr '[:upper:]' '[:lower:]')"
 base="lab/reference/compose.yml"
 override="lab/reference/reference.override.yml"
 cleanup() {
