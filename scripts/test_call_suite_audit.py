@@ -108,7 +108,8 @@ class AuditTests(unittest.TestCase):
 
     def test_failures_and_signalr_are_global(self):
         for failure in ("E2E FAIL x", "E2E MEDIA FAIL x", "Some tests failed",
-                        "error and ERROR in SignalR", "SIGNALR error error"):
+                        "error and ERROR in SignalR", "SIGNALR error error",
+                        "SignalR connection failed 0 times. retrying in 500.0ms..."):
             with self.subTest(failure=failure):
                 counts = self.check_log(complete_log() + failure + "\n", False)
                 if "signalr" in failure.lower():
