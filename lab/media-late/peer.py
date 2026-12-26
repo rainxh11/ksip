@@ -49,7 +49,7 @@ def response(request, code, body=''):
             lines.append(f'{name}: {value}')
     if code in (180, 200) and field(request, 'CSeq').endswith(' INVITE'):
         lines.extend(f'Record-Route: {value}' for value in fields(request, 'Record-Route'))
-        lines.append(f'Contact: <sip:111@{IP}:5060>')
+        lines.append(f'Contact: <sip:100@{IP}:5060>')
     if body:
         lines.append('Content-Type: application/sdp')
     lines.append(f'Content-Length: {len(body.encode())}')

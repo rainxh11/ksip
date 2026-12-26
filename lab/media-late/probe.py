@@ -153,9 +153,9 @@ def main():
 
     nonce = secrets.token_hex(12)
     call = (f'late-{nonce}@lab.invalid', f'caller-{nonce}')
-    uri = 'sip:111@sip.lab.invalid'
+    uri = 'sip:100@sip.lab.invalid'
     lab.sip.sendto(request('INVITE', call, f'z9hG4bK-client-{nonce}',
-                           '<sip:111@sip.lab.invalid>', uri), KSIP)
+                           '<sip:100@sip.lab.invalid>', uri), KSIP)
     lab.wait(lambda: 'INVITE' in control('a')['events'], 'bodyless INVITE missing', 12)
     assert 'BAD_INVITE_SDP' not in control('a')['events']
     assert not lab.operations, 'media operation occurred before offer'
@@ -167,7 +167,7 @@ def main():
     lab.wait(lambda: any(o['command'] == 'offer' and o['result'] == 'ok' for o in lab.operations), 'relay offer missing')
     assert ng_query(call[0]).get('result') == 'ok', 'plain relay session missing'
     target = re.search(r'<(sip:[^>]+)>', field(final, 'Contact'))
-    assert target and target.group(1) == 'sip:111@172.29.97.11:5060', 'wrong dialog contact'
+    assert target and target.group(1) == 'sip:100@172.29.97.11:5060', 'wrong dialog contact'
     route = field(final, 'Record-Route')
     assert route == '<sip:172.29.97.10:5060;lr>', 'wrong dialog route'
     answer = ('v=0\r\no=caller 1 1 IN IP4 172.29.97.20\r\ns=lab\r\nc=IN IP4 172.29.97.20\r\nt=0 0\r\n'
