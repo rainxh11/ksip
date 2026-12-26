@@ -1,5 +1,28 @@
 # Same-host cluster bridge boundary
 
+## UDP process controls
+
+Use a populated Linux Docker build cache and the validated `location.wasm`
+from [the received UDP lab](../registrar-nat/README.md). The harness uses
+strict UDP registration. The same guest handles both profiles.
+
+```sh
+docker run --rm --network none --user 10001:10001 \
+  -v "$PWD:/src:ro" -v ksip-gate-482fdcf:/target:ro \
+  -e KSIP_BIN=/target/debug/ksip -e KSIP_TEST_COMPONENT=/src/artifacts/location.wasm \
+  -e NO_COLOR=1 -w /src ksip-dev:0.2.2 python3 -Bu lab/cluster-sip/live.py
+```
+
+The single-server control challenges two synthetic users, requires a 404
+before the destination registers, completes INVITE/180/200/ACK/BYE/200
+through the real listener, then deletes the contact and verifies denial.
+The two-server negative control registers one user on each independent
+listener and verifies that a remote call cannot reach the second endpoint.
+Each process has its own temporary credentials. No packets, passwords or
+registrations persist. Passing these controls alone earns no cluster credit.
+
+## Snapshot bridge
+
 This is an opt-in Linux host interface. It is not yet wired into the production
 SIP listener or registrar. It cannot route a remote call, move a socket or
 resume a deferred transaction. A remote contact is only a candidate; the owner
