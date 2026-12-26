@@ -499,7 +499,7 @@ fn parse_http(bytes: &[u8]) -> Result<Vec<u8>, Error> {
     Ok(bytes[end..].to_vec())
 }
 
-fn decode_chunks(mut input: &[u8]) -> Result<Vec<u8>, Error> {
+pub(crate) fn decode_chunks(mut input: &[u8]) -> Result<Vec<u8>, Error> {
     let mut decoded = Vec::new();
     loop {
         let end = input

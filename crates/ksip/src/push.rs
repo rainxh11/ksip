@@ -6,7 +6,7 @@ pub mod journal;
 pub mod publication;
 pub mod worker;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     collections::HashSet,
     io::{Read, Write},
@@ -135,6 +135,8 @@ pub enum PushError {
     Capacity,
     Authentication,
     UnknownOutcome,
+    /// The gateway accepted the event but reported zero current targets.
+    NoTargets,
 }
 
 struct Slot<'a>(&'a AtomicUsize);
@@ -280,6 +282,7 @@ impl<A: Authenticator> PushClient<A> {
             }
             response.extend_from_slice(&chunk[..n]);
         }
+        remain()?;
         parse_response(&response, expected)
     }
     fn encode(
@@ -371,7 +374,16 @@ impl<A: Authenticator> PushClient<A> {
         Ok((method, path, body, expected))
     }
 }
+#[derive(serde::Deserialize)]
+struct AcceptedEvent {
+    accepted: bool,
+    target_count: u64,
+}
+
 fn parse_response(bytes: &[u8], expected: u16) -> Result<(), PushError> {
+    if bytes.len() > MAX_RESPONSE {
+        return Err(PushError::UnknownOutcome);
+    }
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut response = httparse::Response::new(&mut headers);
     let end = match response.parse(bytes) {
@@ -388,35 +400,61 @@ fn parse_response(bytes: &[u8], expected: u16) -> Result<(), PushError> {
         return Err(PushError::UnknownOutcome);
     }
     let mut length = None;
+    let mut chunked = false;
     for h in response.headers.iter() {
-        if h.name.eq_ignore_ascii_case("transfer-encoding")
+        if h.value
+            .iter()
+            .any(|b| (*b < 32 && *b != b'\t') || *b == 127)
             || h.name.eq_ignore_ascii_case("content-encoding")
         {
             return Err(PushError::UnknownOutcome);
+        }
+        if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            if chunked || !h.value.trim_ascii().eq_ignore_ascii_case(b"chunked") {
+                return Err(PushError::UnknownOutcome);
+            }
+            chunked = true;
         }
         if h.name.eq_ignore_ascii_case("content-length") {
             if length.is_some() {
                 return Err(PushError::UnknownOutcome);
             }
-            let s = std::str::from_utf8(h.value)
+            let text = std::str::from_utf8(h.value)
                 .map_err(|_| PushError::UnknownOutcome)?
                 .trim();
-            if s.is_empty() || !s.bytes().all(|x| x.is_ascii_digit()) {
+            if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(PushError::UnknownOutcome);
             }
-            length = Some(s.parse::<usize>().map_err(|_| PushError::UnknownOutcome)?);
+            length = Some(
+                text.parse::<usize>()
+                    .map_err(|_| PushError::UnknownOutcome)?,
+            );
         }
     }
-    let body = &bytes[end..];
-    if length.unwrap_or(if expected == 204 { 0 } else { usize::MAX }) != body.len() {
-        return Err(PushError::UnknownOutcome);
-    }
-    if expected == 202 {
-        let value: Value = serde_json::from_slice(body).map_err(|_| PushError::UnknownOutcome)?;
-        if value.get("accepted") != Some(&Value::Bool(true))
-            || value.get("target_count").and_then(Value::as_u64).is_none()
-        {
+    let decoded;
+    let body = if chunked {
+        // HTTP 204 has no response body and must not carry transfer coding.
+        if length.is_some() || expected == 204 {
             return Err(PushError::UnknownOutcome);
+        }
+        decoded = crate::introspection::decode_chunks(&bytes[end..])
+            .map_err(|_| PushError::UnknownOutcome)?;
+        decoded.as_slice()
+    } else {
+        let body = &bytes[end..];
+        if length.unwrap_or(if expected == 204 { 0 } else { usize::MAX }) != body.len() {
+            return Err(PushError::UnknownOutcome);
+        }
+        body
+    };
+    if expected == 202 {
+        let response: AcceptedEvent =
+            serde_json::from_slice(body).map_err(|_| PushError::UnknownOutcome)?;
+        if !response.accepted {
+            return Err(PushError::UnknownOutcome);
+        }
+        if response.target_count == 0 {
+            return Err(PushError::NoTargets);
         }
     }
     Ok(())
@@ -425,6 +463,7 @@ fn parse_response(bytes: &[u8], expected: u16) -> Result<(), PushError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use std::{net::TcpListener, thread};
     fn wake() -> Operation<'static> {
         Operation::Wake {
@@ -658,6 +697,99 @@ mod tests {
         );
         release_tx.send(()).unwrap();
         assert_eq!(worker.join().unwrap(), Err(PushError::UnknownOutcome));
+        server.join().unwrap();
+    }
+    #[test]
+    fn chunked_202_accepts_valid_framing_and_rejects_ambiguity() {
+        let good = b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: Chunked\r\n\r\n11\r\n{\"accepted\":true,\r\n11\r\n\"target_count\":1}\r\n0\r\nX-Trace: okay\r\n\r\n";
+        assert_eq!(parse_response(good, 202), Ok(()));
+        let bad: &[&[u8]] = &[
+            b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\nextra",
+            b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n",
+            b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nx\r\n0\r\n\r\n",
+            b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n",
+            b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\n\r\n1;ext=1\r\nx\r\n0\r\n\r\n",
+            b"HTTP/1.1 202 Accepted\nTransfer-Encoding: chunked\n\n0\r\n\r\n",
+            b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        ];
+        for raw in bad {
+            assert_eq!(
+                parse_response(
+                    raw,
+                    if raw.starts_with(b"HTTP/1.1 204") {
+                        204
+                    } else {
+                        202
+                    }
+                ),
+                Err(PushError::UnknownOutcome)
+            );
+        }
+        assert_eq!(
+            parse_response(b"HTTP/1.1 204 No Content\r\n\r\n", 204),
+            Ok(())
+        );
+        assert_eq!(
+            parse_response(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n", 204),
+            Ok(())
+        );
+        let oversized = vec![b'x'; MAX_RESPONSE + 1];
+        assert_eq!(
+            parse_response(&oversized, 202),
+            Err(PushError::UnknownOutcome)
+        );
+    }
+    #[test]
+    fn zero_targets_is_explicit_and_cannot_be_replayed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut input = [0; 4096];
+            assert!(socket.read(&mut input).unwrap() > 0);
+            socket.write_all(b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\n\r\n22\r\n{\"accepted\":true,\"target_count\":0}\r\n0\r\n\r\n").unwrap();
+        });
+        let c = client(addr);
+        assert_eq!(
+            c.send("example.test", "zero", wake(), Duration::from_secs(2)),
+            Err(PushError::NoTargets)
+        );
+        assert_eq!(
+            c.send("example.test", "zero", wake(), Duration::from_secs(2)),
+            Err(PushError::Duplicate)
+        );
+        server.join().unwrap();
+        let dup=b"HTTP/1.1 202 Accepted\r\nContent-Length: 51\r\n\r\n{\"accepted\":true,\"target_count\":1,\"target_count\":0}";
+        assert_eq!(parse_response(dup, 202), Err(PushError::UnknownOutcome));
+    }
+    #[test]
+    fn stalled_chunked_response_obeys_deadline_and_is_not_replayed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buf = [0; 4096];
+            assert!(socket.read(&mut buf).unwrap() > 0);
+            socket
+                .write_all(b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\n\r\n22\r\n{")
+                .unwrap();
+            thread::sleep(Duration::from_millis(200));
+        });
+        let c = client(address);
+        let started = Instant::now();
+        assert_eq!(
+            c.send("example.test", "stall", wake(), Duration::from_millis(40)),
+            Err(PushError::UnknownOutcome)
+        );
+        assert!(started.elapsed() < Duration::from_millis(180));
+        assert_eq!(
+            c.send("example.test", "stall", wake(), Duration::from_secs(1)),
+            Err(PushError::Duplicate)
+        );
         server.join().unwrap();
     }
 }

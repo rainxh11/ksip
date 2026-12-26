@@ -92,12 +92,15 @@ pub fn prepare(message: &Message) -> Result<Prepared, Error> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Queued,
+    /// Gateway accepted the request; this does not confirm device delivery.
     Completed,
     NotQueued,
     Expired,
     Suppressed,
     Unknown,
     JournalFailed,
+    /// Gateway queued the event but reported no current target bindings.
+    NoTargets,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Submitted {
@@ -362,6 +365,7 @@ impl<A: Authenticator + 'static> Owner<A> {
                 | PushError::Authentication
                 | PushError::Capacity,
             )) => Outcome::NotQueued,
+            Err(CompletionError::Push(PushError::NoTargets)) => Outcome::NoTargets,
             Err(CompletionError::Push(PushError::UnknownOutcome | PushError::Duplicate)) => {
                 Outcome::Unknown
             }
@@ -668,6 +672,44 @@ mod tests {
         let mut journal = FileJournal::open(&path).unwrap();
         assert_eq!(
             journal.reserve("wake-1"),
+            Err(super::super::journal::Error::Duplicate)
+        );
+        drop(journal);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn zero_targets_is_not_completed_and_journal_prevents_replay() {
+        let dir = directory();
+        let path = dir.join("effects");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut bytes = [0; 4096];
+            assert!(socket.read(&mut bytes).unwrap() > 0);
+            socket.write_all(b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: chunked\r\n\r\n22\r\n{\"accepted\":true,\"target_count\":0}\r\n0\r\n\r\n").unwrap();
+        });
+        let worker = Worker::new(
+            PushClient::new(addr, "example.test", GatewayAuth::new(&[1; 32]).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let mut owner = Owner::new(worker, FileJournal::open(&path).unwrap());
+        let call = CallEvent::Wake {
+            call_id: "call".into(),
+            callee: "sip:b@example.test".into(),
+            caller: "sip:a@example.test".into(),
+            display: String::new(),
+        };
+        owner
+            .submit_call("example.test", "zero-effect", call, Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(event(&mut owner).1, Outcome::Queued);
+        assert_eq!(event(&mut owner).1, Outcome::NoTargets);
+        server.join().unwrap();
+        drop(owner);
+        let mut journal = FileJournal::open(&path).unwrap();
+        assert_eq!(
+            journal.reserve("zero-effect"),
             Err(super::super::journal::Error::Duplicate)
         );
         drop(journal);
