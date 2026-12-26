@@ -15,6 +15,22 @@ exit 0** including [one approved difference](docs/adr/early-cancel.md).
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- On 2026-12-26 Terra 6.1, Sol 6.1 and the orchestrator added
+  [direct registered WebSocket calls](docs/replacement-progress.md#direct-registered-websocket-calls).
+  Alpine `ksip:outbound-f882fe3` passed 35/35 wire cases. Forge passed
+  900 workspace tests and 18 separate fixture tests. The release repeated
+  the same single approved early CANCEL difference across fresh captures.
+  The four supplemental checks below apply to this isolated profile only.
+  Saylo still uses its separate access deployment.
+
+| Supplemental area | Source | Acceptance |
+|---|---:|---:|
+| Direct Outbound negotiation and atomic binding replacement | 100% | 100% |
+| Authenticated WS and WSS ownership and disconnects | 100% | 100% |
+| Registered transactions and native cancellation | 100% | 100% |
+| Live dialog affinity across registration moves | 100% | 100% |
+| **Total for this profile** | **4/4 (100%)** | **4/4 (100%)** |
+
 - Sol 6.1 and the orchestrator verified [early CANCEL migration acceptance](docs/replacement-progress.md#early-cancel-migration-acceptance)
   with Kamailio 6.0.1 and Alpine `ksip:prack-media-6ebdf32`. All 84
   validators passed. KSIP forwarded one 180 between 200 CANCEL and

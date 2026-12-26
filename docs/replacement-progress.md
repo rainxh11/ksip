@@ -28,6 +28,41 @@ production approval or claim of complete Kamailio equivalence.
 
 ## Evidence and boundaries
 
+### Direct registered WebSocket calls
+
+On 2026-12-26 the orchestrator reviewed and integrated Terra 6.1 SIP,
+configuration, registrar, proof and wire work and Sol 6.1 transaction and
+negative test work. The orchestrator connected the server and validated both
+security modes. Source commits span `f4d5ae3` through `f882fe3`, with the
+[wire lab](../lab/ws-registrar/README.md) in `ad58c6a`. The
+[decision](adr/registered-websocket.md) limits the four supplemental checks
+to an isolated native registrar. They do not change the historical 32 groups.
+
+| Linux Docker check | Evidence |
+|---|---|
+| Forge 0.2.2 `fmt --all -- --check`, `clippy --locked --offline --workspace --all-features --all-targets -- -D warnings`, `test --offline --locked --workspace --all-features --quiet`, `build --offline --locked -p ksip --bin ksip --features browser-edge` | Exit 0. 900 passed, 18 isolated. The focused 12/12 `ksip-transaction --test registered_web` cases are included once. |
+| Forge `test --locked --offline -p ksip -p ksip-ws-edge --all-features -- --ignored --skip real_relay_is_deleted_on_native_dialog_expiry_without_bye --test-threads=1 --nocapture` | Exit 0. 12/12 host and access fixtures. |
+| Forge `test --offline --locked` with `-- --ignored --test-threads=1 --nocapture` for `-p ksip-media --test rtp_flow`, `-p ksip-media --lib`, `-p ksip --all-features --test media_expiry` | All exit 0. 3 + 2 + 1 real RTPengine cases on the two isolated lab/media networks. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:outbound-f882fe3 .` | Exit 0. Alpine, 40,858,092 bytes, user 10001:10001. |
+| Both registrar wire commands and both Python runs against the binary extracted from that image | Exit 0. 19 conventional, 8 direct registration and 8 call cases. Includes registration moves, priority, ACK, BYE, CANCEL and forged or stale caller denial on WS and WSS. |
+| Negative control using the Alpine binary from `ksip:prack-media-6ebdf32` | Expected exit 1 after the original 19 passed. The first negotiated response lacked Require outbound. |
+| `KSIP_REFERENCE_SERVER_IMAGE=ksip:outbound-f882fe3 sh lab/reference/run.sh` with the proxy guest and Kamailio 6.0.1 | Exit 0. 84/84 validators, both live legs and independent capture checks passed. Raw strict 3/4, exit 1. Migration 4/4, exit 0. Exactly one extra 180 arrived between 200 CANCEL and 487 INVITE, with a measured forwarding delay of 0.179 ms. |
+
+Early fixtures failed because a second Python import randomized the Digest
+credential, a sibling used stale sequence state and a non-2xx ACK remained
+queued. Corrected tests share one credential and consume protocol responses.
+The stale caller uses a fresh transaction. The 17:58 local Docker cleanup
+review found no safe disposable resources and reclaimed zero bytes.
+
+The audited private copy matches the upstream Android call test and C#
+forwarding test sources. The six phone scenarios do not assert simultaneous
+sibling wake, a second late registration or continuous transfer audio.
+The existing browser lab covers unconditional PBX forwarding and local
+rejection. Verify actual Saylo conditional forwarding, server-side DND
+and multidevice wake with synthetic provisioning and a KSIP signaling trace.
+An unconfigured C# harness can skip its facts. Require actual executions.
+The isolated profile did not redeploy the private Saylo edge.
+
 ### Early CANCEL migration acceptance
 
 On 2026-12-26 the project owner [approved one extra 180](adr/early-cancel.md)
