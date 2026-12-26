@@ -144,6 +144,22 @@ fn route_uri(value: &str) -> Result<&str, ParseError> {
     Ok(uri)
 }
 
+fn insert_record_route(message: &mut Message, uri: &str) -> Result<(), ParseError> {
+    if uri.len() > ParseLimits::default().max_uri_bytes {
+        return Err(ParseError::LimitExceeded);
+    }
+    let value = format!("<{uri}>");
+    route_uri(&value)?;
+    message.headers.insert(
+        0,
+        Header {
+            name: "Record-Route".into(),
+            value,
+        },
+    );
+    Ok(())
+}
+
 impl Message {
     /// Extract every Via hop in wire order, including comma-separated values.
     /// All hops require an unambiguous RFC 3261 magic-cookie branch.
@@ -259,15 +275,7 @@ impl Message {
             }
         }
         if let Some(route) = record_route {
-            let value = format!("<{route}>");
-            route_uri(&value)?;
-            out.headers.insert(
-                0,
-                Header {
-                    name: "Record-Route".into(),
-                    value,
-                },
-            );
+            insert_record_route(&mut out, route)?;
         }
         if let Some(h) = out.headers.iter_mut().find(|h| is_name(h, "max-forwards")) {
             h.value = forwarded_max.to_string();
@@ -290,6 +298,19 @@ impl Message {
                 ),
             },
         );
+        checked(out)
+    }
+
+    /// Prepend a loose Record-Route to a request without forwarding it again.
+    /// The URI uses the same conservative subset as `forward_request_on`;
+    /// transaction fields and default parser limits are checked before return.
+    pub fn prepend_record_route(&self, uri: &str) -> Result<Self, ParseError> {
+        self.transaction_fields()?;
+        if !matches!(self.start, StartLine::Request { .. }) {
+            return Err(ParseError::InvalidTransaction);
+        }
+        let mut out = self.clone();
+        insert_record_route(&mut out, uri)?;
         checked(out)
     }
 
