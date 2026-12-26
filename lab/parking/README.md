@@ -52,7 +52,12 @@ The runner invokes the following checks with networking disabled.
    unreachable-instruction trap must be distinguishable.
 2. The registration race test uses the registration-only guest. A
    committed ordinary registration must connect a call. The same guest
-   must refuse a push wake in the uninstrumented process.
+   must refuse a push wake in the uninstrumented process. The runner
+   sets `KSIP_RACE_WAKE_COMPONENT` to the typed allow guest for a second
+   server. This holds resume results after the initial push and forces
+   cancellation, expiration and a replacement connection before delivery.
+   All three calls must replay the original final response and emit one
+   wake and one cancellation each.
 3. `typed_wire.py` runs six fresh access servers. It checks a rejected
    downgrade, a signed candidate with an incompatible resume signature, pinned grants and denials during reload, a trap and
    recovery, invalid or refused admissions, trigger selection and

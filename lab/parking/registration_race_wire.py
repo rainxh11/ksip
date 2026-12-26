@@ -2,6 +2,7 @@
 
 Run only via the isolated Docker fixture with a cfg(test) server adapter.
 """
+import hashlib
 import os
 from pathlib import Path
 import secrets
@@ -139,6 +140,71 @@ def scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
     print("PASS 5 instrumented offline-admission scenarios", flush=True)
 
 
+def resume_races(root, key, process, logpath, udp, ws_port, pbx, clients):
+    hold = root / "hold-offline"
+    address = (gate.HOST, udp)
+
+    def wake(call_id, seq):
+        ws = base.Ws(ws_port)
+        clients.append(ws)
+        gate.register(ws, pbx, seq, wake=hashlib.sha256(call_id.encode()).hexdigest())
+        return ws
+
+    def close(ws):
+        ws.close()
+        clients.remove(ws)
+        time.sleep(.4)
+
+    for seq, action in enumerate(("cancel", "expire", "replace"), 2):
+        call_id = action + "-" + secrets.token_hex(8) + "@parking.invalid"
+        invite = gate.pbx_invite(udp, call_id, "z9hG4bK-" + secrets.token_hex(8))
+        pbx.sendto(invite.encode(), address)
+        gate.recv_pbx(pbx, gate.status_for(180, "INVITE", call_id))
+        gate.wait_event("invite", call_id)
+        # The owner enqueues resume before returning WS registration success.
+        # Block completion consumption only after the push is committed.
+        hold.touch(exist_ok=False)
+        started = time.monotonic()
+        ws = wake(call_id, seq)
+        if action == "cancel":
+            pbx.sendto(gate.pbx_cancel(invite).encode(), address)
+            gate.recv_pbx(pbx, gate.status_for(200, "CANCEL", call_id))
+            status = 487
+        elif action == "expire":
+            status = 503
+        else:
+            close(ws)
+            ws = wake(call_id, seq + 1)
+            hold.unlink()
+            branch = ws.recv()
+            assert branch.startswith("INVITE ") and base.fields(branch, "Call-ID") == [call_id]
+            assert time.monotonic() - started < 2, "original resume expired before replacement"
+            ws.send(base.pbx_reply(branch, 488).decode())
+            ack = ws.recv()
+            assert ack.startswith("ACK ") and base.fields(ack, "Call-ID") == [call_id]
+            status = 488
+        result = gate.status_for(status, "INVITE", call_id)
+        final, peer = gate.recv_pbx(pbx, result, timeout=4)
+        ack = gate.pbx_non2xx_ack(invite, final).encode()
+        pbx.sendto(ack, peer)
+        if action == "expire":
+            assert 1.95 <= time.monotonic() - started < 4
+        elif action == "cancel":
+            assert time.monotonic() - started < 2
+        if action != "replace":
+            hold.unlink()
+        gate.wait_event("cancel", call_id)
+        pbx.sendto(invite.encode(), address)
+        replay, source = gate.recv_pbx(pbx, result)
+        assert replay == final and source == peer
+        pbx.sendto(ack, source)
+        gate.ws_expect_no_invite(ws)
+        assert len(gate.events("invite", call_id)) == len(gate.events("cancel", call_id)) == 1
+        assert process.poll() is None
+        close(ws)
+        print(f"PASS held resume {action} returned {status} with one wake and cancellation", flush=True)
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="ksip-race-") as tmp:
         adapter = Path(tmp) / "server"
@@ -152,3 +218,9 @@ exec "$KSIP_RACE_TEST_BINARY" --exact access_server::registration_admission_race
         os.environ["KSIP_RACE_TEST_BINARY"] = str(Path(sys.argv[1]).resolve())
         sys.argv[1] = str(adapter)
         shared.main(scenario, ("allow.wasm",))
+        if "KSIP_RACE_WAKE_COMPONENT" in os.environ:
+            with gate.Gateway.lock:
+                gate.Gateway.requests.clear()
+                gate.Gateway.error = None
+            sys.argv[2] = os.environ["KSIP_RACE_WAKE_COMPONENT"]
+            shared.main(resume_races, ("wake.wasm",))

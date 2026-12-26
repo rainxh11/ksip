@@ -44,6 +44,7 @@ docker run --rm --network none \
       dir=/cache/guest/parking-generations
       forge run --offline --locked -p ksip-runtime --bin failure_conformance -- --deferred "$dir"
       export KSIP_RACE_COMPONENT="$dir/typed-registration-only.wasm"
+      export KSIP_RACE_WAKE_COMPONENT="$dir/typed-allow.wasm"
       forge test --offline --locked -p ksip --bin ksip --all-features -- \
         --exact access_server::registration_admission_race --ignored --nocapture
       exec timeout 180 python3 -Bu lab/parking/typed_wire.py /cache/forge-target/debug/ksip \
