@@ -35,12 +35,32 @@ def scenario(mode):
             close(b, clients)
         else:
             close(b, clients)
-            close(a, clients)
+            if mode != "live-a":
+                close(a, clients)
 
         call_id = mode + "-" + secrets.token_hex(8) + "@parking.invalid"
         invite = gate.pbx_invite(udp, call_id, "z9hG4bK-" + secrets.token_hex(8))
         target = (gate.HOST, udp)
         pbx.sendto(invite.encode(), target)
+        if mode == "live-a":
+            # A is still reachable even though B has a newer push binding.
+            branch = fork.branch_on(a, call_id)
+            contact = "m-alice@browser.invalid"
+            # The standard inbound path canonicalizes the permanent PBX alias.
+            assert branch.startswith("INVITE sip:m-alice@local.sip SIP/2.0\r\n")
+            assert base.fields(branch, "To") == ["<sip:m-alice@local.sip>"]
+            accepted = fork.answer(a, branch, "device-a", contact)
+            response, _ = gate.recv_pbx(pbx, gate.status_for(200, "INVITE", call_id))
+            assert base.fields(response, "To") == [base.fields(invite, "To")[0] + ";tag=device-a"], base.fields(response, "To")
+            pbx.sendto(gate.pbx_in_dialog("ACK", response, 1, pbx).encode(), target)
+            ack = a.recv()
+            assert ack.startswith("ACK ") and base.fields(ack, "Call-ID") == [call_id]
+            fork.bye_dialog(a, branch, accepted, pbx, call_id)
+            gate.ws_expect_no_invite(a)
+            assert not gate.events("invite", call_id) and not gate.events("cancel", call_id)
+            assert process.poll() is None
+            print("PASS live device ahead of offline sibling", flush=True)
+            return
         gate.recv_pbx(pbx, gate.status_for(180, "INVITE", call_id))
         gate.wait_event("invite", call_id)
         assert len(gate.events("invite", call_id)) == 1, "expected one push"
@@ -94,7 +114,7 @@ def scenario(mode):
 
 
 if __name__ == "__main__":
-    modes = ("wake-b", "stale-a", "refresh-a", "stale-decline", "decline-b")
+    modes = ("live-a", "wake-b", "stale-a", "refresh-a", "stale-decline", "decline-b")
     if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] not in modes):
         raise SystemExit("usage: offline_devices_wire.py KSIP_BINARY typed-fork-allow.wasm [" + "|".join(modes) + "]")
     selected = (sys.argv.pop(),) if len(sys.argv) == 4 else modes

@@ -80,10 +80,12 @@ The runner invokes the following checks with networking disabled.
    `late-approved` file is created only after an actual grant. No such
    barrier is compiled into the release server.
 6. The [offline device gate](offline_devices_wire.py) authenticates two
-   handsets before either disconnects. It checks reverse disconnect order,
+   handsets before either disconnects. If one remains live, it requires
+   delivery on that flow through ACK and BYE with no push. When both
+   disconnect, it checks reverse disconnect order,
    a stale wake, a tokenless refresh that reverses priority, an older
    device's decline followed by the selected device's wake, and a valid
-   decline. The test requires one gateway invite and cancellation, exact
+   decline. Each offline case requires one gateway invite and cancellation, exact
    WS delivery where applicable, and final SIP 486 or 487 with ACK.
    The synthetic gateway records requests. It cannot attest to push
    delivery or the phone chosen by a live gateway.
