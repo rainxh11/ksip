@@ -273,7 +273,7 @@ pub(crate) fn run_with_args(
     ) {
         (true, Some(config)) if config.proxy.is_some() => {
             let proxy = config.proxy.as_ref().expect("checked proxy");
-            let engine = ksip_transaction::Engine::new(ksip_transaction::Config {
+            let mut engine = ksip_transaction::Engine::new(ksip_transaction::Config {
                 advertised: proxy.advertised,
                 trusted_ingress: proxy.trusted_ingress,
                 upstream: proxy.upstream,
@@ -286,6 +286,24 @@ pub(crate) fn run_with_args(
                     .or_else(|| proxy.group.as_ref().map(|group| group.alternate)),
                 max_transactions: 1024,
             });
+            if (config.stream.is_some() || config.outbound.is_some())
+                && proxy.group.is_none()
+                && config.dispatcher.is_none()
+            {
+                let tcp_port = config
+                    .stream
+                    .as_ref()
+                    .and_then(|stream| stream.tcp_listen)
+                    .map_or(proxy.advertised.port(), |listen| listen.port());
+                let tls_port = config
+                    .stream
+                    .as_ref()
+                    .and_then(|stream| stream.tls.as_ref())
+                    .map_or(proxy.advertised.port(), |tls| tls.listen.port());
+                if !engine.configure_stream_routes(tcp_port, tls_port) {
+                    return Err("stream route configuration failed".into());
+                }
+            }
             let workers = proxy::Workers::new(proxy::WorkerConfig {
                 listener: socket.local_addr()?,
                 trusted: Some(proxy.trusted_ingress),
