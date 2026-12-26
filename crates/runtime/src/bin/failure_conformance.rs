@@ -140,14 +140,14 @@ fn deferred(directory: &std::ffi::OsStr) -> Result<()> {
         bail!("typed denial was not preserved");
     }
     let trap = load(directory.join("typed-trap.wasm").as_os_str())?;
-    if trap
-        .resume_deferred(
+    if !matches!(
+        trap.resume_deferred(
             &init(1),
             &event(saved.state.clone(), saved.schema, 1, Trigger::Registration),
-        )
-        .is_ok()
-    {
-        bail!("typed trap was not reported as an error");
+        ),
+        Err(error) if matches!(error.downcast_ref::<wasmtime::Trap>(), Some(wasmtime::Trap::UnreachableCodeReached))
+    ) {
+        bail!("expected an unreachable instruction in the typed resume guest");
     }
     if !matches!(trap.admit_deferred(&init(1), &admission), Ok(Some(_))) {
         bail!("trapped generation did not recover for a fresh admission");
@@ -185,14 +185,14 @@ fn deferred(directory: &std::ffi::OsStr) -> Result<()> {
     ) {
         bail!("altered continuation was not denied by guest");
     }
-    if matches!(
-        allow.resume_deferred(
+    if allow
+        .resume_deferred(
             &init(1),
-            &event(saved.state.clone(), saved.schema, 2, Trigger::Registration)
-        ),
-        Ok(Resolution::Append)
-    ) {
-        bail!("generation mismatch was approved");
+            &event(saved.state.clone(), saved.schema, 2, Trigger::Registration),
+        )
+        .is_ok()
+    {
+        bail!("generation mismatch reached the guest");
     }
     if allow
         .resume_deferred(
@@ -237,11 +237,73 @@ fn deferred(directory: &std::ffi::OsStr) -> Result<()> {
     );
     Ok(())
 }
+/// Validate the actual access component, including the private-target build,
+/// without opening a socket or printing any configured addresses.
+fn access_deferred(path: &std::ffi::OsStr) -> Result<()> {
+    let runtime = load(path)?;
+    let config = init(1);
+    let mut admission = Admission {
+        generation: 1,
+        request_uri: "sip:m-alice.blue@local.sip".into(),
+        revision: 3,
+        registration_revision: 7,
+    };
+    let saved = runtime
+        .admit_deferred(&config, &admission)?
+        .ok_or_else(|| anyhow::anyhow!("access guest refused ordinary admission"))?;
+    let mut resume = RegistrationEvent {
+        generation: 1,
+        request_uri: admission.request_uri.clone(),
+        revision: 4,
+        registration_revision: 8,
+        cause: Trigger::Wake,
+        remaining_ms: 1_000,
+        saved,
+    };
+    for cause in [Trigger::Wake, Trigger::Registration] {
+        resume.cause = cause;
+        if !matches!(
+            runtime.resume_deferred(&config, &resume)?,
+            Resolution::Append
+        ) {
+            bail!("valid mobile continuation was refused");
+        }
+    }
+    let refuse = |event: &RegistrationEvent| -> Result<()> {
+        if !matches!(runtime.resume_deferred(&config, event)?, Resolution::Deny) {
+            bail!("invalid mobile continuation was allowed");
+        }
+        Ok(())
+    };
+    resume.registration_revision = 7;
+    refuse(&resume)?;
+    resume.registration_revision = 8;
+    resume.revision = 2;
+    refuse(&resume)?;
+    resume.revision = 4;
+    resume.request_uri = "sip:m-alice.red@local.sip".into();
+    refuse(&resume)?;
+    resume.request_uri = admission.request_uri.clone();
+    resume.saved.state.clear();
+    refuse(&resume)?;
+    for uri in [
+        "sip:alice.blue@local.sip",
+        "sip:m-alice@local.sip",
+        "sip:m-alice.blue@other.invalid",
+    ] {
+        admission.request_uri = uri.into();
+        if runtime.admit_deferred(&config, &admission)?.is_some() {
+            bail!("unexpected access admission outside the qualified mobile namespace");
+        }
+    }
+    println!("PASS access continuation triggers, revisions, identity, namespace and state");
+    Ok(())
+}
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() != 2 {
         bail!(
-            "usage: failure_conformance FAILURE_COMPONENT TEST_COMPONENT | --parking DIRECTORY | --deferred DIRECTORY"
+            "usage: failure_conformance FAILURE_COMPONENT TEST_COMPONENT | --parking DIRECTORY | --deferred DIRECTORY | --access-deferred COMPONENT"
         );
     }
     if args[0] == "--parking" {
@@ -249,6 +311,9 @@ fn main() -> Result<()> {
     }
     if args[0] == "--deferred" {
         return deferred(&args[1]);
+    }
+    if args[0] == "--access-deferred" {
+        return access_deferred(&args[1]);
     }
     let failure = load(&args[0])?;
     let fixture = load(&args[1])?;
