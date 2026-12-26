@@ -13,6 +13,15 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- The orchestrator verified `ksip:prefs-2fe4bee` locally in Linux
+  Docker. The registration owner and orchestrator preserved q values
+  and method restrictions from WS ingress through branch commit.
+  Forge passed 677 ordinary tests, 10 access and WS fixtures, five
+  RTPengine tests and the separate deferred cleanup fixture. All nine
+  measured owner counters settled to zero after four signed reloads.
+  Two policy builds each passed ten live and nine device cases. Access,
+  topology and parking passed 60/60. The services probe passed 12/12.
+  Strict comparison matched 3/4. See [evidence and limits](docs/replacement-progress.md#contact-preferences-and-settled-resource-checks).
 - The Saylo lab runs `ksip:live-45b7cf4` with live and late two-phone
   authorization enabled. Preserve `ksip:offline-baf136b` and its matching
   guest for rollback. The orchestrator passed 674 ordinary Docker Forge

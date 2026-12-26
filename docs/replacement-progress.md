@@ -23,6 +23,87 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Live phones and registration preferences
+
+The [live authorization contract](adr/upstream-access.md#two-phones-already-registered)
+is opt-in. The orchestrator added the WIT in `d2b049c`. The runtime and
+policy owners added `505daa6`, `bfa7e7a` and `877f0d3`. The transaction
+and access owners added `453bce8` and `215f7f3`. The orchestrator integrated
+the PBX headers, selection, sibling cancellation, timers and held-decision
+tests through `45b7cf4`. The wire owner added `726bbf1`. The orchestrator
+added Wasmtime and reload checks in `2eb42b3` and `c628ad4`.
+
+| Orchestrator verification in Linux Docker with 0xtlt Forge v0.2.2 | Result |
+|---|---|
+| `forge fmt --all -- --check`, `forge clippy --locked --offline --workspace --all-features --all-targets -- -D warnings`, `forge test --offline --locked --workspace --all-features --quiet` | Exit 0. 674 ordinary tests passed on the live-fork release and 677 on the preference release and after the drain fixture. |
+| `forge test --locked --offline -p ksip -p ksip-ws-edge --all-features -- --ignored --test-threads=1 --nocapture` with component and race paths, before the separate drain test | Exit 0 on each release, ten tests including 18 instrumented cases. With approval held, CANCEL produced 487, refresh, disconnect and a third phone produced 480, and expiry produced 503. No live branch or push escaped. |
+| `forge test --offline --locked -p ksip-media` with `--lib` and `--test rtp_flow`, each with `-- --ignored --test-threads=1 --nocapture` | Exit 0 for both releases, 2 and 3 tests against isolated RTPengine instances. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:live-45b7cf4 .` | Exit 0. Alpine user 10001, image `sha256:4849b5bb19d14ae509ae21a3970f0fcdc5c8f9bab256269d93e556213fa50cc1`. |
+| `failure_conformance --live-fork DIR`, `--access-deferred COMPONENT` and the ignored live policy worker check | Exit 0. Actual guest traps, denial, recovery, missing exports and two access components checked. Eighteen SDK fixture components built. |
+| [Parking wire checks](../lab/parking/README.md) with extracted Alpine binary, network disabled | Exit 0. Eight live cases with each of two builds, ten late cases each with late-only, live and access policies, six device cases, sixteen typed checks and twelve churn calls. An initial reload run used a late-only replacement for a live guest and exited 1. The compatible pair passed. The separate signed downgrade check still requires rejection. |
+| `KSIP_SERVICES_IMAGE=ksip:live-45b7cf4 sh lab/services/run.sh` | Exit 0. REST, PostgreSQL and MariaDB allow and deny, write denial, 503 during database outages, restart recovery and all twelve assertions passed. |
+| SIPp reference lab, Kamailio 6.0.1 and KSIP | Both probes passed 5/5 and both CANCEL reconstruction checks exited 0. The provisional check passed with a maximum 0.216 ms delay. The strict comparison exited 1, matching 3/4. Only KSIP relayed the downstream 180 between CANCEL 200 and INVITE 487. See the [transaction decision](adr/transaction.md#downstream-cancellation-lifetime). |
+
+The orchestrator verified idle Asterisk, refreshed the private credentials
+and switched only the Saylo edge to the live image and guest
+`9d1a1a8c1e59a5c04d49aa7e9fd4ab127064dbb6337137403e202b4db41517ad`.
+Rollback requires `ksip:offline-baf136b` and its matching component.
+The first private `Invoke-KsipCalls.ps1 -Scenario all` run exited 1.
+Browser audio and five Android cases passed. Push rejection timed out
+waiting for the caller. The handset received an INVITE and replied
+100 and 180, then received CANCEL and sent 487. This trace does not
+establish where the decline was lost. No active calls or channels
+remained. Two subsequent attempts stopped before the Android scenarios,
+first on the microphone permission command, then on a stalled APK install.
+The package manager was unresponsive. The orchestrator restarted only
+the lab emulator headlessly without wiping data. The next run passed
+both transfers and recorded two 202 REFER responses. The phone sent a
+403 to an early UPDATE and crossed BYE. Both outgoing BYEs got 200.
+During push rejection the phone rang, the test peer HTTP call aborted
+and the test reported no SIP rejection. The suite exited 1 before it
+could run the remaining scenarios. Asterisk again showed zero calls
+and channels. The deployed image had no restarts or logged panic.
+
+#### Contact preferences and settled resource checks
+
+The registration owner implemented `6ed2a0e`. The older Alpine release
+failed to send the synthetic REGISTER upstream for both a q value and
+a quoted method list. The first updated debug build still failed at
+WebSocket admission. The orchestrator shared validation at ingress in
+`8013b12`, enforced INVITE selection and commit checks in `1db68e1`,
+and expanded the wire suite in `2fe4bee` and `13c69db`. The resource
+owner added test-only counters in `0fd86f2`. The orchestrator integrated
+the settlement gate in `c2bcfa5`.
+
+* `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:prefs-2fe4bee .`
+  exited 0. Image `sha256:dccf9b063bd8e6776dbf6f612e56821f5f7ee600c29422c9dc6873d06010a6e7`
+  runs as 10001. The extracted release passed ten live-fork and nine
+  device cases with each of two policy builds, including a tokenless
+  method refresh and a decline without INVITE support. It passed ten
+  late-fork cases, sixteen typed checks and twelve churn calls. The
+  debug late-fork run also needed both live exports on replacement.
+  All compatible commands exited 0. The production executable exposes
+  no fixture counters. This image has not replaced the private edge.
+* `python3 -Bu scripts/access_server_wire.py`, `topology_wire.py` and
+  `parking_wire.py` with the extracted preference executable and access
+  policy, Docker network disabled, exited 0 with 23, 24 and 13 passes.
+* `KSIP_SERVICES_IMAGE=ksip:prefs-2fe4bee sh lab/services/run.sh`
+  exited 0. All twelve assertions passed, including REST, both SQL
+  adapters, write denial, outage and recovery. The reference lab reused
+  the same probe, reference image and Rust guest with fresh captures.
+  It passed 23 fixture checks, both 5/5 probes, both reconstructions
+  and the provisional gate (0.227 ms maximum). Strict comparison still
+  exited 1 with the same extra 180 in one of four traces.
+* `forge test --offline --locked -p ksip --bin ksip --all-features -- --exact access_server::deferred_churn_drain --ignored --nocapture`
+  with the live fixture exited 0 in 163.47 seconds. The test observed
+  active waits and retained transactions before all nine counts reached
+  zero after the successful BYE and fourth signed reload. It checks
+  admissions, resumes, late watches, late jobs, calls, cancellation
+  effects, path entries, fingerprints and distinct path generations.
+  The 12-call test has no media relay. Independent RTPengine results
+  do not establish leak freedom under combined media and reload load.
+  The individual gates and shell syntax were checked separately.
+
 ### Choosing one offline phone
 
 The device owner added the confirmation sequence in `7bdbd65`. The
@@ -99,7 +180,7 @@ establish their combined behavior in production.
 | DEF-15 | [Two registrar processes](../lab/cluster-sip/README.md) exercised UDP ownership on one host. Cross-host WS push delivery remains open. |
 | DEF-16, 17 | [Quota tests](../crates/transaction/src/deferred.rs), [parking lab](../scripts/parking_wire.py) and an unrelated WS call during admission. No production capacity inference. |
 | DEF-18 | [Named services probe](../lab/services/probe.py) checks cancellation and late results on the services profile. Combining remote lookup with a live mobile wake is separate work. |
-| DEF-19 | Repeated signed reloads and quota reuse passed. Complete timer, owner and media resource accounting under sustained churn is open. |
+| DEF-19 | [Four reloads and nine settled owner counters](#contact-preferences-and-settled-resource-checks) passed. Complete timer and media resource accounting under sustained combined load is open. |
 
 ### Second mobile branch on a ringing parked call
 
