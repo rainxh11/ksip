@@ -296,7 +296,8 @@ trusted_isolated_network = true
                 check("unsupported multihop initial route rejected")
                 topology_concurrent_dialogs(client, pbx)
                 call(client, pbx, "topology INVITE, 2xx ACK and BYE", hold=True)
-                call(client, pbx, "crossed BYEs restore their own private Via branches", crossed=True)
+                for order in ("pbx-first", "ws-first"):
+                    call(client, pbx, f"{order} crossed BYEs restore their own private Via branches", crossed=order)
                 topology_inbound_invite(client, pbx, udp)
                 topology_cancel(client, pbx)
                 topology_digest_retry(client, pbx)
