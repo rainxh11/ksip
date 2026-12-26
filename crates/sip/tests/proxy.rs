@@ -1,9 +1,38 @@
-use ksip_sip::{Message, ParseError, ParseLimits, StartLine};
+use ksip_sip::{Message, ParseError, ParseLimits, StartLine, ViaTransport};
 
 const INVITE: &str = "INVITE sip:100@sip.lab.invalid SIP/2.0\r\nv: SIP/2.0/UDP caller.invalid:5060;branch=z9hG4bK-in\r\nFrom: <sip:a@caller.invalid>;tag=caller\r\nTo: <sip:100@sip.lab.invalid>\r\nCall-ID: abc@caller.invalid\r\nCSeq: 3 INVITE\r\nMax-Forwards: 70\r\nX-Unknown: keep\r\nRoute: <sip:proxy.invalid;lr>, <sip:next.invalid;lr>\r\nContent-Length: 4\r\n\r\ntest";
 
 fn parse(s: &str) -> Message {
     Message::parse_datagram(s.as_bytes(), &ParseLimits::default()).unwrap()
+}
+
+#[test]
+fn forwarded_via_uses_authorized_egress_transport() {
+    for (transport, expected) in [
+        (ViaTransport::Udp, "UDP"),
+        (ViaTransport::Tcp, "TCP"),
+        (ViaTransport::Tls, "TLS"),
+        (ViaTransport::Ws, "WS"),
+        (ViaTransport::Wss, "WSS"),
+    ] {
+        let forwarded = parse(INVITE)
+            .forward_request_on("proxy.invalid:5060", "z9hG4bK-out", None, None, transport)
+            .unwrap();
+        assert_eq!(
+            forwarded.transaction_fields().unwrap().via.transport,
+            expected
+        );
+        assert_eq!(
+            forwarded
+                .remove_top_via()
+                .unwrap()
+                .transaction_fields()
+                .unwrap()
+                .via
+                .transport,
+            "UDP"
+        );
+    }
 }
 
 #[test]

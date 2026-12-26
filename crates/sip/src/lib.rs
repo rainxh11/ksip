@@ -5,7 +5,7 @@ mod media;
 mod proxy;
 mod registrar;
 mod uri;
-pub use proxy::{TransactionFields, Via};
+pub use proxy::{TransactionFields, Via, ViaTransport};
 pub use registrar::{
     LocationInvite, RegisterContact, RegisterError, RegisterFields, valid_location_target,
 };

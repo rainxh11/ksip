@@ -1,9 +1,29 @@
-//! Conservative UDP transaction and proxy wire helpers. These helpers do not
+//! Conservative transaction and proxy wire helpers. These helpers do not
 //! authorize a target or implement a transaction state machine.
 use super::{
     Header, Message, ParseError, ParseLimits, StartLine, address_tag, canonical, decimal, token,
     valid_uri, valid_via,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViaTransport {
+    Udp,
+    Tcp,
+    Tls,
+    Ws,
+    Wss,
+}
+impl ViaTransport {
+    fn token(self) -> &'static str {
+        match self {
+            Self::Udp => "UDP",
+            Self::Tcp => "TCP",
+            Self::Tls => "TLS",
+            Self::Ws => "WS",
+            Self::Wss => "WSS",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Via<'a> {
@@ -187,6 +207,24 @@ impl Message {
         request_uri: Option<&str>,
         record_route: Option<&str>,
     ) -> Result<Self, ParseError> {
+        self.forward_request_on(
+            via_sent_by,
+            branch,
+            request_uri,
+            record_route,
+            ViaTransport::Udp,
+        )
+    }
+
+    /// Create a forwarded request with the Via transport of its authorized egress.
+    pub fn forward_request_on(
+        &self,
+        via_sent_by: &str,
+        branch: &str,
+        request_uri: Option<&str>,
+        record_route: Option<&str>,
+        transport: ViaTransport,
+    ) -> Result<Self, ParseError> {
         self.transaction_fields()?;
         let StartLine::Request { method, .. } = &self.start else {
             return Err(ParseError::InvalidTransaction);
@@ -246,7 +284,10 @@ impl Message {
             0,
             Header {
                 name: "Via".into(),
-                value: format!("SIP/2.0/UDP {via_sent_by};branch={branch}"),
+                value: format!(
+                    "SIP/2.0/{} {via_sent_by};branch={branch}",
+                    transport.token()
+                ),
             },
         );
         checked(out)
