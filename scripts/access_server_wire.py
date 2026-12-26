@@ -1,0 +1,301 @@
+"""Loopback-only real KSIP access-profile control-plane wire test.
+
+Run only in the network-none Docker invocation documented in lab/access-server.
+All credentials are generated at runtime and never printed.
+"""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
+
+HOST = "127.0.0.1"
+PBX_PORT = 5090
+TOKEN = secrets.token_hex(24)
+BAD_TOKEN = secrets.token_hex(24)
+PASSWORD = secrets.token_hex(24)
+BASIC = base64.b64encode(secrets.token_bytes(24)).decode()
+PASSED = []
+
+
+def check(name):
+    PASSED.append(name)
+    print("PASS", name, flush=True)
+
+
+def exact(sock, size):
+    out = b""
+    while len(out) < size:
+        chunk = sock.recv(size - len(out))
+        if not chunk:
+            raise AssertionError("websocket closed")
+        out += chunk
+    return out
+
+
+class Ws:
+    def __init__(self, port):
+        self.sock = socket.create_connection((HOST, port), timeout=4)
+        self.sock.settimeout(4)
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall((f"GET /ws HTTP/1.1\r\nHost: {HOST}:{port}\r\nUpgrade: websocket\r\n"
+                           f"Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\n"
+                           "Sec-WebSocket-Protocol: sip\r\n\r\n").encode())
+        header = bytearray()
+        while not header.endswith(b"\r\n\r\n"):
+            header += exact(self.sock, 1)
+            assert len(header) < 8192
+        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+        assert header.startswith(b"HTTP/1.1 101 ")
+        accept_headers = [line.split(b":", 1)[1].strip() for line in bytes(header).split(b"\r\n") if line.lower().startswith(b"sec-websocket-accept:")]
+        assert accept_headers == [accept]
+        assert b"sec-websocket-protocol: sip" in bytes(header).lower()
+
+    def send(self, text):
+        data = text.encode()
+        assert len(data) <= 65535
+        mask = os.urandom(4)
+        head = bytes((0x81, 0x80 | len(data))) if len(data) < 126 else bytes((0x81, 0xfe)) + struct.pack("!H", len(data))
+        self.sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def recv(self):
+        first, second = exact(self.sock, 2)
+        assert first == 0x81 and not second & 0x80
+        size = second & 127
+        if size == 126:
+            size = struct.unpack("!H", exact(self.sock, 2))[0]
+        elif size == 127:
+            size = struct.unpack("!Q", exact(self.sock, 8))[0]
+        assert size <= 65535
+        return exact(self.sock, size).decode()
+
+    def close(self):
+        self.sock.close()
+
+
+def request(method, seq, token=TOKEN, target="sip:local.sip", call_id=None):
+    call_id = call_id or secrets.token_hex(8)
+    to = "m-alice" if method == "REGISTER" else target.removeprefix("sip:").split("@", 1)[0]
+    contact = "Contact: <sip:m-alice@browser.invalid;transport=ws>;expires=60\r\n" if method == "REGISTER" else "Contact: <sip:m-alice@browser.invalid;transport=ws>\r\n" if method == "INVITE" else ""
+    return (f"{method} {target} SIP/2.0\r\nVia: SIP/2.0/WS browser.invalid;branch=z9hG4bK{secrets.token_hex(8)};rport\r\n"
+            f"From: <sip:m-alice@local.sip>;tag=client\r\nTo: <sip:{to}@local.sip>\r\n"
+            f"Call-ID: {call_id}@lab.invalid\r\nCSeq: {seq} {method}\r\nMax-Forwards: 70\r\n"
+            f"{contact}X-authorization-jwt: {token}\r\nContent-Length: 0\r\n\r\n")
+
+
+def fields(text, key):
+    return [line.split(":", 1)[1].strip() for line in text.split("\r\n")[1:] if ":" in line and line.split(":", 1)[0].lower() == key.lower()]
+
+
+def pbx_reply(message, code, extras=""):
+    out = f"SIP/2.0 {code} {'OK' if code == 200 else 'Unauthorized'}\r\n"
+    for name in ("Via", "From", "To", "Call-ID", "CSeq"):
+        values = fields(message, name)
+        assert values, "missing transaction field"
+        for value in values:
+            if name == "To" and ";tag=" not in value:
+                value += ";tag=pbx"
+            out += f"{name}: {value}\r\n"
+    return (out + extras + "Content-Length: 0\r\n\r\n").encode()
+
+
+class Introspection(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    seen = []
+    def do_POST(self):
+        assert self.path == "/introspect"
+        assert self.headers.get("Authorization") == "Basic " + BASIC
+        n = int(self.headers.get("Content-Length", "0"))
+        assert 0 < n <= 4096
+        body = parse_qs(self.rfile.read(n).decode())
+        good = body.get("token") == [TOKEN]
+        self.seen.append(good)
+        data = json.dumps({"active": good, "sub": "alice", "name": "alice", "tenant_code": "blue", "exp": int(time.time()) + 300, "iss": "https://issuer.invalid", "aud": "ksip"}).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *_):
+        pass
+
+
+def free_port(kind=socket.SOCK_STREAM):
+    with socket.socket(socket.AF_INET, kind) as sock:
+        sock.bind((HOST, 0))
+        return sock.getsockname()[1]
+
+
+def no_pbx(pbx):
+    pbx.settimeout(0.4)
+    try:
+        pbx.recvfrom(65535)
+        raise AssertionError("unexpected PBX traffic")
+    except socket.timeout:
+        pass
+    finally:
+        pbx.settimeout(4)
+
+
+def self_checks():
+    return Introspection.seen
+
+
+def register(ws, pbx, seq):
+    ws.send(request("REGISTER", seq))
+    try:
+        raw, peer = pbx.recvfrom(65535)
+    except socket.timeout:
+        ws.sock.settimeout(0.2)
+        try:
+            print("registration response status:", ws.recv().split("\r\n", 1)[0], "introspection checks:", self_checks(), flush=True)
+        except socket.timeout:
+            print("registration response: none", flush=True)
+        finally:
+            ws.sock.settimeout(4)
+        raise
+    first = raw.decode()
+    assert first.startswith("REGISTER ") and TOKEN not in first and PASSWORD not in first
+    assert not fields(first, "Authorization") and not fields(first, "X-authorization-jwt")
+    assert "m-alice.blue" in first
+    pbx.sendto(pbx_reply(first, 401, 'WWW-Authenticate: Digest realm="pbx.invalid", nonce="synthetic-nonce", algorithm=SHA-256, qop="auth"\r\n'), peer)
+    raw, peer2 = pbx.recvfrom(65535)
+    retry = raw.decode()
+    assert peer2 == peer and fields(retry, "Authorization") and TOKEN not in retry and PASSWORD not in retry
+    assert fields(first, "CSeq") != fields(retry, "CSeq")
+    contact = fields(retry, "Contact")
+    assert len(contact) == 1
+    # No global Expires header: only the Contact parameter establishes lifetime.
+    pbx.sendto(pbx_reply(retry, 200, f"Contact: {contact[0]}\r\n"), peer)
+    result = ws.recv()
+    assert result.startswith("SIP/2.0 200 ") and "browser.invalid" in result
+    assert TOKEN not in result and PASSWORD not in result and not fields(result, "Authorization")
+
+
+def main():
+    if len(sys.argv) != 3:
+        raise SystemExit("usage: access_server_wire.py KSIP_BINARY POLICY_COMPONENT")
+    with tempfile.TemporaryDirectory(prefix="ksip-access-server-") as tmp:
+        root = Path(tmp)
+        os.chmod(root, 0o700)
+        policy = root / "policy.wasm"
+        policy.write_bytes(Path(sys.argv[2]).read_bytes())
+        snapshot = root / "credentials.json"
+        snapshot.write_text(json.dumps({"version": 1, "created_at_unix": int(time.time()), "accounts": [{"username": "m-alice.blue", "password": PASSWORD}]}))
+        snapshot.chmod(0o600)
+        pbx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        pbx.bind((HOST, PBX_PORT))
+        pbx.settimeout(4)
+        http = ThreadingHTTPServer((HOST, 0), Introspection)
+        thread = threading.Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        udp, ws_port = free_port(socket.SOCK_DGRAM), free_port()
+        cfg = root / "server.toml"
+        cfg.write_text(f"""[server]
+listen = '{HOST}:{udp}'
+workers = 1
+queue_capacity = 16
+[routing]
+component = 'policy.wasm'
+[application]
+domain = 'local.sip'
+[websocket]
+ws_listen = '{HOST}:{ws_port}'
+allowed_origins = []
+[access]
+dial_users = ['100']
+ws_advertised = '{HOST}:{ws_port}'
+advertised = '{HOST}:{udp}'
+upstream = '{HOST}:{PBX_PORT}'
+allowed_sip_domain = 'local.sip'
+upstream_realm = 'pbx.invalid'
+credential_snapshot = 'credentials.json'
+credential_max_age_seconds = 300
+pending_capacity = 16
+registration_timeout_ms = 4000
+[[access.accounts]]
+sip_user = 'm-alice'
+identity_name = 'alice'
+tenant_code = 'blue'
+upstream_username = 'm-alice.blue'
+[access.introspection]
+endpoint = '{HOST}:{http.server_port}'
+path = '/introspect'
+tenant_header = 'X-Tenant-Id'
+basic_secret_ref = 'env:KSIP_TEST_BASIC'
+issuer = 'https://issuer.invalid'
+audience = 'ksip'
+timeout_ms = 2000
+trusted_isolated_network = true
+""")
+        env = os.environ.copy()
+        env["KSIP_TEST_BASIC"] = BASIC
+        with (root / "server.log").open("w+b") as log:
+            server = subprocess.Popen([sys.argv[1], "--config", str(cfg)], env=env, stdout=log, stderr=log)
+            clients = []
+            try:
+                deadline = time.monotonic() + 30
+                while True:
+                    if server.poll() is not None:
+                        raise AssertionError("server exited during startup")
+                    try:
+                        client = Ws(ws_port)
+                        clients.append(client)
+                        break
+                    except (OSError, ConnectionError):
+                        assert time.monotonic() < deadline, "server startup timeout"
+                        time.sleep(0.05)
+                check("websocket handshake")
+                client.send(request("REGISTER", 1, BAD_TOKEN))
+                denied = client.recv()
+                assert denied.startswith("SIP/2.0 403 ")
+                no_pbx(pbx)
+                check("inactive token denied before PBX")
+                register(client, pbx, 2)
+                check("JWT, WASM, Digest retry and Contact-only expiry")
+                client.send(request("INVITE", 3, target="sip:999@local.sip"))
+                # Some rejected requests are intentionally dropped; neither path may reach PBX.
+                no_pbx(pbx)
+                check("unknown target did not reach PBX")
+                client.close()
+                clients.remove(client)
+                time.sleep(0.2)
+                other = Ws(ws_port)
+                clients.append(other)
+                register(other, pbx, 4)
+                check("registration after flow disconnect")
+            finally:
+                for client in clients:
+                    client.close()
+                server.terminate()
+                try:
+                    server.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
+                http.shutdown()
+                thread.join(timeout=3)
+                http.server_close()
+                pbx.close()
+                log.flush()
+                log.seek(0)
+                output = log.read()
+                assert all(secret.encode() not in output for secret in (TOKEN, BAD_TOKEN, PASSWORD, BASIC)), "credential in server output"
+                assert server.returncode in (0, -15), f"server exit {server.returncode}"
+        check("server logs do not contain synthetic credentials")
+        print(f"PASS {len(PASSED)} access-profile scenarios", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,12 @@
+# Real access-profile control-plane lab
+
+Run from a Linux Docker-capable host at the repository root. All runtime traffic is loopback inside a `--network none` container. No published ports, real accounts, external services or pre-existing guest artifacts are used. The policy fixture is compiled specifically for `127.0.0.1:5090`, and its output is stored separately in a Docker volume.
+
+```sh
+docker run --rm --network none -v "$PWD:/work" -v ksip-registry:/cache/cargo -v ksip-access-server-guest:/cache/guest -w /work -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/cache/guest/target -e CARGO_BUILD_JOBS=2 -e KSIP_WS_POLICY_TARGET=127.0.0.1:5090 -e KSIP_WS_POLICY_OUTPUT=/cache/guest/access-server-policy.wasm ksip-rust-sdk:0.1.0 sh lab/ws-upstream-policy/build.sh
+docker run --rm --network none -v "$PWD:/work" -v ksip-registry:/cache/cargo -v ksip-admit-target:/cache/forge-target -v ksip-access-server-guest:/cache/guest -w /work -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/cache/forge-target/access-server -e CARGO_PROFILE_DEV_DEBUG=0 -e CARGO_PROFILE_TEST_DEBUG=0 -e CARGO_BUILD_JOBS=2 ksip-dev:0.2.2 sh -ec 'forge build --offline --locked -p ksip --features browser-edge; python3 scripts/access_server_wire.py /cache/forge-target/access-server/debug/ksip /cache/guest/access-server-policy.wasm'
+```
+
+The script creates a private temporary configuration and credential snapshot, generates synthetic secrets, starts the real KSIP process, checks the WebSocket handshake and inactive-token denial, and exchanges REGISTER with synthetic HTTP introspection and a loopback UDP PBX. The PBX sends a SHA-256 Digest 401 and a 200 with expiry only in Contact. The client checks contact restoration, a subsequent registration after flow closure, and absence of generated secrets in responses and logs. An unconfigured call target is checked for absence of PBX traffic. That negative check alone does not prove authorized call routing.
+
+The fixture does not claim media, RTP, WSS, browser interop, real Asterisk interoperability, transfer, process recovery or production readiness. Its registration-after-close check verifies that a replacement flow can register; it does not inspect internal registrar state directly. Tests clean up the server, sockets and temporary secrets on exit. The named Docker volumes may be retained as build caches and contain the generated component but no generated test credentials.
