@@ -31,11 +31,15 @@ A SIPp UAC also sends an INVITE for user 111. Peer B returns 407 first,
 then peer A returns 401. Both peers require independent branch ACKs.
 SIPp checks the selected To tag and both challenges in the 401. The probe
 checks exact header values and occurrence counts in SIPp's message trace.
+A second SIPp UAC calls user 110. Both serial peers reply 503 with a
+Retry-After and a branch-specific marker. Each must see one logical
+attempt and a matching ACK. The caller must receive a single 500 with
+the first branch's tag and neither downstream field.
 Client traces, peer message histories, results and JUnit files are saved
 under `artifacts/faults-fork/`. These controlled UDP destinations do not
 exercise PBX credential validation.
 
-### Forked challenge wire checks
+### Forked challenge and unavailable destination wire checks
 
 Use the same guest and an extracted Alpine server binary. Run from the
 repository root on a Linux Docker host with `ksip-dev:0.2.2` available.
@@ -51,9 +55,22 @@ docker run --rm --network none --read-only --tmpfs /tmp \
   -v "$PWD/artifacts/proxy.wasm:/workspace/artifacts/proxy.wasm:ro" -w /workspace \
   ksip-dev:0.2.2 timeout 65 python3 -Bu scripts/fork_challenge_wire.py \
     /binary/ksip /workspace/artifacts/proxy.wasm
+docker run --rm --network none --read-only --tmpfs /tmp \
+  -v "$work:/binary:ro" -v "$PWD/scripts:/workspace/scripts:ro" \
+  -v "$PWD/artifacts/proxy.wasm:/workspace/artifacts/proxy.wasm:ro" -w /workspace \
+  ksip-dev:0.2.2 timeout 100 python3 -Bu scripts/upstream_unavailable_wire.py \
+    /binary/ksip /workspace/artifacts/proxy.wasm
 ```
 
 The seven cases check both response orders, 407 versus 404, redirect
 and 6xx priority, repeated fields on two 407s and a combined header
 overflow. The caller verifies duplicate and timed final replay and
 stops retransmission with ACK. Both downstream ACKs are checked.
+
+The second script adds eight cases for a single unavailable destination,
+parallel 503/503 and 503/504 in both arrival orders, and serial 503
+followed by 503, 504 or 200. It checks that the caller gets a clean
+500 only when appropriate and that duplicate 503s receive branch ACKs
+without triggering extra attempts. The serial success case checks the
+winning Contact. The separate Compose serial-retry case exercises ACK
+and BYE for the established dialog.

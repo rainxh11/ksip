@@ -56,8 +56,35 @@ Both original branch caches remain intact for downstream retransmission
 matching. No configuration or ABI change is required.
 
 The [fork lab](../../lab/faults/README.md) covers these cases. General
-redirect Contact aggregation and all policies for translating upstream
-503 responses are outside this change.
+redirect Contact aggregation remains open.
+
+## Upstream service unavailability
+
+A downstream destination cannot establish that the entire proxy is
+unavailable. Following [RFC 3261 §16.7 step 6](https://www.rfc-editor.org/rfc/rfc3261.html#section-16.7),
+KSIP constructs a local 500 Server Internal Error when the selected
+response would have been an upstream 503. The native builder verifies
+the transaction fields and Via hops. It copies the selected To tag
+and uses the original request's transaction headers. The downstream
+Retry-After, Contact, other headers and body stay private to the branch.
+A locally generated 503 still means local unavailability.
+
+Keep the received status for branch selection. A serial group can
+therefore still try its configured alternate once. A parallel group
+waits for the other final and prefers other 5xx results over a 503.
+Two 503s yield one 500 with the first result's tag. Existing success,
+global refusal and lower-class selection rules take precedence.
+No new destination is derived from response headers.
+
+The caller cache holds the local final. Only a translated transaction
+also retains its bounded downstream response after removing the proxy
+Via and normalizing CSeq. This lets the branch reproduce its ACK for
+an exact repeat without accepting a changed failure. A rejected late
+media answer must preserve that comparison. A valid late success still
+enters media processing. The extra history is bounded by transaction
+count, message limits and lifetime. This change does not implement a
+destination outage timer, dynamic Retry-After routing or global load
+shedding.
 
 ## Downstream cancellation lifetime
 
