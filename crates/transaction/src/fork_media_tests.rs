@@ -55,6 +55,7 @@ fn admitted_parallel_fork_reserves_group_before_staging_offers() {
     assert_eq!(engine.forks.len(), 1);
     assert_eq!(engine.quiescence_snapshot().fork_groups, 1);
     assert_eq!(engine.quiescence_snapshot().pending_media, 2);
+    assert_eq!(engine.quiescence_snapshot().fork_media_reservations, 2);
     assert!(
         staged
             .iter()
@@ -94,6 +95,42 @@ fn admitted_parallel_fork_reserves_group_before_staging_offers() {
                 .is_empty()
         );
     }
+}
+
+#[test]
+fn invalid_offer_rolls_back_unexposed_branch_reservations() {
+    let ingress = addr("127.0.0.1:5061");
+    let mut engine = Engine::new(Config {
+        advertised: addr("127.0.0.1:5060"),
+        trusted_ingress: ingress,
+        upstream: addr("127.0.0.1:5070"),
+        alternate: Some(addr("127.0.0.1:5071")),
+        domain: "sip.lab.invalid".into(),
+        target_domain: "asterisk-a.invalid".into(),
+        max_transactions: 8,
+    });
+    let invite = parse(
+        "INVITE sip:111@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-empty\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:111@sip.lab.invalid>\r\nCall-ID: media-empty\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:a@client.invalid>\r\nContent-Length: 0\r\n\r\n",
+    );
+    let incoming = engine.receive(invite, ingress, 0);
+    let (id, revision) = incoming
+        .actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Route { id, revision, .. } => Some((*id, *revision)),
+            _ => None,
+        })
+        .unwrap();
+    engine.media_enabled = true;
+    let actions =
+        engine.fork_start_admitted(id, revision, "sip:111@asterisk-a.invalid".into(), true, 1);
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, Action::Media(_)))
+    );
+    assert!(engine.forks.is_empty());
+    assert_eq!(engine.quiescence_snapshot().fork_media_reservations, 0);
 }
 
 #[test]

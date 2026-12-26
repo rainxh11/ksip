@@ -13,6 +13,7 @@ pub mod edited_relay;
 mod emission;
 pub mod flow;
 mod fork;
+mod fork_media_ownership;
 #[cfg(test)]
 mod fork_media_tests;
 pub mod parked_native;
@@ -98,6 +99,7 @@ pub struct QuiescenceSnapshot {
     pub dialogs: usize,
     pub fork_groups: usize,
     pub pending_media: usize,
+    pub fork_media_reservations: usize,
 }
 
 impl QuiescenceSnapshot {
@@ -106,6 +108,7 @@ impl QuiescenceSnapshot {
             && self.dialogs == 0
             && self.fork_groups == 0
             && self.pending_media == 0
+            && self.fork_media_reservations == 0
     }
 }
 impl std::fmt::Display for TransactionId {
@@ -374,6 +377,7 @@ pub struct Engine {
     next_id: u64,
     branch_prefix: u64,
     forks: Vec<ForkGroup>,
+    fork_media_ownership: fork_media_ownership::Book,
     active_generation: u64,
     media_enabled: bool,
     transfer_enabled: bool,
@@ -618,6 +622,7 @@ impl Engine {
     fn from_config(config: EngineConfig) -> Self {
         let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
         hasher.write_u64(std::process::id().into());
+        let fork_media_ownership = fork_media_ownership::Book::new(config.max_transactions);
         Self {
             config,
             transactions: Vec::new(),
@@ -625,6 +630,7 @@ impl Engine {
             next_id: 1,
             branch_prefix: hasher.finish(),
             forks: Vec::new(),
+            fork_media_ownership,
             active_generation: 1,
             media_enabled: false,
             transfer_enabled: false,
@@ -1003,6 +1009,7 @@ impl Engine {
             transactions: self.transactions.len(),
             dialogs: self.dialogs.len(),
             fork_groups: self.forks.len(),
+            fork_media_reservations: self.fork_media_ownership.len(),
             pending_media: self
                 .transactions
                 .iter()

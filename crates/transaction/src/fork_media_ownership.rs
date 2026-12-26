@@ -1,0 +1,379 @@
+//! Bounded native ownership for fork media cleanup. No relay I/O occurs here.
+use super::{MediaPhase, MediaWork, TransactionId};
+
+const MAX_TAGS: usize = 8;
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Branch {
+    pub parent: TransactionId,
+    pub generation: u64,
+    pub call_id: String,
+    pub from_tag: String,
+    pub relay_branch: String,
+}
+
+// Ticket transitions remain unreachable until the guarded fork/media path is
+// wired end to end; production admission continues to reject that profile.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Pending,
+    Succeeded,
+    Uncertain,
+}
+
+#[allow(dead_code)]
+struct Cleanup {
+    work: MediaWork,
+    state: State,
+}
+
+struct Slot {
+    branch: Branch,
+    sealed: bool,
+    tags: Vec<String>,
+    cleanups: Vec<Cleanup>,
+}
+
+fn valid_atom(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128 && value.bytes().all(|byte| (33..=126).contains(&byte))
+}
+
+pub(super) struct Book {
+    capacity: usize,
+    slots: Vec<Slot>,
+}
+
+#[allow(dead_code)]
+fn same_work(a: &MediaWork, b: &MediaWork) -> bool {
+    a.id == b.id
+        && a.revision == b.revision
+        && a.generation == b.generation
+        && a.phase == b.phase
+        && a.call_id == b.call_id
+        && a.from_tag == b.from_tag
+        && a.relay_branch == b.relay_branch
+        && a.seal_branch == b.seal_branch
+        && a.to_tag == b.to_tag
+        && a.sdp == b.sdp
+        && a.source_ip == b.source_ip
+}
+
+#[allow(dead_code)]
+impl Book {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            slots: Vec::new(),
+        }
+    }
+
+    /// Both branch credits are reserved atomically before either offer starts.
+    pub fn reserve_pair(&mut self, first: Branch, second: Branch) -> bool {
+        if self.slots.len().saturating_add(2) > self.capacity
+            || first.parent == second.parent
+            || first.relay_branch == second.relay_branch
+            || first.generation != second.generation
+            || first.call_id != second.call_id
+            || first.from_tag != second.from_tag
+            || first.parent.0 == 0
+            || second.parent.0 == 0
+            || !valid_atom(&first.call_id)
+            || !valid_atom(&first.from_tag)
+            || !valid_atom(&first.relay_branch)
+            || !valid_atom(&second.relay_branch)
+            || self.slots.iter().any(|slot| {
+                slot.branch.parent == first.parent
+                    || slot.branch.parent == second.parent
+                    || slot.branch.relay_branch == first.relay_branch
+                    || slot.branch.relay_branch == second.relay_branch
+            })
+            || self
+                .slots
+                .iter()
+                .flat_map(|slot| &slot.cleanups)
+                .any(|cleanup| cleanup.work.id == first.parent || cleanup.work.id == second.parent)
+        {
+            return false;
+        }
+        self.slots.push(Slot {
+            branch: first,
+            sealed: false,
+            tags: Vec::new(),
+            cleanups: Vec::new(),
+        });
+        self.slots.push(Slot {
+            branch: second,
+            sealed: false,
+            tags: Vec::new(),
+            cleanups: Vec::new(),
+        });
+        true
+    }
+
+    /// Roll back only unused credits before any media work was emitted.
+    pub fn rollback_pair(
+        &mut self,
+        first: TransactionId,
+        second: TransactionId,
+        generation: u64,
+    ) -> bool {
+        if first == second
+            || ![first, second].iter().all(|id| {
+                self.slots.iter().any(|slot| {
+                    slot.branch.parent == *id
+                        && slot.branch.generation == generation
+                        && !slot.sealed
+                        && slot.tags.is_empty()
+                        && slot.cleanups.is_empty()
+                })
+            })
+        {
+            return false;
+        }
+        self.slots.retain(|slot| {
+            !(slot.branch.generation == generation
+                && (slot.branch.parent == first || slot.branch.parent == second))
+        });
+        true
+    }
+
+    /// Register a correlated accepted tag before exposing its answer.
+    pub fn register_tag(&mut self, parent: TransactionId, generation: u64, tag: &str) -> bool {
+        let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.branch.parent == parent && slot.branch.generation == generation)
+        else {
+            return false;
+        };
+        if slot.tags.iter().any(|existing| existing == tag) {
+            return true;
+        }
+        if slot.sealed || !valid_atom(tag) || slot.tags.len() >= MAX_TAGS {
+            return false;
+        }
+        slot.tags.push(tag.to_owned());
+        true
+    }
+
+    /// Close the native late-response window; tags remain owned until deleted.
+    pub fn seal(&mut self, parent: TransactionId, generation: u64) -> bool {
+        let Some(slot) = self
+            .slots
+            .iter_mut()
+            .find(|slot| slot.branch.parent == parent && slot.branch.generation == generation)
+        else {
+            return false;
+        };
+        slot.sealed = true;
+        true
+    }
+
+    /// The caller allocates a process-unique operation ID before issuing work.
+    pub fn issue(&mut self, parent: TransactionId, work: MediaWork) -> bool {
+        if work.phase != MediaPhase::Delete
+            || !work.sdp.is_empty()
+            || work.id.0 == 0
+            || work.id == parent
+            || work.seal_branch != work.to_tag.is_none()
+            || self.slots.iter().any(|slot| slot.branch.parent == work.id)
+            || self
+                .slots
+                .iter()
+                .flat_map(|slot| &slot.cleanups)
+                .any(|cleanup| cleanup.work.id == work.id)
+        {
+            return false;
+        }
+        let Some(slot) = self.slots.iter_mut().find(|slot| {
+            slot.branch.parent == parent
+                && slot.branch.generation == work.generation
+                && slot.branch.call_id == work.call_id
+                && slot.branch.from_tag == work.from_tag
+                && slot.branch.relay_branch == work.relay_branch
+        }) else {
+            return false;
+        };
+        if slot
+            .cleanups
+            .iter()
+            .any(|cleanup| cleanup.work.to_tag == work.to_tag)
+        {
+            return false;
+        }
+        match &work.to_tag {
+            Some(tag) if !slot.tags.contains(tag) => return false,
+            None if !slot.sealed
+                || slot.tags.iter().any(|tag| {
+                    !slot.cleanups.iter().any(|cleanup| {
+                        cleanup.work.to_tag.as_ref() == Some(tag)
+                            && cleanup.state == State::Succeeded
+                    })
+                }) =>
+            {
+                return false;
+            }
+            _ => {}
+        }
+        slot.cleanups.push(Cleanup {
+            work,
+            state: State::Pending,
+        });
+        true
+    }
+
+    pub fn current(&self, work: &MediaWork) -> bool {
+        self.slots
+            .iter()
+            .flat_map(|slot| &slot.cleanups)
+            .any(|cleanup| cleanup.state == State::Pending && same_work(&cleanup.work, work))
+    }
+
+    /// Indeterminate failures remain pinned and are never replayed.
+    pub fn finish(
+        &mut self,
+        id: TransactionId,
+        revision: u64,
+        generation: u64,
+        succeeded: bool,
+    ) -> bool {
+        let Some(cleanup) = self
+            .slots
+            .iter_mut()
+            .flat_map(|slot| &mut slot.cleanups)
+            .find(|cleanup| {
+                cleanup.work.id == id
+                    && cleanup.work.revision == revision
+                    && cleanup.work.generation == generation
+                    && cleanup.state == State::Pending
+            })
+        else {
+            return false;
+        };
+        cleanup.state = if succeeded {
+            State::Succeeded
+        } else {
+            State::Uncertain
+        };
+        true
+    }
+
+    pub fn release(&mut self, parent: TransactionId, generation: u64) -> bool {
+        let Some(index) = self.slots.iter().position(|slot| {
+            slot.branch.parent == parent
+                && slot.branch.generation == generation
+                && slot.sealed
+                && slot.cleanups.iter().any(|cleanup| {
+                    cleanup.work.to_tag.is_none() && cleanup.state == State::Succeeded
+                })
+        }) else {
+            return false;
+        };
+        self.slots.swap_remove(index);
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn branch(id: u64, via: &str) -> Branch {
+        Branch {
+            parent: TransactionId(id),
+            generation: 1,
+            call_id: "call".into(),
+            from_tag: "from".into(),
+            relay_branch: via.into(),
+        }
+    }
+    fn work(id: u64, via: &str, tag: Option<&str>) -> MediaWork {
+        MediaWork {
+            id: TransactionId(id),
+            revision: 1,
+            generation: 1,
+            phase: MediaPhase::Delete,
+            call_id: "call".into(),
+            from_tag: "from".into(),
+            relay_branch: via.into(),
+            seal_branch: tag.is_none(),
+            to_tag: tag.map(str::to_owned),
+            sdp: Vec::new(),
+            source_ip: "10.2.0.4".parse().unwrap(),
+        }
+    }
+    #[test]
+    fn reservations_are_atomic_bounded_and_scoped() {
+        let mut book = Book::new(3);
+        assert!(!book.reserve_pair(branch(1, "a"), branch(1, "b")));
+        assert_eq!(book.len(), 0);
+        assert!(book.reserve_pair(branch(1, "a"), branch(2, "b")));
+        assert!(!book.rollback_pair(TransactionId(1), TransactionId(1), 1));
+        assert!(!book.reserve_pair(branch(3, "c"), branch(4, "d")));
+        assert_eq!(book.len(), 2);
+        assert!(!book.register_tag(TransactionId(2), 2, "x"));
+        assert!(!book.register_tag(TransactionId(1), 1, "bad tag"));
+        for i in 0..MAX_TAGS {
+            assert!(book.register_tag(TransactionId(1), 1, &format!("t{i}")));
+        }
+        assert!(!book.register_tag(TransactionId(1), 1, "overflow"));
+        assert!(!book.issue(TransactionId(2), work(10, "a", Some("t0"))));
+        assert!(!book.issue(TransactionId(1), work(2, "a", Some("t0"))));
+    }
+
+    #[test]
+    fn rollback_only_removes_unexposed_pair() {
+        let mut book = Book::new(4);
+        assert!(book.reserve_pair(branch(1, "a"), branch(2, "b")));
+        assert!(!book.rollback_pair(TransactionId(1), TransactionId(2), 2));
+        assert!(book.rollback_pair(TransactionId(1), TransactionId(2), 1));
+        assert_eq!(book.len(), 0);
+        assert!(book.reserve_pair(branch(3, "c"), branch(4, "d")));
+        assert!(book.register_tag(TransactionId(3), 1, "tag"));
+        assert!(!book.rollback_pair(TransactionId(3), TransactionId(4), 1));
+        assert_eq!(book.len(), 2);
+    }
+    #[test]
+    fn cleanup_requires_exact_work_and_pins_uncertain_effects() {
+        let mut book = Book::new(4);
+        assert!(book.reserve_pair(branch(1, "a"), branch(2, "b")));
+        assert!(book.register_tag(TransactionId(1), 1, "one"));
+        assert!(!book.issue(TransactionId(1), work(10, "a", None)));
+        let ticket = work(11, "a", Some("one"));
+        assert!(book.issue(TransactionId(1), ticket.clone()));
+        assert!(!book.reserve_pair(branch(11, "c"), branch(3, "d")));
+        assert!(book.current(&ticket));
+        let mut forged = ticket.clone();
+        forged.relay_branch = "b".into();
+        assert!(!book.current(&forged));
+        assert!(!book.finish(ticket.id, 2, 1, true));
+        assert!(book.finish(ticket.id, 1, 1, false));
+        assert!(!book.current(&ticket));
+        assert!(!book.issue(TransactionId(1), work(12, "a", Some("one"))));
+        assert!(book.seal(TransactionId(1), 1));
+        assert!(!book.issue(TransactionId(1), work(13, "a", None)));
+        assert!(!book.release(TransactionId(1), 1));
+        assert_eq!(book.len(), 2);
+    }
+    #[test]
+    fn branch_releases_only_after_tag_and_base_cleanup() {
+        let mut book = Book::new(2);
+        assert!(book.reserve_pair(branch(1, "a"), branch(2, "b")));
+        assert!(book.register_tag(TransactionId(1), 1, "one"));
+        let tagged = work(10, "a", Some("one"));
+        assert!(book.issue(TransactionId(1), tagged.clone()));
+        assert!(book.seal(TransactionId(1), 1));
+        assert!(!book.register_tag(TransactionId(1), 1, "late"));
+        assert!(!book.issue(TransactionId(1), work(11, "a", None)));
+        assert!(book.finish(tagged.id, tagged.revision, tagged.generation, true));
+        let base = work(11, "a", None);
+        assert!(book.issue(TransactionId(1), base.clone()));
+        assert!(book.finish(base.id, base.revision, base.generation, true));
+        assert!(book.release(TransactionId(1), 1));
+        assert_eq!(book.len(), 1);
+    }
+}

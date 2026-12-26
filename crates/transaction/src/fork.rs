@@ -177,6 +177,34 @@ impl Engine {
         let source_reliable = primary.source_reliable;
         let generation = primary.generation;
         let cached = primary.cached.clone();
+        if self.media_enabled {
+            let from_tag = key.from_tag.clone().expect("checked fork caller tag");
+            let first = fork_media_ownership::Branch {
+                parent: id,
+                generation,
+                call_id: key.call_id.clone(),
+                from_tag: from_tag.clone(),
+                relay_branch: primary.branch.clone(),
+            };
+            let second = fork_media_ownership::Branch {
+                parent: sibling_id,
+                generation,
+                call_id: key.call_id.clone(),
+                from_tag,
+                relay_branch: branch.clone(),
+            };
+            if !self.fork_media_ownership.reserve_pair(first, second) {
+                return self.complete_route(
+                    id,
+                    revision,
+                    RouteDecision::Reply {
+                        status: 503,
+                        reason: "Service Unavailable".into(),
+                    },
+                    now,
+                );
+            }
+        }
         let mut actions =
             self.complete_route(id, revision, RouteDecision::Relay { uri: uri.clone() }, now);
         if actions
@@ -184,6 +212,9 @@ impl Engine {
             .all(|a| !matches!(a, Action::Send { peer, .. } if Some(*peer) == self.config.upstream)
                 && !matches!(a, Action::Media(work) if self.media_enabled && work.phase == MediaPhase::Offer))
         {
+            if self.media_enabled {
+                self.fork_media_ownership.rollback_pair(id, sibling_id, generation);
+            }
             return actions;
         }
         self.next_id += 1;
