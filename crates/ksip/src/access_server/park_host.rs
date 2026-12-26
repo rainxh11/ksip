@@ -161,42 +161,13 @@ impl ParkHost {
         }
     }
     fn account(&self, message: &Message) -> Option<&Account> {
-        let StartLine::Request { method, uri } = message.start_line() else {
-            return None;
-        };
-        if method != "INVITE" || message.transaction_fields().ok()?.to_tag.is_some() {
-            return None;
-        }
-        let target = SipUri::parse(uri).ok()?;
-        if target.scheme != "sip"
-            || !target.host.eq_ignore_ascii_case(&self.parking_host)
-            || target.port != Some(self.advertised.port())
-            || target.query.is_some()
-            || target.parameters().next().is_some()
-        {
-            return None;
-        }
-        let user = target.user?;
-        let mut to = message.header_values("to");
-        let value = to.next()?;
-        if to.next().is_some() {
-            return None;
-        }
-        let (_, tail) = value.split_once('<')?;
-        let (to, _) = tail.split_once('>')?;
-        let to = SipUri::parse(to).ok()?;
-        if to.scheme != "sip"
-            || to.user != Some(user)
-            || (!to.host.eq_ignore_ascii_case(&self.parking_host)
-                && to.host != self.domain
-                && to.host != self.advertised.ip().to_string())
-            || to.port.is_some_and(|port| port != self.advertised.port())
-            || to.query.is_some()
-            || to.parameters().next().is_some()
-        {
-            return None;
-        }
-        self.accounts.iter().find(|account| account.alias == user)
+        target_account(
+            &self.accounts,
+            self.advertised,
+            &self.parking_host,
+            &self.domain,
+            message,
+        )
     }
     fn canonical(&self, message: &Message, alias: &str) -> Result<Message, &'static str> {
         let bytes = message.serialize();
@@ -644,6 +615,51 @@ impl ParkHost {
         Ok(())
     }
 }
+fn target_account<'a>(
+    accounts: &'a [Account],
+    advertised: SocketAddr,
+    parking_host: &str,
+    domain: &str,
+    message: &Message,
+) -> Option<&'a Account> {
+    let StartLine::Request { method, uri } = message.start_line() else {
+        return None;
+    };
+    if method != "INVITE" || message.transaction_fields().ok()?.to_tag.is_some() {
+        return None;
+    }
+    let target = SipUri::parse(uri).ok()?;
+    if target.scheme != "sip"
+        || !target.host.eq_ignore_ascii_case(&parking_host)
+        || target.port != Some(advertised.port())
+        || target.query.is_some()
+        || target.parameters().next().is_some()
+    {
+        return None;
+    }
+    let user = target.user?;
+    let mut to = message.header_values("to");
+    let value = to.next()?;
+    if to.next().is_some() {
+        return None;
+    }
+    let (_, tail) = value.split_once('<')?;
+    let (to, _) = tail.split_once('>')?;
+    let to = SipUri::parse(to).ok()?;
+    if to.scheme != "sip"
+        || to.user != Some(user)
+        || (!to.host.eq_ignore_ascii_case(&parking_host)
+            && to.host != domain
+            && to.host != advertised.ip().to_string())
+        || to.port.is_some_and(|port| port != advertised.port())
+        || to.query.is_some()
+        || to.parameters().next().is_some()
+    {
+        return None;
+    }
+    accounts.iter().find(|account| account.alias == user)
+}
+
 fn record_disconnected(
     retained: &mut BTreeMap<u64, DeviceEvent>,
     accounts: &[Account],
@@ -685,6 +701,72 @@ mod tests {
     use ksip::access::device::Claim;
     use ksip_registrar::{Changes, ContactMetadata, ContactUpdate, Registration};
     use std::num::NonZeroU64;
+    #[test]
+    fn parking_target_requires_configured_host_port_and_exact_alias() {
+        fn message(host: &str, port: u16, user: &str, to_user: &str) -> Message {
+            let wire = format!(
+                "INVITE sip:{user}@{host}:{port} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5090;branch=z9hG4bK-1\r\nFrom: <sip:a@pbx.invalid>;tag=caller\r\nTo: <sip:{to_user}@{host}:{port}>\r\nCall-ID: synthetic\r\nCSeq: 1 INVITE\r\nContact: <sip:a@pbx.invalid>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+            );
+            Message::parse_datagram(wire.as_bytes(), &ParseLimits::default()).unwrap()
+        }
+        let accounts = vec![Account {
+            sip_user: "m-e2e.mobile".into(),
+            tenant: "2251399624".into(),
+            alias: "m-e2e.mobile.2251399624".into(),
+        }];
+        let advertised: SocketAddr = "127.0.0.1:5062".parse().unwrap();
+        let alias = "m-e2e.mobile.2251399624";
+        assert!(
+            target_account(
+                &accounts,
+                advertised,
+                "ksip",
+                "example.test",
+                &message("ksip", 5062, alias, alias)
+            )
+            .is_some()
+        );
+        assert!(
+            target_account(
+                &accounts,
+                advertised,
+                "ksip",
+                "example.test",
+                &message("other", 5062, alias, alias)
+            )
+            .is_none()
+        );
+        assert!(
+            target_account(
+                &accounts,
+                advertised,
+                "ksip",
+                "example.test",
+                &message("ksip", 5063, alias, alias)
+            )
+            .is_none()
+        );
+        assert!(
+            target_account(
+                &accounts,
+                advertised,
+                "ksip",
+                "example.test",
+                &message("ksip", 5062, alias, "m-e2e.mobile.other")
+            )
+            .is_none()
+        );
+        assert!(
+            target_account(
+                &accounts,
+                advertised,
+                "ksip",
+                "example.test",
+                &message("ksip", 5062, "m-e2e.mobile.other", "m-e2e.mobile.other")
+            )
+            .is_none()
+        );
+    }
     #[test]
     fn disconnect_restores_an_already_pruned_exact_mobile_scope() {
         let aor = "sip:m-e2e.mobile.2251399624@example.test";
