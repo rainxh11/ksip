@@ -11,6 +11,7 @@ use std::{
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 const BASE: &str = "[server]\nlisten='0.0.0.0:5060'\nworkers=2\nqueue_capacity=16\n[routing]\ncomponent='router.wasm'\n[application]\ndomain='sip.lab.invalid'\n[proxy]\nadvertised='172.29.83.10:5060'\ntrusted_ingress='172.29.83.20:5061'\nupstream='172.29.83.11:5060'\ntarget_domain='asterisk-a.invalid'\n";
 const RELOAD: &str = "[reload]\npublic_key='signing.pub'\nmanifest='candidate.toml'\n";
+const MEDIA: &str = "[media]\nendpoint='172.29.83.14:2223'\nrelay_ip='172.29.83.14'\nport_min=30000\nport_max=30100\n";
 const ACCESS: &str = "[server]\nlisten='127.0.0.1:5060'\nworkers=1\nqueue_capacity=16\n[routing]\ncomponent='router.wasm'\n[application]\ndomain='sip.lab.invalid'\n[websocket]\nws_listen='127.0.0.1:8080'\n[access]\ndial_users=['11']\nws_advertised='127.0.0.1:8080'\nadvertised='127.0.0.1:5060'\nupstream='127.0.0.1:5062'\nallowed_sip_domain='sip.lab.invalid'\nupstream_realm='pbx.lab.invalid'\ncredential_snapshot='digest.json'\ncredential_max_age_seconds=60\npending_capacity=64\nregistration_timeout_ms=3000\n[[access.accounts]]\nsip_user='alice'\nidentity_name='alice'\ntenant_code='tenant1'\nupstream_username='alice.tenant1'\n[access.introspection]\nendpoint='127.0.0.1:8081'\npath='/connect/introspect'\ntenant_header='tenant1'\nbasic_secret_ref='env:KSIP_AUTH_KEY'\nissuer='https://identity.lab.invalid'\naudience='api-client'\ntimeout_ms=2000\ntrusted_isolated_network=true\n";
 
 #[test]
@@ -97,6 +98,197 @@ fn valid_signature_returns_exact_bytes_and_pinned_sequence() {
     assert!(!candidate.allow_fallback);
     assert!(reload.candidate(&config.config_digest, 2).is_err());
     assert!(reload.candidate(&config.config_digest, u64::MAX).is_err());
+}
+
+#[test]
+fn fixed_plain_udp_media_accepts_signed_routing_only_reload() {
+    let lab = Lab::new();
+    let baseline = lab.load();
+    let config = lab.config(&format!("{BASE}{MEDIA}{RELOAD}")).unwrap();
+    assert_eq!(config.config_digest, baseline.config_digest);
+    assert_eq!(config.config_json, baseline.config_json);
+    assert!(!config.allow_edits);
+    let media = config.media.unwrap();
+    assert_eq!(media.endpoint.to_string(), "172.29.83.14:2223");
+    assert_eq!(media.relay_ip.to_string(), "172.29.83.14");
+    assert_eq!((media.port_min, media.port_max), (30000, 30100));
+    assert!(!media.delayed_offer);
+    let reload = config.reload.as_ref().unwrap();
+    assert!(!reload.fallback_on_trap);
+    assert!(reload.scoped_grants().is_none());
+    assert!(config.proxy.as_ref().unwrap().group.is_none());
+    assert!(config.stream.is_none());
+    assert!(config.services.is_none());
+    assert!(config.media_webrtc.is_none());
+    lab.sign(&lab.manifest(&config.config_digest));
+    let candidate = reload.candidate(&config.config_digest, 1).unwrap();
+    assert_eq!((candidate.expected, candidate.generation), (1, 2));
+    assert_eq!(candidate.component, b"candidate component");
+    assert!(!candidate.allow_fallback);
+    assert!(reload.candidate(&config.config_digest, 2).is_err());
+    assert_eq!(config.media.unwrap().endpoint, media.endpoint);
+}
+
+#[test]
+fn media_reload_rejects_fallback_and_profiles_outside_fixed_plain_udp() {
+    let lab = Lab::new();
+    let base = format!("{BASE}{MEDIA}{RELOAD}");
+    for (name, text) in [
+        ("startup fallback", format!("{base}fallback_on_trap=true\n")),
+        (
+            "delayed offer",
+            base.replace("port_max=30100\n", "port_max=30100\ndelayed_offer=true\n"),
+        ),
+        (
+            "grouped media",
+            format!(
+                "{base}[proxy.group]\nalternate='172.29.83.13:5060'\nserial_domain='serial.lab.invalid'\nparallel_domain='parallel.lab.invalid'\nmedia_single_dialog=true\n"
+            ),
+        ),
+        (
+            "WebRTC bridge",
+            format!("{base}[media_webrtc]\nbrowser_ip='172.29.83.21'\npbx_ip='172.29.83.11'\n"),
+        ),
+        (
+            "stream listener",
+            format!("{base}[stream]\ntcp_listen='172.29.83.10:5060'\n"),
+        ),
+        (
+            "outbound stream",
+            format!(
+                "{base}[stream]\ntcp_listen='172.29.83.10:5060'\n[outbound]\ntransport='tcp'\n"
+            ),
+        ),
+        (
+            "services",
+            format!(
+                "{base}[services]\nrest='172.29.83.30:8080'\npostgres='172.29.83.31:8080'\nmariadb='172.29.83.32:8080'\n"
+            ),
+        ),
+        (
+            "guest edits",
+            base.replace(
+                "component='router.wasm'",
+                "component='router.wasm'\nallow_edits=true",
+            ),
+        ),
+        (
+            "scoped ABI",
+            base.replace(
+                "component='router.wasm'",
+                "component='router.wasm'\nprofile='scoped-v02'",
+            ),
+        ),
+        (
+            "C# ABI",
+            base.replace(
+                "component='router.wasm'",
+                "component='router.wasm'\nprofile='csharp-proxy'",
+            ),
+        ),
+        (
+            "WebSocket",
+            format!("{base}[websocket]\nws_listen='172.29.83.10:8080'\n"),
+        ),
+        (
+            "registrar",
+            format!(
+                "{base}[registrar]\ncredentials='users.ha1'\nnonce_ttl_seconds=30\nadvertised='172.29.83.10:5060'\n"
+            ),
+        ),
+        ("access", format!("{ACCESS}{MEDIA}{RELOAD}")),
+        (
+            "dispatcher",
+            format!(
+                "{base}[dispatcher]\ninterval_ms=1000\ntimeout_ms=200\nfailures=2\nsuccesses=2\n[[dispatcher.members]]\nid='a'\nnameserver='172.29.83.53:5353'\nowner='a.lab.invalid'\ntarget='a-node.lab.invalid'\nexpected='172.29.83.11:5060'\n[[dispatcher.members]]\nid='b'\nnameserver='172.29.83.53:5353'\nowner='b.lab.invalid'\ntarget='b-node.lab.invalid'\nexpected='172.29.83.12:5060'\n"
+            ),
+        ),
+        (
+            "CDR",
+            format!(
+                "{base}[cdr]\nproducer_dir='/tmp/ksip-outbox'\nconsumer_dir='/tmp/ksip-ledger'\nrecords=64\nbytes=131072\nretention_seconds=3600\n"
+            ),
+        ),
+        (
+            "maintenance",
+            format!("{base}[maintenance]\ntimeout_ms=1000\n"),
+        ),
+        (
+            "scoped restart fence",
+            format!("{base}fence='fence.toml'\n"),
+        ),
+    ] {
+        assert!(
+            lab.config(&text).is_err(),
+            "accepted {name} with media reload"
+        );
+    }
+}
+
+#[test]
+fn media_reload_candidate_cannot_enable_fallback_or_change_host_capabilities() {
+    let lab = Lab::new();
+    let config = lab.config(&format!("{BASE}{MEDIA}{RELOAD}")).unwrap();
+    let mut reload = config.reload.unwrap();
+    let valid = lab.manifest(&config.config_digest);
+    let bootstrap = format!("{:x}", Sha256::digest(b"initial component"));
+    let fallback = format!("{valid}fallback_sha256='{bootstrap}'\n");
+    lab.sign(&fallback);
+    assert!(reload.candidate(&config.config_digest, 1).is_err());
+    // A public fallback preference cannot widen the pinned media profile.
+    reload.fallback_on_trap = true;
+    assert!(reload.candidate(&config.config_digest, 1).is_err());
+    reload.fallback_on_trap = false;
+    for text in [
+        format!("{valid}service_profile='route-lookups-v1'\n"),
+        format!(
+            "{valid}[scoped_grants]\nread_request_uri=false\nrewrite_request_uri=false\nappend_header=false\nrelay=false\n"
+        ),
+        valid.replace(
+            "ksip:routing/router@0.1.0",
+            "ksip:scoped/scoped-router@0.2.0",
+        ),
+        format!("{valid}{MEDIA}"),
+        format!("{valid}allow_edits=true\n"),
+    ] {
+        lab.sign(&text);
+        assert!(reload.candidate(&config.config_digest, 1).is_err());
+    }
+    lab.sign(&valid);
+    fs::write(
+        lab.dir.join("candidate.toml"),
+        format!("{valid}# changed after signing\n"),
+    )
+    .unwrap();
+    assert!(reload.candidate(&config.config_digest, 1).is_err());
+    lab.sign(&valid);
+    let candidate = reload.candidate(&config.config_digest, 1).unwrap();
+    assert_eq!(candidate.component, b"candidate component");
+    assert!(!candidate.allow_fallback);
+    assert_eq!(
+        config.media.unwrap().endpoint.to_string(),
+        "172.29.83.14:2223"
+    );
+}
+
+#[test]
+fn standalone_media_profiles_remain_supported_without_reload() {
+    let lab = Lab::new();
+    for text in [
+        format!("{BASE}{MEDIA}"),
+        format!(
+            "{BASE}{}",
+            MEDIA.replace("port_max=30100\n", "port_max=30100\ndelayed_offer=true\n")
+        ),
+        format!(
+            "{BASE}{MEDIA}[proxy.group]\nalternate='172.29.83.13:5060'\nserial_domain='serial.lab.invalid'\nparallel_domain='parallel.lab.invalid'\nmedia_single_dialog=true\n"
+        ),
+        format!("{BASE}{MEDIA}[media_webrtc]\nbrowser_ip='172.29.83.21'\npbx_ip='172.29.83.11'\n"),
+    ] {
+        let config = lab.config(&text).unwrap();
+        assert!(config.media.is_some());
+        assert!(config.reload.is_none());
+    }
 }
 
 #[test]

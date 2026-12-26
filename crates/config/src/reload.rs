@@ -24,6 +24,7 @@ pub struct ReloadConfig {
     manifest: String,
     bootstrap_sha256: String,
     services_enabled: bool,
+    media_enabled: bool,
     scoped_grants: Option<ScopedGrantsConfig>,
     fence: Option<Fence>,
     pub fallback_on_trap: bool,
@@ -260,6 +261,7 @@ pub(crate) fn load(
     raw: RawReload,
     bootstrap: &[u8],
     services_enabled: bool,
+    media_enabled: bool,
     scoped_grants: Option<ScopedGrantsConfig>,
 ) -> Result<ReloadConfig, ConfigError> {
     if raw.fence.is_some() && scoped_grants.is_none() {
@@ -267,6 +269,9 @@ pub(crate) fn load(
     }
     if scoped_grants.is_some() && (raw.fallback_on_trap || services_enabled) {
         return Err(ConfigError("incompatible scoped reload policy"));
+    }
+    if media_enabled && (raw.fallback_on_trap || services_enabled || scoped_grants.is_some()) {
+        return Err(ConfigError("incompatible media reload policy"));
     }
     if !valid_name(&raw.public_key, ".pub", 255) || !valid_name(&raw.manifest, ".toml", 251) {
         return Err(ConfigError("reload requires sibling filenames"));
@@ -290,6 +295,7 @@ pub(crate) fn load(
         manifest: raw.manifest,
         bootstrap_sha256: format!("{:x}", Sha256::digest(bootstrap)),
         services_enabled,
+        media_enabled,
         scoped_grants,
         fence,
         fallback_on_trap: raw.fallback_on_trap,
@@ -388,6 +394,9 @@ impl ReloadConfig {
         }
         if self.scoped_grants.is_some() && manifest.fallback_sha256.is_some() {
             return Err(ConfigError("scoped reload does not permit fallback"));
+        }
+        if self.media_enabled && manifest.fallback_sha256.is_some() {
+            return Err(ConfigError("media reload does not permit fallback"));
         }
         if !matches!(
             (self.services_enabled, manifest.service_profile.as_deref()),

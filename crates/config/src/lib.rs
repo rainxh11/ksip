@@ -1261,6 +1261,30 @@ impl Config {
         {
             return Err(ConfigError("incompatible reload configuration"));
         }
+        if raw.media.is_some()
+            && raw.reload.is_some()
+            && (raw.proxy.as_ref().is_none_or(|proxy| proxy.group.is_some())
+                || raw.media.is_some_and(|media| media.delayed_offer)
+                || raw.media_webrtc.is_some()
+                || raw.stream.is_some()
+                || raw.outbound.is_some()
+                || raw.websocket.is_some()
+                || raw.access.is_some()
+                || raw.registrar.is_some()
+                || raw.services.is_some()
+                || raw.dispatcher.is_some()
+                || raw.cdr.is_some()
+                || raw.maintenance.is_some()
+                || scoped_profile
+                || csharp_clock
+                || raw.routing.allow_edits
+                || raw
+                    .reload
+                    .as_ref()
+                    .is_some_and(|reload| reload.fallback_on_trap))
+        {
+            return Err(ConfigError("incompatible media reload configuration"));
+        }
         if raw.services.is_some()
             && (raw.registrar.is_some()
                 || raw
@@ -1275,7 +1299,6 @@ impl Config {
         }
         if raw.media.is_some()
             && (raw.registrar.is_some()
-                || raw.reload.is_some()
                 || raw.services.is_some()
                 || csharp_clock
                 || raw.routing.allow_edits
@@ -1424,7 +1447,14 @@ impl Config {
             let reload = raw
                 .reload
                 .map(|setting| {
-                    reload::load(path, setting, &component, services.is_some(), scoped_grants)
+                    reload::load(
+                        path,
+                        setting,
+                        &component,
+                        services.is_some(),
+                        media.is_some(),
+                        scoped_grants,
+                    )
                 })
                 .transpose()?;
             let config_json = serde_json::to_vec(&raw.application)
