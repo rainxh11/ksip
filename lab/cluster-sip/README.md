@@ -25,6 +25,35 @@ listener and verifies that a remote call cannot reach the second endpoint.
 Each process has its own temporary credentials. No packets, passwords or
 registrations persist. Passing these controls alone earns no cluster credit.
 
+## Mixed-version restart and rollback gate
+
+Provide two distinct Linux KSIP executables and the compatible location
+component. Mount each binary and the component read-only into the same isolated
+KSIP container, for example:
+
+```sh
+docker run --rm --network none --user 10001:10001 \
+  -v "$PWD:/src:ro" -v /absolute/path/to/old/ksip:/versions/old:ro \
+  -v /absolute/path/to/new/ksip:/versions/new:ro \
+  -e KSIP_OLD_BIN=/versions/old -e KSIP_BIN=/versions/new \
+  -e KSIP_TEST_COMPONENT=/src/artifacts/location.wasm -e NO_COLOR=1 \
+  -w /src ksip-dev:0.2.2 python3 -Bu lab/cluster-sip/upgrade.py
+```
+
+The gate rejects identical executable content and uses private temporary test
+directories with synthetic accounts. It runs old/old, old/new, new/old,
+new/new and old/old rollback, with owner listed first. Each transition carries
+the actual replica checkpoint into a fresh epoch, denies the old contact before
+a new REGISTER, and checks a two-hop call and CANCEL. Each owner is killed and
+stale routing must be denied; the next pairing checks recovery. A separate
+private checkpoint copy with an unsupported future format must prevent replica
+startup without modifying its bytes.
+
+Both processes restart at each transition because the configured peer PIDs are
+pinned. This incurs an outage and does not test a rolling, zero-downtime
+upgrade or survival of active transactions or sockets. Success applies only to
+the exact binary and component versions supplied, not all version pairs.
+
 The remaining scenarios launch real owner and replica servers with separate
 HA1 files and listener addresses. The supervisor starts both behind a pipe
 barrier, records the exact process IDs and supplies reciprocal peer settings.

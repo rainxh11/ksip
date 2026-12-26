@@ -18,7 +18,7 @@ def stop(process):
     process.wait(timeout=5)
 
 
-def prepare_node(stack, root, bind, users):
+def prepare_node(stack, root, bind, users, *, binary=None):
     directory = root / str(bind[1])
     directory.mkdir(mode=0o700)
     (directory / "users.ha1").write_text("".join(u.credentials() for u in users))
@@ -46,7 +46,7 @@ nonce_ttl_seconds = 30
         sys.executable, "-B", "-c",
         "import os,sys; sys.stdin.buffer.read(1) == b'+' or sys.exit(2); "
         "os.execv(sys.argv[1], sys.argv[1:])",
-        os.environ["KSIP_BIN"], "--config", str(config),
+        binary or os.environ["KSIP_BIN"], "--config", str(config),
     ], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL)
     stack.callback(stop, process)
     return process, config
@@ -93,14 +93,15 @@ def isolated(stack, root, alice, bob):
     print("PASS independent nodes cannot route to another registrar by default")
 
 
-def paired(stack, root, alice, bob, *, epoch=11, previous=None, wait_ms=0):
+def paired(stack, root, alice, bob, *, epoch=11, previous=None, wait_ms=0,
+           owner_binary=None, replica_binary=None, expect_replica_failure=False):
     channels = root / "sockets"
     channels.mkdir(mode=0o700)
     checkpoint = previous or root / "state"
     if previous is None:
         checkpoint.mkdir(mode=0o700)
-    replica = prepare_node(stack, root, INGRESS, [alice])
-    owner = prepare_node(stack, root, OWNER, [bob])
+    replica = prepare_node(stack, root, INGRESS, [alice], binary=replica_binary)
+    owner = prepare_node(stack, root, OWNER, [bob], binary=owner_binary)
     for node, peer, role, number, endpoint in (
         (owner, replica, "owner", 1, INGRESS),
         (replica, owner, "replica", 2, OWNER),
@@ -133,6 +134,10 @@ aors = ["{bob.aor}"]
             assert owner[0].poll() is None and time.monotonic() < deadline, "restart failed"
             time.sleep(0.02)
     start(replica)
+    if expect_replica_failure:
+        assert replica[0].wait(timeout=20) != 0, "replica accepted invalid checkpoint"
+        assert owner[0].poll() is None, "owner exited during checkpoint rejection"
+        return owner[0], replica[0], checkpoint / "cluster.snapshot", epoch
     ready(replica[0], alice, INGRESS)
     return owner[0], replica[0], checkpoint / "cluster.snapshot", epoch
 
