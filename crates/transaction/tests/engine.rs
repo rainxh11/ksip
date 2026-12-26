@@ -2033,6 +2033,19 @@ fn media_late_success_cancels_negative_cleanup_without_raw_response() {
     );
     let late = sdp_message(response(&fwd, 200, "OK"), &sdp_body("10.2.0.11", 14000));
     let staged = e.receive(late, addr("127.0.0.1:5070"), 32002);
+    let work = staged
+        .actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Media(work) if work.phase == MediaPhase::Answer => Some(work),
+            _ => None,
+        })
+        .unwrap();
+    assert!(e.media_work_current(work, 32002));
+    let mut spoofed = work.clone();
+    spoofed.to_tag = Some("other".into());
+    assert!(!e.media_work_current(&spoofed, 32002));
+    assert!(!e.media_work_current(work, 34002));
     assert!(
         staged
             .actions
