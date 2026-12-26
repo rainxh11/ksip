@@ -655,6 +655,11 @@ fn accepted_branch_fences_a_sibling_whose_offer_has_not_completed() {
         32_005,
     );
     assert_eq!(engine.quiescence_snapshot().fork_media_reservations, 0);
+    for stale in [&tagged, &base, answer] {
+        assert!(engine.fork_media_work(stale));
+        assert!(engine.fork_media_parent(stale).is_none());
+        assert!(!engine.fork_media_cleanup_current(stale));
+    }
 }
 
 #[test]

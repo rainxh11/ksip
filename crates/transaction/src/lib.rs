@@ -1015,8 +1015,14 @@ impl Engine {
     /// Classify work by native ownership, independently of whether the
     /// specific effect is still current. The host must check both.
     pub fn fork_media_work(&self, work: &MediaWork) -> bool {
-        self.fork_media_ownership
-            .owns_operation(work.id, work.generation)
+        // A stale cleanup or answer must not be reclassified as ordinary
+        // work after the parent slot has been released. Plain effects use
+        // the transaction ID which generated their own Via branch.
+        work.seal_branch
+            || self
+                .fork_media_ownership
+                .owns_operation(work.id, work.generation)
+            || (self.fork_media_enabled && work.relay_branch != self.branch(work.id))
     }
 
     /// The branch transaction that owns this work. A reused SIP identifier
