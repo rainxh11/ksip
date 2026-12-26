@@ -116,6 +116,8 @@ pub struct MediaConfig {
     pub relay_ip: IpAddr,
     pub port_min: u16,
     pub port_max: u16,
+    #[serde(default)]
+    pub delayed_offer: bool,
 }
 impl fmt::Debug for MediaConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1248,6 +1250,16 @@ impl Config {
                 }))
         {
             return Err(ConfigError("incompatible media configuration"));
+        }
+        if raw.media.is_some_and(|media| media.delayed_offer)
+            && (raw.proxy.as_ref().is_none_or(|proxy| proxy.group.is_some())
+                || raw.media_webrtc.is_some()
+                || raw.stream.is_some()
+                || raw.outbound.is_some()
+                || raw.websocket.is_some()
+                || raw.access.is_some())
+        {
+            return Err(ConfigError("incompatible delayed offer configuration"));
         }
         if raw.media_webrtc.is_some()
             && (raw.media.is_none()

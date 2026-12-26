@@ -139,8 +139,7 @@ impl Coordinator {
         };
         if !self.fork_mode || !engine.fork_media_work(work) {
             if work.seal_branch
-                || (self.fork_mode
-                    && work.phase != ksip_transaction::MediaPhase::Delete
+                || (work.phase != ksip_transaction::MediaPhase::Delete
                     && !engine.media_work_current(work, now))
             {
                 return Err(Error::Conflict);
@@ -224,6 +223,9 @@ impl Coordinator {
         );
         let session = Session::Plain(request.call_id.clone(), request.from_tag.clone());
         self.check_identity(identity, &session)?;
+        if request.action != Action::Offer && !self.sessions.owns(&request) {
+            return Err(Error::Conflict);
+        }
         if !self.sessions.contains(&request.call_id, &request.from_tag)
             && self.used_slots() >= self.max_sessions
         {
@@ -597,6 +599,7 @@ mod tests {
             relay_ip: "172.29.92.12".parse::<IpAddr>().unwrap(),
             port_min: 30000,
             port_max: 30100,
+            delayed_offer: false,
         }
     }
 
@@ -612,6 +615,33 @@ mod tests {
             sdp: b"v=0\r\no=- 1 1 IN IP4 172.29.92.20\r\ns=KSIP\r\nc=IN IP4 172.29.92.20\r\nt=0 0\r\nm=audio 4000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n".to_vec(),
             source_ip: "172.29.92.20".parse().unwrap(),
         }
+    }
+
+    #[test]
+    fn plain_followups_cannot_cross_transaction_or_generation() {
+        let mut coordinator = Coordinator::new(settings()).unwrap();
+        let original = offer(11, "collision");
+        assert!(matches!(
+            coordinator.sessions.begin(original.clone()),
+            Ok(Begin::Dispatch(_))
+        ));
+        for action in [Action::Answer, Action::Delete] {
+            let mut request = original.clone();
+            request.action = action;
+            request.to_tag = Some("callee".into());
+            if action == Action::Delete {
+                request.sdp.clear();
+            }
+            request.id = 12;
+            assert!(matches!(
+                coordinator.begin(request.clone()),
+                Err(Error::Conflict)
+            ));
+            request.id = 11;
+            request.generation = 2;
+            assert!(matches!(coordinator.begin(request), Err(Error::Conflict)));
+        }
+        assert!(coordinator.sessions.contains("collision", "caller"));
     }
 
     #[test]

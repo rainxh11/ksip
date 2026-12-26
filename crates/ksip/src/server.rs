@@ -357,6 +357,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         && !engine.as_mut().is_some_and(|engine| {
             if fork_media {
                 engine.enable_fork_media()
+            } else if config
+                .as_ref()
+                .and_then(|c| c.media)
+                .is_some_and(|m| m.delayed_offer)
+            {
+                engine.enable_delayed_media()
             } else {
                 engine.enable_media()
             }

@@ -145,6 +145,7 @@ fn exercise_late_answer(fork: bool) {
         relay_ip: ip,
         port_min: 30000,
         port_max: 30100,
+        delayed_offer: false,
     })
     .unwrap();
     assert!(

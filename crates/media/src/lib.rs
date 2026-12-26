@@ -165,6 +165,17 @@ fn same_identity(a: &Request, b: &Request) -> bool {
     a.id == b.id && a.revision == b.revision && a.generation == b.generation && a.action == b.action
 }
 impl Sessions {
+    /// Match follow-up work to the transaction that reserved the offer.
+    pub fn owns(&self, request: &Request) -> bool {
+        self.sessions.get(&key(request)).is_some_and(|session| {
+            session.records.iter().any(|record| {
+                record.request.action == Action::Offer
+                    && record.request.id == request.id
+                    && record.request.generation == request.generation
+            })
+        })
+    }
+
     pub fn new(config: Config) -> Result<Self, Error> {
         if !valid_config(config) {
             return Err(Error::Invalid);

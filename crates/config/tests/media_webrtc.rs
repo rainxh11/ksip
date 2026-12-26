@@ -34,6 +34,27 @@ const BASE: &str = "[server]\nlisten='0.0.0.0:5060'\nworkers=1\nqueue_capacity=8
 const BRIDGE: &str = "[media_webrtc]\nbrowser_ip='172.30.97.20'\npbx_ip='172.30.97.11'\n";
 
 #[test]
+fn delayed_offer_is_opt_in_and_restricted_to_plain_single_peer() {
+    let lab = Lab::new();
+    assert!(!lab.load(BASE).unwrap().media.unwrap().delayed_offer);
+    let enabled = BASE.replace("port_max=30100\n", "port_max=30100\ndelayed_offer=true\n");
+    assert!(lab.load(&enabled).unwrap().media.unwrap().delayed_offer);
+    let group = "[proxy.group]\nalternate='172.30.97.13:5060'\nserial_domain='serial.lab.invalid'\nparallel_domain='parallel.lab.invalid'\nmedia_single_dialog=true\n";
+    assert!(lab.load(&format!("{enabled}{group}")).is_err());
+    assert!(lab.load(&format!("{enabled}{BRIDGE}")).is_err());
+    assert!(
+        lab.load(&format!(
+            "{enabled}[stream]\ntcp_listen='172.30.97.10:5060'\n"
+        ))
+        .is_err()
+    );
+    assert!(
+        lab.load(&enabled.replace("delayed_offer=true", "delayed_offer='yes'"))
+            .is_err()
+    );
+}
+
+#[test]
 fn bridge_is_explicit_private_and_hidden_from_guest_config() {
     let lab = Lab::new();
     let baseline = lab.load(BASE).unwrap();
