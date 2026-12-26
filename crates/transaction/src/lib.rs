@@ -22,6 +22,7 @@ mod fork_media_ownership;
 mod fork_media_tests;
 pub mod parked_native;
 pub mod parking;
+mod stream_routes;
 use fork::ForkGroup;
 
 const T1: u64 = 500;
@@ -311,6 +312,13 @@ struct Dialog {
     media_branch: String,
 }
 impl Dialog {
+    fn endpoints_from(&self, source: SocketAddr) -> (flow::Endpoint, flow::Endpoint) {
+        if source == self.caller {
+            (self.caller_endpoint, self.peer_endpoint)
+        } else {
+            (self.peer_endpoint, self.caller_endpoint)
+        }
+    }
     fn terminating(&self) -> bool {
         self.caller_bye.is_some() || self.callee_bye.is_some()
     }
@@ -419,6 +427,7 @@ pub struct Engine {
     disconnected_endpoints: Vec<flow::Endpoint>,
     trusted_uri_users: Vec<String>,
     cluster_hop: Option<cluster_hop::State>,
+    stream_routes: Option<stream_routes::Config>,
 }
 
 fn user_for<'a>(uri: &'a str, domain: &str, aliases: &[String]) -> Option<&'a str> {
@@ -689,6 +698,7 @@ impl Engine {
             disconnected_endpoints: Vec::new(),
             trusted_uri_users: Vec::new(),
             cluster_hop: None,
+            stream_routes: None,
         }
     }
     /// Enable host-admitted REFER and refer-event NOTIFY on established dialogs.
@@ -1645,25 +1655,27 @@ impl Engine {
         source: SocketAddr,
         uri: &str,
     ) -> Option<(SocketAddr, u64)> {
-        self.dialogs.iter().find_map(|d| {
-            if d.call_id != key.call_id || (d.media && !d.media_ready) {
-                return None;
-            }
-            if source == d.caller
-                && key.from_tag.as_deref() == Some(&d.caller_tag)
-                && to_tag == Some(&d.callee_tag)
-                && uri == d.callee_target
-            {
-                Some((d.peer, d.generation))
-            } else if source == d.peer
-                && key.from_tag.as_deref() == Some(&d.callee_tag)
-                && to_tag == Some(&d.caller_tag)
-                && uri == d.caller_target
-            {
-                Some((d.caller, d.generation))
-            } else {
-                None
-            }
+        self.dialog_for_request(key, to_tag, source, uri)
+            .map(|dialog| (dialog.endpoints_from(source).1.peer(), dialog.generation))
+    }
+    fn dialog_for_request(
+        &self,
+        key: &Key,
+        to_tag: Option<&str>,
+        source: SocketAddr,
+        uri: &str,
+    ) -> Option<&Dialog> {
+        self.dialogs.iter().find(|d| {
+            d.call_id == key.call_id
+                && !(d.media && !d.media_ready)
+                && ((source == d.caller
+                    && key.from_tag.as_deref() == Some(&d.caller_tag)
+                    && to_tag == Some(&d.callee_tag)
+                    && uri == d.callee_target)
+                    || (source == d.peer
+                        && key.from_tag.as_deref() == Some(&d.callee_tag)
+                        && to_tag == Some(&d.caller_tag)
+                        && uri == d.caller_target))
         })
     }
     /// Identify traffic associated with existing native state for ingress admission.
@@ -2163,30 +2175,21 @@ impl Engine {
                 return handled(vec![]);
             }
             let tag = message.transaction_fields().ok().and_then(|f| f.to_tag);
-            if let Some((destination, _generation)) = self.dialog_destination(&key, tag, peer, uri)
-            {
-                let route = message.consume_loose_route(&self.proxy_uri()).ok();
+            if let Some(dialog) = self.dialog_for_request(&key, tag, peer, uri) {
+                let endpoints = dialog.endpoints_from(peer);
+                let destination = endpoints.1.peer();
+                let routes = self
+                    .stream_routes
+                    .and_then(|config| config.for_endpoints(endpoints.0, endpoints.1));
+                let route = self.consume_dialog_routes(&message, endpoints, routes);
                 let Some(route) = route else {
                     return handled(vec![]);
                 };
-                if route.header_values("route").next().is_some()
-                    && !self
-                        .cluster_hop
-                        .as_ref()
-                        .is_some_and(|state| state.allows_route(&route, destination))
-                {
-                    return handled(vec![]);
-                }
-                let offset = self
-                    .dialogs
-                    .iter()
-                    .find(|d| {
-                        d.call_id == key.call_id
-                            && d.caller == peer
-                            && key.from_tag.as_deref() == Some(d.caller_tag.as_str())
-                            && tag == Some(d.callee_tag.as_str())
-                    })
-                    .map_or(0, |d| d.caller_cseq_offset);
+                let offset = if dialog.caller == peer {
+                    dialog.caller_cseq_offset
+                } else {
+                    0
+                };
                 let route = if offset == 0 {
                     route
                 } else {
@@ -2270,6 +2273,7 @@ impl Engine {
             }
             return unhandled();
         }
+        let mut dialog_route = None;
         if in_dialog {
             let Some(dialog) = self.dialogs.iter().find(|d| {
                 d.call_id == key.call_id
@@ -2282,6 +2286,19 @@ impl Engine {
             }) else {
                 return handled(vec![]);
             };
+            let endpoints = dialog.endpoints_from(peer);
+            if let Some(routes) = self
+                .stream_routes
+                .and_then(|config| config.for_endpoints(endpoints.0, endpoints.1))
+            {
+                // Reject the complete route set before IDs, CSeq or refresh
+                // state can change. No partial route fallback is permitted.
+                let Some(route) = self.consume_dialog_routes(&message, endpoints, Some(routes))
+                else {
+                    return handled(vec![]);
+                };
+                dialog_route = Some(route);
+            }
             let last = if peer == dialog.caller {
                 dialog.caller_request_cseq
             } else {
@@ -2597,32 +2614,28 @@ impl Engine {
             });
             out
         } else {
-            let request = message
-                .consume_loose_route(&self.proxy_uri())
-                .ok()
+            let request = dialog_route
+                .or_else(|| {
+                    self.consume_dialog_routes(
+                        &message,
+                        (tx.source_endpoint, tx.destination_endpoint?),
+                        None,
+                    )
+                })
                 .and_then(|m| {
                     let m = if caller_cseq_offset == 0 {
                         m
                     } else {
                         digest_retry::cseq(&m, tx.key.cseq.checked_add(caller_cseq_offset)?)?
                     };
-                    if m.header_values("route").next().is_some()
-                        && !self.cluster_hop.as_ref().is_some_and(|state| {
-                            tx.destination
-                                .is_some_and(|destination| state.allows_route(&m, destination))
-                        })
-                    {
-                        None
-                    } else {
-                        m.forward_request_on(
-                            &self.config.advertised.to_string(),
-                            &tx.branch,
-                            None,
-                            None,
-                            tx.egress_via(),
-                        )
-                        .ok()
-                    }
+                    m.forward_request_on(
+                        &self.config.advertised.to_string(),
+                        &tx.branch,
+                        None,
+                        None,
+                        tx.egress_via(),
+                    )
+                    .ok()
                 });
             if let Some(request) = request {
                 if let Some(initial) = access_route.as_ref().and_then(|route| route.initial)
@@ -2817,14 +2830,33 @@ impl Engine {
                         )
                     }
                 };
-                let record_route = format!("sip:{};lr", self.config.advertised);
-                match source.forward_request_on(
-                    &self.config.advertised.to_string(),
-                    &tx.branch,
-                    Some(outgoing_uri),
-                    Some(&record_route),
-                    tx.egress_via(),
-                ) {
+                let routes = self.stream_routes.and_then(|config| {
+                    config.for_endpoints(tx.source_endpoint, tx.destination_endpoint?)
+                });
+                let legacy_route;
+                let record_route = if let Some(routes) = &routes {
+                    routes.ingress.as_str()
+                } else {
+                    legacy_route = format!("sip:{};lr", self.config.advertised);
+                    &legacy_route
+                };
+                match source
+                    .forward_request_on(
+                        &self.config.advertised.to_string(),
+                        &tx.branch,
+                        Some(outgoing_uri),
+                        Some(record_route),
+                        tx.egress_via(),
+                    )
+                    .and_then(|message| {
+                        if let Some(egress) =
+                            routes.as_ref().and_then(|routes| routes.egress.as_deref())
+                        {
+                            message.prepend_record_route(egress)
+                        } else {
+                            Ok(message)
+                        }
+                    }) {
                     Ok(message) => {
                         let delayed = self.delayed_enabled
                             && tx.original.body().is_empty()
