@@ -245,3 +245,10 @@ Follow the [C# build instructions](sdks/csharp/README.md) to produce
 host. The explicit clock profile permits a monotonic clock and uses higher
 execution limits. Proxy forwarding and SIP edits remain disabled in this
 profile.
+
+For stateful UDP routing, build the separate
+[C# proxy component](sdks/csharp/README.md#build-the-stateful-proxy-guest)
+and use `routing.profile = "csharp-proxy"`. The isolated proxy suite checks
+both Asterisk targets, PCMU echo, serial failover, parallel forks and denied
+calls. The guest proposes logical routes. KSIP validates each target against
+the configured upstreams and handles SIP transactions.

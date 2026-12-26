@@ -1,6 +1,29 @@
 # C# component feasibility
 
-Status: experimental; C# is not accepted for routing. On 2026-12-21, the Bytecode Alliance `componentize-dotnet` 0.8.0-preview00011 SDK generated unedited bindings from the checked-in `wit/router.wit` with wit-bindgen 0.58.0 and compiled a C# NativeAOT component in pinned Linux .NET SDK 10.0.100. LLVM compiler package is 10.0.0-rc.1.26306.1 and the SDK downloads WASI SDK 29.0. The image digest and commands are recorded in `sdks/csharp/README.md`; NuGet versions and content hashes are locked. Native mock tests passed three cases; the component built to 2,284,024 bytes and `wasm-tools validate --features component-model` passed.
+C# remains experimental. Two opt-in profiles use the restricted clock linker.
+The diagnostic profile accepts local replies only. The proxy profile also
+allows stateful UDP routing in an isolated lab.
+
+## Stateful proxy decision
+
+Use a separate `csharp-proxy` configuration with a fixed trusted ingress
+and statically configured upstreams. The clock needed for .NET startup
+grants no network authority. The host validates the requested logical
+target, selects the configured peer and owns all retransmissions, forks
+and teardown. No extra WASI imports are linked. Both C# profiles reject
+service calls and staged edits at invocation time. Only the proxy profile
+can propose UDP relay. Listener and DNS overrides cannot change its trust
+boundary. The existing strict and diagnostic profiles need no migration.
+
+The [SDK guide](../../sdks/csharp/README.md) describes limits and commands.
+The [acceptance ledger](../replacement-progress.md) records the real
+Asterisk and controlled peer results. These cover a small synthetic
+policy. They do not establish production performance, WebRTC support,
+or general interoperability for .NET components.
+
+## Initial feasibility
+
+On 2026-12-21, the Bytecode Alliance `componentize-dotnet` 0.8.0-preview00011 SDK generated unedited bindings from the checked-in `wit/router.wit` with wit-bindgen 0.58.0 and compiled a C# NativeAOT component in pinned Linux .NET SDK 10.0.100. LLVM compiler package is 10.0.0-rc.1.26306.1 and the SDK downloads WASI SDK 29.0. The image digest and commands are recorded in `sdks/csharp/README.md`; NuGet versions and content hashes are locked. Native mock tests passed three cases; the component built to 2,284,024 bytes and `wasm-tools validate --features component-model` passed.
 
 The output imports `ksip:routing/types@0.1.0`, `ksip:routing/host@0.1.0` and WASI 0.2.6 poll, error, streams, environment, exit, stdin, stdout, stderr, terminal interfaces, wall and monotonic clocks, filesystem types and preopens, and random. The host does not link these WASI interfaces and must not grant them by default. A deny-by-default `wasi-virt` 0.2.0 composition (upstream commit `ee89fc81d89cf30665c495a3a887ca6ed65b763b`, Forge v0.2.2, locked dependencies and no wasm-opt) produced a validated component with only the two KSIP imports. The default host exhausted 10 million fuel during initial .NET garbage collector reservation. A diagnostic host with 128 MiB memory, 100 million fuel and 500 ms epoch deadline advanced further but trapped at `wasi:clocks/monotonic-clock#now`, denied by the adapter. Guest-only `System.GC.ConserveMemory=9` produced the same clock trap in that diagnostic profile. Enabling clock pass-through in wasi-virt additionally imports `wasi:clocks/monotonic-clock@0.2.12`, `wasi:clocks/wall-clock@0.2.12` and `wasi:io/poll@0.2.12`. It requires the explicit restricted clock profile described below; strict mode continues to deny these imports. Native mocks and successful compilation do not prove runtime, sandbox, trap, or ABI conformance. The dedicated SDK Dockerfile checks WASI SDK 29.0 against SHA-256 `87d1d1a2879d139cdc624b968efad3d4a97b8078cdff95e63ac88ecafd1a0171`; NuGet dependencies use locked content hashes. This pins the downloaded inputs but does not substitute for an independent supply-chain audit.
 

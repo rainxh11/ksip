@@ -1,6 +1,11 @@
-# C# feasibility SDK
+# Experimental C# routing SDK
 
-The C# component is supported only by an explicitly enabled diagnostic profile. Native mocks passed and the actual compiled component passed OPTIONS, unknown-method, test trap, recovery and invalid-initialization fixtures in the restricted Wasmtime host. The packaged SIPp lab also passed these routing and recovery checks on the isolated network. This is feasibility evidence, not production readiness.
+Choose `csharp-clock` for local diagnostic replies or `csharp-proxy` for
+stateful UDP routing. Both require an explicit host profile. The default
+strict linker rejects clock imports. Neither profile qualifies for a
+production rollout.
+
+## Build the Docker tools and diagnostic guest
 
 From the repository root on a Linux Docker host, build the two project-specific development images and the test artifact:
 
@@ -18,4 +23,36 @@ The resulting file is `artifacts/csharp-clock.wasm`. This is a test guest: `buil
 
 The .NET image pins SDK 10.0.100 and verifies the SHA-256 of WASI SDK 29.0. NuGet dependencies are locked with content hashes; componentize-dotnet is 0.8.0-preview00011, wit-bindgen 0.58.0 and NativeAOT LLVM 10.0.0-rc.1.26306.1. The Rust build uses Forge v0.2.2 and a pinned wasi-virt source commit. The SDK and adapter downloads require network access when building.
 
-The stock host profile denies WASI imports. The explicit C# profile permits only monotonic `now` and `resolution`; wall-clock and poll are linked as traps, with no host filesystem, environment, socket or stdio access. Its diagnostic limits are 128 MiB aggregate memory, 100 million fuel and a 500 ms epoch deadline; configuration permits at most two workers and rejects staged edits and proxy mode. The adapter-enabled component still imports the clock and poll interfaces, so use it only with that profile. The deny-all composition has no WASI imports but traps on .NET GC initialization when it requests a monotonic clock. See `docs/adr/csharp.md` for the full measured limitations and `lab/csharp/README.md` for the isolated packaged lab.
+## Build the stateful proxy guest
+
+With the images and tool volumes above, run from the repository root.
+The proxy build uses a temporary source tree, runs the native mock tests
+and disables the diagnostic TRAP method.
+
+```sh
+docker run --rm --memory 4g --cpus 4 -v "$(pwd):/workspace" -v ksip-csharp-nuget:/root/.nuget/packages -w /workspace ksip-csharp-dev:0.1.0 sh sdks/csharp/build-guest.sh proxy
+docker run --rm --network none -v "$(pwd):/workspace" -v ksip-wasi-virt-bin:/tools:ro -e WASI_VIRT=/tools/wasi-virt -w /workspace ksip-dev:0.2.2 sh sdks/csharp/compose.sh proxy
+docker run --rm -v "$(pwd):/workspace" -w /workspace ksip-dev:0.2.2 forge run --locked -p ksip-runtime --bin proxy_conformance -- --csharp artifacts/csharp-proxy.wasm
+docker build -t ksip:lab .
+KSIP_CSHARP_SERVER_IMAGE=ksip:lab KSIP_CSHARP_PROXY_COMPONENT="$(pwd)/artifacts/csharp-proxy.wasm" sh lab/csharp/proxy-run.sh
+```
+
+The deployable lab file is `artifacts/csharp-proxy.wasm`. The raw file is
+an intermediate. The [sample policy](Sdk/Router.cs) returns a typed
+`Respond` or `Relay`. It maps five exact INVITE URIs to logical targets,
+answers OPTIONS and rejects unknown requests. Native code checks the peer
+and destination and owns every send, transaction, ACK and CANCEL.
+The [example configuration](../../lab/csharp/proxy-asterisk.toml) pins
+one trusted ingress and one upstream, with an optional second upstream for
+serial or parallel calls. See the [packet tests](../../lab/csharp/README.md).
+
+## Limits
+
+Both C# profiles allow monotonic `now` and `resolution`. Wall-clock and
+poll calls trap. Neither exposes the host filesystem, environment, sockets
+or stdio. The .NET GC needs a monotonic clock during initialization.
+Each invocation has 128 MiB aggregate memory, 100 million fuel and a
+500 ms epoch deadline. Both profiles allow at most two workers and forbid
+staged edits. The proxy also limits the queue to 16 and excludes reload,
+services, registration, stream transports, dynamic dispatch and native
+media control. See the [decision record](../../docs/adr/csharp.md).
