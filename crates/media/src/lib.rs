@@ -801,13 +801,13 @@ impl Client {
         }
         let rewritten = reply.sdp.ok_or(Error::Indeterminate)?.into_bytes();
         if let Some(policy) = &job.policy {
-            negotiation::validate(
+            negotiation::validate_relay_output(
                 &rewritten,
-                policy.output,
-                &[self.config.relay_ip],
-                Some((self.config.port_min, self.config.port_max)),
-                &policy.codecs,
-                Some(job.request.source_ip),
+                policy,
+                self.config.relay_ip,
+                (self.config.port_min, self.config.port_max),
+                job.request.source_ip,
+                &job.request.sdp,
             )
         } else {
             validate_sdp(

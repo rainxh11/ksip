@@ -86,6 +86,69 @@ pub(crate) fn validate(
     codecs: &[Codec],
     origin_extra: Option<IpAddr>,
 ) -> Result<(), Error> {
+    validate_inner(
+        bytes,
+        transport,
+        allowed,
+        ports,
+        codecs,
+        origin_extra,
+        RelayCompatibility::default(),
+    )
+}
+
+#[derive(Default)]
+struct RelayCompatibility {
+    plain_webrtc_metadata: bool,
+    browser_origin_placeholder: bool,
+}
+
+/// Validate the reply with narrowly scoped compatibility for metadata retained
+/// by RTPengine while converting a validated browser offer to plain RTP.
+pub(crate) fn validate_relay_output(
+    bytes: &[u8],
+    policy: &Policy,
+    relay_ip: IpAddr,
+    ports: (u16, u16),
+    source_ip: IpAddr,
+    original_sdp: &[u8],
+) -> Result<(), Error> {
+    let plain_webrtc_metadata =
+        policy.input == Transport::WebRtc && policy.output == Transport::PlainRtp;
+    let browser_origin_placeholder = plain_webrtc_metadata
+        && std::str::from_utf8(original_sdp).ok().is_some_and(|text| {
+            let origins: Vec<_> = text
+                .split_terminator("\r\n")
+                .filter_map(|line| line.strip_prefix("o="))
+                .collect();
+            origins.len() == 1 && {
+                let fields: Vec<_> = origins[0].split_ascii_whitespace().collect();
+                fields.len() == 6 && fields[3..] == ["IN", "IP4", "127.0.0.1"]
+            }
+        });
+    validate_inner(
+        bytes,
+        policy.output,
+        &[relay_ip],
+        Some(ports),
+        &policy.codecs,
+        Some(source_ip),
+        RelayCompatibility {
+            plain_webrtc_metadata,
+            browser_origin_placeholder,
+        },
+    )
+}
+
+fn validate_inner(
+    bytes: &[u8],
+    transport: Transport,
+    allowed: &[IpAddr],
+    ports: Option<(u16, u16)>,
+    codecs: &[Codec],
+    origin_extra: Option<IpAddr>,
+    compatibility: RelayCompatibility,
+) -> Result<(), Error> {
     if bytes.is_empty()
         || bytes.len() > 4096
         || !bytes.ends_with(b"\r\n")
@@ -143,6 +206,7 @@ pub(crate) fn validate(
                     // Chromium uses this fixed session-origin placeholder; it is
                     // not an approved media address or an ICE candidate.
                     || (transport == Transport::WebRtc && p[5] == "127.0.0.1")
+                    || (compatibility.browser_origin_placeholder && p[5] == "127.0.0.1")
                     || origin_extra.is_some_and(|ip| p[5].parse::<IpAddr>().ok() == Some(ip)))
             {
                 return Err(Error::Invalid);
@@ -182,6 +246,11 @@ pub(crate) fn validate(
                 payloads.push(value);
             }
         } else if let Some(x) = line.strip_prefix("a=") {
+            if compatibility.plain_webrtc_metadata
+                && matches!(x, "end-of-candidates" | "ice-options:trickle")
+            {
+                return Err(Error::Invalid);
+            }
             if let Some(rest) = x.strip_prefix("candidate:") {
                 if transport != Transport::WebRtc || !m || candidates >= 8 {
                     return Err(Error::Invalid);
@@ -230,7 +299,10 @@ pub(crate) fn validate(
                 udp_candidates += usize::from(udp);
             } else if let Some(value) = x.strip_prefix("extmap:") {
                 let p: Vec<_> = value.split_ascii_whitespace().collect();
-                if transport != Transport::WebRtc || !m || p.len() != 2 {
+                if (transport != Transport::WebRtc && !compatibility.plain_webrtc_metadata)
+                    || !m
+                    || p.len() != 2
+                {
                     return Err(Error::Invalid);
                 }
                 let id = p[0]
@@ -313,7 +385,9 @@ pub(crate) fn validate(
                 }
                 mux = true;
             } else if x == "extmap-allow-mixed" {
-                if transport != Transport::WebRtc || extmap_allow_mixed {
+                if (transport != Transport::WebRtc && !compatibility.plain_webrtc_metadata)
+                    || extmap_allow_mixed
+                {
                     return Err(Error::Invalid);
                 }
                 extmap_allow_mixed = true;
@@ -321,6 +395,7 @@ pub(crate) fn validate(
                 let p: Vec<_> = value.split_ascii_whitespace().collect();
                 if p.is_empty()
                     || !(p[0] == "0" || port_ok(p[0], transport == Transport::WebRtc))
+                    || (compatibility.plain_webrtc_metadata && !port_ok(p[0], false))
                     || !(p.len() == 1
                         || p.len() == 4
                             && p[1] == "IN"
@@ -385,6 +460,87 @@ mod tests {
             &[Codec::Pcmu, Codec::Pcma],
             None,
         )
+    }
+
+    fn relay_plain_offer() -> String {
+        "v=0\r\no=- 123456789 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=msid-semantic: WMS\r\nm=audio 30022 RTP/AVP 0 8\r\nc=IN IP4 172.30.97.12\r\na=mid:0\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:8 PCMA/8000\r\na=extmap-allow-mixed\r\na=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\na=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time\r\na=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\na=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid\r\na=msid:synthetic synthetic\r\na=rtcp-rsize\r\na=ssrc:1 cname:synthetic\r\na=ssrc:1 msid:synthetic synthetic\r\na=sendrecv\r\na=rtcp:30023\r\n".into()
+    }
+
+    fn check_relay(sdp: &str, original: &str, input: Transport) -> Result<(), Error> {
+        let policy = Policy {
+            input,
+            output: Transport::PlainRtp,
+            codecs: vec![Codec::Pcmu, Codec::Pcma],
+            trusted_input_addresses: vec!["172.30.97.20".parse().unwrap()],
+        };
+        validate_relay_output(
+            sdp.as_bytes(),
+            &policy,
+            "172.30.97.12".parse().unwrap(),
+            (30000, 30100),
+            "172.30.97.21".parse().unwrap(),
+            original.as_bytes(),
+        )
+    }
+
+    #[test]
+    fn relay_plain_output_accepts_only_validated_browser_metadata() {
+        let offer = chromium_offer();
+        let relay = relay_plain_offer();
+        assert!(check_relay(&relay, &offer, Transport::WebRtc).is_ok());
+        assert!(check_relay(&relay, &offer, Transport::PlainRtp).is_err());
+        assert!(
+            check_relay(
+                &relay,
+                &offer.replace("IN IP4 127.0.0.1", "IN IP4 172.30.97.20"),
+                Transport::WebRtc
+            )
+            .is_err()
+        );
+        assert!(
+            validate(
+                relay.as_bytes(),
+                Transport::PlainRtp,
+                &["172.30.97.12".parse().unwrap()],
+                Some((30000, 30100)),
+                &[Codec::Pcmu, Codec::Pcma],
+                None
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn relay_browser_metadata_does_not_relax_media_or_security_bounds() {
+        let offer = chromium_offer();
+        let relay = relay_plain_offer();
+        for bad in [
+            relay.replace("c=IN IP4 172.30.97.12", "c=IN IP4 172.30.97.21"),
+            relay.replace("c=IN IP4 172.30.97.12", "c=IN IP4 0.0.0.0"),
+            relay.replace("m=audio 30022", "m=audio 30101"),
+            relay.replace("a=rtcp:30023", "a=rtcp:30101"),
+            relay.replace("a=rtcp:30023", "a=rtcp:0"),
+            relay.replace(
+                "o=- 123456789 2 IN IP4 127.0.0.1",
+                "o=- 123456789 2 IN IP4 127.0.0.2",
+            ),
+            relay.replace("RTP/AVP 0 8", "RTP/AVP 0 8 111"),
+            relay.replace(
+                "urn:ietf:params:rtp-hdrext:sdes:mid",
+                "https://unapproved.invalid/ext",
+            ),
+            relay.replace("a=extmap:4 ", "a=extmap:1 "),
+            format!("{relay}a=ice-ufrag:test\r\n"),
+            format!("{relay}a=ice-options:trickle\r\n"),
+            format!("{relay}a=candidate:1 1 udp 1 172.30.97.12 30022 typ host\r\n"),
+            format!("{relay}a=setup:actpass\r\n"),
+            format!("{relay}a=rtcp-mux\r\n"),
+        ] {
+            assert!(
+                check_relay(&bad, &offer, Transport::WebRtc).is_err(),
+                "unsafe relay mutation accepted"
+            );
+        }
     }
 
     #[test]
