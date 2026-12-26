@@ -213,7 +213,16 @@ fn evaluate(policy: &Policy, job: &Job) -> WorkDecision {
             user.to_owned()
         }
         (Some(admission), None) => {
-            let Ok(fields) = job.message.location_invite(&policy.domain, job.peer) else {
+            // The native transaction has already admitted this exact request;
+            // a guest cannot create admission or choose a transport address.
+            let Ok(fields) = job
+                .message
+                .location_invite(&policy.domain, job.peer)
+                .or_else(|_| {
+                    job.message
+                        .location_invite_received(&policy.domain, job.peer)
+                })
+            else {
                 return failed();
             };
             if fields.source_aor != admission.source_aor

@@ -152,6 +152,7 @@ impl Engine {
             destination: Some(alternate),
             destination_endpoint: Some(flow::Endpoint::Udp(alternate)),
             admission: None,
+            received_proof: None,
             branch,
             forwarded: parallel.then_some(alternate_message.clone()),
             digest: None,

@@ -82,6 +82,7 @@ pub struct Server {
     registrar: Registrar,
     cache: Vec<Cached>,
     durable_udp: Option<Vec<(String, String)>>,
+    received_udp: bool,
 }
 impl Server {
     pub fn new(
@@ -104,6 +105,7 @@ impl Server {
             registrar,
             cache: Vec::new(),
             durable_udp: None,
+            received_udp: false,
         })
     }
     /// Enable only explicitly approved direct UDP contacts; this profile cannot
@@ -112,10 +114,19 @@ impl Server {
         &mut self,
         allowed: Vec<(String, String)>,
     ) -> Result<(), &'static str> {
-        if allowed.is_empty() || allowed.len() > 512 {
+        if self.received_udp || allowed.is_empty() || allowed.len() > 512 {
             return Err("invalid durable contacts");
         }
         self.durable_udp = Some(allowed);
+        Ok(())
+    }
+    /// Permit authenticated UDP clients to use their observed source tuple as
+    /// an ephemeral received flow. Durable restoration cannot prove that flow.
+    pub fn enable_received_udp(&mut self) -> Result<(), &'static str> {
+        if self.durable_udp.is_some() || !self.flows.is_empty() {
+            return Err("received UDP flow cannot be combined with other flow profiles");
+        }
+        self.received_udp = true;
         Ok(())
     }
     fn durable_allowed(&self, aor: &str, uri: &str) -> bool {
@@ -330,7 +341,8 @@ impl Server {
                 event: None,
             })
         };
-        if !flow.alive.load(Ordering::Acquire)
+        if self.received_udp
+            || !flow.alive.load(Ordering::Acquire)
             || raw.len() > MAX_REGISTER_DATAGRAM
             || Message::parse_datagram(raw, &ParseLimits::default())
                 .ok()
@@ -576,9 +588,70 @@ impl Server {
         }
         self.resolve(recipient_aor, now)
     }
+    /// Snapshot both authenticated bindings for one pending received-flow
+    /// transaction. The native transaction stores this proof and rejects any
+    /// later rebind, refresh, expiry, generation change, or ABA revision.
+    pub fn received_udp_proof(
+        &mut self,
+        source_aor: &str,
+        source_contact: &str,
+        source_peer: SocketAddr,
+        recipient_aor: &str,
+        generation: u64,
+        now: u64,
+    ) -> Option<ksip_transaction::ReceivedUdpProof> {
+        if !self.received_udp || self.durable_udp.is_some() {
+            return None;
+        }
+        let source = self.registrar.snapshot(now, source_aor, None).ok()?;
+        if !source.bindings.iter().any(|entry| {
+            entry.binding.uri == source_contact
+                && entry
+                    .binding
+                    .flow
+                    .as_deref()
+                    .and_then(|f| f.parse::<SocketAddr>().ok())
+                    == Some(source_peer)
+        }) {
+            return None;
+        }
+        let destination = self.registrar.snapshot(now, recipient_aor, None).ok()?;
+        let binding = destination.bindings.into_iter().find_map(|entry| {
+            let peer = entry.binding.flow.as_deref()?.parse::<SocketAddr>().ok()?;
+            Some((entry.binding.uri, peer))
+        })?;
+        Some(ksip_transaction::ReceivedUdpProof::from_host_verified(
+            ksip_transaction::RegisteredAdmission {
+                source_aor: source_aor.to_owned(),
+                source_contact: source_contact.to_owned(),
+                recipient_aor: recipient_aor.to_owned(),
+            },
+            source_peer,
+            source.revision,
+            binding.0,
+            binding.1,
+            destination.revision,
+            generation,
+        ))
+    }
     /// Process a syntactically parsed REGISTER. Responses are returned for sending
     /// only to the datagram source; malformed requests do not receive a response.
     pub fn handle(
+        &mut self,
+        message: &Message,
+        raw: &[u8],
+        peer: SocketAddr,
+        now: u64,
+    ) -> Option<Vec<u8>> {
+        let response = self.handle_inner(message, raw, peer, now)?;
+        if !self.received_udp {
+            return Some(response);
+        }
+        let response = message.response_to_received_udp(&response, peer).ok()?;
+        // Do not amplify any datagram, even a spoofed unauthenticated request.
+        (response.len() <= raw.len()).then_some(response)
+    }
+    fn handle_inner(
         &mut self,
         message: &Message,
         raw: &[u8],
@@ -590,14 +663,33 @@ impl Server {
         }
         let request_digest: [u8; 32] = Sha256::digest(raw).into();
         self.cache.retain(|entry| entry.expires_at > now);
-        if let Some(entry) = self
+        if let Some(index) = self
             .cache
             .iter()
-            .find(|entry| entry.peer == peer && entry.request_digest == request_digest)
+            .position(|entry| entry.peer == peer && entry.request_digest == request_digest)
         {
-            return Some(entry.response.clone());
+            if self.received_udp && self.cache[index].response.starts_with(b"SIP/2.0 200 ") {
+                let fields = message.register_fields_received(&self.domain, peer).ok()?;
+                if let RegisterContact::Binding { uri, expires } = fields.contact
+                    && expires > 0
+                    && !self.source_active(
+                        &format!("sip:{}@{}", fields.user, self.domain),
+                        uri,
+                        peer,
+                        now,
+                    )
+                {
+                    self.cache.remove(index);
+                    return local(message, 403, "Forbidden");
+                }
+            }
+            return Some(self.cache[index].response.clone());
         }
-        let fields = match message.register_fields(&self.domain, peer) {
+        let fields = match if self.received_udp {
+            message.register_fields_received(&self.domain, peer)
+        } else {
+            message.register_fields(&self.domain, peer)
+        } {
             Ok(fields) => fields,
             Err(RegisterError::Malformed) => return None,
             Err(RegisterError::Unauthorized) => return local(message, 403, "Forbidden"),
@@ -611,6 +703,15 @@ impl Server {
                     let response = message
                         .register_challenge(&challenge.realm, &challenge.nonce)
                         .ok()?;
+                    if self.received_udp
+                        && message
+                            .response_to_received_udp(&response, peer)
+                            .ok()?
+                            .len()
+                            > raw.len()
+                    {
+                        return None;
+                    }
                     let mut saved_response = Vec::new();
                     if saved_response.try_reserve_exact(response.len()).is_err() {
                         return local(message, 503, "Service Unavailable");
@@ -670,6 +771,7 @@ impl Server {
             updates: changes,
         };
         // Stage only this AoR and construct the response before committing it.
+        let bounded_response = self.received_udp;
         let prepared = self
             .registrar
             .register_with(now, &principal, registration, |bindings| {
@@ -688,6 +790,15 @@ impl Server {
                 let response = message
                     .register_ok(&contacts)
                     .map_err(|_| PrepareError::InvalidResponse)?;
+                if bounded_response
+                    && message
+                        .response_to_received_udp(&response, peer)
+                        .map_err(|_| PrepareError::InvalidResponse)?
+                        .len()
+                        > raw.len()
+                {
+                    return Err(PrepareError::InvalidResponse);
+                }
                 let mut saved = Vec::new();
                 saved
                     .try_reserve_exact(response.len())
@@ -1285,6 +1396,208 @@ mod tests {
         assert_eq!((resolved.uri.as_str(), resolved.peer), (uri, peer));
         assert!(!server.source_active(aor, uri, peer, 2));
         assert!(server.resolve(aor, 2).is_none());
+    }
+    fn nat_packet(seq: u32, branch: &str, contact: &str, auth: Option<&str>) -> Vec<u8> {
+        let wire = String::from_utf8(request(seq, branch, contact, auth)).unwrap();
+        wire.replace(";branch=z9hG4bK-", ";rport;branch=z9hG4bK-")
+            .replace(
+                "Content-Length: 0",
+                &format!("X-Lab-Padding: {}\r\nContent-Length: 0", "x".repeat(256)),
+            )
+            .into_bytes()
+    }
+    #[test]
+    fn received_udp_rebind_requires_new_source_auth_and_rejects_delayed_old_replay() {
+        let peer: SocketAddr = "127.0.0.1:5061".parse().unwrap();
+        let rebound: SocketAddr = "127.0.0.1:5062".parse().unwrap();
+        let ha1 = hash("alice:sip.lab.invalid:synthetic-password");
+        let credentials = Credentials::parse(
+            format!("alice:sip.lab.invalid:{ha1}\n").as_bytes(),
+            "sip.lab.invalid",
+        )
+        .unwrap();
+        let mut server = Server::new("sip.lab.invalid".into(), credentials, 30).unwrap();
+        server.enable_received_udp().unwrap();
+        let contact = "Contact: <sip:alice@10.2.3.4:5060>;expires=10\r\n";
+        let c1 = nat_packet(1, "nat-challenge-1", contact, None);
+        let first_challenge = send(&mut server, &c1, peer, 0);
+        assert!(first_challenge.starts_with(b"SIP/2.0 401 "));
+        assert!(
+            String::from_utf8_lossy(&first_challenge).contains("received=127.0.0.1;rport=5061")
+        );
+        assert!(first_challenge.len() <= c1.len());
+        let old = nat_packet(
+            2,
+            "nat-1",
+            contact,
+            Some(&authorization(&nonce(&first_challenge), None)),
+        );
+        assert!(send(&mut server, &old, peer, 1).starts_with(b"SIP/2.0 200 "));
+        let aor = "sip:alice@sip.lab.invalid";
+        let uri = "sip:alice@10.2.3.4:5060";
+        assert!(server.source_active(aor, uri, peer, 1));
+        assert_eq!(server.resolve(aor, 1).unwrap().peer, peer);
+        assert!(!server.source_active(aor, uri, rebound, 1));
+        assert!(send(&mut server, &old, rebound, 1).starts_with(b"SIP/2.0 403 "));
+        let c2 = nat_packet(3, "nat-challenge-2", contact, None);
+        let second_challenge = send(&mut server, &c2, rebound, 2);
+        assert!(second_challenge.starts_with(b"SIP/2.0 401 "));
+        let refreshed = nat_packet(
+            4,
+            "nat-2",
+            contact,
+            Some(&authorization(&nonce(&second_challenge), None)),
+        );
+        assert!(send(&mut server, &refreshed, rebound, 2).starts_with(b"SIP/2.0 200 "));
+        assert!(!server.source_active(aor, uri, peer, 2));
+        assert!(server.source_active(aor, uri, rebound, 2));
+        assert_eq!(server.resolve(aor, 2).unwrap().peer, rebound);
+        assert!(send(&mut server, &old, peer, 3).starts_with(b"SIP/2.0 403 "));
+        assert_eq!(server.resolve(aor, 3).unwrap().peer, rebound);
+        assert!(!server.source_active("sip:alice@other.invalid", uri, rebound, 3));
+        assert!(!server.source_active(aor, "sip:bob@10.2.3.4:5060", rebound, 3));
+        assert!(server.resolve(aor, 12).is_none());
+        assert!(!server.source_active(aor, uri, rebound, 12));
+    }
+    #[test]
+    fn received_udp_profile_is_opt_in_and_cannot_restore_unproven_flows() {
+        let ha1 = hash("alice:sip.lab.invalid:synthetic-password");
+        let credentials = || {
+            Credentials::parse(
+                format!("alice:sip.lab.invalid:{ha1}\n").as_bytes(),
+                "sip.lab.invalid",
+            )
+            .unwrap()
+        };
+        let allowed = || {
+            vec![(
+                "sip:alice@sip.lab.invalid".into(),
+                "sip:alice@127.0.0.1:5061".into(),
+            )]
+        };
+        let mut first = Server::new("sip.lab.invalid".into(), credentials(), 30).unwrap();
+        first.enable_received_udp().unwrap();
+        assert!(first.enable_durable_udp(allowed()).is_err());
+        let mut second = Server::new("sip.lab.invalid".into(), credentials(), 30).unwrap();
+        second.enable_durable_udp(allowed()).unwrap();
+        assert!(second.enable_received_udp().is_err());
+        let connection = flow(44, false);
+        let ws = ws_request(
+            1,
+            "mixed",
+            "Contact: <sip:alice@host.invalid;transport=ws>\r\n",
+            None,
+            false,
+        );
+        assert!(send_flow(&mut first, &ws, &connection, 0).is_none());
+        let mut third = Server::new("sip.lab.invalid".into(), credentials(), 30).unwrap();
+        assert!(send_flow(&mut third, &ws, &connection, 0).is_some());
+        assert!(third.enable_received_udp().is_err());
+        let peer = "127.0.0.1:5061".parse().unwrap();
+        let no_rport = request(
+            1,
+            "nat-no-rport",
+            "Contact: <sip:alice@10.2.3.4:5060>\r\n",
+            None,
+        );
+        assert!(send(&mut first, &no_rport, peer, 0).starts_with(b"SIP/2.0 403 "));
+        let minimal = request(1, "min", "Contact: <sip:alice@10.2.3.4:5060>\r\n", None);
+        let minimal = String::from_utf8(minimal)
+            .unwrap()
+            .replace(";branch=z9hG4bK-", ";rport;branch=z9hG4bK-")
+            .into_bytes();
+        let parsed = Message::parse_datagram(&minimal, &ParseLimits::default()).unwrap();
+        assert!(first.handle(&parsed, &minimal, peer, 0).is_none());
+        assert!(first.resolve("sip:alice@sip.lab.invalid", 0).is_none());
+    }
+    #[test]
+    fn received_udp_proof_changes_on_refresh_aba_or_generation() {
+        let domain = "sip.lab.invalid";
+        let alice = "sip:alice@sip.lab.invalid";
+        let bob = "sip:bob@sip.lab.invalid";
+        let alice_peer: SocketAddr = "127.0.0.1:5061".parse().unwrap();
+        let bob_peer: SocketAddr = "127.0.0.1:5062".parse().unwrap();
+        let alice_uri = "sip:alice@10.0.0.2:5061";
+        let bob_uri = "sip:bob@10.0.0.3:5062";
+        let creds = Credentials::parse(
+            format!(
+                "alice:{domain}:{}\nbob:{domain}:{}\n",
+                hash("alice:sip.lab.invalid:synthetic-password"),
+                hash("bob:sip.lab.invalid:synthetic-password")
+            )
+            .as_bytes(),
+            domain,
+        )
+        .unwrap();
+        let mut server = Server::new(domain.into(), creds, 30).unwrap();
+        server.enable_received_udp().unwrap();
+        let bind = |aor: &str, uri: &str, peer: SocketAddr, seq: u32| Registration {
+            aor: aor.into(),
+            call_id: format!("call-{aor}"),
+            cseq: seq,
+            updates: Changes::Contacts(vec![ContactUpdate {
+                uri: uri.into(),
+                expires: 10,
+                q: 1000,
+                flow: Some(peer.to_string()),
+            }]),
+        };
+        server
+            .registrar
+            .register(0, alice, bind(alice, alice_uri, alice_peer, 1))
+            .unwrap();
+        server
+            .registrar
+            .register(0, bob, bind(bob, bob_uri, bob_peer, 1))
+            .unwrap();
+        let initial = server
+            .received_udp_proof(alice, alice_uri, alice_peer, bob, 1, 0)
+            .unwrap();
+        assert!(
+            server
+                .received_udp_proof(alice, alice_uri, alice_peer, bob, 1, 0)
+                .unwrap()
+                == initial
+        );
+        assert!(
+            server
+                .received_udp_proof(alice, alice_uri, alice_peer, bob, 2, 0)
+                .unwrap()
+                != initial
+        );
+        server
+            .registrar
+            .register(
+                1,
+                bob,
+                bind(bob, bob_uri, "127.0.0.1:5099".parse().unwrap(), 2),
+            )
+            .unwrap();
+        server
+            .registrar
+            .register(2, bob, bind(bob, bob_uri, bob_peer, 3))
+            .unwrap();
+        assert!(
+            server
+                .received_udp_proof(alice, alice_uri, alice_peer, bob, 1, 2)
+                .unwrap()
+                != initial
+        );
+        server
+            .registrar
+            .register(3, alice, bind(alice, alice_uri, alice_peer, 2))
+            .unwrap();
+        assert!(
+            server
+                .received_udp_proof(alice, alice_uri, alice_peer, bob, 1, 3)
+                .unwrap()
+                != initial
+        );
+        assert!(
+            server
+                .received_udp_proof(alice, alice_uri, alice_peer, bob, 1, 12)
+                .is_none()
+        );
     }
     #[test]
     fn pending_call_rechecks_source_and_destination_expiry_and_unregister() {

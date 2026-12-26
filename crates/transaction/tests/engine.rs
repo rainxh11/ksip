@@ -2102,3 +2102,179 @@ fn media_profile_rejects_early_media_ack_sdp_and_renegotiation() {
         ksip_sip::StartLine::Response { status: 488, .. }
     ));
 }
+
+fn received_proof(
+    source_revision: u64,
+    destination_revision: u64,
+    generation: u64,
+    destination: &str,
+) -> ksip_transaction::ReceivedUdpProof {
+    let mut admission = registered_admission();
+    admission.source_contact = "sip:alice@10.0.0.2:5061".into();
+    ksip_transaction::ReceivedUdpProof::from_host_verified(
+        admission,
+        addr("127.0.0.1:5061"),
+        source_revision,
+        "sip:bob@10.0.0.3:5062".into(),
+        addr(destination),
+        destination_revision,
+        generation,
+    )
+}
+fn received_invite() -> Message {
+    let wire = String::from_utf8(registered_invite().serialize()).unwrap();
+    msg(&wire
+        .replace("alice@127.0.0.1:5061", "alice@10.0.0.2:5061")
+        .replace(";branch=z9hG4bK-reg", ";branch=z9hG4bK-reg;rport"))
+}
+fn start_received(e: &mut Engine) -> (TransactionId, u64) {
+    e.receive_registered_received(
+        received_invite(),
+        received_proof(1, 2, 1, "127.0.0.1:5062"),
+        0,
+    )
+    .actions
+    .into_iter()
+    .find_map(|a| match a {
+        Action::Route { id, revision, .. } => Some((id, revision)),
+        _ => None,
+    })
+    .unwrap()
+}
+#[test]
+fn received_udp_routing_uses_only_pinned_host_destination() {
+    let mut e = Engine::new_registered(addr("127.0.0.1:5060"), "sip.lab.invalid".into(), 8);
+    let mut admission = registered_admission();
+    admission.source_contact = "sip:alice@10.0.0.2:5061".into();
+    assert!(
+        e.receive_registered(received_invite(), addr("127.0.0.1:5061"), admission, 0)
+            .actions
+            .is_empty()
+    );
+    let (id, revision) = start_received(&mut e);
+    let output = e.complete_registered_received(
+        id,
+        revision,
+        "sip:bob@location.invalid",
+        &received_proof(1, 2, 1, "127.0.0.1:5062"),
+        1,
+    );
+    let (peer, forwarded) = sent(&output[0]);
+    assert_eq!(peer, addr("127.0.0.1:5062"));
+    assert!(
+        matches!(forwarded.start_line(), ksip_sip::StartLine::Request { uri, .. } if uri == "sip:bob@10.0.0.3:5062")
+    );
+}
+#[test]
+fn received_udp_rejects_stale_rebind_aba_or_cross_generation_proof() {
+    for stale in [
+        received_proof(2, 2, 1, "127.0.0.1:5062"),
+        received_proof(1, 3, 1, "127.0.0.1:5062"),
+        received_proof(1, 2, 2, "127.0.0.1:5062"),
+        received_proof(1, 2, 1, "127.0.0.1:5063"),
+    ] {
+        let mut e = Engine::new_registered(addr("127.0.0.1:5060"), "sip.lab.invalid".into(), 8);
+        let (id, rev) = start_received(&mut e);
+        assert!(
+            e.complete_registered_received(id, rev, "sip:bob@location.invalid", &stale, 1)
+                .is_empty()
+        );
+        assert!(
+            e.complete_registered_received(
+                id,
+                rev,
+                "sip:bob@location.invalid",
+                &received_proof(1, 2, 1, "127.0.0.1:5062"),
+                2
+            )
+            .is_empty()
+        );
+    }
+    let mut e = Engine::new_registered(addr("127.0.0.1:5060"), "sip.lab.invalid".into(), 8);
+    assert!(
+        e.receive_registered_received(
+            received_invite(),
+            received_proof(1, 2, 2, "127.0.0.1:5062"),
+            0
+        )
+        .actions
+        .is_empty()
+    );
+    let (id, rev) = start_received(&mut e);
+    e.set_active_generation(2);
+    assert_eq!(
+        e.complete_registered_received(
+            id,
+            rev,
+            "sip:bob@location.invalid",
+            &received_proof(1, 2, 1, "127.0.0.1:5062"),
+            1
+        )
+        .len(),
+        1
+    );
+}
+#[test]
+fn received_udp_dialog_pins_endpoints_and_rejects_unverified_refresh_targets() {
+    let mut e = Engine::new_registered(addr("127.0.0.1:5060"), "sip.lab.invalid".into(), 8);
+    let (id, rev) = start_received(&mut e);
+    let output = e.complete_registered_received(
+        id,
+        rev,
+        "sip:bob@location.invalid",
+        &received_proof(1, 2, 1, "127.0.0.1:5062"),
+        1,
+    );
+    let forwarded = sent(&output[0]).1;
+    let ok = refresh_response(&forwarded, 200, Some("sip:bob@10.0.0.3:5062"));
+    let tag = ok.transaction_fields().unwrap().to_tag.unwrap().to_owned();
+    assert_eq!(e.receive(ok, addr("127.0.0.1:5062"), 2).actions.len(), 1);
+    let in_dialog = |method: &str, branch: &str, cseq: u32, contact: Option<&str>| {
+        let contact = contact
+            .map(|c| format!("Contact: <{c}>\r\n"))
+            .unwrap_or_default();
+        msg(&format!(
+            "{method} sip:bob@10.0.0.3:5062 SIP/2.0\r\nVia: SIP/2.0/UDP 10.0.0.2:5061;branch={branch};rport\r\nFrom: <sip:alice@sip.lab.invalid>;tag=alice-tag\r\nTo: <sip:bob@sip.lab.invalid>;tag={tag}\r\nCall-ID: registered-1\r\nCSeq: {cseq} {method}\r\nRoute: <sip:127.0.0.1:5060;lr>\r\nMax-Forwards: 70\r\n{contact}Content-Length: 0\r\n\r\n"
+        ))
+    };
+    let ack = in_dialog("ACK", "z9hG4bK-nat-ack", 1, None);
+    assert_eq!(
+        sent(&e.receive(ack, addr("127.0.0.1:5061"), 3).actions[0]).0,
+        addr("127.0.0.1:5062")
+    );
+    let bad = in_dialog(
+        "INVITE",
+        "z9hG4bK-nat-bad",
+        2,
+        Some("sip:attacker@10.0.0.2:5061"),
+    );
+    let rejected = e.receive(bad, addr("127.0.0.1:5061"), 4);
+    assert!(matches!(
+        sent(&rejected.actions[0]).1.start_line(),
+        ksip_sip::StartLine::Response { status: 488, .. }
+    ));
+    let good = in_dialog(
+        "INVITE",
+        "z9hG4bK-nat-good",
+        3,
+        Some("sip:alice@10.0.0.2:5061"),
+    );
+    let pending = e.receive(good, addr("127.0.0.1:5061"), 5);
+    let forwarded_refresh = sent(&pending.actions[1]).1;
+    let bad_ok = refresh_response(&forwarded_refresh, 200, Some("sip:attacker@10.0.0.3:5062"));
+    assert!(
+        e.receive(bad_ok, addr("127.0.0.1:5062"), 6)
+            .actions
+            .is_empty()
+    );
+    let valid_ok = refresh_response(&forwarded_refresh, 200, Some("sip:bob@10.0.0.3:5062"));
+    assert_eq!(
+        e.receive(valid_ok, addr("127.0.0.1:5062"), 7).actions.len(),
+        1
+    );
+    let bye = in_dialog("BYE", "z9hG4bK-nat-bye", 4, None);
+    assert_eq!(
+        sent(&e.receive(bye, addr("127.0.0.1:5061"), 8).actions[0]).0,
+        addr("127.0.0.1:5062")
+    );
+}

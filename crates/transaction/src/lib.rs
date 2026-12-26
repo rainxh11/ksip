@@ -39,6 +39,42 @@ pub struct RegisteredAdmission {
     pub source_contact: String,
     pub recipient_aor: String,
 }
+/// Native-only snapshot of authenticated source and destination bindings.
+/// This value is never sent to a guest and must be constructed by the host
+/// registrar only after checking both live bindings under its serialized owner.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReceivedUdpProof {
+    admission: RegisteredAdmission,
+    source: SocketAddr,
+    source_revision: u64,
+    destination_uri: String,
+    destination: SocketAddr,
+    destination_revision: u64,
+    generation: u64,
+}
+impl ReceivedUdpProof {
+    /// The native host is responsible for verifying every supplied field.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_host_verified(
+        admission: RegisteredAdmission,
+        source: SocketAddr,
+        source_revision: u64,
+        destination_uri: String,
+        destination: SocketAddr,
+        destination_revision: u64,
+        generation: u64,
+    ) -> Self {
+        Self {
+            admission,
+            source,
+            source_revision,
+            destination_uri,
+            destination,
+            destination_revision,
+            generation,
+        }
+    }
+}
 struct EngineConfig {
     advertised: SocketAddr,
     trusted_ingress: Option<SocketAddr>,
@@ -209,6 +245,7 @@ impl Key {
 }
 #[derive(Clone)]
 struct Dialog {
+    received_udp: bool,
     call_id: String,
     initial_uri: String,
     caller_tag: String,
@@ -258,6 +295,7 @@ struct Transaction {
     destination: Option<SocketAddr>,
     destination_endpoint: Option<flow::Endpoint>,
     admission: Option<RegisteredAdmission>,
+    received_proof: Option<ReceivedUdpProof>,
     branch: String,
     forwarded: Option<Message>,
     digest: Option<digest_retry::DigestState>,
@@ -653,17 +691,48 @@ impl Engine {
         admission: RegisteredAdmission,
         now: u64,
     ) -> Outcome {
+        self.receive_registered_inner(message, peer, admission, None, now)
+    }
+    /// Admit the NAT profile only with a native registrar's current proof.
+    pub fn receive_registered_received(
+        &mut self,
+        message: Message,
+        proof: ReceivedUdpProof,
+        now: u64,
+    ) -> Outcome {
+        if proof.generation != self.active_generation {
+            return handled(vec![]);
+        }
+        self.receive_registered_inner(
+            message,
+            proof.source,
+            proof.admission.clone(),
+            Some(proof),
+            now,
+        )
+    }
+    fn receive_registered_inner(
+        &mut self,
+        message: Message,
+        peer: SocketAddr,
+        admission: RegisteredAdmission,
+        proof: Option<ReceivedUdpProof>,
+        now: u64,
+    ) -> Outcome {
         if self.media_enabled {
             return handled(vec![]);
         }
-        let valid = message
-            .location_invite(&self.config.domain, peer)
-            .ok()
-            .is_some_and(|fields| {
-                fields.source_aor == admission.source_aor
-                    && fields.caller_contact_uri == admission.source_contact
-                    && fields.recipient_aor == admission.recipient_aor
-            });
+        let valid = (if proof.is_some() {
+            message.location_invite_received(&self.config.domain, peer)
+        } else {
+            message.location_invite(&self.config.domain, peer)
+        })
+        .ok()
+        .is_some_and(|fields| {
+            fields.source_aor == admission.source_aor
+                && fields.caller_contact_uri == admission.source_contact
+                && fields.recipient_aor == admission.recipient_aor
+        });
         if !valid || peer.port() == 0 || peer == self.config.advertised {
             return handled(vec![]);
         }
@@ -674,7 +743,16 @@ impl Engine {
             StartLine::Request { uri, .. } => uri.clone(),
             _ => return handled(vec![]),
         };
-        self.request(message, key, peer, now, "INVITE", &uri, Some(admission))
+        self.request(
+            message,
+            key,
+            peer,
+            now,
+            "INVITE",
+            &uri,
+            Some(admission),
+            proof,
+        )
     }
     /// Abandon pending guest work silently when a previously verified binding is no longer valid.
     pub fn abandon_pending(&mut self, id: TransactionId, revision: u64) {
@@ -700,6 +778,49 @@ impl Engine {
         destination_peer: SocketAddr,
         now: u64,
     ) -> Vec<Action> {
+        self.complete_registered_inner(
+            id,
+            revision,
+            guest_uri,
+            current_admission,
+            destination_uri,
+            destination_peer,
+            None,
+            now,
+        )
+    }
+    /// Commit only if a fresh registrar snapshot equals the admission proof.
+    pub fn complete_registered_received(
+        &mut self,
+        id: TransactionId,
+        revision: u64,
+        guest_uri: &str,
+        proof: &ReceivedUdpProof,
+        now: u64,
+    ) -> Vec<Action> {
+        self.complete_registered_inner(
+            id,
+            revision,
+            guest_uri,
+            &proof.admission,
+            &proof.destination_uri,
+            proof.destination,
+            Some(proof),
+            now,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn complete_registered_inner(
+        &mut self,
+        id: TransactionId,
+        revision: u64,
+        guest_uri: &str,
+        current_admission: &RegisteredAdmission,
+        destination_uri: &str,
+        destination_peer: SocketAddr,
+        proof: Option<&ReceivedUdpProof>,
+        now: u64,
+    ) -> Vec<Action> {
         let Some(index) = self.transactions.iter().position(|t| {
             t.id == id
                 && t.revision == revision
@@ -709,36 +830,60 @@ impl Engine {
         }) else {
             return vec![];
         };
-        if self.transactions[index].admission.as_ref() != Some(current_admission) {
+        if self.transactions[index].admission.as_ref() != Some(current_admission)
+            || self.transactions[index].received_proof.as_ref() != proof
+            || proof.is_some_and(|proof| {
+                proof.generation != self.transactions[index].generation
+                    || proof.source != self.transactions[index].source
+            })
+        {
             self.transactions.remove(index);
             return vec![];
         }
         if now >= self.transactions[index].deadline {
             return self.complete_route(id, revision, RouteDecision::Failed, now);
         }
-        let valid = self.transactions[index]
-            .original
-            .location_invite(&self.config.domain, self.transactions[index].source)
-            .ok()
-            .is_some_and(|fields| {
-                if !ksip_sip::valid_location_target(guest_uri, fields.recipient_user) {
-                    return false;
-                }
-                let Some(rest) = destination_uri.strip_prefix("sip:") else {
-                    return false;
-                };
-                let (authority, transport) = rest
-                    .split_once(';')
-                    .map_or((rest, None), |(a, p)| (a, Some(p)));
-                if transport.is_some_and(|p| !p.eq_ignore_ascii_case("transport=udp")) {
-                    return false;
-                }
-                let Some((user, host)) = authority.split_once('@') else {
-                    return false;
-                };
-                user == fields.recipient_user
-                    && host.parse::<SocketAddr>().ok() == Some(destination_peer)
-            });
+        let tx = &self.transactions[index];
+        let valid = (if proof.is_some() {
+            tx.original
+                .location_invite_received(&self.config.domain, tx.source)
+        } else {
+            tx.original.location_invite(&self.config.domain, tx.source)
+        })
+        .ok()
+        .is_some_and(|fields| {
+            if !ksip_sip::valid_location_target(guest_uri, fields.recipient_user) {
+                return false;
+            }
+            let Some(rest) = destination_uri.strip_prefix("sip:") else {
+                return false;
+            };
+            let (authority, transport) = rest
+                .split_once(';')
+                .map_or((rest, None), |(a, p)| (a, Some(p)));
+            if transport.is_some_and(|p| !p.eq_ignore_ascii_case("transport=udp")) {
+                return false;
+            }
+            let Some((user, host)) = authority.split_once('@') else {
+                return false;
+            };
+            let Some(contact_peer) = host.parse::<SocketAddr>().ok() else {
+                return false;
+            };
+            let unicast = |p: SocketAddr| {
+                p.port() != 0
+                    && match p.ip() {
+                        std::net::IpAddr::V4(ip) => {
+                            !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
+                        }
+                        std::net::IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_multicast(),
+                    }
+            };
+            user == fields.recipient_user
+                && unicast(contact_peer)
+                && unicast(destination_peer)
+                && (proof.is_some() || contact_peer == destination_peer)
+        });
         if !valid || destination_peer.port() == 0 || destination_peer == self.config.advertised {
             return self.complete_route(
                 id,
@@ -1378,7 +1523,7 @@ impl Engine {
                 } else {
                     None
                 };
-                let mut outcome = self.request(message, key, peer, now, &method, &uri, None);
+                let mut outcome = self.request(message, key, peer, now, &method, &uri, None, None);
                 if let Some(id) = fork_id {
                     self.fork_cancel(id, now, &mut outcome.actions);
                 }
@@ -1396,6 +1541,7 @@ impl Engine {
         method: &str,
         uri: &str,
         admission: Option<RegisteredAdmission>,
+        received_proof: Option<ReceivedUdpProof>,
     ) -> Outcome {
         if self.media_enabled
             && ((method == "UPDATE")
@@ -1794,9 +1940,9 @@ impl Engine {
             } else {
                 &dialog.callee_target
             };
-            let Some(contact) =
-                contact_target(&message).filter(|c| same_refresh_authority(previous, c))
-            else {
+            let Some(contact) = contact_target(&message).filter(|c| {
+                same_refresh_authority(previous, c) && (!dialog.received_udp || c == previous)
+            }) else {
                 return handled(
                     local(&message, peer, 488, "Not Acceptable Here")
                         .into_iter()
@@ -1961,6 +2107,7 @@ impl Engine {
             destination,
             destination_endpoint,
             admission: admission.clone(),
+            received_proof,
             branch,
             forwarded: None,
             digest: None,
@@ -2371,7 +2518,9 @@ impl Engine {
                 } else {
                     &dialog.caller_target
                 };
-                if contact_target(&message).is_none_or(|c| !same_refresh_authority(previous, &c)) {
+                if contact_target(&message).is_none_or(|c| {
+                    !same_refresh_authority(previous, &c) || (dialog.received_udp && c != *previous)
+                }) {
                     return handled(vec![]);
                 }
                 if tx.last_status.is_some_and(|s| s >= 300) {
@@ -2511,6 +2660,7 @@ impl Engine {
                     .is_none_or(|endpoint| !self.disconnected_endpoints.contains(&endpoint))
             {
                 self.dialogs.push(Dialog {
+                    received_udp: false,
                     call_id: fields.call_id.into(),
                     initial_uri: match tx.original.start_line() {
                         StartLine::Request { uri, .. } => uri.clone(),
@@ -2720,6 +2870,7 @@ impl Engine {
                     }
                 }
                 self.dialogs.push(Dialog {
+                    received_udp: tx.received_proof.is_some(),
                     call_id: fields.call_id.into(),
                     initial_uri: match tx.original.start_line() {
                         StartLine::Request { uri, .. } => uri.clone(),

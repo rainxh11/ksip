@@ -198,3 +198,80 @@ fn location_invite_rejects_spoofed_ambiguous_and_preloaded_route() {
         ));
     }
 }
+
+#[test]
+fn received_udp_requires_rport_for_source_mismatch_and_never_weakens_default() {
+    let base = register("Contact: <sip:alice@10.2.3.4:5061>;expires=60\r\n")
+        .replace(";branch=z9hG4bK-reg", ";branch=z9hG4bK-reg;rport");
+    let request = parse(&base);
+    assert!(matches!(
+        request.register_fields("sip.lab.invalid", source()),
+        Err(RegisterError::Unauthorized)
+    ));
+    let fields = request
+        .register_fields_received("sip.lab.invalid", source())
+        .unwrap();
+    assert!(matches!(
+        fields.contact,
+        RegisterContact::Binding {
+            uri: "sip:alice@10.2.3.4:5061",
+            ..
+        }
+    ));
+    for wire in [
+        base.replace(";rport", ""),
+        base.replace(";rport", ";rport=5099"),
+        base.replace(";rport", ";rport;rport"),
+        base.replace(";rport", ";rport;received=192.0.2.1"),
+        base.replace("alice@10.2.3.4", "bob@10.2.3.4"),
+        base.replace("sip:sip.lab.invalid", "sip:other.invalid"),
+        base.replace("10.2.3.4:5061", "224.0.0.1:5061"),
+    ] {
+        assert!(
+            parse(&wire)
+                .register_fields_received("sip.lab.invalid", source())
+                .is_err()
+        );
+    }
+    let response = request
+        .register_challenge("sip.lab.invalid", "nonce")
+        .unwrap();
+    let rewritten = request
+        .response_to_received_udp(&response, source())
+        .unwrap();
+    let decoded = Message::parse_datagram(&rewritten, &ParseLimits::default()).unwrap();
+    let via = decoded.header_values("via").next().unwrap();
+    assert!(via.contains("received=127.0.0.1;rport=5061"));
+    assert!(!via.contains("192.0.2.1"));
+}
+
+#[test]
+fn received_udp_invite_keeps_identity_checks_and_requires_rport() {
+    let base = invite()
+        .replace("alice@127.0.0.1:5061", "alice@10.2.3.4:5061")
+        .replace(";branch=z9hG4bK-invite", ";branch=z9hG4bK-invite;rport");
+    let input = parse(&base);
+    assert!(input.location_invite("sip.lab.invalid", source()).is_err());
+    assert_eq!(
+        input
+            .location_invite_received("sip.lab.invalid", source())
+            .unwrap()
+            .caller_contact_uri,
+        "sip:alice@10.2.3.4:5061"
+    );
+    for wire in [
+        base.replace(";rport", ""),
+        base.replace(";rport", ";rport=8888"),
+        base.replace("From: <sip:alice@", "From: <sip:mallory@"),
+        base.replace(
+            "INVITE sip:bob@sip.lab.invalid",
+            "INVITE sip:bob@other.invalid",
+        ),
+    ] {
+        assert!(
+            parse(&wire)
+                .location_invite_received("sip.lab.invalid", source())
+                .is_err()
+        );
+    }
+}

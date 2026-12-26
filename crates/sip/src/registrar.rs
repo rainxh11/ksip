@@ -1,7 +1,48 @@
 //! Conservative REGISTER wire helpers for the isolated UDP registrar.
 //! These helpers do not authenticate or mutate registrar state.
-use super::{Message, ParseError, SipUri, StartLine, address_tag, token, valid_uri};
+use super::{
+    Message, ParseError, ParseLimits, SipUri, StartLine, address_tag, canonical, token, valid_uri,
+};
 use std::net::SocketAddr;
+
+// This narrow profile handles a directly connected UDP client only. Values
+// supplied by a request can never choose the observed source tuple.
+fn received_via(message: &Message) -> Result<bool, RegisterError> {
+    let via = message
+        .header_values("via")
+        .next()
+        .ok_or(RegisterError::Malformed)?;
+    let top = via.split(',').next().ok_or(RegisterError::Malformed)?;
+    let (_, rest) = top
+        .split_once(char::is_whitespace)
+        .ok_or(RegisterError::Malformed)?;
+    let mut rport = false;
+    for param in rest.trim().split(';').skip(1) {
+        let (name, value) = param
+            .split_once('=')
+            .map_or((param, None), |(n, v)| (n, Some(v)));
+        if name.eq_ignore_ascii_case("received") {
+            return Err(RegisterError::Malformed);
+        }
+        if name.eq_ignore_ascii_case("rport") {
+            if rport || value.is_some() {
+                return Err(RegisterError::Malformed);
+            }
+            rport = true;
+        }
+    }
+    Ok(rport)
+}
+
+fn valid_udp_endpoint(addr: SocketAddr) -> bool {
+    addr.port() != 0
+        && match addr.ip() {
+            std::net::IpAddr::V4(ip) => {
+                !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
+            }
+            std::net::IpAddr::V6(ip) => !ip.is_unspecified() && !ip.is_multicast(),
+        }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegisterError {
@@ -185,7 +226,19 @@ impl Message {
         domain: &str,
         source: SocketAddr,
     ) -> Result<RegisterFields<'a>, RegisterError> {
-        self.register_fields_for(domain, Some(source), false)
+        self.register_fields_for(domain, Some(source), false, false)
+    }
+    /// Parse a direct UDP REGISTER for the opt-in received-flow profile.
+    /// This is syntax validation only; the host must authenticate before commit.
+    pub fn register_fields_received<'a>(
+        &'a self,
+        domain: &str,
+        source: SocketAddr,
+    ) -> Result<RegisterFields<'a>, RegisterError> {
+        if !valid_udp_endpoint(source) {
+            return Err(RegisterError::Malformed);
+        }
+        self.register_fields_for(domain, Some(source), false, true)
     }
     /// Parse a REGISTER received on a native-owned WS/WSS flow. Contact host
     /// is not a network destination; the caller must retain the live flow ID.
@@ -194,13 +247,14 @@ impl Message {
         domain: &str,
         secure: bool,
     ) -> Result<RegisterFields<'a>, RegisterError> {
-        self.register_fields_for(domain, None, secure)
+        self.register_fields_for(domain, None, secure, false)
     }
     fn register_fields_for<'a>(
         &'a self,
         domain: &str,
         source: Option<SocketAddr>,
         secure: bool,
+        received: bool,
     ) -> Result<RegisterFields<'a>, RegisterError> {
         if domain.is_empty()
             || domain.len() > 253
@@ -262,6 +316,7 @@ impl Message {
             return Err(RegisterError::Unauthorized);
         }
         let header_expiry = optional(self, "expires")?.map(expiry).transpose()?;
+        let rport = if received { received_via(self)? } else { false };
         let contact = match optional(self, "contact")? {
             None if header_expiry.is_none() => RegisterContact::Query,
             None => return Err(RegisterError::Malformed),
@@ -291,7 +346,9 @@ impl Message {
                     let contact_source = hostport
                         .parse::<SocketAddr>()
                         .map_err(|_| RegisterError::Malformed)?;
-                    if contact_source.port() == 0 || Some(contact_source) != source {
+                    if !valid_udp_endpoint(contact_source)
+                        || (Some(contact_source) != source && (!received || !rport))
+                    {
                         return Err(RegisterError::Unauthorized);
                     }
                     let contact_expiry = if params.is_empty() {
@@ -330,6 +387,48 @@ impl Message {
             call_id: tx.call_id,
             cseq: tx.cseq_number,
         })
+    }
+
+    /// Set a requested bare rport and received from the actual UDP peer in an
+    /// already constructed response. The caller must send only to that peer.
+    pub fn response_to_received_udp(
+        &self,
+        response: &[u8],
+        peer: SocketAddr,
+    ) -> Result<Vec<u8>, RegisterError> {
+        if !valid_udp_endpoint(peer) {
+            return Err(RegisterError::Malformed);
+        }
+        if !received_via(self)? {
+            return Ok(response.to_vec());
+        }
+        let mut result = Message::parse_datagram(response, &ParseLimits::default())
+            .map_err(|_| RegisterError::Malformed)?;
+        let via = result
+            .headers
+            .iter_mut()
+            .find(|header| canonical(&header.name).eq_ignore_ascii_case("via"))
+            .ok_or(RegisterError::Malformed)?;
+        let (top, rest) = via
+            .value
+            .split_once(',')
+            .map_or((via.value.as_str(), None), |(top, rest)| (top, Some(rest)));
+        let mut parts = top.split(';');
+        let mut value = parts.next().ok_or(RegisterError::Malformed)?.to_owned();
+        for param in parts {
+            if param.eq_ignore_ascii_case("rport") {
+                value.push_str(&format!(";received={};rport={}", peer.ip(), peer.port()));
+            } else {
+                value.push(';');
+                value.push_str(param);
+            }
+        }
+        if let Some(rest) = rest {
+            value.push(',');
+            value.push_str(rest);
+        }
+        via.value = value;
+        Ok(result.serialize())
     }
 
     /// Construct a bounded SHA-256 Digest challenge. The caller owns nonce generation.
@@ -413,6 +512,26 @@ impl Message {
         domain: &str,
         source: SocketAddr,
     ) -> Result<LocationInvite<'a>, RegisterError> {
+        self.location_invite_for(domain, source, false)
+    }
+    /// Validate a UDP INVITE in received-flow mode; the host must separately
+    /// recheck the current authenticated Contact and packet source.
+    pub fn location_invite_received<'a>(
+        &'a self,
+        domain: &str,
+        source: SocketAddr,
+    ) -> Result<LocationInvite<'a>, RegisterError> {
+        if !valid_udp_endpoint(source) {
+            return Err(RegisterError::Malformed);
+        }
+        self.location_invite_for(domain, source, true)
+    }
+    fn location_invite_for<'a>(
+        &'a self,
+        domain: &str,
+        source: SocketAddr,
+        received: bool,
+    ) -> Result<LocationInvite<'a>, RegisterError> {
         if domain.is_empty()
             || domain.len() > 253
             || !domain.is_ascii()
@@ -471,7 +590,9 @@ impl Message {
         let contact_source = hostport
             .parse::<SocketAddr>()
             .map_err(|_| RegisterError::Malformed)?;
-        if contact_source.port() == 0 || contact_source != source {
+        if !valid_udp_endpoint(contact_source)
+            || (contact_source != source && (!received || !received_via(self)?))
+        {
             return Err(RegisterError::Unauthorized);
         }
         Ok(LocationInvite {
