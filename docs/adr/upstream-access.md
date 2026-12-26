@@ -170,6 +170,22 @@ for both INVITEs before sending either. Network delivery remains
 independent. Both branches use the existing fork timers, sibling
 cancellation and per-dialog routing. The two-device limit is fixed.
 
+Authenticated WS and WSS Contact preferences are local registration
+metadata. An omitted `q` means 1000 thousandths. Values from zero to
+one use at most three decimal places. Higher values precede lower ones,
+then the URI breaks ties. An absent `methods` allows any method.
+An explicit list has at most 16 distinct SIP tokens of up to 32 bytes.
+A list containing commas must be quoted. Both preferences are removed
+from the upstream REGISTER before policy and Digest processing.
+
+An otherwise current binding that excludes INVITE may still identify
+its sender. It cannot receive an initial INVITE, even if it is the only
+live device. The same rule applies to an authenticated wake and is
+checked again after the policy decision. A decline applies to the wait,
+so it does not require the ability to receive an INVITE. Previously
+unsupported Contact parameters now affect selection. An older host
+may reject such registrations during rollback.
+
 Live removal of the export is rejected. An upgrade to a denying policy
 must retain all three exports. For rollback drain the calls, refresh
 the credentials and restore the previous host and guest together.

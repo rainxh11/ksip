@@ -81,12 +81,16 @@ The runner invokes the following checks with networking disabled.
    barrier is compiled into the release server.
 6. The [offline device gate](offline_devices_wire.py) authenticates two
    handsets before either disconnects. If one remains live, it requires
-   delivery on that flow through ACK and BYE with no push. When both
+   delivery on that flow through ACK and BYE with no push. A second
+   live phone omitting INVITE from its methods must remain silent.
+   When both
    disconnect, it checks reverse disconnect order,
    a stale wake, a tokenless refresh that reverses priority, an older
    device's decline followed by the selected device's wake, and a valid
    decline. Each offline case requires one gateway invite and cancellation, exact
    WS delivery where applicable, and final SIP 486 or 487 with ACK.
+   A wake lacking INVITE support must leave the call waiting for a
+   corrected refresh. A correlated decline must still return 486.
    The synthetic gateway records requests. It cannot attest to push
    delivery or the phone chosen by a live gateway.
 7. The [repeated reload gate](deferred_churn_wire.py) keeps one process
@@ -97,12 +101,18 @@ The runner invokes the following checks with networking disabled.
    wake and one cancellation per call, replayed responses and retirement
    of all three replaced generations. The test uses real transaction
    timers and can take more than two minutes. It observes quota reuse and
-   logged generation retirement. It does not count all internal resources.
+   logged generation retirement. The separate ignored Forge test
+   `access_server::deferred_churn_drain` repeats the same workload with
+   a fourth reload after the successful call. It requires nonempty
+   waiting and retained states followed by nine zero resource counts in
+   the test executable. This profile has no media relay.
 8. The [live fork gate](live_fork_wire.py) starts with two or three live
    phones. It requires two distinct branches, no parking response or push,
    either winner, crossed successes with two ACKs and two BYEs, upstream
    cancellation, exact denial and trap replay, and signed downgrade refusal.
-   The branch limit case checks equal preferences with a URI tie-break.
+   Three-phone cases check a URI tie-break, distinct Contact q values
+   and a quoted methods list that excludes INVITE. Neither upstream
+   Digest attempt may disclose the routing preferences.
    Wasmtime conformance distinguishes the denial and trap outcomes.
 9. `KSIP_RACE_LIVE_COMPONENT` holds the live policy grant before commit.
    Cancellation, expiry, a tokenless refresh, a disconnect and registration
