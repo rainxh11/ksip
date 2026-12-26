@@ -17,7 +17,10 @@ while True:
     sock.sendto(packet, ('172.29.87.20', 9090))
     call = next((line.split(':', 1)[1].strip() for line in text.split('\r\n') if line.lower().startswith('call-id:')), '')
     if text.startswith('INVITE '):
-        if call.startswith('cancel-'):
+        if call.startswith('unavailable-'):
+            respond(text, peer, 503, 'Service Unavailable',
+                    'Retry-After: 120\r\nX-Downstream-Marker: disposable-503\r\n')
+        elif call.startswith('cancel-'):
             pending[call] = (text, peer)
             respond(text, peer, 180, 'Ringing')
         elif call.startswith('dialog-'):

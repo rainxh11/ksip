@@ -61,6 +61,42 @@ def exercise(target, tls):
         assert ack.startswith(b'ACK '), ack
         print('PASS', 'mutual TLS' if tls else 'TCP', 'INVITE 100/486 and downstream ACK', flush=True)
 
+        call = 'unavailable-' + uuid.uuid4().hex
+        transport = 'TLS' if tls else 'TCP'
+        invite = request(transport, call)
+        client.sendall(invite)
+        while True:
+            msg, buf = read_message(client, buf)
+            if not msg.startswith(b'SIP/2.0 100 '):
+                break
+        assert msg.startswith(b'SIP/2.0 500 Server Internal Error'), msg
+        assert f'Via: SIP/2.0/{transport} 172.29.87.20:5061;branch=z9hG4bK-{call}'.encode() in msg, msg
+        assert b'To: <sip:100@sip.lab.invalid>;tag=uas' in msg, msg
+        assert b'retry-after:' not in msg.lower() and b'disposable-503' not in msg.lower(), msg
+        forwarded, peer = events.recvfrom(65535)
+        assert peer == ('172.29.87.11', 5060) and forwarded.startswith(b'INVITE '), forwarded
+        downstream_ack, peer = events.recvfrom(65535)
+        assert peer == ('172.29.87.11', 5060) and downstream_ack.startswith(b'ACK '), downstream_ack
+        via = next(line for line in forwarded.split(b'\r\n') if line.lower().startswith(b'via:'))
+        assert via in downstream_ack, downstream_ack
+        assert f'Call-ID: {call}'.encode() in downstream_ack, downstream_ack
+        assert b'CSeq: 1 ACK' in downstream_ack and b';tag=uas' in downstream_ack, downstream_ack
+        assert not buf, buf
+        client.settimeout(.8)  # Longer than T1: reliable transports must not retransmit the final.
+        try:
+            unexpected = client.recv(65535)
+        except socket.timeout:
+            pass
+        else:
+            raise AssertionError(f'unexpected data or close before ACK: {unexpected!r}')
+        finally:
+            client.settimeout(5)
+        ack = (invite.replace(b'INVITE sip:', b'ACK sip:', 1)
+               .replace(b'CSeq: 1 INVITE', b'CSeq: 1 ACK')
+               .replace(b'To: <sip:100@sip.lab.invalid>\r\n', b'To: <sip:100@sip.lab.invalid>;tag=uas\r\n'))
+        client.sendall(ack)
+        print('PASS', 'mutual TLS' if tls else 'TCP', 'upstream 503 translated to local 500', flush=True)
+
         call = 'cancel-' + uuid.uuid4().hex
         invite = request('TLS' if tls else 'TCP', call)
         client.sendall(invite)
