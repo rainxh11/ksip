@@ -15,8 +15,19 @@ def complete_log():
     lines = ["Browser to browser audio passed."]
     for case in audit.CASES:
         lines.append("E2E START " + case)
+        if case in {"push reject", "push accept", "foreground reject", "foreground accept"}:
+            if case.startswith("push "):
+                lines.append("E2E BACKGROUND Android paused and SIP disconnected before dial")
+            lines.extend(["embedded LAB SIP in req 701 INVITE",
+                          "embedded LAB SIP out 100 701 INVITE",
+                          "embedded LAB SIP out 180 701 INVITE",
+                          "embedded LAB SIP out " + ("486" if case.endswith("reject") else "200") + " 701 INVITE",
+                          "embedded LAB SIP in req 701 ACK"])
         if case in audit.CALLER_AUDIO:
             lines.append("E2E PASS bidirectional audio and mute caller")
+        if case in {"push accept", "foreground accept"}:
+            lines.extend(["embedded LAB SIP out req 444 BYE",
+                          "embedded LAB SIP in 200 444 BYE"])
         if case == "attended transfer":
             lines.append("E2E PASS bidirectional audio and mute target")
         if case in audit.TRANSFERS:
@@ -38,6 +49,53 @@ class AuditTests(unittest.TestCase):
         counts = self.check_log(text, True)
         self.assertEqual((counts["cases_passed"], counts["update_403_lines"],
                           counts["bye_403_lines"]), (6, 1, 1))
+        self.assertEqual((counts["background_checks"], counts["incoming_sequences"]), (2, 4))
+
+    def test_incoming_order_and_transaction_evidence(self):
+        background = "E2E BACKGROUND Android paused and SIP disconnected before dial\n"
+        invite = "embedded LAB SIP in req 701 INVITE\n"
+        trying = "embedded LAB SIP out 100 701 INVITE\n"
+        ringing = "embedded LAB SIP out 180 701 INVITE\n"
+        final = "embedded LAB SIP out 200 701 INVITE\n"
+        ack = "embedded LAB SIP in req 701 ACK\n"
+        bye_response = "embedded LAB SIP in 200 444 BYE\n"
+        original = complete_log()
+
+        def modify(case, old, new):
+            start = original.index("E2E START " + case + "\n")
+            end = original.index("E2E PASS " + case + "\n", start)
+            block = original[start:end]
+            self.assertIn(old, block)
+            return original[:start] + block.replace(old, new, 1) + original[end:]
+
+        for case in ("push reject", "push accept"):
+            for replacement in ("", invite + background):
+                old = background if not replacement else background + invite
+                with self.subTest(case=case, error="background", replacement=replacement):
+                    self.check_log(modify(case, old, replacement), False)
+
+        for case in ("push reject", "push accept", "foreground reject", "foreground accept"):
+            expected_final = final if case.endswith("accept") else final.replace("200", "486")
+            mutations = [
+                (ringing, ""),
+                (trying + ringing, ringing + trying),
+                (ringing, ringing.replace("701", "702")),
+                (ack, ack.replace("701", "702")),
+                (ack, ""),
+                (expected_final, expected_final.replace("200", "486") if case.endswith("accept")
+                 else expected_final.replace("486", "200")),
+                (expected_final, expected_final + (final.replace("200", "486") if case.endswith("accept") else final)),
+            ]
+            if case.endswith("accept"):
+                mutations += [(bye_response, ""), (bye_response, bye_response.replace("444", "445"))]
+            for old, new in mutations:
+                with self.subTest(case=case, old=old, new=new):
+                    self.check_log(modify(case, old, new), False)
+
+        for case in ("push reject", "push accept", "foreground reject", "foreground accept"):
+            for repeated in (invite, ringing):
+                with self.subTest(case=case, retransmission=repeated):
+                    self.check_log(modify(case, repeated, repeated + repeated), True)
 
     def test_colored_client_markers(self):
         text = complete_log() + "LAB SIP out 403 8 UPDATE\nLAB SIP out 403 9 BYE\n"
