@@ -115,4 +115,13 @@ impl exports::ksip::deferred::policy::Guest for Fixture {
         Resolution::Append
     }
 }
+#[cfg(late_fork)]
+impl exports::ksip::deferred::late_fork::Guest for Fixture {
+    fn authorize(input: RegistrationEvent) -> Resolution {
+        if !matches!(input.cause, exports::ksip::deferred::policy::Trigger::Registration) {
+            return Resolution::Deny;
+        }
+        <Self as exports::ksip::deferred::policy::Guest>::resume(input)
+    }
+}
 export!(Fixture);

@@ -80,4 +80,14 @@ impl exports::ksip::deferred::policy::Guest for Fixture {
         Resolution::Append
     }
 }
+#[cfg(late_fork)]
+impl exports::ksip::deferred::late_fork::Guest for Fixture {
+    fn authorize(input: RegistrationEvent) -> Resolution {
+        match env!("KSIP_PARKING_POLICY_MODE") {
+            "typed-fork-deny" => Resolution::Deny,
+            "typed-fork-trap" => panic!("synthetic late fork trap"),
+            _ => <Self as exports::ksip::deferred::policy::Guest>::resume(input),
+        }
+    }
+}
 export!(Fixture);

@@ -3,6 +3,10 @@ set -eu
 # Run in the KSIP SDK container from the repository root.
 mkdir -p artifacts
 output=${KSIP_WS_POLICY_OUTPUT:-artifacts/ws-upstream-policy.wasm}
+case "${KSIP_WS_LATE_FORK:-0}:${KSIP_WS_DEFERRED:-0}" in
+  0:0|0:1|1:1) ;;
+  *) echo 'KSIP_WS_LATE_FORK must be 0 or 1 and requires KSIP_WS_DEFERRED=1 when enabled' >&2; exit 2 ;;
+esac
 case "${KSIP_WS_DEFERRED:-0}" in
   0) manifest=lab/ws-upstream-policy/guest/Cargo.toml ;;
   1)
@@ -19,6 +23,10 @@ world combined {
     export policy;
 }
 WIT
+    if [ "${KSIP_WS_LATE_FORK:-0}" = 1 ]; then
+      sed -i '/world combined {/,/^}/ { /    export policy;/a\    export late-fork;
+      }' "$stage/wit/deferred/policy.wit"
+    fi
     manifest="$stage/lab/ws-upstream-policy/guest/Cargo.toml" ;;
   *) echo 'KSIP_WS_DEFERRED must be 0 or 1' >&2; exit 2 ;;
 esac

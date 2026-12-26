@@ -19,6 +19,11 @@ time before authorizing one registered binding. The native host selects
 and revalidates that binding. Test the compiled file in the KSIP development
 container with `forge run --offline --locked -p ksip-runtime --bin failure_conformance -- --access-deferred PATH`.
 
+Set `KSIP_WS_LATE_FORK=1` together with `KSIP_WS_DEFERRED=1` to export
+the optional late-fork authorization. It accepts registration triggers only,
+and applies the same saved identity, generation, revision, schema and deadline
+checks as resume. The native owner still selects and revalidates the binding.
+
 From the repository root, in a Linux shell:
 
 ```sh
