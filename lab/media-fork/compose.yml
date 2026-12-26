@@ -1,0 +1,66 @@
+services:
+  relay:
+    image: ksip-p1-sip-relay:mr26.1.1.9
+    command: ["--foreground", "--log-stderr", "--table=-1", "--interface=172.29.98.13", "--listen-ng=172.29.98.13:2223", "--port-min=30000", "--port-max=30100", "--delete-delay=0", "--num-threads=2", "--media-num-threads=2"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    networks: {lab: {ipv4_address: 172.29.98.13}}
+  ksip:
+    image: ${KSIP_MEDIA_FORK_SERVER_IMAGE:?Set the fork-enabled KSIP image}
+    command: ["--config", "/lab/server.toml"]
+    environment: {NO_COLOR: "1"}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ./server.toml:/lab/server.toml:ro
+      - ${KSIP_MEDIA_FORK_COMPONENT:?Set the validated proxy-lab component}:/lab/router.wasm:ro
+    networks: {lab: {ipv4_address: 172.29.98.10}}
+  ngtap:
+    image: ksip-dev:0.2.2
+    user: "0:0"
+    entrypoint: ["python3", "/lab/ngtap.py"]
+    network_mode: service:relay
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt: [no-new-privileges:true]
+    volumes: [".:/lab:ro"]
+    depends_on: [relay]
+  peer-a:
+    image: ksip-dev:0.2.2
+    user: "10001:10001"
+    entrypoint: ["python3", "/lab/peer.py"]
+    environment: {PEER_IP: "172.29.98.11", PEER_NAME: "a"}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes: [".:/lab:ro"]
+    networks: {lab: {ipv4_address: 172.29.98.11}}
+  peer-b:
+    image: ksip-dev:0.2.2
+    user: "10001:10001"
+    entrypoint: ["python3", "/lab/peer.py"]
+    environment: {PEER_IP: "172.29.98.12", PEER_NAME: "b"}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes: [".:/lab:ro"]
+    networks: {lab: {ipv4_address: 172.29.98.12}}
+  probe:
+    image: ksip-dev:0.2.2
+    user: "10001:10001"
+    entrypoint: ["python3", "/lab/probe.py"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes: [".:/lab:ro"]
+    depends_on: [relay, ngtap, ksip, peer-a, peer-b]
+    networks: {lab: {ipv4_address: 172.29.98.20}}
+networks:
+  lab:
+    internal: true
+    ipam:
+      config: [{subnet: 172.29.98.0/24}]
