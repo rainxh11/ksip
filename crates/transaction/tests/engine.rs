@@ -962,7 +962,9 @@ fn simultaneous_parallel_timeouts_produce_one_aggregate_response() {
 }
 
 fn refresh_dialog() -> (Engine, String) {
-    let mut engine = engine();
+    establish_dialog(engine())
+}
+fn establish_dialog(mut engine: Engine) -> (Engine, String) {
     let (_, _, forwarded) = route(&mut engine);
     let ok = response(&forwarded, 200, "OK");
     let tag = ok.transaction_fields().unwrap().to_tag.unwrap().to_owned();
@@ -1199,10 +1201,13 @@ fn reinvite_cancel_failure_keeps_previous_targets_and_allows_ack() {
 
 #[test]
 fn crossed_byes_keep_separate_transactions_and_release_only_their_own_side() {
+    use ksip_transaction::dialog_events::{EndReason, Kind};
     let caller = addr("127.0.0.1:5061");
     let callee = addr("127.0.0.1:5070");
-    for first_status in [200, 403] {
-        let (mut engine, tag) = refresh_dialog();
+    for (forward_status, reverse_status) in [(200, 200), (200, 403), (408, 200)] {
+        let mut engine = engine();
+        assert!(engine.enable_dialog_events(4));
+        let (mut engine, tag) = establish_dialog(engine);
         let forward = |seq| {
             in_dialog(
                 "BYE",
@@ -1229,30 +1234,63 @@ fn crossed_byes_keep_separate_transactions_and_release_only_their_own_side() {
             );
         };
         check(engine.receive(forward(3), caller, 23).actions, caller, 491);
-        check(
-            engine
-                .receive(refresh_response(&right, first_status, None), caller, 24)
-                .actions,
-            callee,
-            first_status,
-        );
-        if first_status == 403 {
-            check(engine.receive(forward(3), caller, 25).actions, caller, 491);
+        let mut now = 24;
+        if forward_status == 408 {
+            // Only the caller's BYE has reached its deadline. The reverse
+            // request still owns its slot and can complete successfully.
+            now = 32_021;
+            let expired = engine.tick(now);
+            assert!(expired.iter().any(|action| {
+                matches!(action, Action::Send {peer, bytes} if *peer == caller && bytes.starts_with(b"SIP/2.0 408 "))
+            }));
+            assert_eq!(engine.dialog_event_snapshot().unwrap().active.len(), 1);
         }
         check(
             engine
-                .receive(refresh_response(&left, 200, None), callee, 26)
+                .receive(refresh_response(&right, reverse_status, None), caller, now)
                 .actions,
-            caller,
-            200,
+            callee,
+            reverse_status,
+        );
+        if reverse_status == 403 {
+            check(
+                engine.receive(forward(3), caller, now + 1).actions,
+                caller,
+                491,
+            );
+        }
+        if forward_status != 408 {
+            check(
+                engine
+                    .receive(refresh_response(&left, 200, None), callee, now + 2)
+                    .actions,
+                caller,
+                200,
+            );
+        }
+        check(
+            engine.receive(reverse, callee, now + 3).actions,
+            callee,
+            reverse_status,
         );
         check(
-            engine.receive(reverse, callee, 27).actions,
-            callee,
-            first_status,
+            engine.receive(forward(2), caller, now + 4).actions,
+            caller,
+            forward_status,
         );
-        check(engine.receive(forward(2), caller, 28).actions, caller, 200);
-        assert!(engine.receive(forward(4), caller, 29).actions.is_empty());
+        assert!(
+            engine
+                .receive(forward(4), caller, now + 5)
+                .actions
+                .is_empty()
+        );
+        let events = engine.drain_dialog_events().unwrap();
+        assert!(!events.gap);
+        assert_eq!(events.events.len(), 2);
+        assert_eq!(events.events[0].kind, Kind::Confirmed);
+        assert_eq!(events.events[1].kind, Kind::Ended(EndReason::Bye));
+        assert_eq!(events.events[0].id, events.events[1].id);
+        assert!(engine.dialog_event_snapshot().unwrap().active.is_empty());
     }
 }
 
