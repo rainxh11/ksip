@@ -126,10 +126,18 @@ fn websocket_contact(
     let mut contact_expiry = None;
     let mut instance = false;
     let mut reg_id = false;
+    let mut ice = false;
     if !params.is_empty() && !params.starts_with(';') {
         return Err(RegisterError::Malformed);
     }
     for param in params.split(';').skip(1) {
+        if param.eq_ignore_ascii_case("+sip.ice") {
+            if ice {
+                return Err(RegisterError::Malformed);
+            }
+            ice = true;
+            continue;
+        }
         let (name, value) = param.split_once('=').ok_or(RegisterError::Malformed)?;
         if name.eq_ignore_ascii_case("expires") {
             if contact_expiry.replace(expiry(value)?).is_some() {
@@ -237,8 +245,18 @@ impl Message {
         let to = one(self, "to")?;
         address_tag(from).map_err(|_| RegisterError::Malformed)?;
         address_tag(to).map_err(|_| RegisterError::Malformed)?;
-        let (from_uri, _) = name_addr(from)?;
-        let (to_uri, _) = name_addr(to)?;
+        // address_tag validated the display name and delimiters above. The
+        // authenticated identity is always the URI inside the name-addr.
+        let address = |value: &'a str| {
+            if source.is_none()
+                && let Some(start) = value.find('<')
+            {
+                return name_addr(&value[start..]);
+            }
+            name_addr(value)
+        };
+        let (from_uri, _) = address(from)?;
+        let (to_uri, _) = address(to)?;
         let user = aor_user(to_uri, domain)?;
         if aor_user(from_uri, domain)? != user {
             return Err(RegisterError::Unauthorized);

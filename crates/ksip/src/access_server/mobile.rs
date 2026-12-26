@@ -700,6 +700,35 @@ mod tests {
         fs::remove_dir_all(d).unwrap();
     }
     #[test]
+    fn flutter_register_with_ice_capability_and_display_name() {
+        let dir = dir();
+        let mut adapter = mobile("127.0.0.1:8080".parse().unwrap(), &dir);
+        let wire = |flags: &str| {
+            let contact = MOBILE_CONTACT.replace(
+                ";+sip.instance",
+                &format!(";{flags};reg-id=1;+sip.instance"),
+            );
+            let bytes = request("m-alice", &contact, "").serialize();
+            let text = String::from_utf8(bytes)
+                .unwrap()
+                .replace("From: <", "From: \"Mobile Alice\" <");
+            Message::parse_datagram(text.as_bytes(), &ParseLimits::default()).unwrap()
+        };
+        let prepared = adapter.prepare(&wire("+sip.ice"), false, 0).unwrap();
+        assert!(prepared.binding.is_some());
+        assert!(prepared.mobile_device.is_none());
+        assert!(
+            !String::from_utf8(prepared.message.serialize())
+                .unwrap()
+                .contains("pn-prid")
+        );
+        for invalid in ["+sip.ice;+SIP.ICE", "+sip.ice=1", "+other"] {
+            assert!(adapter.prepare(&wire(invalid), false, 0).is_err());
+        }
+        drop(adapter);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn committed_matching_mobile_publishes_only_after_revalidation() {
         let d = dir();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
