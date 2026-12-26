@@ -20,17 +20,20 @@ use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
 
 struct Entry<G> {
     engine: Engine,
-    owner: Owner<Arc<G>>,
+    parked: Option<Parked<G>>,
     transaction: TransactionId,
     revision: u64,
     call_id: String,
     identity: Identity,
     fingerprint: Option<String>,
-    correlation: ksip_transaction::parking::Correlation,
-    registration_revision: u64,
     watching_second: bool,
     deadline_ms: u64,
     pin: Arc<G>,
+}
+struct Parked<G> {
+    owner: Owner<Arc<G>>,
+    correlation: ksip_transaction::parking::Correlation,
+    registration_revision: u64,
 }
 pub struct Path<G> {
     entries: BTreeMap<u64, Entry<G>>,
@@ -111,6 +114,88 @@ impl<G> Path<G> {
             capacity,
             next: 1,
         })
+    }
+
+    /// Retain an already admitted live fork in the same correlation map as
+    /// parked calls. The host must recheck both contacts and endpoints first.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fork_live(
+        &mut self,
+        mut engine: Engine,
+        transaction: TransactionId,
+        revision: u64,
+        identity: Identity,
+        legs: [(Endpoint, &str, std::net::SocketAddr); 2],
+        now_ms: u64,
+        pin: Arc<G>,
+    ) -> Result<(u64, Vec<Action>), StageFailure> {
+        let failure = |mut engine: Engine, error| {
+            let actions = engine.complete_route(
+                transaction,
+                revision,
+                ksip_transaction::RouteDecision::Reply {
+                    status: 503,
+                    reason: "Service Unavailable".into(),
+                },
+                now_ms,
+            );
+            StageFailure {
+                error,
+                engine: Box::new(engine),
+                actions,
+            }
+        };
+        if self.entries.len() >= self.capacity || self.next == u64::MAX {
+            return Err(failure(engine, Error::Capacity));
+        }
+        let Some((qualified, mobile)) = ksip_sip::SipUri::parse(&identity.aor)
+            .ok()
+            .and_then(|uri| uri.user)
+            .and_then(|qualified| {
+                qualified
+                    .strip_suffix(&format!(".{}", identity.tenant))
+                    .filter(|user| user.starts_with("m-") && user.len() > 2)
+                    .map(|mobile| (qualified, mobile))
+            })
+        else {
+            return Err(failure(engine, Error::Invalid));
+        };
+        let actions =
+            engine.fork_live_invite(transaction, revision, qualified, mobile, legs, now_ms);
+        if actions.is_empty() {
+            return Err(failure(engine, Error::Rejected));
+        }
+        // Successful native commits produce parseable INVITEs retaining Call-ID.
+        let call_id = match &actions[0] {
+            Action::Send { bytes, .. } => Message::parse_datagram(bytes, &ParseLimits::default())
+                .ok()
+                .and_then(|message| {
+                    message
+                        .transaction_fields()
+                        .ok()
+                        .map(|fields| fields.call_id.to_owned())
+                }),
+            _ => None,
+        }
+        .expect("live fork committed a valid INVITE with Call-ID");
+        let id = self.next;
+        self.next += 1;
+        self.entries.insert(
+            id,
+            Entry {
+                engine,
+                parked: None,
+                transaction,
+                revision,
+                call_id,
+                identity,
+                fingerprint: None,
+                watching_second: false,
+                deadline_ms: 0,
+                pin,
+            },
+        );
+        Ok((id, actions))
     }
 
     /// `engine` already contains the trusted PBX's admitted initial INVITE.
@@ -237,14 +322,16 @@ impl<G> Path<G> {
             id,
             Entry {
                 engine,
-                owner,
+                parked: Some(Parked {
+                    owner,
+                    correlation,
+                    registration_revision,
+                }),
                 transaction,
                 revision: parked_revision,
                 call_id: call_id.clone(),
                 identity,
                 fingerprint: Some(key),
-                correlation,
-                registration_revision,
                 watching_second: false,
                 deadline_ms,
                 pin,
@@ -280,11 +367,12 @@ impl<G> Path<G> {
             .get(&wake.fingerprint)
             .ok_or(Error::Missing)?;
         let entry = self.entries.get(&id).ok_or(Error::Missing)?;
+        let parked = entry.parked.as_ref().ok_or(Error::Missing)?;
         if !active_wait(entry, now_ms)
             || entry.identity.tenant != event.tenant
             || entry.identity.aor != event.aor
-            || entry.correlation.device != event.device.get().get()
-            || event.registration_revision < entry.registration_revision
+            || parked.correlation.device != event.device.get().get()
+            || event.registration_revision < parked.registration_revision
         {
             return Err(Error::Rejected);
         }
@@ -350,6 +438,7 @@ impl<G> Path<G> {
             .get(&wake.fingerprint)
             .ok_or(Error::Missing)?;
         let entry = self.entries.get_mut(&id).ok_or(Error::Missing)?;
+        let parked = entry.parked.as_mut().ok_or(Error::Missing)?;
         if wake.decline {
             // Decline requires exactly the same fresh device/flow proof as claim.
             let proof = devices
@@ -366,7 +455,7 @@ impl<G> Path<G> {
                 return Err(Error::Rejected);
             };
             if flow.get() != proof.flow.get()
-                || event.device.get().get() != entry.correlation.device
+                || event.device.get().get() != parked.correlation.device
             {
                 return Err(Error::Rejected);
             }
@@ -374,13 +463,13 @@ impl<G> Path<G> {
                 tenant: event.tenant.clone(),
                 aor: event.aor.clone(),
             };
-            let actions = entry
+            let actions = parked
                 .owner
                 .decline(
                     &mut entry.engine,
                     entry.transaction,
                     &identity,
-                    entry.correlation,
+                    parked.correlation,
                     now_ms,
                 )
                 .map_err(|_| Error::Rejected)?;
@@ -388,13 +477,13 @@ impl<G> Path<G> {
             entry.fingerprint = None;
             return Ok((id, actions));
         }
-        let actions = entry
+        let actions = parked
             .owner
             .registered(
                 &mut entry.engine,
                 entry.transaction,
                 event,
-                entry.correlation.push,
+                parked.correlation.push,
                 endpoint,
                 now_ms,
                 devices,
@@ -457,7 +546,10 @@ impl<G> Path<G> {
     }
     pub fn original_invite(&self, id: u64) -> Option<Message> {
         let entry = self.entries.get(&id)?;
-        entry.engine.parked_original(entry.transaction)
+        entry
+            .engine
+            .parked_original(entry.transaction)
+            .or_else(|| entry.engine.live_fork_original(entry.transaction))
     }
     /// Transfer the existing wait quota to a single, bounded second-device
     /// watch. Called by the same owner that just committed the first leg.
@@ -465,7 +557,8 @@ impl<G> Path<G> {
         let Some(entry) = self.entries.get_mut(&id) else {
             return false;
         };
-        if entry.fingerprint.is_some()
+        if entry.parked.is_none()
+            || entry.fingerprint.is_some()
             || entry.watching_second
             || now_ms >= entry.deadline_ms
             || !enabled(&entry.pin)
@@ -517,12 +610,13 @@ impl<G> Path<G> {
         now_ms: u64,
     ) -> Option<Vec<Action>> {
         let entry = self.entries.get_mut(&id)?;
+        let parked = entry.parked.as_ref()?;
         if !late_open(entry, now_ms)
             || !proof.event.active
             || proof.event.tenant != entry.identity.tenant
             || proof.event.aor != entry.identity.aor
-            || proof.event.device.get().get() == entry.correlation.device
-            || proof.event.registration_revision <= entry.registration_revision
+            || proof.event.device.get().get() == parked.correlation.device
+            || proof.event.registration_revision <= parked.registration_revision
             || !matches!(endpoint, Endpoint::Reliable { id, .. } if id.get() == proof.flow.get())
         {
             return None;
@@ -580,9 +674,11 @@ impl<G> Path<G> {
         }
         let entry = self.entries.get_mut(&id).expect("selected entry");
         let outcome = entry.engine.receive_endpoint(message, endpoint, now_ms);
-        entry
-            .owner
-            .reconcile(&entry.engine, entry.transaction, now_ms);
+        if let Some(parked) = &mut entry.parked {
+            parked
+                .owner
+                .reconcile(&entry.engine, entry.transaction, now_ms);
+        }
         if !entry
             .engine
             .parked_invite_pending(entry.transaction, entry.revision, now_ms)
@@ -599,7 +695,9 @@ impl<G> Path<G> {
         let mut output = Vec::new();
         for (id, entry) in &mut self.entries {
             let actions = entry.engine.tick(now_ms);
-            entry.owner.expire(&entry.engine, now_ms);
+            if let Some(parked) = &mut entry.parked {
+                parked.owner.expire(&entry.engine, now_ms);
+            }
             if !entry
                 .engine
                 .parked_invite_pending(entry.transaction, entry.revision, now_ms)
@@ -656,7 +754,12 @@ impl<G> Path<G> {
     /// Abort a wait when a local durable-intent reservation was not accepted.
     pub fn abort_staged(&mut self, id: u64, now_ms: u64) -> Result<Vec<Action>, Error> {
         let entry = self.entries.get_mut(&id).ok_or(Error::Missing)?;
-        entry.owner.close(entry.transaction);
+        entry
+            .parked
+            .as_mut()
+            .ok_or(Error::Missing)?
+            .owner
+            .close(entry.transaction);
         let actions = entry
             .engine
             .abort_parked_invite(entry.transaction, entry.revision, now_ms);
