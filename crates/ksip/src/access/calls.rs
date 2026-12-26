@@ -1,0 +1,1448 @@
+//! Bounded WS/PBX native transaction ownership. No network I/O occurs here.
+//! Caller serializes this owner, registrar, device store, routing decisions and
+//! transport liveness; emitted sends are attempts and require a final live check.
+use super::{
+    device::{DeviceEvent, Store},
+    digest, secrets,
+};
+use crate::introspection::Identity;
+use ksip_registrar::Registrar;
+use ksip_sip::{Message, StartLine};
+use ksip_transaction::{
+    Action, Config, Engine, RouteDecision, TransactionId,
+    flow::{Endpoint, FlowId, ReliableTransport},
+};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    num::NonZeroU64,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Direction {
+    WsToPbx,
+    PbxToWs,
+}
+#[derive(Clone)]
+pub struct Flow {
+    pub id: NonZeroU64,
+    pub peer: SocketAddr,
+    pub secure: bool,
+    pub alive: Arc<AtomicBool>,
+}
+#[derive(Clone)]
+pub struct Settings {
+    pub advertised: SocketAddr,
+    pub pbx: SocketAddr,
+    pub ws_domain: String,
+    pub pbx_domain: String,
+    pub upstream_realm: String,
+    /// Operator-authorized outbound users, never supplied by a guest.
+    pub authorized_users: Vec<String>,
+    pub max_flows: usize,
+    pub max_transactions_per_flow: usize,
+}
+#[derive(Clone, Copy)]
+pub struct Times {
+    pub monotonic_ms: u64,
+    pub registrar_seconds: u64,
+    pub wall_seconds: u64,
+}
+pub struct Bindings<'a> {
+    pub devices: &'a mut Store,
+    pub registrar: &'a mut Registrar,
+}
+#[derive(Clone)]
+pub struct AuthenticatedDevice {
+    pub identity: Identity,
+    pub sip_user: String,
+}
+pub struct WsIngress<'a> {
+    pub times: Times,
+    pub flow: Flow,
+    pub message: Message,
+    pub event: Option<&'a DeviceEvent>,
+    /// Host-attested identity bound to this device; required for new INVITE.
+    pub authentication: Option<AuthenticatedDevice>,
+}
+pub struct PbxIngress<'a> {
+    pub times: Times,
+    pub peer: SocketAddr,
+    pub message: Message,
+    pub target: Option<(Flow, &'a DeviceEvent)>,
+}
+pub struct RouteCompletion {
+    pub times: Times,
+    pub flow: NonZeroU64,
+    pub direction: Direction,
+    pub transaction: TransactionId,
+    pub revision: u64,
+    pub decision: RouteDecision,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Invalid,
+    Unauthorized,
+    Capacity,
+    Stale,
+    Ambiguous,
+    Unsupported,
+}
+/// Produced only by the native transaction engine; caller submits Route events
+/// to the policy worker without holding the transaction-owner boundary.
+pub enum Event {
+    SendWs {
+        flow: NonZeroU64,
+        bytes: Vec<u8>,
+    },
+    SendPbx {
+        peer: SocketAddr,
+        bytes: Vec<u8>,
+    },
+    Authorize {
+        flow: NonZeroU64,
+        direction: Direction,
+        transaction: TransactionId,
+        revision: u64,
+        deadline_ms: u64,
+        message: Message,
+    },
+    /// Correlated PBX challenge, intercepted before native final response handling.
+    Challenge {
+        flow: NonZeroU64,
+        direction: Direction,
+        message: Message,
+    },
+}
+struct PendingProof {
+    event: DeviceEvent,
+    auth: Option<AuthenticatedDevice>,
+    deadline_ms: u64,
+}
+struct Leg {
+    flow: Flow,
+    proof: DeviceEvent,
+    current_auth: Option<AuthenticatedDevice>,
+    pinned_auth: BTreeMap<u64, PendingProof>,
+    pending: BTreeMap<u64, PendingProof>,
+    engine: Engine,
+}
+pub struct Owner {
+    config: Settings,
+    legs: BTreeMap<(NonZeroU64, Direction), Leg>,
+    last_ms: u64,
+}
+fn valid_domain(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 253
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+}
+fn valid_user(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= 64
+        && user.as_bytes()[0].is_ascii_alphanumeric()
+        && user.as_bytes()[user.len() - 1].is_ascii_alphanumeric()
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+}
+fn endpoint(flow: &Flow) -> Endpoint {
+    Endpoint::Reliable {
+        peer: flow.peer,
+        transport: if flow.secure {
+            ReliableTransport::Wss
+        } else {
+            ReliableTransport::Ws
+        },
+        id: FlowId::new(flow.id.get()).expect("nonzero"),
+    }
+}
+fn header_user<'a>(message: &'a Message, name: &'a str) -> Option<&'a str> {
+    let mut values = message.header_values(name);
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let (_, tail) = value.split_once('<')?;
+    let (uri, _) = tail.split_once('>')?;
+    let (user, _) = uri.strip_prefix("sip:")?.split_once('@')?;
+    (!user.is_empty()).then_some(user)
+}
+fn device_user(event: &DeviceEvent, direction: Direction) -> Option<String> {
+    let (user, _) = event.aor.strip_prefix("sip:")?.split_once('@')?;
+    if direction == Direction::PbxToWs {
+        let suffix = format!(".{}", event.tenant);
+        Some(user.strip_suffix(&suffix)?.to_owned())
+    } else {
+        Some(user.to_owned())
+    }
+}
+impl Owner {
+    pub fn new(config: Settings) -> Result<Self, Error> {
+        if config.advertised.port() == 0
+            || config.pbx.port() == 0
+            || config.advertised == config.pbx
+            || !valid_domain(&config.ws_domain)
+            || !valid_domain(&config.pbx_domain)
+            || config.upstream_realm.is_empty()
+            || config.upstream_realm.len() > 128
+            || config.upstream_realm.chars().any(char::is_control)
+            || config.authorized_users.len() > 1024
+            || config
+                .authorized_users
+                .iter()
+                .enumerate()
+                .any(|(i, user)| !valid_user(user) || config.authorized_users[..i].contains(user))
+            || config.max_flows == 0
+            || config.max_flows > 4096
+            || config.max_transactions_per_flow == 0
+            || config.max_transactions_per_flow > 128
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            config,
+            legs: BTreeMap::new(),
+            last_ms: 0,
+        })
+    }
+    fn clock(&mut self, now: u64) -> Result<(), Error> {
+        if now < self.last_ms {
+            return Err(Error::Stale);
+        }
+        self.last_ms = now;
+        Ok(())
+    }
+    fn recheck(
+        now_seconds: u64,
+        flow: &Flow,
+        event: &DeviceEvent,
+        devices: &mut Store,
+        registrar: &mut Registrar,
+    ) -> Result<(), Error> {
+        if !flow.alive.load(Ordering::Acquire) || flow.peer.port() == 0 {
+            return Err(Error::Stale);
+        }
+        let proof = devices
+            .recheck(now_seconds, event, registrar, |id| {
+                id == flow.id && flow.alive.load(Ordering::Acquire)
+            })
+            .map_err(|_| Error::Unauthorized)?;
+        if proof.flow != flow.id {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
+    fn make_leg(&self, flow: Flow, proof: DeviceEvent, direction: Direction) -> Result<Leg, Error> {
+        if flow.peer == self.config.pbx || flow.peer == self.config.advertised {
+            return Err(Error::Invalid);
+        }
+        let (source, target, domain, target_domain) = match direction {
+            Direction::WsToPbx => (
+                flow.peer,
+                self.config.pbx,
+                &self.config.ws_domain,
+                &self.config.pbx_domain,
+            ),
+            Direction::PbxToWs => (
+                self.config.pbx,
+                flow.peer,
+                &self.config.pbx_domain,
+                &self.config.ws_domain,
+            ),
+        };
+        let mut engine = Engine::new(Config {
+            advertised: self.config.advertised,
+            trusted_ingress: source,
+            upstream: target,
+            alternate: None,
+            domain: domain.clone(),
+            target_domain: target_domain.clone(),
+            max_transactions: self.config.max_transactions_per_flow,
+        });
+        if direction == Direction::WsToPbx
+            && self
+                .config
+                .authorized_users
+                .iter()
+                .any(|user| !engine.authorize_uri_user(user))
+        {
+            return Err(Error::Invalid);
+        }
+        if !engine.bind_reliable_endpoint(endpoint(&flow)) {
+            return Err(Error::Invalid);
+        }
+        Ok(Leg {
+            flow,
+            proof,
+            current_auth: None,
+            pinned_auth: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            engine,
+        })
+    }
+    fn output(
+        config: &Settings,
+        leg: &mut Leg,
+        direction: Direction,
+        actions: Vec<Action>,
+        now_ms: u64,
+    ) -> Result<Vec<Event>, Error> {
+        let mut out = Vec::new();
+        for action in actions {
+            match action {
+                Action::Send { peer, bytes } if peer == config.pbx => {
+                    out.push(Event::SendPbx { peer, bytes })
+                }
+                Action::Send { peer, bytes } if peer == leg.flow.peer => {
+                    if leg.flow.alive.load(Ordering::Acquire) {
+                        out.push(Event::SendWs {
+                            flow: leg.flow.id,
+                            bytes,
+                        });
+                    }
+                }
+                Action::Send { .. } => return Err(Error::Stale),
+                Action::Route {
+                    id,
+                    revision,
+                    message,
+                    ..
+                } => {
+                    let deadline_ms = now_ms.checked_add(32_000).ok_or(Error::Stale)?;
+                    leg.pending.insert(
+                        id.0,
+                        PendingProof {
+                            event: leg.proof.clone(),
+                            auth: leg.current_auth.clone(),
+                            deadline_ms,
+                        },
+                    );
+                    out.push(Event::Authorize {
+                        flow: leg.flow.id,
+                        direction,
+                        transaction: id,
+                        revision,
+                        deadline_ms,
+                        message,
+                    });
+                }
+                Action::Media(_) | Action::MediaFailure { .. } => return Err(Error::Unsupported),
+            }
+        }
+        Ok(out)
+    }
+    /// Process an initial or correlated WS message. `message` must already be
+    /// transformed and authorized by host ingress; new INVITEs additionally bind
+    /// their From user to the freshly rechecked committed device.
+    pub fn receive_ws(
+        &mut self,
+        input: WsIngress<'_>,
+        bindings: &mut Bindings<'_>,
+    ) -> Result<Vec<Event>, Error> {
+        let WsIngress {
+            times:
+                Times {
+                    monotonic_ms: now_ms,
+                    registrar_seconds: now_seconds,
+                    wall_seconds,
+                },
+            flow,
+            message,
+            event,
+            authentication,
+        } = input;
+        let Bindings { devices, registrar } = bindings;
+        self.clock(now_ms)?;
+        if !flow.alive.load(Ordering::Acquire) {
+            return Err(Error::Stale);
+        }
+        let ep = endpoint(&flow);
+        let matched: Vec<_> = self
+            .legs
+            .iter()
+            .filter(|((id, _), leg)| {
+                *id == flow.id && leg.engine.is_correlated_endpoint(&message, ep)
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        if matched.len() > 1 {
+            return Err(Error::Ambiguous);
+        }
+        let key = if let Some(key) = matched.first() {
+            *key
+        } else {
+            let event = event.ok_or(Error::Unauthorized)?;
+            let target_user = match message.start_line() {
+                StartLine::Request { uri, .. } => uri
+                    .strip_prefix("sip:")
+                    .and_then(|u| u.split_once('@'))
+                    .filter(|(_, host)| *host == self.config.ws_domain)
+                    .map(|(user, _)| user)
+                    .ok_or(Error::Unauthorized)?,
+                _ => return Err(Error::Unauthorized),
+            };
+            if !self
+                .config
+                .authorized_users
+                .iter()
+                .any(|allowed| allowed == target_user)
+            {
+                return Err(Error::Unauthorized);
+            }
+
+            if !matches!(message.start_line(),StartLine::Request{method,..} if method=="INVITE")
+                || message
+                    .transaction_fields()
+                    .map_err(|_| Error::Invalid)?
+                    .to_tag
+                    .is_some()
+                || header_user(&message, "from")
+                    != device_user(event, Direction::WsToPbx).as_deref()
+            {
+                return Err(Error::Unauthorized);
+            }
+            let auth = authentication.ok_or(Error::Unauthorized)?;
+            let alias = format!("{}.{}", auth.sip_user, event.tenant);
+            if auth.identity.expires_at <= wall_seconds
+                || auth.identity.tenant != event.tenant
+                || device_user(event, Direction::WsToPbx).as_deref() != Some(alias.as_str())
+                || !(auth.sip_user == auth.identity.user
+                    || auth.sip_user == format!("m-{}", auth.identity.user)
+                    || auth.sip_user == format!("d-{}", auth.identity.user))
+            {
+                return Err(Error::Unauthorized);
+            }
+            Self::recheck(now_seconds, &flow, event, devices, registrar)?;
+            let key = (flow.id, Direction::WsToPbx);
+            if !self.legs.contains_key(&key) {
+                if !self.legs.keys().any(|(id, _)| *id == flow.id)
+                    && self
+                        .legs
+                        .keys()
+                        .map(|(id, _)| *id)
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        >= self.config.max_flows
+                {
+                    return Err(Error::Capacity);
+                }
+                let leg = self.make_leg(flow.clone(), event.clone(), Direction::WsToPbx)?;
+                self.legs.insert(key, leg);
+            } else {
+                let leg = self.legs.get_mut(&key).ok_or(Error::Stale)?;
+                if leg.flow.peer != flow.peer
+                    || leg.flow.secure != flow.secure
+                    || !Arc::ptr_eq(&leg.flow.alive, &flow.alive)
+                {
+                    return Err(Error::Stale);
+                }
+                leg.proof = event.clone();
+            }
+            let leg = self.legs.get_mut(&key).ok_or(Error::Stale)?;
+            leg.pinned_auth
+                .retain(|_, pinned| now_ms < pinned.deadline_ms);
+            if leg.pinned_auth.len() >= self.config.max_transactions_per_flow {
+                return Err(Error::Capacity);
+            }
+            leg.current_auth = Some(auth);
+            key
+        };
+        let leg = self.legs.get_mut(&key).ok_or(Error::Stale)?;
+        if leg.flow.peer != flow.peer
+            || leg.flow.secure != flow.secure
+            || !Arc::ptr_eq(&leg.flow.alive, &flow.alive)
+        {
+            return Err(Error::Stale);
+        }
+        let outcome = leg.engine.receive_endpoint(message, ep, now_ms);
+        if !outcome.handled {
+            return Err(Error::Invalid);
+        }
+        Self::output(&self.config, leg, key.1, outcome.actions, now_ms)
+    }
+    /// Trusted PBX messages use a fixed peer. A fresh proof is required for a
+    /// new initial INVITE; existing native transactions/dialogs need no re-auth.
+    pub fn receive_pbx(
+        &mut self,
+        input: PbxIngress<'_>,
+        bindings: &mut Bindings<'_>,
+    ) -> Result<Vec<Event>, Error> {
+        let PbxIngress {
+            times:
+                Times {
+                    monotonic_ms: now_ms,
+                    registrar_seconds: now_seconds,
+                    wall_seconds: _,
+                },
+            peer,
+            message,
+            target,
+        } = input;
+        let Bindings { devices, registrar } = bindings;
+        self.clock(now_ms)?;
+        if peer != self.config.pbx {
+            return Err(Error::Unauthorized);
+        }
+        let matched: Vec<_> = self
+            .legs
+            .iter()
+            .filter(|(_, leg)| {
+                leg.engine
+                    .is_correlated_endpoint(&message, Endpoint::Udp(peer))
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        if matched.len() > 1 {
+            return Err(Error::Ambiguous);
+        }
+        let key = if let Some(key) = matched.first() {
+            *key
+        } else {
+            let (flow, event) = target.ok_or(Error::Unauthorized)?;
+            if !matches!(message.start_line(),StartLine::Request{method,..} if method=="INVITE")
+                || message
+                    .transaction_fields()
+                    .map_err(|_| Error::Invalid)?
+                    .to_tag
+                    .is_some()
+                || header_user(&message, "to") != device_user(event, Direction::PbxToWs).as_deref()
+            {
+                return Err(Error::Unauthorized);
+            }
+            let expected_user =
+                device_user(event, Direction::PbxToWs).ok_or(Error::Unauthorized)?;
+            if !matches!(message.start_line(), StartLine::Request{uri,..} if uri == &format!("sip:{}@{}",expected_user,self.config.pbx_domain))
+            {
+                return Err(Error::Unauthorized);
+            }
+            Self::recheck(now_seconds, &flow, event, devices, registrar)?;
+            let key = (flow.id, Direction::PbxToWs);
+            if !self.legs.contains_key(&key) {
+                if !self.legs.keys().any(|(id, _)| *id == flow.id)
+                    && self
+                        .legs
+                        .keys()
+                        .map(|(id, _)| *id)
+                        .collect::<std::collections::BTreeSet<_>>()
+                        .len()
+                        >= self.config.max_flows
+                {
+                    return Err(Error::Capacity);
+                }
+                let leg = self.make_leg(flow.clone(), event.clone(), Direction::PbxToWs)?;
+                self.legs.insert(key, leg);
+            } else {
+                let leg = self.legs.get_mut(&key).ok_or(Error::Stale)?;
+                if !leg.flow.alive.load(Ordering::Acquire) {
+                    return Err(Error::Stale);
+                }
+                if leg.flow.peer != flow.peer
+                    || leg.flow.secure != flow.secure
+                    || !Arc::ptr_eq(&leg.flow.alive, &flow.alive)
+                {
+                    return Err(Error::Stale);
+                }
+                leg.proof = event.clone();
+            }
+            if !self
+                .legs
+                .get_mut(&key)
+                .ok_or(Error::Stale)?
+                .engine
+                .authorize_uri_user(&expected_user)
+            {
+                return Err(Error::Unauthorized);
+            }
+            key
+        };
+        let leg = self.legs.get_mut(&key).ok_or(Error::Stale)?;
+        if !leg.flow.alive.load(Ordering::Acquire) {
+            return Err(Error::Stale);
+        }
+        if matches!(
+            message.start_line(),
+            StartLine::Response {
+                status: 401 | 407,
+                ..
+            }
+        ) && message
+            .transaction_fields()
+            .is_ok_and(|tx| tx.cseq_method == "INVITE")
+        {
+            if leg
+                .engine
+                .digest_snapshot(&message, Endpoint::Udp(peer), now_ms)
+                .is_some()
+            {
+                return Ok(vec![Event::Challenge {
+                    flow: leg.flow.id,
+                    direction: key.1,
+                    message,
+                }]);
+            }
+            // Only native retransmitted-challenge ACKs may leave this path;
+            // never forward an upstream authentication challenge to a browser.
+            let outcome = leg
+                .engine
+                .receive_endpoint(message, Endpoint::Udp(peer), now_ms);
+            let safe: Vec<_> = outcome.actions.into_iter().filter(|a| matches!(a, Action::Send {peer: target, bytes} if *target == peer && bytes.starts_with(b"ACK "))).collect();
+            return Self::output(&self.config, leg, key.1, safe, now_ms);
+        }
+        let outcome = leg
+            .engine
+            .receive_endpoint(message, Endpoint::Udp(peer), now_ms);
+        if !outcome.handled {
+            return Err(Error::Invalid);
+        }
+        Self::output(&self.config, leg, key.1, outcome.actions, now_ms)
+    }
+    /// Commit only a still-current native revision after a fresh binding recheck.
+    pub fn complete_route(
+        &mut self,
+        input: RouteCompletion,
+        bindings: &mut Bindings<'_>,
+    ) -> Result<Vec<Event>, Error> {
+        let RouteCompletion {
+            times:
+                Times {
+                    monotonic_ms: now_ms,
+                    registrar_seconds: now_seconds,
+                    wall_seconds,
+                },
+            flow,
+            direction,
+            transaction,
+            revision,
+            decision,
+        } = input;
+        let Bindings { devices, registrar } = bindings;
+        self.clock(now_ms)?;
+        let leg = self.legs.get_mut(&(flow, direction)).ok_or(Error::Stale)?;
+        let proof = leg.pending.get(&transaction.0).ok_or(Error::Stale)?;
+        if now_ms >= proof.deadline_ms {
+            return Err(Error::Stale);
+        }
+        Self::recheck(now_seconds, &leg.flow, &proof.event, devices, registrar)?;
+        if proof
+            .auth
+            .as_ref()
+            .is_some_and(|auth| auth.identity.expires_at <= wall_seconds)
+        {
+            return Err(Error::Unauthorized);
+        }
+        if matches!(decision, RouteDecision::Fork { .. }) {
+            return Err(Error::Unsupported);
+        }
+        let pin_deadline = now_ms.checked_add(213_000).ok_or(Error::Stale)?;
+        let relay = matches!(&decision, RouteDecision::Relay { .. });
+        let actions = leg
+            .engine
+            .complete_route(transaction, revision, decision, now_ms);
+        let forwarded = actions.iter().any(|action| matches!(action, Action::Send {peer,bytes} if *peer == self.config.pbx && bytes.starts_with(b"INVITE ")));
+        if let Some(mut auth) = leg.pending.remove(&transaction.0)
+            && relay
+            && forwarded
+            && auth.auth.is_some()
+        {
+            auth.deadline_ms = pin_deadline;
+            leg.pinned_auth.insert(transaction.0, auth);
+        }
+        Self::output(&self.config, leg, direction, actions, now_ms)
+    }
+    /// Reauthorize the transaction-pinned attested identity and atomically
+    /// install one native ACK/retry before returning sensitive send actions.
+    pub fn retry_challenge(
+        &mut self,
+        times: Times,
+        flow: NonZeroU64,
+        direction: Direction,
+        response: &Message,
+        credentials: &secrets::Snapshot,
+        bindings: &mut Bindings<'_>,
+    ) -> Result<Vec<Event>, Error> {
+        self.clock(times.monotonic_ms)?;
+        if direction != Direction::WsToPbx {
+            return Err(Error::Unsupported);
+        }
+        let leg = self.legs.get_mut(&(flow, direction)).ok_or(Error::Stale)?;
+        let snapshot = leg
+            .engine
+            .digest_snapshot(response, Endpoint::Udp(self.config.pbx), times.monotonic_ms)
+            .ok_or(Error::Stale)?;
+        let proof = leg
+            .pinned_auth
+            .get(&snapshot.id.0)
+            .ok_or(Error::Unauthorized)?;
+        if times.monotonic_ms >= proof.deadline_ms {
+            return Err(Error::Stale);
+        }
+        Self::recheck(
+            times.registrar_seconds,
+            &leg.flow,
+            &proof.event,
+            bindings.devices,
+            bindings.registrar,
+        )?;
+        let auth = proof.auth.as_ref().ok_or(Error::Unauthorized)?;
+        let actions = digest::challenge(
+            &mut leg.engine,
+            credentials,
+            digest::Binding {
+                id: snapshot.id,
+                generation: snapshot.generation,
+                identity: &auth.identity,
+                sip_user: &auth.sip_user,
+                realm: &self.config.upstream_realm,
+            },
+            response,
+            Endpoint::Udp(self.config.pbx),
+            digest::Timing {
+                now: times.monotonic_ms,
+                wall: times.wall_seconds,
+            },
+        )
+        .map_err(|_| Error::Unauthorized)?;
+        Self::output(&self.config, leg, direction, actions, times.monotonic_ms)
+    }
+    pub fn tick(&mut self, now_ms: u64) -> Result<Vec<Event>, Error> {
+        self.clock(now_ms)?;
+        self.legs
+            .retain(|_, leg| leg.flow.alive.load(Ordering::Acquire));
+        let mut out = Vec::new();
+        for ((_, direction), leg) in &mut self.legs {
+            leg.pending
+                .retain(|_, pending| now_ms < pending.deadline_ms);
+            leg.pinned_auth
+                .retain(|_, pending| now_ms < pending.deadline_ms);
+            let actions = leg.engine.tick(now_ms);
+            out.extend(Self::output(
+                &self.config,
+                leg,
+                *direction,
+                actions,
+                now_ms,
+            )?);
+        }
+        self.legs.retain(|_, leg| {
+            !leg.pending.is_empty()
+                || !leg.pinned_auth.is_empty()
+                || leg.engine.references_endpoint(endpoint(&leg.flow))
+        });
+        Ok(out)
+    }
+    /// Stop dispatch to a dead flow. Existing native state is discarded; callers
+    /// must treat remote dialog outcome as unknown, not fabricate a BYE.
+    pub fn disconnect(&mut self, flow: NonZeroU64) {
+        self.legs.retain(|(id, _), _| *id != flow);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::device::Claim;
+    use super::*;
+    use ksip_registrar::{Changes, ContactMetadata, ContactUpdate, Limits, Registration};
+    use ksip_sip::ParseLimits;
+    fn setup() -> (Owner, Flow, DeviceEvent, Store, Registrar) {
+        let flow = Flow {
+            id: NonZeroU64::new(77).unwrap(),
+            peer: "127.0.0.1:4000".parse().unwrap(),
+            secure: false,
+            alive: Arc::new(AtomicBool::new(true)),
+        };
+        let aor = "sip:alice.blue@lab.invalid";
+        let contact = "sip:alice@client.invalid;transport=ws";
+        let mut registrar = Registrar::new(Limits::default(), &[aor]).unwrap();
+        let update = ContactUpdate {
+            uri: contact.into(),
+            expires: 300,
+            q: 1000,
+            flow: Some("77".into()),
+        };
+        let metadata = BTreeMap::from([(
+            contact.into(),
+            ContactMetadata {
+                flow_id: Some(flow.id),
+                ..Default::default()
+            },
+        )]);
+        let (_, event) = registrar
+            .register_with_metadata(
+                0,
+                aor,
+                Registration {
+                    aor: aor.into(),
+                    call_id: "registration".into(),
+                    cseq: 1,
+                    updates: Changes::Contacts(vec![update]),
+                },
+                metadata,
+                |_| Ok::<_, ()>(()),
+            )
+            .unwrap();
+        let mut devices = Store::new(4).unwrap();
+        let event = devices
+            .confirm(
+                0,
+                Claim {
+                    tenant: "blue",
+                    aor,
+                    device_key: "test-device",
+                    contact,
+                    flow: flow.id,
+                },
+                event.unwrap().revision,
+                &mut registrar,
+            )
+            .unwrap();
+        let owner = Owner::new(Settings {
+            advertised: "127.0.0.1:5062".parse().unwrap(),
+            pbx: "127.0.0.1:5060".parse().unwrap(),
+            ws_domain: "ws.invalid".into(),
+            pbx_domain: "pbx.invalid".into(),
+            upstream_realm: "lab".into(),
+            authorized_users: vec!["bob".into()],
+            max_flows: 4,
+            max_transactions_per_flow: 8,
+        })
+        .unwrap();
+        (owner, flow, event, devices, registrar)
+    }
+    fn times(ms: u64) -> Times {
+        Times {
+            monotonic_ms: ms,
+            registrar_seconds: ms / 1000,
+            wall_seconds: 1,
+        }
+    }
+    fn ws_invite() -> Message {
+        Message::parse_datagram(b"INVITE sip:bob@ws.invalid SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK-client\r\nFrom: <sip:alice.blue@lab.invalid>;tag=from\r\nTo: <sip:bob@ws.invalid>\r\nCall-ID: call-1\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:alice@client.invalid;transport=ws>\r\nContent-Length: 0\r\n\r\n",&ParseLimits::default()).unwrap()
+    }
+    fn route(events: &[Event]) -> (TransactionId, u64) {
+        events
+            .iter()
+            .find_map(|e| match e {
+                Event::Authorize {
+                    transaction,
+                    revision,
+                    ..
+                } => Some((*transaction, *revision)),
+                _ => None,
+            })
+            .unwrap()
+    }
+    fn send_pbx(events: &[Event]) -> Message {
+        let bytes = events
+            .iter()
+            .find_map(|e| match e {
+                Event::SendPbx { bytes, .. } => Some(bytes),
+                _ => None,
+            })
+            .unwrap();
+        Message::parse_datagram(bytes, &ParseLimits::default()).unwrap()
+    }
+    fn receive_ws(
+        owner: &mut Owner,
+        flow: &Flow,
+        event: Option<&DeviceEvent>,
+        message: Message,
+        devices: &mut Store,
+        registrar: &mut Registrar,
+        ms: u64,
+    ) -> Result<Vec<Event>, Error> {
+        owner.receive_ws(
+            WsIngress {
+                times: times(ms),
+                flow: flow.clone(),
+                message,
+                event,
+                authentication: Some(AuthenticatedDevice {
+                    identity: Identity {
+                        subject: "synthetic".into(),
+                        user: "alice".into(),
+                        tenant: "blue".into(),
+                        expires_at: 2000,
+                    },
+                    sip_user: "alice".into(),
+                }),
+            },
+            &mut Bindings { devices, registrar },
+        )
+    }
+    fn complete(
+        owner: &mut Owner,
+        flow: &Flow,
+        tx: TransactionId,
+        revision: u64,
+        devices: &mut Store,
+        registrar: &mut Registrar,
+        ms: u64,
+    ) -> Result<Vec<Event>, Error> {
+        owner.complete_route(
+            RouteCompletion {
+                times: times(ms),
+                flow: flow.id,
+                direction: Direction::WsToPbx,
+                transaction: tx,
+                revision,
+                decision: RouteDecision::Relay {
+                    uri: "sip:bob@pbx.invalid".into(),
+                },
+            },
+            &mut Bindings { devices, registrar },
+        )
+    }
+    #[test]
+    fn duplicate_invite_cancel_and_challenge_are_native_scoped() {
+        let (mut owner, flow, event, mut devices, mut registrar) = setup();
+        let invite = ws_invite();
+        assert!(
+            owner
+                .make_leg(flow.clone(), event.clone(), Direction::WsToPbx)
+                .is_ok(),
+            "make_leg rejected"
+        );
+        assert!(matches!(
+            receive_ws(
+                &mut owner,
+                &flow,
+                None,
+                invite.clone(),
+                &mut devices,
+                &mut registrar,
+                1
+            ),
+            Err(Error::Unauthorized)
+        ));
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            Some(&event),
+            invite.clone(),
+            &mut devices,
+            &mut registrar,
+            1,
+        )
+        .unwrap();
+        let (tx, revision) = route(&actions);
+        let duplicate = receive_ws(
+            &mut owner,
+            &flow,
+            None,
+            invite.clone(),
+            &mut devices,
+            &mut registrar,
+            2,
+        )
+        .unwrap();
+        assert!(
+            !duplicate
+                .iter()
+                .any(|e| matches!(e, Event::Authorize { .. }))
+        );
+        let sent = send_pbx(
+            &complete(
+                &mut owner,
+                &flow,
+                tx,
+                revision,
+                &mut devices,
+                &mut registrar,
+                3,
+            )
+            .unwrap(),
+        );
+        let early_challenge = Message::parse_datagram(
+            &sent.local_response(401, "Unauthorized").unwrap(),
+            &ParseLimits::default(),
+        )
+        .unwrap();
+        let early_actions = owner
+            .receive_pbx(
+                PbxIngress {
+                    times: times(3),
+                    peer: "127.0.0.1:5060".parse().unwrap(),
+                    message: early_challenge,
+                    target: None,
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            early_actions.as_slice(),
+            [Event::Challenge { .. }]
+        ));
+        let cancel = invite.derive_cancel().unwrap();
+        let cancelled = receive_ws(
+            &mut owner,
+            &flow,
+            None,
+            cancel,
+            &mut devices,
+            &mut registrar,
+            4,
+        )
+        .unwrap();
+        assert!(cancelled.iter().any(|e| matches!(e, Event::SendWs { .. })));
+        let provisional = Message::parse_datagram(
+            &sent.local_response(180, "Ringing").unwrap(),
+            &ParseLimits::default(),
+        )
+        .unwrap();
+        let actions = owner
+            .receive_pbx(
+                PbxIngress {
+                    times: times(5),
+                    peer: "127.0.0.1:5060".parse().unwrap(),
+                    message: provisional,
+                    target: None,
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        assert!(
+            actions
+                .iter()
+                .any(|e| matches!(e,Event::SendPbx{bytes,..} if bytes.starts_with(b"CANCEL ")))
+        );
+        let challenge = Message::parse_datagram(
+            &sent.local_response(401, "Unauthorized").unwrap(),
+            &ParseLimits::default(),
+        )
+        .unwrap();
+        let actions = owner
+            .receive_pbx(
+                PbxIngress {
+                    times: times(6),
+                    peer: "127.0.0.1:5060".parse().unwrap(),
+                    message: challenge,
+                    target: None,
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Event::Challenge { .. } | Event::SendWs { .. }))
+        );
+    }
+    #[test]
+    fn route_commit_rechecks_registration_and_connection() {
+        let (mut owner, flow, event, mut devices, mut registrar) = setup();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            Some(&event),
+            ws_invite(),
+            &mut devices,
+            &mut registrar,
+            1,
+        )
+        .unwrap();
+        let (tx, revision) = route(&actions);
+        registrar.invalidate_flow(0, flow.id).unwrap();
+        assert!(matches!(
+            complete(
+                &mut owner,
+                &flow,
+                tx,
+                revision,
+                &mut devices,
+                &mut registrar,
+                2
+            ),
+            Err(Error::Unauthorized)
+        ));
+    }
+    #[test]
+    fn pbx_invite_requires_exact_target_and_live_device() {
+        let (mut owner, flow, event, mut devices, mut registrar) = setup();
+        let pbx = "127.0.0.1:5060".parse().unwrap();
+        let raw=b"INVITE sip:alice@pbx.invalid SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-pbx\r\nFrom: <sip:bob@pbx.invalid>;tag=pbx\r\nTo: <sip:alice@ws.invalid>\r\nCall-ID: inbound\r\nCSeq: 1 INVITE\r\nContact: <sip:bob@pbx.invalid>\r\nContent-Length: 0\r\n\r\n";
+        let message = Message::parse_datagram(raw, &ParseLimits::default()).unwrap();
+        let actions = owner
+            .receive_pbx(
+                PbxIngress {
+                    times: times(1),
+                    peer: pbx,
+                    message,
+                    target: Some((flow.clone(), &event)),
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        let (tx, revision) = route(&actions);
+        let actions = owner
+            .complete_route(
+                RouteCompletion {
+                    times: times(2),
+                    flow: flow.id,
+                    direction: Direction::PbxToWs,
+                    transaction: tx,
+                    revision,
+                    decision: RouteDecision::Relay {
+                        uri: "sip:alice@ws.invalid".into(),
+                    },
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a,Event::SendWs{bytes,..} if bytes.starts_with(b"INVITE ")))
+        );
+    }
+    fn credentials() -> secrets::Snapshot {
+        use ksip_config::{AccessAccount, AccessConfig, IntrospectionConfig};
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = std::env::temp_dir().join(format!("ksip-calls-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("secrets.json");
+        fs::write(&path,r#"{"version":1,"created_at_unix":1000,"accounts":[{"username":"alice.blue","password":"synthetic"}]}"#).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let cfg = AccessConfig {
+            dial_users: vec![],
+            ws_advertised: None,
+            wss_advertised: None,
+            advertised: "127.0.0.1:5062".parse().unwrap(),
+            upstream: "127.0.0.1:5060".parse().unwrap(),
+            allowed_sip_domain: "ws.invalid".into(),
+            upstream_realm: "lab".into(),
+            credential_snapshot: "secrets.json".into(),
+            credential_max_age_seconds: 60,
+            pending_capacity: 8,
+            registration_timeout_ms: 1000,
+            accounts: vec![AccessAccount {
+                sip_user: "alice".into(),
+                identity_name: "alice".into(),
+                tenant_code: "blue".into(),
+                upstream_username: "alice.blue".into(),
+            }],
+            introspection: IntrospectionConfig {
+                endpoint: "127.0.0.1:8081".parse().unwrap(),
+                path: "/introspect".into(),
+                tenant_header: "blue".into(),
+                basic_secret_ref: "env:KSIP_BASIC".into(),
+                issuer: "https://identity.invalid".into(),
+                audience: "lab".into(),
+                timeout_ms: 1000,
+                trusted_isolated_network: true,
+            },
+            push: None,
+        };
+        let snapshot = secrets::Snapshot::load(&dir.join("config.toml"), &cfg, 1000).unwrap();
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+        snapshot
+    }
+    #[test]
+    fn digest_retry_uses_pinned_identity_and_retransmitted_challenge_ack() {
+        let (mut owner, flow, event, mut devices, mut registrar) = setup();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            Some(&event),
+            ws_invite(),
+            &mut devices,
+            &mut registrar,
+            1,
+        )
+        .unwrap();
+        let (tx, revision) = route(&actions);
+        let sent = send_pbx(
+            &complete(
+                &mut owner,
+                &flow,
+                tx,
+                revision,
+                &mut devices,
+                &mut registrar,
+                2,
+            )
+            .unwrap(),
+        );
+        let raw=String::from_utf8(sent.local_response(401,"Unauthorized").unwrap()).unwrap().replace("Content-Length: 0\r\n","WWW-Authenticate: Digest realm=\"lab\", nonce=\"synthetic\", algorithm=MD5, qop=\"auth\"\r\nContent-Length: 0\r\n");
+        let challenge = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        let peer = "127.0.0.1:5060".parse().unwrap();
+        let action = owner
+            .receive_pbx(
+                PbxIngress {
+                    times: times(3),
+                    peer,
+                    message: challenge.clone(),
+                    target: None,
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        assert!(matches!(action.as_slice(), [Event::Challenge { .. }]));
+        let credentials = credentials();
+        let actions = owner
+            .retry_challenge(
+                Times {
+                    wall_seconds: 1001,
+                    ..times(4)
+                },
+                flow.id,
+                Direction::WsToPbx,
+                &challenge,
+                &credentials,
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(actions.as_slice(),[Event::SendPbx{bytes:ack,..},Event::SendPbx{bytes:retry,..}] if ack.starts_with(b"ACK ") && retry.starts_with(b"INVITE "))
+        );
+        let repeated = owner
+            .receive_pbx(
+                PbxIngress {
+                    times: times(5),
+                    peer,
+                    message: challenge,
+                    target: None,
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(repeated.as_slice(),[Event::SendPbx{bytes,..}] if bytes.starts_with(b"ACK "))
+        );
+    }
+    #[test]
+    fn unapproved_user_cannot_relay() {
+        let (mut owner, flow, event, mut devices, mut registrar) = setup();
+        let text = String::from_utf8(ws_invite().serialize())
+            .unwrap()
+            .replace("sip:bob@ws.invalid", "sip:mallory@ws.invalid");
+        let message = Message::parse_datagram(text.as_bytes(), &ParseLimits::default()).unwrap();
+        assert!(matches!(
+            receive_ws(
+                &mut owner,
+                &flow,
+                Some(&event),
+                message,
+                &mut devices,
+                &mut registrar,
+                1
+            ),
+            Err(Error::Unauthorized)
+        ));
+    }
+    #[test]
+    fn established_dialog_ack_and_reverse_bye_follow_pinned_flow() {
+        let (mut owner, flow, event, mut devices, mut registrar) = setup();
+        let peer = "127.0.0.1:5060".parse().unwrap();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            Some(&event),
+            ws_invite(),
+            &mut devices,
+            &mut registrar,
+            1,
+        )
+        .unwrap();
+        let (tx, revision) = route(&actions);
+        let sent = send_pbx(
+            &complete(
+                &mut owner,
+                &flow,
+                tx,
+                revision,
+                &mut devices,
+                &mut registrar,
+                2,
+            )
+            .unwrap(),
+        );
+        let raw = String::from_utf8(sent.local_response(200, "OK").unwrap())
+            .unwrap()
+            .replace(
+                "Content-Length:",
+                "Contact: <sip:bob@pbx.invalid>\r\nContent-Length:",
+            );
+        let response = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        let tag = response
+            .transaction_fields()
+            .unwrap()
+            .to_tag
+            .unwrap()
+            .to_owned();
+        let actions = owner
+            .receive_pbx(
+                PbxIngress {
+                    times: times(3),
+                    peer,
+                    message: response,
+                    target: None,
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a,Event::SendWs{bytes,..} if bytes.starts_with(b"SIP/2.0 200 ")))
+        );
+        let ack = format!(
+            "ACK sip:bob@pbx.invalid SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK-ack\r\nFrom: <sip:alice.blue@lab.invalid>;tag=from\r\nTo: <sip:bob@ws.invalid>;tag={tag}\r\nCall-ID: call-1\r\nCSeq: 1 ACK\r\nRoute: <sip:127.0.0.1:5062;lr>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+        );
+        let ack = Message::parse_datagram(ack.as_bytes(), &ParseLimits::default()).unwrap();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            None,
+            ack,
+            &mut devices,
+            &mut registrar,
+            4,
+        )
+        .unwrap();
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a,Event::SendPbx{bytes,..} if bytes.starts_with(b"ACK ")))
+        );
+        let bye = format!(
+            "BYE sip:alice@client.invalid;transport=ws SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-bye\r\nFrom: <sip:bob@ws.invalid>;tag={tag}\r\nTo: <sip:alice.blue@lab.invalid>;tag=from\r\nCall-ID: call-1\r\nCSeq: 2 BYE\r\nRoute: <sip:127.0.0.1:5062;lr>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+        );
+        let bye = Message::parse_datagram(bye.as_bytes(), &ParseLimits::default()).unwrap();
+        let actions = owner
+            .receive_pbx(
+                PbxIngress {
+                    times: times(5),
+                    peer,
+                    message: bye,
+                    target: None,
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        let bytes = actions
+            .iter()
+            .find_map(|a| match a {
+                Event::SendWs { bytes, .. } => Some(bytes),
+                _ => None,
+            })
+            .unwrap();
+        let forwarded = Message::parse_datagram(bytes, &ParseLimits::default()).unwrap();
+        assert_eq!(forwarded.transaction_fields().unwrap().via.transport, "WS");
+        let ok = Message::parse_datagram(
+            &forwarded.local_response(200, "OK").unwrap(),
+            &ParseLimits::default(),
+        )
+        .unwrap();
+        let actions =
+            receive_ws(&mut owner, &flow, None, ok, &mut devices, &mut registrar, 6).unwrap();
+        assert!(
+            actions.iter().any(
+                |a| matches!(a,Event::SendPbx{bytes,..} if bytes.starts_with(b"SIP/2.0 200 "))
+            )
+        );
+    }
+    #[test]
+    fn expired_identity_cannot_commit_guest_decision() {
+        let (mut owner, flow, event, mut devices, mut registrar) = setup();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            Some(&event),
+            ws_invite(),
+            &mut devices,
+            &mut registrar,
+            1,
+        )
+        .unwrap();
+        let (transaction, revision) = route(&actions);
+        let result = owner.complete_route(
+            RouteCompletion {
+                times: Times {
+                    monotonic_ms: 2,
+                    registrar_seconds: 0,
+                    wall_seconds: 2000,
+                },
+                flow: flow.id,
+                direction: Direction::WsToPbx,
+                transaction,
+                revision,
+                decision: RouteDecision::Relay {
+                    uri: "sip:bob@pbx.invalid".into(),
+                },
+            },
+            &mut Bindings {
+                devices: &mut devices,
+                registrar: &mut registrar,
+            },
+        );
+        assert!(matches!(result, Err(Error::Unauthorized)));
+    }
+    #[test]
+    fn closed_flow_cannot_generate_late_retransmissions() {
+        let (mut owner, flow, event, mut devices, mut registrar) = setup();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            Some(&event),
+            ws_invite(),
+            &mut devices,
+            &mut registrar,
+            1,
+        )
+        .unwrap();
+        let (tx, revision) = route(&actions);
+        assert!(
+            !complete(
+                &mut owner,
+                &flow,
+                tx,
+                revision,
+                &mut devices,
+                &mut registrar,
+                2
+            )
+            .unwrap()
+            .is_empty()
+        );
+        flow.alive.store(false, Ordering::Release);
+        assert!(owner.tick(1000).unwrap().is_empty());
+        assert!(owner.legs.is_empty());
+    }
+}
