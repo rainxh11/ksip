@@ -28,6 +28,32 @@ production approval or claim of complete Kamailio equivalence.
 
 ## Evidence and boundaries
 
+### Basic Compose entry point
+
+On 2026-12-26 Terra 6.1 supplied the Compose services and probe entry
+point. The orchestrator implemented the project wrapper, reviewed the
+fixtures and ran `sh deploy/lab/run-tests.sh --suite basic` from
+[the lab guide](../deploy/lab/README.md). Commit `5498d15` uses the
+existing SIPp, Asterisk and Wasm proxy fixtures. The release was built
+using the multistage Forge 0.2.2 Dockerfile with browser-edge enabled.
+
+The first run passed seven traffic checks but exited 1 after a stray
+carriage return made the final here-document terminator invalid. The
+failure path retained service logs and removed the project. The corrected
+run exited 0 with 7/7 checks per assignment and 14/14 overall. The image
+ID for both was `sha256:cf475409db1e5f8cd9d5b6f00438e9b627423d7a800ad7e8f720721f3541bda2`.
+In each assignment the selected PBX processed four calls, with one branch
+per call. The other processed zero and its capture contained only the
+24-byte pcap header. Both had zero active calls and channels before each
+teardown. No project containers, networks or volumes remained.
+
+Separate Linux Docker negative checks rejected an unknown suite, a target
+and config mismatch, stale output and a second run on the same evidence.
+The stale log remained intact. A separate wrapper check rejected unsupported
+suite names. The shared entry point currently covers only basic proxy
+traffic. Other profiles retain their dedicated commands and require
+integration before the full unified runner contract can be claimed.
+
 ### Headless Android bridge measurements
 
 On 2026-12-26 the orchestrator ran the private Saylo PowerShell wrapper

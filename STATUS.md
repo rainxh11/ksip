@@ -15,6 +15,17 @@ exit 0** including [one approved difference](docs/adr/early-cancel.md).
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- The [basic Compose suite](docs/replacement-progress.md#basic-compose-entry-point)
+  passed 14/14 checks in two isolated Asterisk assignments. The unified
+  command currently covers only the basic profile. The table below
+  measures this verification work separately from the roadmap.
+
+| Verified area | Source | Acceptance |
+|---|---:|---:|
+| Transfer receiver measurements and signaling checks | 100% | 2/2 transfers (100%) |
+| Basic Compose lab with Asterisk A and B | 100% | 2/2 assignments (100%) |
+| **Total for these four checks** | **4/4 (100%)** | **4/4 (100%)** |
+
 - The [headless Android run](docs/replacement-progress.md#headless-android-bridge-measurements)
   passed 6/6 cases on the deployed ACK release. Both transfers passed all
   12 decoded receiver windows and the 44 audit tests passed. One inbound
