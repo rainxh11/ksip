@@ -244,6 +244,7 @@ trusted_isolated_network = true
                 no_pbx(pbx)
                 check("unsupported multihop initial route rejected")
                 call(client, pbx, "topology INVITE, 2xx ACK and BYE", hold=True)
+                call(client, pbx, "crossed BYEs restore their own private Via branches", crossed=True)
                 topology_inbound_invite(client, pbx, udp)
                 topology_cancel(client, pbx)
                 topology_digest_retry(client, pbx)

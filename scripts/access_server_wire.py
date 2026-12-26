@@ -359,7 +359,8 @@ def call(ws, pbx, label="allowed INVITE, 2xx ACK and BYE across WS and UDP", hol
         pbx.sendto(reverse.encode(), peer)
         incoming = ws.recv()
         assert incoming.startswith("BYE ") and fields(incoming, "CSeq") == ["99 BYE"]
-    ws.send(dialog_request("BYE", bye_cseq, final, call_id))
+    outgoing = dialog_request("BYE", bye_cseq, final, call_id)
+    ws.send(outgoing)
     bye, bye_peer = pbx.recvfrom(65535)
     assert bye_peer == peer and bye.startswith(b"BYE ")
     if crossed:
@@ -367,9 +368,14 @@ def call(ws, pbx, label="allowed INVITE, 2xx ACK and BYE across WS and UDP", hol
         rejected, source = pbx.recvfrom(65535)
         assert source == peer and rejected.startswith(b"SIP/2.0 403 ")
         assert fields(rejected.decode(), "CSeq") == ["99 BYE"]
+        assert fields(rejected.decode(), "Via") == fields(reverse, "Via")
+        assert fields(rejected.decode(), "Call-ID") == [call_id]
     pbx.sendto(pbx_reply(bye.decode(), 200), peer)
     bye_ok = receive_final(ws)
     assert fields(bye_ok, "CSeq") == [f"{bye_cseq} BYE"]
+    if crossed:
+        assert fields(bye_ok, "Call-ID") == [call_id]
+        assert fields(bye_ok, "Via") == fields(outgoing, "Via")
     if failed_refresh is not None:
         finish_failed_refresh(ws, pbx, peer, call_id, failed_refresh)
     check(label)
