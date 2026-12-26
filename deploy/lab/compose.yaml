@@ -1,0 +1,103 @@
+services:
+  asterisk-a:
+    extends:
+      file: ../../lab/asterisk/compose.yml
+      service: asterisk-a
+  asterisk-b:
+    extends:
+      file: ../../lab/asterisk/compose.yml
+      service: asterisk-b
+  ksip:
+    image: ${KSIP_LAB_SERVER_IMAGE:-ksip:lab}
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: runtime
+      args:
+        KSIP_FEATURES: ${KSIP_FEATURES:-browser-edge}
+    command: ["--config", "/lab/server.toml"]
+    volumes:
+      - type: bind
+        source: ../../config/${PROXY_CONFIG:-proxy.toml}
+        target: /lab/server.toml
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ../../artifacts/proxy.wasm
+        target: /lab/router.wasm
+        read_only: true
+        bind: {create_host_path: false}
+    networks:
+      lab:
+        ipv4_address: 172.29.83.10
+  capture-a: &capture
+    image: ksip:lab-probe
+    build:
+      context: ../..
+      dockerfile: lab/asterisk/Dockerfile
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - >-
+        mkdir -p /output/ksip-basic;
+        test ! -e /output/ksip-basic/a.pcap || { echo 'capture already exists' >&2; exit 1; };
+        exec tcpdump --immediate-mode -i any -U -s 0 -w /output/ksip-basic/a.pcap udp port 5060
+    cap_add: [NET_RAW]
+    network_mode: service:asterisk-a
+    volumes: &output
+      - type: bind
+        source: ${KSIP_LAB_OUTPUT:?Set KSIP_LAB_OUTPUT to an existing empty absolute Docker host directory}
+        target: /output
+        bind: {create_host_path: false}
+    depends_on:
+      asterisk-a: {condition: service_healthy}
+  capture-b:
+    <<: *capture
+    command:
+      - >-
+        mkdir -p /output/ksip-basic;
+        test ! -e /output/ksip-basic/b.pcap || { echo 'capture already exists' >&2; exit 1; };
+        exec tcpdump --immediate-mode -i any -U -s 0 -w /output/ksip-basic/b.pcap udp port 5060
+    network_mode: service:asterisk-b
+    depends_on:
+      asterisk-b: {condition: service_healthy}
+  probe-net:
+    image: ksip:lab-probe
+    build:
+      context: ../..
+      dockerfile: lab/asterisk/Dockerfile
+    entrypoint: ["sleep", "infinity"]
+    networks:
+      lab:
+        ipv4_address: 172.29.83.20
+  test-runner:
+    profiles: [runner]
+    image: ksip:lab-probe
+    build:
+      context: ../..
+      dockerfile: lab/asterisk/Dockerfile
+    entrypoint: ["/bin/sh", "/lab/test-runner.sh"]
+    environment:
+      LAB_TARGET: ${LAB_TARGET:-a}
+      PROXY_CONFIG: ${PROXY_CONFIG:-proxy.toml}
+    volumes:
+      - type: bind
+        source: ${KSIP_LAB_OUTPUT:?Set KSIP_LAB_OUTPUT to an existing empty absolute Docker host directory}
+        target: /output
+        bind: {create_host_path: false}
+      - type: bind
+        source: ./test-runner.sh
+        target: /lab/test-runner.sh
+        read_only: true
+        bind: {create_host_path: false}
+    network_mode: service:probe-net
+    depends_on:
+      probe-net: {condition: service_started}
+      ksip: {condition: service_started}
+      capture-a: {condition: service_started}
+      capture-b: {condition: service_started}
+networks:
+  lab:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.29.83.0/24
