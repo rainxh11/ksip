@@ -90,55 +90,7 @@ fn uri_value(s: &str, max: usize) -> bool {
     }
     true
 }
-fn qvalue(value: &str) -> Result<u16, Error> {
-    let (whole, fraction) = value
-        .split_once('.')
-        .map_or((value, None), |(w, f)| (w, Some(f)));
-    if !matches!(whole, "0" | "1") {
-        return Err(Error::Invalid);
-    }
-    let fraction = fraction.unwrap_or("");
-    if fraction.len() > 3
-        || !fraction.bytes().all(|b| b.is_ascii_digit())
-        || (whole == "1" && fraction.bytes().any(|b| b != b'0'))
-    {
-        return Err(Error::Invalid);
-    }
-    let mut result = 0u16;
-    for b in fraction.bytes() {
-        result = result * 10 + u16::from(b - b'0');
-    }
-    for _ in fraction.len()..3 {
-        result *= 10;
-    }
-    Ok(if whole == "1" { 1000 } else { result })
-}
-fn methods(value: &str) -> Result<Vec<String>, Error> {
-    let list = if let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
-        inner
-    } else {
-        if value.contains(',') {
-            return Err(Error::Invalid);
-        }
-        value
-    };
-    let mut result = Vec::new();
-    for method in list.split(',').map(str::trim) {
-        if method.is_empty()
-            || method.len() > 32
-            || !method.is_ascii()
-            || !method
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-.!%*_+`'~".contains(&b))
-            || result.len() == 16
-            || result.iter().any(|m| m == method)
-        {
-            return Err(Error::Invalid);
-        }
-        result.push(method.to_owned());
-    }
-    Ok(result)
-}
+
 fn device_value(value: &str) -> Result<String, Error> {
     let id = value
         .strip_prefix("\"<urn:uuid:")
@@ -262,8 +214,17 @@ pub fn parse(message: &Message) -> Result<Parsed, Error> {
             other if other.starts_with("pn-") => return Err(Error::Unsupported),
             "+sip.instance" => device = Some(device_value(value.ok_or(Error::Invalid)?)?),
             "expires" => contact_expiry = Some(decimal(value.ok_or(Error::Invalid)?)?),
-            "q" => q = qvalue(value.ok_or(Error::Invalid)?)?,
-            "methods" => allowed_methods = methods(value.ok_or(Error::Invalid)?)?,
+            "q" => {
+                q = ksip_sip::contact_qvalue(value.ok_or(Error::Invalid)?)
+                    .map_err(|_| Error::Invalid)?
+            }
+            "methods" => {
+                allowed_methods = ksip_sip::contact_methods(value.ok_or(Error::Invalid)?)
+                    .map_err(|_| Error::Invalid)?
+                    .split(',')
+                    .map(|m| m.trim().to_owned())
+                    .collect()
+            }
             "reg-id" => {
                 if decimal(value.ok_or(Error::Invalid)?)? == 0 {
                     return Err(Error::Invalid);

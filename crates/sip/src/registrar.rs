@@ -60,6 +60,8 @@ pub struct RegisterFields<'a> {
     pub user: &'a str,
     pub aor: &'a str,
     pub contact: RegisterContact<'a>,
+    pub q: u16,
+    pub methods: Option<&'a str>,
     pub authorization: Option<&'a str>,
     pub call_id: &'a str,
     pub cseq: u32,
@@ -130,11 +132,63 @@ fn append_header(response: &mut Vec<u8>, name: &str, value: &str) {
     response.extend_from_slice(b"\r\n\r\n");
 }
 
+/// Parse a Contact preference in thousandths, without rounding.
+pub fn contact_qvalue(value: &str) -> Result<u16, RegisterError> {
+    let (whole, fraction) = value
+        .split_once('.')
+        .map_or((value, None), |(w, f)| (w, Some(f)));
+    if !matches!(whole, "0" | "1") {
+        return Err(RegisterError::Malformed);
+    }
+    let fraction = fraction.unwrap_or("");
+    if fraction.len() > 3
+        || !fraction.bytes().all(|b| b.is_ascii_digit())
+        || (whole == "1" && fraction.bytes().any(|b| b != b'0'))
+    {
+        return Err(RegisterError::Malformed);
+    }
+    let mut result = 0u16;
+    for b in fraction.bytes() {
+        result = result * 10 + u16::from(b - b'0');
+    }
+    for _ in fraction.len()..3 {
+        result *= 10;
+    }
+    Ok(if whole == "1" { 1000 } else { result })
+}
+/// Validate a bounded list and return it without the surrounding quotes.
+pub fn contact_methods(value: &str) -> Result<&str, RegisterError> {
+    let list = if let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        inner
+    } else {
+        if value.contains(',') {
+            return Err(RegisterError::Malformed);
+        }
+        value
+    };
+    let mut seen = [""; 16];
+    for (index, method) in list.split(',').map(str::trim).enumerate() {
+        if method.is_empty()
+            || method.len() > 32
+            || !method.is_ascii()
+            || !method
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-.!%*_+`'~".contains(&b))
+            || index == seen.len()
+            || seen[..index].contains(&method)
+        {
+            return Err(RegisterError::Malformed);
+        }
+        seen[index] = method;
+    }
+    Ok(list)
+}
+
 fn websocket_contact(
     value: &str,
     header_expiry: Option<u32>,
     secure: bool,
-) -> Result<(&str, u32), RegisterError> {
+) -> Result<(&str, u32, u16, Option<&str>), RegisterError> {
     let rest = value
         .trim()
         .strip_prefix('<')
@@ -165,6 +219,8 @@ fn websocket_contact(
         }
     }
     let mut contact_expiry = None;
+    let mut q = None;
+    let mut methods = None;
     let mut instance = false;
     let mut reg_id = false;
     let mut ice = false;
@@ -184,6 +240,10 @@ fn websocket_contact(
             if contact_expiry.replace(expiry(value)?).is_some() {
                 return Err(RegisterError::Malformed);
             }
+        } else if name.eq_ignore_ascii_case("q") && q.is_none() {
+            q = Some(contact_qvalue(value)?);
+        } else if name.eq_ignore_ascii_case("methods") && methods.is_none() {
+            methods = Some(contact_methods(value)?);
         } else if name.eq_ignore_ascii_case("+sip.instance") {
             if instance
                 || value.len() < 2
@@ -216,7 +276,12 @@ fn websocket_contact(
     {
         return Err(RegisterError::Malformed);
     }
-    Ok((uri, contact_expiry.or(header_expiry).unwrap_or(3600)))
+    Ok((
+        uri,
+        contact_expiry.or(header_expiry).unwrap_or(3600),
+        q.unwrap_or(1000),
+        methods,
+    ))
 }
 
 impl Message {
@@ -317,6 +382,8 @@ impl Message {
         }
         let header_expiry = optional(self, "expires")?.map(expiry).transpose()?;
         let rport = if received { received_via(self)? } else { false };
+        let mut q = 1000;
+        let mut methods = None;
         let contact = match optional(self, "contact")? {
             None if header_expiry.is_none() => RegisterContact::Query,
             None => return Err(RegisterError::Malformed),
@@ -324,7 +391,10 @@ impl Message {
             Some("*") => return Err(RegisterError::Malformed),
             Some(value) => {
                 if source.is_none() {
-                    let (uri, expires) = websocket_contact(value, header_expiry, secure)?;
+                    let (uri, expires, preference, allowed) =
+                        websocket_contact(value, header_expiry, secure)?;
+                    q = preference;
+                    methods = allowed;
                     RegisterContact::Binding { uri, expires }
                 } else {
                     let (uri, params) = name_addr(value)?;
@@ -383,6 +453,8 @@ impl Message {
             user,
             aor: to_uri,
             contact,
+            q,
+            methods,
             authorization,
             call_id: tx.call_id,
             cseq: tx.cseq_number,

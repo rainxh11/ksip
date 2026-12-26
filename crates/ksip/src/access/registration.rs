@@ -136,11 +136,10 @@ fn unique<'a>(message: &'a Message, name: &'a str) -> Result<Option<&'a str>, Er
 }
 /// Keep push/device data only in the dedicated host binding, never in the
 /// request handed to policy, the registrar, the PBX or a client response.
-fn sanitize_register(request: &Message) -> Result<Message, Error> {
+fn sanitize_register(request: &Message, parsed: &push::contact::Parsed) -> Result<Message, Error> {
     if !request.body().is_empty() {
         return Err(Error::Invalid);
     }
-    let parsed = push::contact::parse(request).map_err(|_| Error::Invalid)?;
     let StartLine::Request { method, uri } = request.start_line() else {
         return Err(Error::Invalid);
     };
@@ -377,17 +376,18 @@ impl Owner {
         {
             return Err(Error::Invalid);
         }
-        if let Some(device) = &start.mobile_device {
-            let parsed = push::contact::parse(&start.request).map_err(|_| Error::Invalid)?;
-            if start.push.is_some()
-                || !matches!(parsed.action, push::contact::BindingAction::Refresh)
-                || parsed.device.as_deref() != Some(device.as_str())
-            {
-                return Err(Error::Invalid);
-            }
-        }
         let private_contact = push::contact::parse(&start.request).map_err(|_| Error::Invalid)?;
-        start.request = sanitize_register(&start.request)?;
+        if let Some(device) = &start.mobile_device
+            && (start.push.is_some()
+                || !matches!(
+                    private_contact.action,
+                    push::contact::BindingAction::Refresh
+                )
+                || private_contact.device.as_deref() != Some(device.as_str()))
+        {
+            return Err(Error::Invalid);
+        }
+        start.request = sanitize_register(&start.request, &private_contact)?;
         let tx = start
             .request
             .transaction_fields()

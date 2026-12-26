@@ -309,9 +309,9 @@ impl Server {
                     && state.flow.alive.load(Ordering::Acquire)
             })
     }
-    /// Resolve only currently live WS/WSS bindings; never reinterpret a flow as UDP.
+    /// Resolve an INVITE only to eligible live WS/WSS bindings.
     pub fn resolve_flow(&mut self, aor: &str, now: u64) -> Option<ResolvedFlow> {
-        let snapshot = self.registrar.snapshot(now, aor, None).ok()?;
+        let snapshot = self.registrar.snapshot(now, aor, Some("INVITE")).ok()?;
         snapshot.bindings.into_iter().find_map(|binding| {
             let id = binding.metadata.flow_id?;
             let state = self.flows.get(&id)?;
@@ -456,6 +456,12 @@ impl Server {
                         ContactMetadata {
                             flow_id: Some(flow.id),
                             received: Some(flow.peer),
+                            methods: fields
+                                .methods
+                                .into_iter()
+                                .flat_map(|list| list.split(','))
+                                .map(|m| m.trim().to_owned())
+                                .collect(),
                             ..ContactMetadata::default()
                         },
                     );
@@ -463,7 +469,7 @@ impl Server {
                 Changes::Contacts(vec![ContactUpdate {
                     uri: uri.to_owned(),
                     expires,
-                    q: 1000,
+                    q: fields.q,
                     flow: Some(flow.id.to_string()),
                 }])
             }
@@ -927,7 +933,10 @@ mod tests {
             "Contact: <sip:x@client.invalid;transport=ws>;expires=60;expires=60\r\n",
             "Contact: <sip:x@client.invalid;transport=ws>;+sip.instance=\"\r\n",
             "Contact: <sip:x@client.invalid?subject=evil>;expires=60\r\n",
-            "Contact: <sip:x@client.invalid;transport=ws>;q=0.5\r\n",
+            "Contact: <sip:x@client.invalid;transport=ws>;q=0.5001\r\n",
+            "Contact: <sip:x@client.invalid;transport=ws>;q=0.5;Q=1\r\n",
+            "Contact: <sip:x@client.invalid;transport=ws>;methods=INVITE,MESSAGE\r\n",
+            "Contact: <sip:x@client.invalid;transport=ws>;methods=INVITE;Methods=BYE\r\n",
         ] {
             let raw = ws_request(1, "bad", contact, None, false);
             let message = Message::parse_datagram(&raw, &ParseLimits::default()).unwrap();
@@ -937,6 +946,49 @@ mod tests {
                     .is_err()
             );
         }
+    }
+    #[test]
+    fn websocket_contact_can_authenticate_without_accepting_invites() {
+        let domain = "sip.lab.invalid";
+        let credentials = Credentials::parse(
+            format!(
+                "alice:{domain}:{}\n",
+                hash("alice:sip.lab.invalid:synthetic-password")
+            )
+            .as_bytes(),
+            domain,
+        )
+        .unwrap();
+        let mut server = Server::new(domain.into(), credentials, 30).unwrap();
+        let connection = flow(6, true);
+        let contact = "Contact: <sip:random@client.invalid;transport=wss>;q=0.035;methods=\"OPTIONS, MESSAGE\";expires=60\r\n";
+        let challenge = send_flow(
+            &mut server,
+            &ws_request(1, "pref-c", contact, None, true),
+            &connection,
+            0,
+        )
+        .unwrap();
+        let authorized = ws_request(
+            2,
+            "pref-r",
+            contact,
+            Some(&authorization(&nonce(&challenge.response), None)),
+            true,
+        );
+        let response = send_flow(&mut server, &authorized, &connection, 1).unwrap();
+        assert!(response.response.starts_with(b"SIP/2.0 200 "));
+        let aor = "sip:alice@sip.lab.invalid";
+        let snapshot = server.registrar.snapshot(1, aor, Some("MESSAGE")).unwrap();
+        assert_eq!(snapshot.bindings.len(), 1);
+        assert_eq!(snapshot.bindings[0].binding.q, 35);
+        assert!(server.resolve_flow(aor, 1).is_none());
+        assert!(server.source_active_flow(
+            aor,
+            "sip:random@client.invalid;transport=wss",
+            &connection,
+            1
+        ));
     }
     #[test]
     fn websocket_short_binding_expiry_does_not_replay_cached_success() {

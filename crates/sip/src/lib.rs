@@ -7,7 +7,8 @@ mod registrar;
 mod uri;
 pub use proxy::{TransactionFields, Via, ViaTransport};
 pub use registrar::{
-    LocationInvite, RegisterContact, RegisterError, RegisterFields, valid_location_target,
+    LocationInvite, RegisterContact, RegisterError, RegisterFields, contact_methods,
+    contact_qvalue, valid_location_target,
 };
 pub use uri::{InvalidUri, SipUri, UriParameter};
 
