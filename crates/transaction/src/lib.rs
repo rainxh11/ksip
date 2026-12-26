@@ -923,10 +923,25 @@ impl Engine {
     /// Identify traffic associated with existing native state for ingress admission.
     /// This is not an authorization decision; receive still validates every packet.
     pub fn is_correlated(&self, message: &Message, peer: SocketAddr) -> bool {
+        self.is_correlated_endpoint(message, flow::Endpoint::Udp(peer))
+    }
+    /// Correlation is scoped to the exact previously admitted connection incarnation.
+    pub fn is_correlated_endpoint(&self, message: &Message, endpoint: flow::Endpoint) -> bool {
+        let peer = endpoint.peer();
+        if self.endpoint_for_peer(peer) != endpoint {
+            return false;
+        }
         let Some(key) = Key::from(message) else {
             return false;
         };
-        if key.transport != "UDP" {
+        let expected = match endpoint.via_transport() {
+            ksip_sip::ViaTransport::Udp => "UDP",
+            ksip_sip::ViaTransport::Tcp => "TCP",
+            ksip_sip::ViaTransport::Tls => "TLS",
+            ksip_sip::ViaTransport::Ws => "WS",
+            ksip_sip::ViaTransport::Wss => "WSS",
+        };
+        if key.transport != expected {
             return false;
         }
         match message.start_line() {
