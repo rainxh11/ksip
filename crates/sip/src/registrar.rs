@@ -1,9 +1,12 @@
 //! Conservative REGISTER wire helpers for the isolated UDP registrar.
 //! These helpers do not authenticate or mutate registrar state.
 use super::{
-    Message, ParseError, ParseLimits, SipUri, StartLine, address_tag, canonical, token, valid_uri,
+    Message, ParseError, ParseLimits, StartLine, address_tag, canonical, token, valid_uri,
 };
 use std::net::SocketAddr;
+
+mod web_location;
+pub use web_location::valid_websocket_location_contact;
 
 // This narrow profile handles a directly connected UDP client only. Values
 // supplied by a request can never choose the observed source tuple.
@@ -55,6 +58,12 @@ pub enum RegisterContact<'a> {
     Wildcard,
     Binding { uri: &'a str, expires: u32 },
 }
+/// Validated RFC 5626 flow identity. The caller normalizes the instance as needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outbound<'a> {
+    pub instance: &'a str,
+    pub reg_id: u32,
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct RegisterFields<'a> {
     pub user: &'a str,
@@ -62,6 +71,8 @@ pub struct RegisterFields<'a> {
     pub contact: RegisterContact<'a>,
     pub q: u16,
     pub methods: Option<&'a str>,
+    pub outbound: Option<Outbound<'a>>,
+    pub supports_outbound: bool,
     pub authorization: Option<&'a str>,
     pub call_id: &'a str,
     pub cseq: u32,
@@ -184,45 +195,42 @@ pub fn contact_methods(value: &str) -> Result<&str, RegisterError> {
     Ok(list)
 }
 
+fn valid_instance(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 45
+        && value
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("urn:uuid:"))
+        && bytes[9..].iter().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                *b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
+}
+
+type WebContact<'a> = (&'a str, u32, u16, Option<&'a str>, Option<Outbound<'a>>);
+
 fn websocket_contact(
     value: &str,
     header_expiry: Option<u32>,
     secure: bool,
-) -> Result<(&str, u32, u16, Option<&str>), RegisterError> {
+    supports_outbound: bool,
+) -> Result<WebContact<'_>, RegisterError> {
     let rest = value
         .trim()
         .strip_prefix('<')
         .ok_or(RegisterError::Malformed)?;
     let (uri, params) = rest.split_once('>').ok_or(RegisterError::Malformed)?;
-    if uri.len() > 512 || uri.contains(',') {
+    if !valid_websocket_location_contact(uri, secure) {
         return Err(RegisterError::Malformed);
-    }
-    let parsed = SipUri::parse(uri).map_err(|_| RegisterError::Malformed)?;
-    if parsed.user.is_none()
-        || parsed.query.is_some()
-        || (parsed.scheme == "sips" && !secure)
-        || parsed.port == Some(0)
-    {
-        return Err(RegisterError::Malformed);
-    }
-    let mut transport_seen = false;
-    for param in parsed.parameters() {
-        if param.name.eq_ignore_ascii_case("transport") {
-            if transport_seen
-                || !param.value.is_some_and(|v| {
-                    v.eq_ignore_ascii_case("ws") || (secure && v.eq_ignore_ascii_case("wss"))
-                })
-            {
-                return Err(RegisterError::Malformed);
-            }
-            transport_seen = true;
-        }
     }
     let mut contact_expiry = None;
     let mut q = None;
     let mut methods = None;
-    let mut instance = false;
-    let mut reg_id = false;
+    let mut instance = None;
+    let mut reg_id = None;
     let mut ice = false;
     if !params.is_empty() && !params.starts_with(';') {
         return Err(RegisterError::Malformed);
@@ -245,7 +253,7 @@ fn websocket_contact(
         } else if name.eq_ignore_ascii_case("methods") && methods.is_none() {
             methods = Some(contact_methods(value)?);
         } else if name.eq_ignore_ascii_case("+sip.instance") {
-            if instance
+            if instance.is_some()
                 || value.len() < 2
                 || value.len() > 160
                 || !value.starts_with('"')
@@ -256,16 +264,12 @@ fn websocket_contact(
             {
                 return Err(RegisterError::Malformed);
             }
-            instance = true;
+            instance = Some(&value[1..value.len() - 1]);
         } else if name.eq_ignore_ascii_case("reg-id") {
-            if reg_id
-                || value.is_empty()
-                || !value.bytes().all(|b| b.is_ascii_digit())
-                || value.parse::<u32>().ok().filter(|v| *v != 0).is_none()
-            {
+            if reg_id.is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(RegisterError::Malformed);
             }
-            reg_id = true;
+            reg_id = Some(value);
         } else {
             return Err(RegisterError::Malformed);
         }
@@ -276,11 +280,37 @@ fn websocket_contact(
     {
         return Err(RegisterError::Malformed);
     }
+    let outbound = match (instance, reg_id) {
+        (Some(instance), Some(reg_id)) => {
+            let bare = instance.strip_prefix('<').and_then(|v| v.strip_suffix('>'));
+            let number = reg_id
+                .parse::<u32>()
+                .ok()
+                .filter(|v| (1..=2_147_483_647).contains(v));
+            match (bare.filter(|v| valid_instance(v)), number) {
+                (Some(instance), Some(reg_id)) => Some(Outbound { instance, reg_id }),
+                _ if supports_outbound => return Err(RegisterError::Malformed),
+                _ => None,
+            }
+        }
+        (Some(instance), None) if supports_outbound => {
+            if !instance
+                .strip_prefix('<')
+                .and_then(|v| v.strip_suffix('>'))
+                .is_some_and(valid_instance)
+            {
+                return Err(RegisterError::Malformed);
+            }
+            None
+        }
+        _ => None,
+    };
     Ok((
         uri,
         contact_expiry.or(header_expiry).unwrap_or(3600),
         q.unwrap_or(1000),
         methods,
+        outbound,
     ))
 }
 
@@ -382,8 +412,14 @@ impl Message {
         }
         let header_expiry = optional(self, "expires")?.map(expiry).transpose()?;
         let rport = if received { received_via(self)? } else { false };
+        let supports_outbound = source.is_none()
+            && self
+                .header_values("supported")
+                .flat_map(|value| value.split(','))
+                .any(|tag| tag.trim().eq_ignore_ascii_case("outbound"));
         let mut q = 1000;
         let mut methods = None;
+        let mut outbound = None;
         let contact = match optional(self, "contact")? {
             None if header_expiry.is_none() => RegisterContact::Query,
             None => return Err(RegisterError::Malformed),
@@ -391,8 +427,9 @@ impl Message {
             Some("*") => return Err(RegisterError::Malformed),
             Some(value) => {
                 if source.is_none() {
-                    let (uri, expires, preference, allowed) =
-                        websocket_contact(value, header_expiry, secure)?;
+                    let (uri, expires, preference, allowed, flow) =
+                        websocket_contact(value, header_expiry, secure, supports_outbound)?;
+                    outbound = flow;
                     q = preference;
                     methods = allowed;
                     RegisterContact::Binding { uri, expires }
@@ -443,6 +480,16 @@ impl Message {
                 }
             }
         };
+        if source.is_none() && (supports_outbound || outbound.is_some()) {
+            let mut vias = self.header_values("via");
+            let first = vias.next().ok_or(RegisterError::Malformed)?;
+            if first.contains(',')
+                || vias.next().is_some()
+                || self.header_values("path").next().is_some()
+            {
+                return Err(RegisterError::Malformed);
+            }
+        }
         let authorization = optional(self, "authorization")?;
         if authorization.is_some_and(|v| v.len() > 4096 || !v.is_ascii())
             || optional(self, "proxy-authorization")?.is_some()
@@ -455,6 +502,8 @@ impl Message {
             contact,
             q,
             methods,
+            outbound,
+            supports_outbound,
             authorization,
             call_id: tx.call_id,
             cseq: tx.cseq_number,
@@ -521,6 +570,41 @@ impl Message {
                 "Digest realm=\"{realm}\", nonce=\"{nonce}\", algorithm=SHA-256, qop=\"auth\""
             ),
         );
+        Ok(response)
+    }
+    /// Construct a bounded 200 response with RFC 5626 flow identities.
+    pub fn register_flow_ok(
+        &self,
+        contacts: &[(&str, u32, Option<Outbound<'_>>)],
+        require_outbound: bool,
+    ) -> Result<Vec<u8>, ParseError> {
+        if contacts.len() > 8 {
+            return Err(ParseError::InvalidResponse);
+        }
+        let plain: Vec<_> = contacts
+            .iter()
+            .map(|(uri, expires, _)| (*uri, *expires))
+            .collect();
+        // Reuse the ordinary response's complete URI and count validation.
+        let _ = self.register_ok(&plain)?;
+        let mut response = self.local_response(200, "OK")?;
+        for &(uri, expires, flow) in contacts {
+            let mut value = format!("<{uri}>;expires={expires}");
+            if let Some(flow) = flow {
+                if !valid_instance(flow.instance) || !(1..=2_147_483_647).contains(&flow.reg_id) {
+                    return Err(ParseError::InvalidResponse);
+                }
+                value.push_str(&format!(
+                    ";+sip.instance=\"<{}>\";reg-id={}",
+                    flow.instance, flow.reg_id
+                ));
+            }
+            append_header(&mut response, "Contact", &value);
+        }
+        if require_outbound {
+            append_header(&mut response, "Supported", "outbound");
+            append_header(&mut response, "Require", "outbound");
+        }
         Ok(response)
     }
     /// Construct a 200 response containing a bounded set of Contact bindings.

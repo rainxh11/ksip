@@ -11,8 +11,8 @@ mod unavailable;
 mod uri;
 pub use proxy::{TransactionFields, Via, ViaTransport};
 pub use registrar::{
-    LocationInvite, RegisterContact, RegisterError, RegisterFields, contact_methods,
-    contact_qvalue, valid_location_target,
+    LocationInvite, Outbound, RegisterContact, RegisterError, RegisterFields, contact_methods,
+    contact_qvalue, valid_location_target, valid_websocket_location_contact,
 };
 pub use reliable::Rack;
 pub use uri::{InvalidUri, SipUri, UriParameter};
