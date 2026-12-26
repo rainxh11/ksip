@@ -6,6 +6,7 @@ mod media;
 mod proxy;
 mod redirect;
 mod registrar;
+mod reliable;
 mod unavailable;
 mod uri;
 pub use proxy::{TransactionFields, Via, ViaTransport};
@@ -13,6 +14,7 @@ pub use registrar::{
     LocationInvite, RegisterContact, RegisterError, RegisterFields, contact_methods,
     contact_qvalue, valid_location_target,
 };
+pub use reliable::Rack;
 pub use uri::{InvalidUri, SipUri, UriParameter};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
