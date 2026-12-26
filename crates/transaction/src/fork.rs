@@ -299,6 +299,7 @@ impl Engine {
             media_cleanup_at: None,
             media_deleted: false,
             media_to_tag: None,
+            delayed: None,
             fork_answers: Vec::new(),
         };
         let alternate_offer = if parallel && self.media_enabled {

@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 mod access_update;
 pub mod cluster_hop;
 pub mod deferred;
+mod delayed;
 pub mod dialog_events;
 mod dialog_target;
 pub mod digest_retry;
@@ -296,6 +297,7 @@ struct Dialog {
     generation: u64,
     media: bool,
     media_ready: bool,
+    delayed_media: bool,
     access_update_eligible: bool,
     event: Option<dialog_events::ActiveDialog>,
     media_id: TransactionId,
@@ -374,6 +376,7 @@ struct Transaction {
     media_cleanup_at: Option<u64>,
     media_deleted: bool,
     media_to_tag: Option<String>,
+    delayed: Option<Box<delayed::Exchange>>,
     fork_answers: Vec<fork_answers::Answer>,
 }
 impl Transaction {
@@ -399,6 +402,7 @@ pub struct Engine {
     active_generation: u64,
     media_enabled: bool,
     fork_media_enabled: bool,
+    delayed_enabled: bool,
     transfer_enabled: bool,
     access_update_pbx: Option<SocketAddr>,
     dialog_events: Option<dialog_events::Stream>,
@@ -583,12 +587,24 @@ fn dialog_delete(d: &Dialog) -> Action {
         generation: d.generation,
         phase: MediaPhase::Delete,
         call_id: d.call_id.clone(),
-        from_tag: d.caller_tag.clone(),
+        from_tag: if d.delayed_media {
+            d.callee_tag.clone()
+        } else {
+            d.caller_tag.clone()
+        },
         relay_branch: d.media_branch.clone(),
         seal_branch: false,
-        to_tag: Some(d.callee_tag.clone()),
+        to_tag: if d.delayed_media {
+            d.media_ready.then(|| d.caller_tag.clone())
+        } else {
+            Some(d.callee_tag.clone())
+        },
         sdp: Vec::new(),
-        source_ip: d.caller.ip(),
+        source_ip: if d.delayed_media {
+            d.peer.ip()
+        } else {
+            d.caller.ip()
+        },
     })
 }
 fn start_cancel(tx: &mut Transaction, now: u64, actions: &mut Vec<Action>) {
@@ -653,6 +669,7 @@ impl Engine {
             active_generation: 1,
             media_enabled: false,
             fork_media_enabled: false,
+            delayed_enabled: false,
             transfer_enabled: false,
             access_update_pbx: None,
             dialog_events: None,
@@ -1220,6 +1237,9 @@ impl Engine {
         if pending.phase != phase || now >= pending.deadline {
             return vec![];
         }
+        if tx.delayed.is_some() {
+            return delayed::finish(tx, &mut self.dialogs, &mut self.dialog_events, result, now);
+        }
         let pending = tx.media_pending.take().expect("checked pending media");
         let response_status = match pending.message.start_line() {
             StartLine::Response { status, .. } => Some(*status),
@@ -1357,6 +1377,10 @@ impl Engine {
             };
             if pending.phase != work.phase || now >= pending.deadline {
                 return false;
+            }
+            if tx.delayed.is_some() {
+                return now < tx.deadline
+                    && fork_media_ownership::same_work(work, &delayed::work(tx, pending));
             }
             let expected = match work.phase {
                 MediaPhase::Offer => media_work(tx, work.phase, &tx.original, tx.source),
@@ -1666,10 +1690,13 @@ impl Engine {
                             || (matches!(method.as_str(), "ACK" | "CANCEL")
                                 && t.key.method == "INVITE"
                                 && key.matches_invite(&t.key)))
-                }) || (method == "UPDATE"
-                    && self
-                        .access_update_route(message, &key, peer, 0)
-                        .is_some_and(|route| route.target == *uri))
+                }) || (method == "ACK"
+                    && self.delayed_enabled
+                    && self.delayed_dialog(&key, message, peer, uri).is_some())
+                    || (method == "UPDATE"
+                        && self
+                            .access_update_route(message, &key, peer, 0)
+                            .is_some_and(|route| route.target == *uri))
                     || ((matches!(method.as_str(), "ACK" | "BYE" | "INVITE")
                         || (self.transfer_enabled
                             && matches!(method.as_str(), "REFER" | "NOTIFY")))
@@ -1724,7 +1751,8 @@ impl Engine {
         let flow::Endpoint::Reliable { peer, id, .. } = endpoint else {
             return false;
         };
-        if self.disconnected_endpoints.contains(&endpoint)
+        if self.delayed_enabled
+            || self.disconnected_endpoints.contains(&endpoint)
             || self.config.alternate.is_some()
             || (Some(peer) != self.config.trusted_ingress && Some(peer) != self.config.upstream)
             || self.reliable_endpoints.len() >= 128
@@ -1911,6 +1939,12 @@ impl Engine {
         admission: Option<RegisteredAdmission>,
         received_proof: Option<ReceivedUdpProof>,
     ) -> Outcome {
+        if self.delayed_enabled
+            && method == "ACK"
+            && let Some(index) = self.delayed_dialog(&key, &message, peer, uri)
+        {
+            return self.delayed_ack(index, message, key, peer, now);
+        }
         if self.media_enabled
             && ((method == "UPDATE")
                 || (method != "INVITE"
@@ -2512,6 +2546,7 @@ impl Engine {
             media_cleanup_at: None,
             media_deleted: false,
             media_to_tag: None,
+            delayed: None,
             fork_answers: Vec::new(),
         };
         let actions = if is_initial {
@@ -2755,14 +2790,22 @@ impl Engine {
                     tx.egress_via(),
                 ) {
                     Ok(message) => {
+                        let delayed = self.delayed_enabled
+                            && tx.original.body().is_empty()
+                            && tx.original.header_values("content-type").next().is_none()
+                            && tx.source_endpoint == flow::Endpoint::Udp(tx.source)
+                            && matches!(tx.destination_endpoint, Some(flow::Endpoint::Udp(_)));
                         if self.media_enabled
+                            && !delayed
                             && tx.original.with_sdp_body(tx.original.body()).is_err()
                         {
                             return reply(tx, 488, "Not Acceptable Here");
                         }
                         tx.revision = tx.revision.saturating_add(1);
                         tx.forwarded = Some(message.clone());
-                        if self.media_enabled {
+                        if delayed {
+                            tx.delayed = Some(Box::default());
+                        } else if self.media_enabled {
                             let Some(destination) = tx.destination else {
                                 return reply(tx, 500, "Server Internal Error");
                             };
@@ -2794,7 +2837,8 @@ impl Engine {
         };
         if self.media_enabled
             && !message.body().is_empty()
-            && !(key.method == "INVITE" && (200..300).contains(&status))
+            && !(key.method == "INVITE"
+                && ((180..190).contains(&status) || (200..300).contains(&status)))
         {
             return handled(vec![]);
         }
@@ -2824,6 +2868,20 @@ impl Engine {
         }) else {
             return handled(vec![]);
         };
+        if self.media_enabled
+            && !message.body().is_empty()
+            && (180..190).contains(&status)
+            && !(tx.media_offered && self.fork_media_ownership.contains(tx.id, tx.generation))
+        {
+            return handled(vec![]);
+        }
+        if self.media_enabled
+            && (180..190).contains(&status)
+            && !message.body().is_empty()
+            && message.with_sdp_body(message.body()).is_err()
+        {
+            return handled(vec![]);
+        }
         let expected = if key.method == "CANCEL" {
             tx.cancel_message.as_ref()
         } else {
@@ -2869,6 +2927,7 @@ impl Engine {
             && tx.key.method == "INVITE"
             && tx.refresh.is_none()
             && !tx.media_offered
+            && tx.delayed.is_none()
         {
             return handled(vec![]);
         }
@@ -2961,7 +3020,10 @@ impl Engine {
             None
         };
         if tx.key.method == "INVITE"
-            && (200..300).contains(&status)
+            && ((200..300).contains(&status)
+                || ((180..190).contains(&status)
+                    && !message.body().is_empty()
+                    && self.fork_media_ownership.contains(tx.id, tx.generation)))
             && message
                 .transaction_fields()
                 .ok()
@@ -2996,10 +3058,13 @@ impl Engine {
             message
         };
         if self.media_enabled
-            && tx.media_offered
+            && (tx.media_offered || tx.delayed.is_some())
             && tx.key.method == "INVITE"
             && tx.refresh.is_none()
-            && (200..300).contains(&status)
+            && ((200..300).contains(&status)
+                || ((180..190).contains(&status)
+                    && !message.body().is_empty()
+                    && self.fork_media_ownership.contains(tx.id, tx.generation)))
         {
             let Some(fields) = message.transaction_fields().ok() else {
                 return handled(vec![]);
@@ -3009,8 +3074,66 @@ impl Engine {
             };
             let fork_owned = self.fork_media_ownership.contains(tx.id, tx.generation);
             if fork_owned {
-                if let Some(answer) = tx.fork_answers.iter().find(|a| a.tag == to_tag) {
-                    return answer.replay(tx.source);
+                if let Some(answer) = tx.fork_answers.iter_mut().find(|a| a.tag == to_tag) {
+                    if status < 200 {
+                        return answer.replay(tx.source);
+                    }
+                    if contact_target(&message).is_none() {
+                        return handled(vec![]);
+                    }
+                    match answer.final_response(forwarded_response.clone()) {
+                        fork_answers::Final::Pending => {
+                            tx.last_status = Some(status);
+                            tx.retransmit = None;
+                            return handled(vec![]);
+                        }
+                        fork_answers::Final::Ignored => return handled(vec![]),
+                        fork_answers::Final::Invalid => {
+                            let mut actions = vec![fork_answers::failure(tx.id, tx.revision)];
+                            if answer.abandon_early()
+                                && let Some(index) = self.dialogs.iter().position(|d| {
+                                    d.media_id == tx.id
+                                        && d.generation == tx.generation
+                                        && d.callee_tag == to_tag
+                                        && !d.media_ready
+                                })
+                            {
+                                actions.push(dialog_delete(&self.dialogs.remove(index)));
+                            }
+                            return handled(actions);
+                        }
+                        fork_answers::Final::Ready(bytes, newly_final) => {
+                            if let Some(dialog) = self.dialogs.iter_mut().find(|d| {
+                                d.media_id == tx.id
+                                    && d.generation == tx.generation
+                                    && d.callee_tag == to_tag
+                            }) && !dialog.media_ready
+                            {
+                                dialog.media_ready = true;
+                                if let Some(target) = contact_target(&message) {
+                                    dialog.callee_target = target;
+                                }
+                                if let Some(stream) = self.dialog_events.as_mut() {
+                                    dialog.event = stream.confirm(
+                                        tx.id,
+                                        tx.generation,
+                                        now,
+                                        &dialog.call_id,
+                                        &dialog.caller_tag,
+                                        &dialog.callee_tag,
+                                    );
+                                }
+                            }
+                            if newly_final {
+                                tx.last_status = Some(status);
+                                tx.deadline = now.saturating_add(LIFETIME);
+                            }
+                            return handled(vec![Action::Send {
+                                peer: tx.source,
+                                bytes,
+                            }]);
+                        }
+                    }
                 }
                 if self.dialogs.iter().any(|dialog| {
                     dialog.call_id == tx.key.call_id
@@ -3021,6 +3144,13 @@ impl Engine {
                 }
             }
             if !fork_owned && let Some(known) = &tx.media_to_tag {
+                if tx
+                    .delayed
+                    .as_ref()
+                    .is_some_and(|state| state.offer.as_ref() != Some(&forwarded_response))
+                {
+                    return handled(vec![]);
+                }
                 if known != to_tag || tx.media_pending.is_some() || tx.media_failed {
                     return handled(vec![]);
                 }
@@ -3034,6 +3164,16 @@ impl Engine {
                         .into_iter()
                         .collect(),
                 );
+            }
+            if tx.delayed.is_some()
+                && (message.with_sdp_body(message.body()).is_err()
+                    || self.dialogs.iter().any(|d| {
+                        d.call_id == tx.key.call_id
+                            && d.callee_tag == to_tag
+                            && Some(&d.caller_tag) == tx.key.from_tag.as_ref()
+                    }))
+            {
+                return handled(vec![]);
             }
             if let (Some(from), Some(caller_target), Some(callee_target)) = (
                 fields.from_tag,
@@ -3059,7 +3199,7 @@ impl Engine {
                 tx.revision = tx.revision.saturating_add(1);
                 tx.last_status = Some(status);
                 tx.cached = None;
-                tx.deadline = now.saturating_add(LIFETIME);
+                tx.deadline = now.saturating_add(if status < 200 { TIMER_C } else { LIFETIME });
                 self.dialogs.push(Dialog {
                     received_udp: false,
                     call_id: fields.call_id.into(),
@@ -3086,6 +3226,7 @@ impl Engine {
                     generation: tx.generation,
                     media: true,
                     media_ready: false,
+                    delayed_media: tx.delayed.is_some(),
                     access_update_eligible: false,
                     event: None,
                     media_id: tx.id,
@@ -3116,7 +3257,15 @@ impl Engine {
                     .fork_media_ownership
                     .answer_id(tx.id, tx.generation, to_tag)
                     .expect("tag reserved on serialized branch");
-                return fork_answers::stage(tx, id, to_tag, forwarded_response, peer, now);
+                let mut outcome =
+                    fork_answers::stage(tx, id, to_tag, forwarded_response, peer, now);
+                if status < 200 && tx.cancel_pending {
+                    start_cancel(tx, now, &mut outcome.actions);
+                }
+                return outcome;
+            }
+            if tx.delayed.is_some() {
+                return delayed::stage(tx, MediaPhase::Offer, forwarded_response, tx.source, now);
             }
             tx.media_pending = Some(PendingMedia {
                 phase: MediaPhase::Answer,
@@ -3129,6 +3278,21 @@ impl Engine {
                     .into_iter()
                     .collect(),
             );
+        }
+        let mut early_cleanups = Vec::new();
+        if status >= 300 && self.fork_media_ownership.contains(tx.id, tx.generation) {
+            for answer in &mut tx.fork_answers {
+                if answer.abandon_early()
+                    && let Some(index) = self.dialogs.iter().position(|d| {
+                        d.media_id == tx.id
+                            && d.generation == tx.generation
+                            && d.callee_tag == answer.tag
+                            && !d.media_ready
+                    })
+                {
+                    early_cleanups.push(dialog_delete(&self.dialogs.remove(index)));
+                }
+            }
         }
         let bytes = forwarded_response.serialize();
         if tx.refresh.is_some()
@@ -3154,6 +3318,7 @@ impl Engine {
             peer: tx.source,
             bytes: bytes.clone(),
         }];
+        actions.extend(early_cleanups);
         if self.access_update_pbx.is_some()
             && tx.key.method == "INVITE"
             && tx.refresh.is_none()
@@ -3321,6 +3486,7 @@ impl Engine {
                     generation: tx.generation,
                     media: tx.media_offered,
                     media_ready: true,
+                    delayed_media: false,
                     access_update_eligible: !ambiguous_access,
                     event: None,
                     media_id: tx.id,
@@ -3374,6 +3540,21 @@ impl Engine {
             return Vec::new();
         }
         let mut actions = self.expire_dialogs(now);
+        if self.delayed_enabled {
+            for tx in &mut self.transactions {
+                if tx.delayed.is_some()
+                    && tx.media_pending.as_ref().is_some_and(|p| now >= p.deadline)
+                {
+                    actions.extend(delayed::finish(
+                        tx,
+                        &mut self.dialogs,
+                        &mut self.dialog_events,
+                        Err(()),
+                        now,
+                    ));
+                }
+            }
+        }
         let expired_answers: Vec<_> = self
             .transactions
             .iter()
@@ -3580,6 +3761,20 @@ impl Engine {
             true
         });
         drop(groups);
+        // An early dialog may never receive a final response. Its answer
+        // ticket must be retired before the parent branch can be released.
+        if !expired_fork_media.is_empty() {
+            let expired: std::collections::HashSet<_> =
+                expired_fork_media.iter().copied().collect();
+            self.dialogs.retain(|d| {
+                if d.media && !d.media_ready && expired.contains(&(d.media_id, d.generation)) {
+                    actions.push(dialog_delete(d));
+                    return false;
+                }
+                true
+            });
+            self.ticket_fork_cleanups(&mut actions);
+        }
         for (id, generation) in expired_fork_media {
             if self.fork_media_ownership.seal(id, generation)
                 && let Some(base) = self
