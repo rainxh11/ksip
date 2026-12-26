@@ -71,19 +71,35 @@ def main():
         # Work on a private copy: rejection must leave these exact bytes intact.
         bad = root / "future-state"
         bad.mkdir(mode=0o700)
-        snapshot = json.loads((checkpoint / "cluster.snapshot").read_bytes())
-        snapshot["version"] = 255
+        original = (checkpoint / "cluster.snapshot").read_bytes()
+        assert json.loads(original)["version"] == 1
+        assert original.count(b'"version":1,') == 1
         future = bad / "cluster.snapshot"
-        future.write_text(json.dumps(snapshot))
+        future.write_bytes(original.replace(b'"version":1,', b'"version":255,'))
         before = future.read_bytes()
         stage = root / "future"
         stage.mkdir(mode=0o700)
+        diagnostics = stage / "replica.log"
+        log = stack.enter_context(diagnostics.open("xb"))
         pair = paired(stack, stage, alice, bob, epoch=200, previous=bad,
-                      owner_binary=new, replica_binary=new, expect_replica_failure=True)
+                      owner_binary=new, replica_binary=new, replica_diagnostics=log)
+        # Disk and socket checks happen off the packet loop. The failed
+        # partition must remain unavailable even after a fresh owner update.
+        deadline = time.monotonic() + 5
+        while b"Cluster session failed, remote authority revoked" not in diagnostics.read_bytes():
+            assert pair[1].poll() is None and time.monotonic() < deadline, "missing partition failure"
+            time.sleep(0.05)
+        invite(alice, bob, egress=OWNER, denied=(404,))
+        bob.register(OWNER)
+        time.sleep(1.1)
+        alice.register(INGRESS)
+        invite(alice, bob, egress=OWNER, denied=(404,))
+        assert all(p.poll() is None for p in pair[:2]), "local registration must stay available"
+        stop(pair[1])
         assert future.read_bytes() == before, "unsupported checkpoint was overwritten"
         assert not (bad / "cluster.snapshot.next").exists(), "unexpected staging file"
         stop(pair[0])
-        print("PASS future checkpoint version rejected without overwrite", flush=True)
+        print("PASS future checkpoint rejected without overwrite, remote delivery denied and local REGISTER available", flush=True)
         print("PASS restart-based upgrade and rollback; active calls do not survive process loss", flush=True)
 
 

@@ -46,8 +46,10 @@ new/new and old/old rollback, with owner listed first. Each transition carries
 the actual replica checkpoint into a fresh epoch, denies the old contact before
 a new REGISTER, and checks a two-hop call and CANCEL. Each owner is killed and
 stale routing must be denied; the next pairing checks recovery. A separate
-private checkpoint copy with an unsupported future format must prevent replica
-startup without modifying its bytes.
+private checkpoint copy with an unsupported future format must revoke remote
+authority without modifying its bytes. The replica still serves its own
+registrations. A new registration on the owner cannot reopen the failed
+partition.
 
 Both processes restart at each transition because the configured peer PIDs are
 pinned. This incurs an outage and does not test a rolling, zero-downtime
