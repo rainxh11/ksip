@@ -444,6 +444,18 @@ impl<G> Path<G> {
     pub fn contains_id(&self, id: u64) -> bool {
         self.entries.contains_key(&id)
     }
+    /// Native transaction/dialog references held by this owner, including
+    /// terminal response retention and active dialogs.
+    pub fn live_generations(&self) -> Vec<u64> {
+        let mut ids: Vec<_> = self
+            .entries
+            .values()
+            .flat_map(|entry| entry.engine.live_generations())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
     /// A known Call-ID is retained even when a dialog URI is unsupported, so
     /// the server can fail closed instead of handing it to another engine.
     pub fn owns_message(&self, message: &Message) -> bool {
@@ -499,6 +511,75 @@ mod tests {
     use std::{collections::BTreeMap, net::SocketAddr};
     const AOR: &str = "sip:100@sip.lab.invalid";
     const CONTACT: &str = "sip:100@client.invalid;transport=ws";
+    #[test]
+    #[ignore = "requires lab/parking/build-generations.sh components"]
+    fn real_generations_remain_pinned_until_cancelled_native_state_drains() {
+        use ksip::generation::{Generation, Manager};
+        use ksip_runtime::Initialization;
+        let allow = std::fs::read(std::env::var_os("KSIP_PARK_ALLOW_COMPONENT").unwrap()).unwrap();
+        let deny = std::fs::read(std::env::var_os("KSIP_PARK_DENY_COMPONENT").unwrap()).unwrap();
+        let init = Initialization {
+            generation: 1,
+            config_json: b"{}".to_vec(),
+            config_digest: "fixture".into(),
+            state_schema: 1,
+        };
+        let old = Generation::stage(&allow, &init, 1).unwrap();
+        let weak = Arc::downgrade(&old);
+        let mut manager = Manager::new(old.clone());
+        let mut path = Path::<Generation>::new(8).unwrap();
+        let (_, _, event) = register();
+        let (engine, transaction, revision) = engine();
+        let staged = path
+            .stage(
+                engine,
+                transaction,
+                revision,
+                Identity {
+                    tenant: "tenant-a".into(),
+                    aor: AOR.into(),
+                },
+                event.device.get(),
+                event.registration_revision,
+                1_001,
+                old.clone(),
+            )
+            .ok()
+            .unwrap();
+        drop(old);
+        manager
+            .activate(1, Generation::stage(&deny, &init, 2).unwrap())
+            .unwrap();
+        manager
+            .activate(2, Generation::stage(&allow, &init, 3).unwrap())
+            .unwrap();
+        assert_eq!(manager.collect(&path.live_generations()), vec![2]);
+        assert!(
+            weak.upgrade().is_some(),
+            "parked wait must pin generation 1"
+        );
+        let (_, cancelled) = path
+            .receive(
+                invite().derive_cancel().unwrap(),
+                Endpoint::Udp(addr("127.0.0.1:5061")),
+                1_002,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancelled.actions.len(), 2);
+        assert!(!path.is_waiting(staged.id, 1_002));
+        assert!(
+            manager.collect(&path.live_generations()).is_empty(),
+            "cached native response still pins generation"
+        );
+        path.tick(34_000);
+        assert_eq!(path.reap(), 1);
+        assert_eq!(manager.collect(&path.live_generations()), vec![1]);
+        assert!(
+            weak.upgrade().is_none(),
+            "drained generation must release its runtime"
+        );
+    }
     fn addr(s: &str) -> SocketAddr {
         s.parse().unwrap()
     }

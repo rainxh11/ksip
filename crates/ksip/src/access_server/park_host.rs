@@ -44,6 +44,7 @@ struct Account {
 }
 struct Pending {
     engine: Engine,
+    generation: Arc<ksip::generation::Generation>,
     transaction: TransactionId,
     revision: u64,
     event: DeviceEvent,
@@ -65,9 +66,9 @@ struct Call {
     cancel: bool,
 }
 pub struct ParkHost {
-    path: park_path::Path<ksip_runtime::Initialization>,
+    path: park_path::Path<ksip::generation::Generation>,
     policy: policy::PolicyWorker,
-    initialization: Arc<ksip_runtime::Initialization>,
+    generation: Arc<ksip::generation::Generation>,
     accounts: Vec<Account>,
     devices: BTreeMap<u64, DeviceEvent>,
     pending: BTreeMap<u64, Pending>,
@@ -94,6 +95,7 @@ impl ParkHost {
         let Some(push) = access.push.as_ref() else {
             return Ok(None);
         };
+        let generation = ksip::generation::Generation::new(runtime.clone(), initialization.clone());
         let policy = policy::PolicyWorker::new(policy::Config {
             runtime,
             initialization: initialization.clone(),
@@ -104,11 +106,14 @@ impl ParkHost {
             grant: true,
         })
         .map_err(|_| "offline policy unavailable")?;
+        policy
+            .set_generation(generation.clone())
+            .map_err(|_| "offline generation unavailable")?;
         Ok(Some(Self {
             path: park_path::Path::new(access.pending_capacity)
                 .map_err(|_| "invalid park capacity")?,
             policy,
-            initialization,
+            generation,
             accounts: access
                 .accounts
                 .iter()
@@ -133,6 +138,27 @@ impl ParkHost {
             pbx: access.upstream,
             push_timeout: Duration::from_millis(push.timeout_ms),
         }))
+    }
+    /// Install only the already validated legacy generation on the access owner.
+    /// Queued jobs and parked calls retain their previous immutable leases.
+    pub fn set_generation(
+        &mut self,
+        generation: Arc<ksip::generation::Generation>,
+    ) -> Result<(), &'static str> {
+        self.policy
+            .set_generation(generation.clone())
+            .map_err(|_| "offline generation rejected")?;
+        self.generation = generation;
+        Ok(())
+    }
+    pub fn live_generations(&self) -> Vec<u64> {
+        let mut ids = self.path.live_generations();
+        for pending in self.pending.values() {
+            ids.extend(pending.engine.live_generations());
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
     }
     /// Events are observed only after the registrar and device-store commit.
     pub fn observe(&mut self, event: &Event) {
@@ -380,7 +406,8 @@ impl ParkHost {
         if !engine.authorize_uri_user(&account.alias) {
             return Err("invalid configured alias");
         }
-        engine.set_active_generation(self.initialization.generation);
+        let generation = self.generation.clone();
+        engine.set_active_generation(generation.id);
         let out = engine.receive(canonical.clone(), self.pbx, now_ms);
         let Some((transaction, revision)) = out.actions.iter().find_map(|a| {
             if let Action::Route { id, revision, .. } = a {
@@ -398,7 +425,7 @@ impl ParkHost {
         let caller = caller_uri(&message).ok_or("invalid caller")?;
         if self
             .policy
-            .submit_offline_inbound(
+            .submit_offline_inbound_with_generation(
                 id,
                 revision,
                 &canonical,
@@ -409,6 +436,7 @@ impl ParkHost {
                     tenant: &account.tenant,
                 }),
                 start + Duration::from_millis(deadline_ms),
+                generation.clone(),
             )
             .is_err()
         {
@@ -429,6 +457,7 @@ impl ParkHost {
             id,
             Pending {
                 engine,
+                generation,
                 transaction,
                 revision,
                 event,
@@ -610,7 +639,7 @@ impl ParkHost {
                 p.event.device.get(),
                 p.event.registration_revision,
                 now_ms,
-                self.initialization.clone(),
+                p.generation.clone(),
             ) {
                 Ok(staged) => {
                     let effect = format!("wake:{}", digest(&staged.call_id));

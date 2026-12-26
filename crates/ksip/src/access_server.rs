@@ -261,9 +261,44 @@ struct Owner {
     devices: device::Store,
     sent_failures: u64,
     committed: u64,
+    reload: Option<AccessReload>,
+}
+
+struct AccessReload {
+    manager: ksip::generation::Manager,
+    controller: crate::reload::Controller,
 }
 
 impl Owner {
+    /// Publish only verified candidates before reading another access event.
+    fn poll_reload(&mut self, logger: &Logger) -> Result<(), Failure> {
+        let Some(reload) = &mut self.reload else {
+            return Ok(());
+        };
+        let live = self
+            .parking
+            .as_ref()
+            .map_or_else(Vec::new, |owner| owner.live_generations());
+        if reload
+            .controller
+            .poll_with(&mut reload.manager, &live, logger)
+            .is_some()
+        {
+            let generation = reload.manager.active();
+            // A failed installation is fatal rather than routing a mixture of
+            // generations after publication.
+            self.policy
+                .set_generation(generation.clone())
+                .map_err(|_| "registration generation rejected")?;
+            if let Some(calls) = &mut self.calls {
+                calls.set_generation(generation.clone())?;
+            }
+            if let Some(parking) = &mut self.parking {
+                parking.set_generation(generation)?;
+            }
+        }
+        Ok(())
+    }
     fn with_parking(
         &mut self,
         logger: &Logger,
@@ -346,10 +381,19 @@ impl Owner {
                 message,
             } => {
                 let reject = |code, reason| message.local_response(code, reason).ok();
+                let generation = match self.policy.generation() {
+                    Ok(generation) => generation,
+                    Err(_) => {
+                        if let Some(bytes) = reject(503, "Service Unavailable") {
+                            self.send(id, bytes);
+                        }
+                        return Ok(());
+                    }
+                };
                 let result = if let Some(mobile) = &mut self.mobile {
                     match mobile.prepare(&message, secure, now) {
                         Ok(meta) if !meta.has_wake() || self.parking.is_some() => {
-                            let result = self.upstream.begin(
+                            let result = self.upstream.begin_pinned(
                                 upstream::Ingress {
                                     flow: id,
                                     peer,
@@ -361,6 +405,7 @@ impl Owner {
                                     mobile_device: meta.mobile_device,
                                 },
                                 now,
+                                generation.clone(),
                             );
                             if let Ok(Begin::Pending(tx)) = result {
                                 mobile
@@ -382,7 +427,7 @@ impl Owner {
                                     push::contact::BindingAction::Wildcard
                                 ) =>
                         {
-                            self.upstream.begin(
+                            self.upstream.begin_pinned(
                                 upstream::Ingress {
                                     flow: id,
                                     peer,
@@ -394,6 +439,7 @@ impl Owner {
                                     mobile_device: None,
                                 },
                                 now,
+                                generation,
                             )
                         }
                         _ => Err(upstream::Error::Denied),
@@ -421,13 +467,14 @@ impl Owner {
                 revision,
                 deadline_ms,
                 request,
+                generation,
             } => {
                 let deadline = start + Duration::from_millis(deadline_ms);
-                if self
-                    .policy
-                    .submit(id, revision, &request, deadline)
-                    .is_err()
-                {
+                if generation.is_none_or(|generation| {
+                    self.policy
+                        .submit_with_generation(id, revision, &request, deadline, generation)
+                        .is_err()
+                }) {
                     self.deny(id, revision);
                 }
             }
@@ -449,6 +496,7 @@ impl Owner {
         start: Instant,
         logger: &Logger,
     ) -> Result<(), Failure> {
+        self.poll_reload(logger)?;
         let now = start.elapsed().as_millis() as u64;
         let wall = wall_time()?;
         for flow in self.flows.reap() {
@@ -624,7 +672,7 @@ pub fn run(
         secrets::EnvSecrets::load(profile).map_err(|_| "invalid access secret reference")?;
     let mobile =
         mobile::Mobile::new(profile, &secret).map_err(|_| "invalid mobile publication settings")?;
-    let parking =
+    let mut parking =
         park_host::ParkHost::new(config, &secret, runtime.clone(), initialization.clone())?;
     let snapshot = secrets::Snapshot::load(path, profile, wall_time()?)
         .map_err(|_| "invalid access credential snapshot")?;
@@ -685,9 +733,10 @@ pub fn run(
         snapshot,
     )
     .map_err(|_| "invalid access transaction configuration")?;
-    let calls = (!profile.dial_users.is_empty())
+    let mut calls = (!profile.dial_users.is_empty())
         .then(|| call_path::CallPath::new(config, runtime.clone(), initialization.clone()))
         .transpose()?;
+    let initial = ksip::generation::Generation::new(runtime.clone(), initialization.clone());
     let policy = policy::PolicyWorker::new(policy::Config {
         runtime,
         initialization,
@@ -698,6 +747,37 @@ pub fn run(
         grant: true,
     })
     .map_err(|_| "access policy initialization failed")?;
+    policy
+        .set_generation(initial.clone())
+        .map_err(|_| "access generation unavailable")?;
+    if let Some(calls) = &mut calls {
+        calls.set_generation(initial.clone())?;
+    }
+    if let Some(parking) = &mut parking {
+        parking.set_generation(initial.clone())?;
+    }
+    let reload = if let Some(config) = &config.reload {
+        let signal = Arc::new(AtomicBool::new(false));
+        signal_hook::flag::register(signal_hook::consts::SIGHUP, signal.clone())?;
+        logger.emit(
+            Level::Info,
+            "SIP",
+            None,
+            "Routing generation activated",
+            &[("generation", initial.id.into())],
+        );
+        Some(AccessReload {
+            manager: ksip::generation::Manager::new(initial.clone()),
+            controller: crate::reload::Controller::new(
+                config.clone(),
+                initial.init.clone(),
+                signal,
+                initial,
+            ),
+        })
+    } else {
+        None
+    };
     let mut owner = Owner {
         parking,
         pbx: profile.upstream,
@@ -717,6 +797,7 @@ pub fn run(
             .map_err(|_| "invalid device capacity")?,
         sent_failures: 0,
         committed: 0,
+        reload,
     };
     let listeners = WebSocketServers::start(
         config.websocket.as_ref().ok_or("missing access listener")?,
