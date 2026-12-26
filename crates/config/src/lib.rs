@@ -169,6 +169,8 @@ pub struct RegistrarConfig {
     pub nonce_ttl_seconds: u32,
     pub advertised: SocketAddr,
     pub persistence: Option<RegistrarPersistence>,
+    /// Direct authenticated UDP only; source flow is never persisted.
+    pub received_udp: bool,
 }
 
 /// Host-only snapshot settings. Generation is an independent trusted boot fence.
@@ -388,6 +390,8 @@ struct RawRegistrar {
     nonce_ttl_seconds: u32,
     advertised: SocketAddr,
     persistence: Option<RegistrarPersistence>,
+    #[serde(default)]
+    received_udp: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -656,6 +660,7 @@ fn load_registrar(
             nonce_ttl_seconds: setting.nonce_ttl_seconds,
             advertised,
             persistence: setting.persistence,
+            received_udp: setting.received_udp,
         })
     }
 }
@@ -985,6 +990,26 @@ impl Config {
         if raw.registrar.is_some() && (raw.proxy.is_some() || csharp_clock) {
             return Err(ConfigError("incompatible registrar configuration"));
         }
+        if raw.registrar.as_ref().is_some_and(|r| r.received_udp)
+            && (raw
+                .registrar
+                .as_ref()
+                .is_some_and(|r| r.persistence.is_some())
+                || raw.websocket.is_some()
+                || raw.stream.is_some()
+                || raw.outbound.is_some()
+                || raw.access.is_some()
+                || raw.reload.is_some()
+                || raw.services.is_some()
+                || raw.media.is_some()
+                || raw.dispatcher.is_some()
+                || raw.cdr.is_some()
+                || raw.routing.allow_edits)
+        {
+            return Err(ConfigError(
+                "incompatible received UDP registrar configuration",
+            ));
+        }
         if raw
             .registrar
             .as_ref()
@@ -1238,6 +1263,43 @@ mod outbound_tests {
 #[cfg(test)]
 mod durable_config_tests {
     use super::*;
+    #[test]
+    fn received_udp_is_opt_in_and_rejects_mixed_profiles() {
+        let dir = std::env::temp_dir().join(format!("ksip-received-config-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("users.ha1"), "alice:sip.lab.invalid:3ebb10d34efb8026740b4762f71a19367e06e4a78bafc98ffe2db7a640aef5fc\n").unwrap();
+        std::fs::write(dir.join("router.wasm"), b"synthetic component").unwrap();
+        let base = "[server]\nlisten='127.0.0.1:5060'\nworkers=1\nqueue_capacity=8\n[routing]\ncomponent='router.wasm'\n[application]\ndomain='sip.lab.invalid'\n[registrar]\ncredentials='users.ha1'\nnonce_ttl_seconds=30\nadvertised='127.0.0.1:5060'\n";
+        let path = dir.join("server.toml");
+        std::fs::write(&path, base).unwrap();
+        assert!(!Config::load(&path).unwrap().registrar.unwrap().received_udp);
+        let enabled = format!("{base}received_udp=true\n");
+        std::fs::write(&path, &enabled).unwrap();
+        let config = Config::load(&path).unwrap();
+        assert!(config.registrar.unwrap().received_udp);
+        assert!(
+            !String::from_utf8(config.config_json)
+                .unwrap()
+                .contains("received_udp")
+        );
+        for extra in [
+            "\n[websocket]\nws_listen='127.0.0.1:8080'\n",
+            "\n[registrar.persistence]\ndirectory='/tmp/ksip-private'\nkey_ref='env:KSIP_STATE_KEY'\nexpected_generation=0\nallowed=[{aor='sip:alice@sip.lab.invalid',contact='sip:alice@127.0.0.1:5061'}]\n",
+        ] {
+            std::fs::write(&path, format!("{enabled}{extra}")).unwrap();
+            assert!(Config::load(&path).is_err());
+        }
+        std::fs::write(
+            &path,
+            enabled.replace(
+                "component='router.wasm'",
+                "component='router.wasm'\nallow_edits=true",
+            ),
+        )
+        .unwrap();
+        assert!(Config::load(&path).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn durable_profile_is_opt_in_and_requires_scoped_numeric_contacts() {
         let good = "credentials='users.ha1'\nnonce_ttl_seconds=30\nadvertised='127.0.0.1:5060'\n[persistence]\ndirectory='/tmp/ksip-private'\nkey_ref='env:KSIP_STATE_KEY'\nexpected_generation=0\nallowed=[{aor='sip:alice@sip.lab.invalid',contact='sip:alice@127.0.0.1:5061'}]";

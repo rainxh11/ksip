@@ -318,11 +318,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .and_then(|config| {
             config.registrar.as_ref().map(|registrar| {
-                registration::Server::new(
+                let mut server = registration::Server::new(
                     config.domain.clone(),
                     registrar.credentials.clone(),
                     registrar.nonce_ttl_seconds,
-                )
+                )?;
+                if registrar.received_udp {
+                    server.enable_received_udp()?;
+                }
+                Ok::<_, &'static str>(server)
             })
         })
         .transpose()?;
@@ -1149,6 +1153,11 @@ fn service_broker(state: &mut LoopState) {
     }
 }
 fn service_worker_completions(state: &mut LoopState) {
+    let received_udp = state
+        .config
+        .as_ref()
+        .and_then(|c| c.registrar.as_ref())
+        .is_some_and(|r| r.received_udp);
     #[cfg(feature = "dns-pin")]
     let dns_expiry = state.dns_expiry;
     let LoopState {
@@ -1264,7 +1273,43 @@ fn service_worker_completions(state: &mut LoopState) {
                     drive_actions(engine, dispatch, socket, actions, now, proxy_send_errors);
                     continue;
                 }
-                let actions = if let Some(admission) = result.admission.as_ref() {
+                let actions = if let Some(admission) = result.admission.as_ref()
+                    && received_udp
+                {
+                    let proof = registrar.as_mut().and_then(|registrar| {
+                        registrar.received_udp_proof(
+                            &admission.source_aor,
+                            &admission.source_contact,
+                            result.peer,
+                            &admission.recipient_aor,
+                            result.generation.id,
+                            clock_start.elapsed().as_secs(),
+                        )
+                    });
+                    match (proof, result.decision) {
+                        (Some(proof), proxy::WorkDecision::Location(uri)) => engine
+                            .complete_registered_received(
+                                result.id,
+                                result.revision,
+                                &uri,
+                                &proof,
+                                now,
+                            ),
+                        (Some(_), proxy::WorkDecision::Native(decision)) => {
+                            engine.complete_route(result.id, result.revision, decision, now)
+                        }
+                        (Some(_), _) => engine.complete_route(
+                            result.id,
+                            result.revision,
+                            ksip_transaction::RouteDecision::Failed,
+                            now,
+                        ),
+                        (None, _) => {
+                            engine.abandon_pending(result.id, result.revision);
+                            Vec::new()
+                        }
+                    }
+                } else if let Some(admission) = result.admission.as_ref() {
                     let current = registrar.as_mut().and_then(|registrar| {
                         registrar.resolve_call(
                             &admission.source_aor,
@@ -2029,11 +2074,18 @@ fn ingress_loop(state: &mut LoopState) {
                     if let (Some(registrar), Some(config)) = (registrar.as_mut(), config.as_ref())
                         && matches!(message.start_line(), ksip_sip::StartLine::Request { method, .. } if method == "INVITE")
                     {
-                        let fields = match message.location_invite(&config.domain, peer) {
+                        let received_udp =
+                            config.registrar.as_ref().is_some_and(|r| r.received_udp);
+                        let fields = match if received_udp {
+                            message.location_invite_received(&config.domain, peer)
+                        } else {
+                            message.location_invite(&config.domain, peer)
+                        } {
                             Ok(fields) => fields,
                             Err(ksip_sip::RegisterError::Malformed) => continue,
                             Err(ksip_sip::RegisterError::Unauthorized) => {
                                 if let Ok(response) = message.local_response(403, "Forbidden")
+                                    && (!received_udp || response.len() <= size)
                                     && socket.send_to(&response, peer).is_err()
                                 {
                                     *proxy_send_errors = proxy_send_errors.saturating_add(1);
@@ -2049,6 +2101,7 @@ fn ingress_loop(state: &mut LoopState) {
                             now_seconds,
                         ) {
                             if let Ok(response) = message.local_response(403, "Forbidden")
+                                && (!received_udp || response.len() <= size)
                                 && socket.send_to(&response, peer).is_err()
                             {
                                 *proxy_send_errors = proxy_send_errors.saturating_add(1);
@@ -2060,6 +2113,7 @@ fn ingress_loop(state: &mut LoopState) {
                             .is_none()
                         {
                             if let Ok(response) = message.local_response(404, "Not Found")
+                                && (!received_udp || response.len() <= size)
                                 && socket.send_to(&response, peer).is_err()
                             {
                                 *proxy_send_errors = proxy_send_errors.saturating_add(1);
@@ -2072,8 +2126,21 @@ fn ingress_loop(state: &mut LoopState) {
                             recipient_aor: fields.recipient_aor,
                         };
                         let now = elapsed_ms(*clock_start);
-                        let outcome =
-                            engine.receive_registered(message.clone(), peer, admission, now);
+                        let outcome = if received_udp {
+                            let Some(proof) = registrar.received_udp_proof(
+                                &admission.source_aor,
+                                &admission.source_contact,
+                                peer,
+                                &admission.recipient_aor,
+                                generations.active().id,
+                                now_seconds,
+                            ) else {
+                                continue;
+                            };
+                            engine.receive_registered_received(message.clone(), proof, now)
+                        } else {
+                            engine.receive_registered(message.clone(), peer, admission, now)
+                        };
                         if outcome.handled {
                             *proxy_received = proxy_received.saturating_add(1);
                             if *proxy_received == 1 || proxy_received.is_multiple_of(1024) {
