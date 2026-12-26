@@ -462,6 +462,9 @@ mod tests {
     fn cfg() -> AccessConfig {
         use ksip_config::{AccessAccount, IntrospectionConfig};
         AccessConfig {
+            dial_users: vec![],
+            ws_advertised: None,
+            wss_advertised: None,
             advertised: "127.0.0.1:5060".parse().unwrap(),
             upstream: "127.0.0.1:5062".parse().unwrap(),
             allowed_sip_domain: "sip.lab.invalid".into(),

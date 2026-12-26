@@ -98,6 +98,9 @@ mod tests {
         fs::write(&path, r#"{"version":1,"created_at_unix":1000,"accounts":[{"username":"alice.t1","password":"synthetic-password"}]}"#).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let config = AccessConfig {
+            dial_users: vec![],
+            ws_advertised: None,
+            wss_advertised: None,
             advertised: "127.0.0.1:5060".parse().unwrap(),
             upstream: "127.0.0.1:5062".parse().unwrap(),
             allowed_sip_domain: "sip.lab.invalid".into(),

@@ -11,6 +11,11 @@ use std::{
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessConfig {
+    /// Explicitly dialable local extensions. Empty disables outbound calls.
+    #[serde(default)]
+    pub dial_users: Vec<String>,
+    pub ws_advertised: Option<SocketAddr>,
+    pub wss_advertised: Option<SocketAddr>,
     pub advertised: SocketAddr,
     pub upstream: SocketAddr,
     pub allowed_sip_domain: String,
@@ -48,6 +53,7 @@ pub struct IntrospectionConfig {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PushConfig {
+    pub journal_path: std::path::PathBuf,
     pub endpoint: SocketAddr,
     pub hmac_secret_ref: String,
     pub timeout_ms: u64,
@@ -149,6 +155,24 @@ impl AccessConfig {
                 "cleartext websocket requires an isolated listener",
             ));
         }
+        for (listener, advertised) in [(ws, self.ws_advertised), (wss, self.wss_advertised)] {
+            if advertised.is_some_and(|a| listener.is_none() || !private_endpoint(a))
+                || (!self.dial_users.is_empty() && listener.is_some() && advertised.is_none())
+            {
+                return Err(ConfigError("invalid access call route"));
+            }
+        }
+        let mut dial = HashSet::new();
+        if self.dial_users.len() > 256
+            || self.dial_users.iter().any(|user| {
+                user.is_empty()
+                    || user.len() > 32
+                    || !user.bytes().all(|b| b.is_ascii_digit())
+                    || !dial.insert(user)
+            })
+        {
+            return Err(ConfigError("invalid access dial users"));
+        }
         let i = &self.introspection;
         if !private_endpoint(i.endpoint)
             || !i.trusted_isolated_network
@@ -169,6 +193,15 @@ impl AccessConfig {
         let mut endpoints = vec![self.upstream, self.advertised, i.endpoint];
         if let Some(p) = &self.push {
             if !private_endpoint(p.endpoint)
+                || !p.journal_path.is_absolute()
+                || p.journal_path.file_name().is_none()
+                || p.journal_path
+                    .components()
+                    .any(|part| matches!(part, Component::ParentDir))
+                || self
+                    .accounts
+                    .windows(2)
+                    .any(|pair| pair[0].tenant_code != pair[1].tenant_code)
                 || !p.trusted_isolated_network
                 || !secret_reference(&p.hmac_secret_ref)
                 || !(1..=5_000).contains(&p.timeout_ms)
@@ -229,6 +262,8 @@ impl AccessConfig {
 mod tests {
     use super::*;
     const GOOD: &str = r#"
+dial_users = ['11', '12', '13']
+ws_advertised = '127.0.0.1:8080'
 advertised = '127.0.0.1:5060'
 upstream = '127.0.0.1:5062'
 allowed_sip_domain = 'sip.lab.invalid'
@@ -252,6 +287,7 @@ audience = 'api-client'
 timeout_ms = 2000
 trusted_isolated_network = true
 [push]
+journal_path = '/var/lib/ksip/registration.log'
 endpoint = '127.0.0.1:8082'
 hmac_secret_ref = 'env:KSIP_PUSH_KEY'
 timeout_ms = 2000
@@ -275,6 +311,11 @@ trusted_isolated_network = true
     #[test]
     fn rejects_unsafe_fields_and_untrusted_networks() {
         for bad in [
+            GOOD.replace("ws_advertised = '127.0.0.1:8080'", ""),
+            GOOD.replace("127.0.0.1:8080", "0.0.0.0:8080"),
+            GOOD.replace("'11', '12'", "'11', '11'"),
+            GOOD.replace("'11', '12'", "'11', '1@x'"),
+            GOOD.replace("/var/lib/ksip/registration.log", "../journal.log"),
             GOOD.replace("127.0.0.1:5062", "8.8.8.8:5062"),
             GOOD.replace("127.0.0.1:8081", "127.0.0.1:5060"),
             GOOD.replace("127.0.0.1:8082", "127.0.0.1:8081"),
