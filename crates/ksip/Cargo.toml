@@ -26,3 +26,4 @@ httparse = "=1.10.1"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
 ring = "=0.17.14"
+digest_auth = "=0.4.0"
