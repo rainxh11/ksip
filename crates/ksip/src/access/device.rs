@@ -8,6 +8,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 static NEXT_DEVICE: AtomicU64 = AtomicU64::new(1);
+/// Maximum offline identity retention after disconnect, in caller seconds.
+const IDENTITY_RETENTION: u64 = 24 * 60 * 60;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DeviceRef(NonZeroU64);
@@ -36,6 +38,8 @@ pub struct Claim<'a> {
 pub struct DeviceProof {
     pub event: DeviceEvent,
     pub flow: NonZeroU64,
+    /// Current registrar-validated contact; do not log or persist as a credential.
+    pub contact: String,
 }
 #[derive(Clone)]
 struct Entry {
@@ -43,8 +47,9 @@ struct Entry {
     aor: String,
     device_key: String,
     contact: String,
-    flow: NonZeroU64,
+    flow: Option<NonZeroU64>,
     expires_at: u64,
+    identity_expires_at: u64,
     revision: u64,
     registration_revision: u64,
 }
@@ -80,7 +85,9 @@ impl Store {
         })
     }
     /// Validate against already committed registrar state while the caller holds
-    /// its owner boundary. With a candidate clone, publish both clones together.
+    /// its owner boundary. The caller must authenticate and authorize the exact
+    /// tenant, AoR and stable device key. With a candidate clone, publish both
+    /// clones together.
     pub fn confirm(
         &mut self,
         now: u64,
@@ -112,7 +119,12 @@ impl Store {
             .find(|b| b.binding.uri == contact && b.metadata.flow_id == Some(flow))
             .ok_or(Error::Stale)?;
         let expiry = binding.binding.expires_at;
-        self.entries.retain(|_, entry| entry.expires_at > now);
+        let identity_expires_at = now
+            .checked_add(IDENTITY_RETENTION)
+            .ok_or(Error::Unavailable)?
+            .max(expiry);
+        self.entries
+            .retain(|_, entry| entry.identity_expires_at > now);
         let existing = self
             .entries
             .iter()
@@ -137,8 +149,9 @@ impl Store {
                 aor: aor.to_owned(),
                 device_key: device_key.to_owned(),
                 contact: contact.to_owned(),
-                flow,
+                flow: Some(flow),
                 expires_at: expiry,
+                identity_expires_at,
                 revision,
                 registration_revision,
             },
@@ -181,7 +194,7 @@ impl Store {
                     && e.aor == aor
                     && e.device_key == device_key
                     && e.contact == contact
-                    && e.flow == flow
+                    && e.flow == Some(flow)
             })
             .map(|(id, _)| *id);
         let Some(device) = id else {
@@ -201,8 +214,48 @@ impl Store {
             active: false,
         }))
     }
-    /// Remove all device references owned by a disconnected flow. The caller
-    /// stages this together with registrar invalidation and publishes events later.
+    /// Revoke an identity even while disconnected. The caller must authorize the
+    /// exact tenant, AoR and device key before invoking this host-only operation.
+    pub fn revoke(
+        &mut self,
+        now: u64,
+        tenant: &str,
+        aor: &str,
+        device_key: &str,
+    ) -> Result<Option<DeviceEvent>, Error> {
+        if now < self.last_now || !valid(tenant, 128) || !valid(aor, 512) || !valid(device_key, 256)
+        {
+            return Err(Error::Invalid);
+        }
+        let found = self
+            .entries
+            .iter()
+            .find(|(_, entry)| {
+                entry.identity_expires_at > now
+                    && entry.tenant == tenant
+                    && entry.aor == aor
+                    && entry.device_key == device_key
+            })
+            .map(|(id, entry)| (*id, entry.registration_revision));
+        let Some((device, registration_revision)) = found else {
+            self.last_now = now;
+            return Ok(None);
+        };
+        let revision = self.revision.checked_add(1).ok_or(Error::Unavailable)?;
+        self.entries.remove(&device);
+        self.revision = revision;
+        self.last_now = now;
+        Ok(Some(DeviceEvent {
+            tenant: tenant.to_owned(),
+            aor: aor.to_owned(),
+            device,
+            revision,
+            registration_revision,
+            active: false,
+        }))
+    }
+    /// Deactivate a disconnected flow but retain its bounded stable identities.
+    /// The caller stages this with registrar invalidation and publishes events later.
     pub fn invalidate_flow(
         &mut self,
         now: u64,
@@ -212,23 +265,37 @@ impl Store {
         if now < self.last_now {
             return Err(Error::Invalid);
         }
+        let offline_expiry = now
+            .checked_add(IDENTITY_RETENTION)
+            .ok_or(Error::Unavailable)?;
         let affected: Vec<_> = self
             .entries
             .iter()
-            .filter(|(_, e)| e.flow == flow)
+            .filter(|(_, e)| e.flow == Some(flow) && e.identity_expires_at > now)
             .map(|(id, e)| (*id, e.clone()))
             .collect();
         self.revision
             .checked_add(affected.len() as u64)
             .ok_or(Error::Unavailable)?;
+        let mut revisions = Vec::with_capacity(affected.len());
+        for (_, entry) in &affected {
+            revisions.push(
+                registrar
+                    .snapshot(now, &entry.aor, None)
+                    .map_err(|_| Error::Stale)?
+                    .revision,
+            );
+        }
+        self.entries
+            .retain(|_, entry| entry.identity_expires_at > now);
         let mut events = Vec::with_capacity(affected.len());
-        for (device, entry) in affected {
-            let registration_revision = registrar
-                .snapshot(now, &entry.aor, None)
-                .map_err(|_| Error::Stale)?
-                .revision;
+        for ((device, entry), registration_revision) in affected.into_iter().zip(revisions) {
             self.revision += 1;
-            self.entries.remove(&device);
+            let retained = self.entries.get_mut(&device).ok_or(Error::Stale)?;
+            retained.flow = None;
+            retained.identity_expires_at = offline_expiry;
+            retained.revision = self.revision;
+            retained.registration_revision = registration_revision;
             events.push(DeviceEvent {
                 tenant: entry.tenant,
                 aor: entry.aor,
@@ -254,12 +321,14 @@ impl Store {
             return Err(Error::Stale);
         }
         let entry = self.entries.get(&event.device).ok_or(Error::Stale)?;
+        let flow = entry.flow.ok_or(Error::Stale)?;
         if entry.tenant != event.tenant
             || entry.aor != event.aor
             || entry.revision != event.revision
             || entry.registration_revision != event.registration_revision
             || entry.expires_at <= now
-            || !flow_live(entry.flow)
+            || entry.identity_expires_at <= now
+            || !flow_live(flow)
         {
             return Err(Error::Stale);
         }
@@ -268,23 +337,23 @@ impl Store {
             .map_err(|_| Error::Stale)?;
         if !snapshot.bindings.iter().any(|b| {
             b.binding.uri == entry.contact
-                && b.metadata.flow_id == Some(entry.flow)
+                && b.metadata.flow_id == Some(flow)
                 && b.binding.expires_at == entry.expires_at
         }) {
             return Err(Error::Stale);
         }
-        let flow = entry.flow;
         self.last_now = now;
         Ok(DeviceProof {
             event: event.clone(),
             flow,
+            contact: entry.contact.clone(),
         })
     }
     pub fn expire(&mut self, now: u64) -> Result<(), Error> {
         if now < self.last_now {
             return Err(Error::Invalid);
         }
-        self.entries.retain(|_, e| e.expires_at > now);
+        self.entries.retain(|_, e| e.identity_expires_at > now);
         self.last_now = now;
         Ok(())
     }
@@ -431,5 +500,150 @@ mod tests {
             store.recheck(1, &first, &mut registrar, |_| true),
             Err(Error::Stale)
         ));
+    }
+    #[test]
+    fn disconnected_identity_reconnects_only_with_fresh_scoped_registration() {
+        let a = "sip:a@lab.invalid";
+        let b = "sip:b@lab.invalid";
+        let contact = "sip:a@device.invalid";
+        let old_flow = NonZeroU64::new(111).unwrap();
+        let new_flow = NonZeroU64::new(112).unwrap();
+        let mut registrar = Registrar::new(Limits::default(), &[a, b]).unwrap();
+        let rev = register(&mut registrar, a, contact, old_flow, 1, 1);
+        let mut store = Store::new(4).unwrap();
+        let original = store
+            .confirm(
+                1,
+                claim("t", a, "key", contact, old_flow),
+                rev,
+                &mut registrar,
+            )
+            .unwrap();
+        registrar.invalidate_flow(2, old_flow).unwrap();
+        let closed = store.invalidate_flow(2, old_flow, &mut registrar).unwrap();
+        assert_eq!(closed.len(), 1);
+        assert!(!closed[0].active);
+        assert!(closed[0].device == original.device);
+        assert!(closed[0].revision > original.revision);
+        assert!(matches!(
+            store.recheck(2, &original, &mut registrar, |_| true),
+            Err(Error::Stale)
+        ));
+        assert!(matches!(
+            store.recheck(2, &closed[0], &mut registrar, |_| true),
+            Err(Error::Stale)
+        ));
+        assert!(
+            store
+                .invalidate_flow(2, old_flow, &mut registrar)
+                .unwrap()
+                .is_empty()
+        );
+        let new_rev = register(&mut registrar, a, contact, new_flow, 2, 3);
+        let revived = store
+            .confirm(
+                3,
+                claim("t", a, "key", contact, new_flow),
+                new_rev,
+                &mut registrar,
+            )
+            .unwrap();
+        assert!(revived.device == original.device);
+        let proof = store
+            .recheck(3, &revived, &mut registrar, |flow| flow == new_flow)
+            .unwrap();
+        assert_eq!(proof.contact, contact);
+        assert_eq!(proof.flow, new_flow);
+        assert!(matches!(
+            store.recheck(3, &original, &mut registrar, |_| true),
+            Err(Error::Stale)
+        ));
+        let other_tenant = store
+            .confirm(
+                3,
+                claim("other", a, "key", contact, new_flow),
+                new_rev,
+                &mut registrar,
+            )
+            .unwrap();
+        let other_key = store
+            .confirm(
+                3,
+                claim("t", a, "different", contact, new_flow),
+                new_rev,
+                &mut registrar,
+            )
+            .unwrap();
+        assert!(other_tenant.device != original.device);
+        assert!(other_key.device != original.device);
+        let b_rev = register(&mut registrar, b, contact, new_flow, 1, 3);
+        let other_aor = store
+            .confirm(
+                3,
+                claim("t", b, "key", contact, new_flow),
+                b_rev,
+                &mut registrar,
+            )
+            .unwrap();
+        assert!(other_aor.device != original.device);
+    }
+    #[test]
+    fn inactive_identity_is_quota_bounded_expiring_and_revocable() {
+        let a = "sip:a@lab.invalid";
+        let contact = "sip:a@device.invalid";
+        let flow = NonZeroU64::new(221).unwrap();
+        let mut registrar = Registrar::new(Limits::default(), &[a]).unwrap();
+        let rev = register(&mut registrar, a, contact, flow, 1, 1);
+        let mut store = Store::new(1).unwrap();
+        let original = store
+            .confirm(1, claim("t", a, "key", contact, flow), rev, &mut registrar)
+            .unwrap();
+        registrar.invalidate_flow(2, flow).unwrap();
+        store.invalidate_flow(2, flow, &mut registrar).unwrap();
+        assert!(store.revoke(2, "other", a, "key").unwrap().is_none());
+        let removed = store.revoke(2, "t", a, "key").unwrap().unwrap();
+        assert!(removed.device == original.device && !removed.active);
+        let next_flow = NonZeroU64::new(222).unwrap();
+        let rev = register(&mut registrar, a, contact, next_flow, 2, 3);
+        let next = store
+            .confirm(
+                3,
+                claim("t", a, "key", contact, next_flow),
+                rev,
+                &mut registrar,
+            )
+            .unwrap();
+        assert!(next.device != original.device);
+        registrar.invalidate_flow(4, next_flow).unwrap();
+        store.invalidate_flow(4, next_flow, &mut registrar).unwrap();
+        let new_flow = NonZeroU64::new(223).unwrap();
+        let rev = register(&mut registrar, a, contact, new_flow, 3, 4);
+        assert!(matches!(
+            store.confirm(
+                4,
+                claim("t", a, "different", contact, new_flow),
+                rev,
+                &mut registrar
+            ),
+            Err(Error::Full)
+        ));
+        store.expire(4 + IDENTITY_RETENTION).unwrap();
+        let fresh = register(
+            &mut registrar,
+            a,
+            contact,
+            new_flow,
+            4,
+            4 + IDENTITY_RETENTION,
+        );
+        let replaced = store
+            .confirm(
+                4 + IDENTITY_RETENTION,
+                claim("t", a, "key", contact, new_flow),
+                fresh,
+                &mut registrar,
+            )
+            .unwrap();
+        assert!(replaced.device != next.device);
     }
 }
