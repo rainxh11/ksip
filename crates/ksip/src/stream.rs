@@ -2,20 +2,53 @@
 use ksip_config::StreamConfig;
 use ksip_sip::StartLine;
 use ksip_transport::connection::{
-    Connection, Limits, Listener, VerifiedServerConfig, server_config_pem,
+    Connection, Limits, Listener, PollEvent, VerifiedServerConfig, server_config_pem,
 };
 use ksip_transport::framing::StreamEvent;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc::{self, Receiver, SyncSender, TryRecvError},
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const MAX_CONNECTIONS_PER_LISTENER: usize = 64;
 const MAX_MESSAGES_PER_CONNECTION: usize = 256;
+
+/// Events are serialized on the native transaction owner, not on peer workers.
+pub enum ProxyEvent {
+    Open {
+        id: u64,
+        peer: SocketAddr,
+        tls: bool,
+        output: SyncSender<Vec<u8>>,
+        alive: Arc<AtomicBool>,
+    },
+    Message {
+        id: u64,
+        peer: SocketAddr,
+        tls: bool,
+        message: ksip_sip::Message,
+    },
+}
+
+pub struct ProxyInput {
+    receiver: Receiver<ProxyEvent>,
+}
+impl ProxyInput {
+    pub fn try_recv(&self) -> Option<ProxyEvent> {
+        self.receiver.try_recv().ok()
+    }
+}
+
+#[derive(Clone)]
+struct ProxySender {
+    sender: SyncSender<ProxyEvent>,
+    next_id: Arc<AtomicU64>,
+}
 
 /// Owns acceptor threads; caller sets the shared stop flag before joining.
 pub struct StreamServers {
@@ -24,6 +57,27 @@ pub struct StreamServers {
 }
 impl StreamServers {
     pub fn start(config: &StreamConfig, stopping: Arc<AtomicBool>) -> io::Result<Self> {
+        Self::start_inner(config, stopping, None)
+    }
+    pub fn start_proxy(
+        config: &StreamConfig,
+        stopping: Arc<AtomicBool>,
+    ) -> io::Result<(Self, ProxyInput)> {
+        let (sender, receiver) = mpsc::sync_channel(256);
+        let proxy = ProxySender {
+            sender,
+            next_id: Arc::new(AtomicU64::new(1)),
+        };
+        Ok((
+            Self::start_inner(config, stopping, Some(proxy))?,
+            ProxyInput { receiver },
+        ))
+    }
+    fn start_inner(
+        config: &StreamConfig,
+        stopping: Arc<AtomicBool>,
+        proxy: Option<ProxySender>,
+    ) -> io::Result<Self> {
         let limits = Limits {
             max_connections: MAX_CONNECTIONS_PER_LISTENER,
             ..Limits::default()
@@ -54,9 +108,10 @@ impl StreamServers {
         let mut threads = Vec::new();
         for (listener, tls) in listeners {
             let worker_stop = Arc::clone(&stopping);
+            let proxy = proxy.clone();
             match thread::Builder::new()
                 .name("ksip-stream-accept".into())
-                .spawn(move || accept_loop(listener, tls, worker_stop))
+                .spawn(move || accept_loop(listener, tls, worker_stop, proxy))
             {
                 Ok(handle) => threads.push(handle),
                 Err(error) => {
@@ -80,7 +135,12 @@ impl StreamServers {
     }
 }
 
-fn accept_loop(listener: Listener, tls: Option<VerifiedServerConfig>, stopping: Arc<AtomicBool>) {
+fn accept_loop(
+    listener: Listener,
+    tls: Option<VerifiedServerConfig>,
+    stopping: Arc<AtomicBool>,
+    proxy: Option<ProxySender>,
+) {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
     while !stopping.load(Ordering::Acquire) {
         let mut i = 0;
@@ -102,9 +162,10 @@ fn accept_loop(listener: Listener, tls: Option<VerifiedServerConfig>, stopping: 
             Ok(Some(connection)) => {
                 let tls = tls.clone();
                 let stopping = Arc::clone(&stopping);
+                let proxy = proxy.clone();
                 if let Ok(handle) = thread::Builder::new()
                     .name("ksip-stream-peer".into())
-                    .spawn(move || serve(connection, tls, stopping))
+                    .spawn(move || serve(connection, tls, stopping, proxy))
                 {
                     workers.push(handle);
                 }
@@ -118,7 +179,13 @@ fn accept_loop(listener: Listener, tls: Option<VerifiedServerConfig>, stopping: 
     }
 }
 
-fn serve(mut connection: Connection, tls: Option<VerifiedServerConfig>, stopping: Arc<AtomicBool>) {
+fn serve(
+    mut connection: Connection,
+    tls: Option<VerifiedServerConfig>,
+    stopping: Arc<AtomicBool>,
+    proxy: Option<ProxySender>,
+) {
+    let is_tls = tls.is_some();
     let expected_transport = if let Some(config) = tls {
         match connection.into_tls_server(config) {
             Ok(secured) => connection = secured,
@@ -128,6 +195,10 @@ fn serve(mut connection: Connection, tls: Option<VerifiedServerConfig>, stopping
     } else {
         "TCP"
     };
+    if let Some(proxy) = proxy {
+        serve_proxy(connection, expected_transport, is_tls, stopping, proxy);
+        return;
+    }
     for _ in 0..MAX_MESSAGES_PER_CONNECTION {
         if stopping.load(Ordering::Acquire) {
             break;
@@ -159,6 +230,83 @@ fn serve(mut connection: Connection, tls: Option<VerifiedServerConfig>, stopping
             Ok(None) | Err(_) => break,
         }
     }
+}
+
+fn serve_proxy(
+    mut connection: Connection,
+    expected: &str,
+    tls: bool,
+    stopping: Arc<AtomicBool>,
+    proxy: ProxySender,
+) {
+    let Ok(peer) = connection.peer_addr() else {
+        return;
+    };
+    let Ok(id) = proxy
+        .next_id
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |id| id.checked_add(1))
+    else {
+        return;
+    };
+    let alive = Arc::new(AtomicBool::new(true));
+    let (output, writes) = mpsc::sync_channel::<Vec<u8>>(16);
+    if proxy
+        .sender
+        .try_send(ProxyEvent::Open {
+            id,
+            peer,
+            tls,
+            output,
+            alive: Arc::clone(&alive),
+        })
+        .is_err()
+    {
+        return;
+    }
+    let mut messages = 0;
+    while !stopping.load(Ordering::Acquire) && messages < MAX_MESSAGES_PER_CONNECTION {
+        match writes.try_recv() {
+            Ok(bytes) => {
+                if connection.write_frame(&bytes).is_err() {
+                    break;
+                }
+            }
+            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Empty) => {}
+        }
+        match connection.poll_event(Duration::from_millis(20)) {
+            Ok(PollEvent::Event(StreamEvent::KeepAlive)) | Ok(PollEvent::Pending) => {}
+            Ok(PollEvent::Event(StreamEvent::Message(message))) => {
+                messages += 1;
+                let Ok(fields) = message.transaction_fields() else {
+                    break;
+                };
+                if !fields.via.transport.eq_ignore_ascii_case(expected) {
+                    break;
+                }
+                let decision = crate::process_message(&message);
+                if let Some(response) = decision.response {
+                    if connection.write_frame(&response).is_err() {
+                        break;
+                    }
+                } else if !matches!(message.start_line(), StartLine::Request { uri, .. } if uri == "sip:health@localhost")
+                    && proxy
+                        .sender
+                        .try_send(ProxyEvent::Message {
+                            id,
+                            peer,
+                            tls,
+                            message,
+                        })
+                        .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(PollEvent::Closed) | Err(_) => break,
+        }
+    }
+    alive.store(false, Ordering::Release);
 }
 
 #[cfg(test)]

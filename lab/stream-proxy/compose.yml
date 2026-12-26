@@ -1,0 +1,51 @@
+services:
+  certificates:
+    image: ksip-dev:0.2.2
+    command: ["sh", "/fixtures/certgen.sh"]
+    network_mode: none
+    volumes:
+      - ../stream:/fixtures:ro
+      - cert-server:/server
+      - cert-client:/client
+  tcp-server:
+    image: ksip-dev:0.2.2
+    command: ["/cache/forge-target/debug/ksip", "--config", "/config/tcp.toml"]
+    volumes:
+      - ksip-stream-target:/cache/forge-target:ro
+      - ../../artifacts/proxy.wasm:/config/router.wasm:ro
+      - ./tcp.toml:/config/tcp.toml:ro
+    networks:
+      lab: {ipv4_address: 172.29.87.10}
+  tls-server:
+    image: ksip-dev:0.2.2
+    command: ["/cache/forge-target/debug/ksip", "--config", "/config/tls.toml"]
+    depends_on:
+      certificates: {condition: service_completed_successfully}
+    volumes:
+      - ksip-stream-target:/cache/forge-target:ro
+      - cert-server:/config
+      - ../../artifacts/proxy.wasm:/config/router.wasm:ro
+      - ./tls.toml:/config/tls.toml:ro
+    networks:
+      lab: {ipv4_address: 172.29.87.12, aliases: [ksip.lab.invalid]}
+  upstream:
+    image: ksip-dev:0.2.2
+    command: ["python3", "/lab/upstream.py"]
+    volumes: ["./:/lab:ro"]
+    networks:
+      lab: {ipv4_address: 172.29.87.11}
+  probe:
+    image: ksip-dev:0.2.2
+    command: ["python3", "/lab/probe.py"]
+    volumes: ["./:/lab:ro", "cert-client:/certs:ro"]
+    networks:
+      lab: {ipv4_address: 172.29.87.20}
+volumes:
+  cert-server:
+  cert-client:
+  ksip-stream-target: {external: true}
+networks:
+  lab:
+    internal: true
+    ipam:
+      config: [{subnet: 172.29.87.0/24}]

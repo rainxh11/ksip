@@ -228,7 +228,16 @@ fn evaluate(policy: &Policy, job: &Job) -> WorkDecision {
             request_uri: uri.clone(),
             source_address: job.peer.to_string(),
             listener: policy.listener.to_string(),
-            protocol: Transport::Udp,
+            protocol: match job
+                .message
+                .transaction_fields()
+                .ok()
+                .map(|fields| fields.via.transport.to_ascii_uppercase())
+            {
+                Some(transport) if transport == "TCP" => Transport::Tcp,
+                Some(transport) if transport == "TLS" => Transport::Tls,
+                _ => Transport::Udp,
+            },
             transaction_id: Some(job.id.to_string()),
             revision: job.revision,
         },

@@ -125,6 +125,7 @@ impl Engine {
         let original = primary.original.clone();
         let key = primary.key.clone();
         let source = primary.source;
+        let source_reliable = primary.source_reliable;
         let generation = primary.generation;
         let cached = primary.cached.clone();
         let mut actions =
@@ -143,6 +144,7 @@ impl Engine {
             key,
             original,
             source,
+            source_reliable,
             destination: Some(alternate),
             admission: None,
             branch,
@@ -364,7 +366,7 @@ impl Engine {
                     .iter_mut()
                     .find(|t| t.id == self.forks[index].primary)
                 {
-                    tx.server_retransmit = Some(now.saturating_add(T1));
+                    tx.server_retransmit = (!tx.source_reliable).then_some(now.saturating_add(T1));
                     tx.server_interval = T1;
                 }
                 actions.push(Action::Send {

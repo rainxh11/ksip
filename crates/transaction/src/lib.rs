@@ -117,6 +117,7 @@ pub struct Outcome {
 struct Key {
     branch: String,
     sent_by: String,
+    transport: String,
     method: String,
     cseq: u32,
     call_id: String,
@@ -125,12 +126,16 @@ struct Key {
 impl Key {
     fn from(message: &Message) -> Option<Self> {
         let f = message.transaction_fields().ok()?;
-        if !f.via.transport.eq_ignore_ascii_case("UDP") {
+        if !["UDP", "TCP", "TLS"]
+            .iter()
+            .any(|transport| f.via.transport.eq_ignore_ascii_case(transport))
+        {
             return None;
         }
         Some(Self {
             branch: f.via.branch.into(),
             sent_by: f.via.sent_by.to_ascii_lowercase(),
+            transport: f.via.transport.to_ascii_uppercase(),
             method: f.cseq_method.into(),
             cseq: f.cseq_number,
             call_id: f.call_id.into(),
@@ -140,6 +145,7 @@ impl Key {
     fn matches_invite(&self, invite: &Key) -> bool {
         self.branch == invite.branch
             && self.sent_by == invite.sent_by
+            && self.transport == invite.transport
             && self.cseq == invite.cseq
             && self.call_id == invite.call_id
             && self.from_tag == invite.from_tag
@@ -182,6 +188,7 @@ struct Transaction {
     key: Key,
     original: Message,
     source: SocketAddr,
+    source_reliable: bool,
     destination: Option<SocketAddr>,
     admission: Option<RegisteredAdmission>,
     branch: String,
@@ -654,7 +661,7 @@ impl Engine {
                 tx.cached = Some(bytes.clone());
                 tx.last_status = Some(500);
                 tx.deadline = now.saturating_add(LIFETIME);
-                tx.server_retransmit = Some(now.saturating_add(T1));
+                tx.server_retransmit = (!tx.source_reliable).then_some(now.saturating_add(T1));
                 actions.push(Action::Send { peer, bytes });
             }
             if !tx.media_deleted
@@ -836,6 +843,9 @@ impl Engine {
         let Some(key) = Key::from(message) else {
             return false;
         };
+        if key.transport != "UDP" {
+            return false;
+        }
         match message.start_line() {
             StartLine::Response { .. } => self.transactions.iter().any(|t| {
                 t.destination == Some(peer)
@@ -866,11 +876,47 @@ impl Engine {
 
     /// Accept a parsed datagram at a monotonic time in milliseconds.
     pub fn receive(&mut self, message: Message, peer: SocketAddr, now: u64) -> Outcome {
+        if !message
+            .transaction_fields()
+            .is_ok_and(|fields| fields.via.transport.eq_ignore_ascii_case("UDP"))
+        {
+            return unhandled();
+        }
+        self.receive_transport(message, peer, now)
+    }
+    /// Receive on a reliable flow whose ownership and peer admission are checked by the host.
+    pub fn receive_stream(
+        &mut self,
+        message: Message,
+        peer: SocketAddr,
+        now: u64,
+        tls: bool,
+    ) -> Outcome {
+        let expected = if tls { "TLS" } else { "TCP" };
+        if !message
+            .transaction_fields()
+            .is_ok_and(|fields| fields.via.transport.eq_ignore_ascii_case(expected))
+        {
+            return unhandled();
+        }
+        self.receive_transport(message, peer, now)
+    }
+    fn receive_transport(&mut self, message: Message, peer: SocketAddr, now: u64) -> Outcome {
         let mut due = self.expire_dialogs(now);
         let mut outcome = self.receive_inner(message, peer, now);
         due.append(&mut outcome.actions);
         outcome.actions = due;
         outcome
+    }
+    /// A host must retain a disconnected stream's lease while native state references its peer.
+    pub fn references_peer(&self, peer: SocketAddr) -> bool {
+        self.transactions
+            .iter()
+            .any(|tx| tx.source == peer || tx.destination == Some(peer))
+            || self
+                .dialogs
+                .iter()
+                .any(|dialog| dialog.caller == peer || dialog.peer == peer)
     }
     fn receive_inner(&mut self, message: Message, peer: SocketAddr, now: u64) -> Outcome {
         if Some(peer) != self.config.trusted_ingress
@@ -1019,7 +1065,8 @@ impl Engine {
                             tx.last_status = Some(487);
                             tx.deadline = now.saturating_add(LIFETIME);
                             tx.retransmit = None;
-                            tx.server_retransmit = Some(now.saturating_add(T1));
+                            tx.server_retransmit =
+                                (!tx.source_reliable).then_some(now.saturating_add(T1));
                             actions.push(Action::Send { peer, bytes });
                         }
                     } else {
@@ -1354,6 +1401,7 @@ impl Engine {
             id,
             generation,
             revision: 1,
+            source_reliable: key.transport != "UDP",
             key,
             original: message.clone(),
             source: peer,
@@ -1500,7 +1548,7 @@ impl Engine {
             tx.deadline = now.saturating_add(LIFETIME);
             tx.revision = tx.revision.saturating_add(1);
             if status >= 300 && tx.key.method == "INVITE" {
-                tx.server_retransmit = Some(now.saturating_add(T1));
+                tx.server_retransmit = (!tx.source_reliable).then_some(now.saturating_add(T1));
             }
             vec![Action::Send { peer, bytes }]
         };
@@ -1866,7 +1914,7 @@ impl Engine {
                     tx.media_cleanup_at = Some(tx.deadline);
                 }
                 if tx.key.method == "INVITE" && status >= 300 {
-                    tx.server_retransmit = Some(now.saturating_add(T1));
+                    tx.server_retransmit = (!tx.source_reliable).then_some(now.saturating_add(T1));
                 }
             }
             if let Some(ack) = ack
@@ -2027,7 +2075,8 @@ impl Engine {
                         tx.cached = Some(bytes.clone());
                         tx.last_status = Some(504);
                         tx.deadline = now.saturating_add(LIFETIME);
-                        tx.server_retransmit = Some(now.saturating_add(T1));
+                        tx.server_retransmit =
+                            (!tx.source_reliable).then_some(now.saturating_add(T1));
                         actions.push(Action::Send { peer, bytes });
                     }
                     if !tx.media_deleted
@@ -2054,7 +2103,7 @@ impl Engine {
                     tx.cached = Some(bytes.clone());
                     tx.last_status = Some(504);
                     tx.deadline = now.saturating_add(LIFETIME);
-                    tx.server_retransmit = Some(now.saturating_add(T1));
+                    tx.server_retransmit = (!tx.source_reliable).then_some(now.saturating_add(T1));
                     actions.push(Action::Send { peer, bytes });
                     return true;
                 }
@@ -2101,7 +2150,8 @@ impl Engine {
                         tx.deadline = now.saturating_add(LIFETIME);
                         tx.retransmit = None;
                         if tx.key.method == "INVITE" {
-                            tx.server_retransmit = Some(now.saturating_add(T1));
+                            tx.server_retransmit =
+                                (!tx.source_reliable).then_some(now.saturating_add(T1));
                         }
                         if group.is_some_and(|g| !g.complete && !g.terminal(tx.id)) {
                             timeouts.push((tx.id, peer, bytes));

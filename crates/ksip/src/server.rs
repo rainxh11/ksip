@@ -8,7 +8,7 @@ use ksip::{
 use ksip_sip::ParseLimits;
 use std::{
     cell::{Cell, RefCell},
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     net::{SocketAddr, UdpSocket},
     path::PathBuf,
     sync::{
@@ -261,11 +261,21 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
     // Start stream listeners only after all other fallible server initialization.
-    let stream_servers = config
-        .as_ref()
-        .and_then(|config| config.stream.as_ref())
-        .map(|stream| ksip::stream::StreamServers::start(stream, Arc::clone(&stopping)))
-        .transpose()?;
+    let (stream_servers, stream_input) = match config.as_ref().and_then(|c| c.stream.as_ref()) {
+        Some(stream) if engine.is_some() && config.as_ref().is_some_and(|c| c.proxy.is_some()) => {
+            let (servers, input) =
+                ksip::stream::StreamServers::start_proxy(stream, Arc::clone(&stopping))?;
+            (Some(servers), Some(input))
+        }
+        Some(stream) => (
+            Some(ksip::stream::StreamServers::start(
+                stream,
+                Arc::clone(&stopping),
+            )?),
+            None,
+        ),
+        None => (None, None),
+    };
     let registrar_received = 0_u64;
     let registrar_send_errors = 0_u64;
     let clock_start = Instant::now();
@@ -297,6 +307,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         media_failures: Cell::new(0),
         registrar,
         stream_servers,
+        stream_input,
+        stream_flows: RefCell::new(HashMap::new()),
         logger,
         clock_start,
         registrar_received,
@@ -328,6 +340,8 @@ struct LoopState {
     media_failures: Cell<u64>,
     registrar: Option<registration::Server>,
     stream_servers: Option<ksip::stream::StreamServers>,
+    stream_input: Option<ksip::stream::ProxyInput>,
+    stream_flows: RefCell<HashMap<SocketAddr, StreamFlow>>,
     logger: Logger,
     clock_start: Instant,
     registrar_received: u64,
@@ -337,6 +351,12 @@ struct LoopState {
     proxy_input_burst: usize,
     admission: ksip::admission::Admission,
     metrics: Metrics,
+}
+struct StreamFlow {
+    id: u64,
+    tls: bool,
+    output: std::sync::mpsc::SyncSender<Vec<u8>>,
+    alive: Arc<AtomicBool>,
 }
 fn service_reload(state: &mut LoopState) {
     if let (Some(reload), Some(generations), Some(engine)) = (
@@ -365,6 +385,7 @@ fn service_timers(state: &mut LoopState) {
             media: state.media.as_ref(),
             logger: &state.logger,
             media_failures: &state.media_failures,
+            stream_flows: &state.stream_flows,
         };
         drive_actions(
             engine,
@@ -408,6 +429,7 @@ fn service_media(state: &mut LoopState) {
         media: Some(media),
         logger: &state.logger,
         media_failures: &state.media_failures,
+        stream_flows: &state.stream_flows,
     };
     for completion in completions {
         let actions = complete_media(engine, completion, now);
@@ -471,6 +493,7 @@ fn service_broker(state: &mut LoopState) {
         socket,
         clock_start,
         proxy_send_errors,
+        stream_flows,
         ..
     } = state;
     let (Some(engine), Some(workers), Some(generations), Some(services)) = (
@@ -488,6 +511,7 @@ fn service_broker(state: &mut LoopState) {
         media: media.as_ref(),
         logger,
         media_failures,
+        stream_flows,
     };
     let now = elapsed_ms(*clock_start);
     let actions = engine.tick(now);
@@ -576,6 +600,7 @@ fn service_worker_completions(state: &mut LoopState) {
         clock_start,
         proxy_send_errors,
         proxy_input_burst,
+        stream_flows,
         ..
     } = state;
     if let (Some(engine), Some(workers), Some(generations)) = (
@@ -590,6 +615,7 @@ fn service_worker_completions(state: &mut LoopState) {
             media: media.as_ref(),
             logger,
             media_failures,
+            stream_flows,
         };
         // Service queued datagrams, including CANCEL, before policy results.
 
@@ -786,6 +812,94 @@ fn resolve_upstream(
     Ok(started + Duration::from_secs(pin.expires_at))
 }
 
+fn service_streams(state: &mut LoopState) {
+    let (Some(input), Some(engine), Some(workers), Some(generations)) = (
+        state.stream_input.as_ref(),
+        state.engine.as_mut(),
+        state.proxy_workers.as_ref(),
+        state.generations.as_ref(),
+    ) else {
+        return;
+    };
+    state
+        .stream_flows
+        .borrow_mut()
+        .retain(|peer, flow| flow.alive.load(Ordering::Acquire) || engine.references_peer(*peer));
+    for _ in 0..32 {
+        let Some(event) = input.try_recv() else {
+            break;
+        };
+        match event {
+            ksip::stream::ProxyEvent::Open {
+                id,
+                peer,
+                tls,
+                output,
+                alive,
+            } => {
+                let allowed = state
+                    .config
+                    .as_ref()
+                    .and_then(|c| c.proxy.as_ref())
+                    .is_some_and(|p| {
+                        p.trusted_ingress == peer && p.upstream != peer && p.group.is_none()
+                    })
+                    && state.media.is_none()
+                    && state.services.is_none()
+                    && state.registrar.is_none();
+                let mut flows = state.stream_flows.borrow_mut();
+                if allowed
+                    && flows.len() < 128
+                    && !flows.contains_key(&peer)
+                    && !engine.references_peer(peer)
+                {
+                    flows.insert(
+                        peer,
+                        StreamFlow {
+                            id,
+                            tls,
+                            output,
+                            alive,
+                        },
+                    );
+                }
+            }
+            ksip::stream::ProxyEvent::Message {
+                id,
+                peer,
+                tls,
+                message,
+            } => {
+                let allowed = state.stream_flows.borrow().get(&peer).is_some_and(|flow| {
+                    flow.id == id && flow.tls == tls && flow.alive.load(Ordering::Acquire)
+                });
+                if !allowed {
+                    continue;
+                }
+                let now = elapsed_ms(state.clock_start);
+                let outcome = engine.receive_stream(message, peer, now, tls);
+                let dispatch = Dispatch {
+                    workers,
+                    generations,
+                    reload: state.reload.as_ref(),
+                    media: state.media.as_ref(),
+                    logger: &state.logger,
+                    media_failures: &state.media_failures,
+                    stream_flows: &state.stream_flows,
+                };
+                drive_actions(
+                    engine,
+                    dispatch,
+                    &state.socket,
+                    outcome.actions,
+                    now,
+                    &mut state.proxy_send_errors,
+                );
+            }
+        }
+    }
+}
+
 fn ingress_loop(state: &mut LoopState) {
     let mut buffer = [0_u8; 65535];
     let limits = ParseLimits::default();
@@ -801,6 +915,7 @@ fn ingress_loop(state: &mut LoopState) {
         service_media(state);
         service_broker(state);
         service_worker_completions(state);
+        service_streams(state);
         let received = state.socket.recv_from(&mut buffer);
         service_reload(state);
         let LoopState {
@@ -824,11 +939,15 @@ fn ingress_loop(state: &mut LoopState) {
             proxy_received,
             proxy_input_burst,
             admission,
+            stream_flows,
             metrics,
             ..
         } = &mut *state;
         match received {
             Ok((size, peer)) => {
+                if stream_flows.borrow().contains_key(&peer) {
+                    continue;
+                }
                 if engine.is_some() {
                     *proxy_input_burst = proxy_input_burst.saturating_add(1);
                 }
@@ -903,6 +1022,7 @@ fn ingress_loop(state: &mut LoopState) {
                         media: media.as_ref(),
                         logger,
                         media_failures,
+                        stream_flows,
                     };
                     let now = elapsed_ms(*clock_start);
                     let outcome = engine.receive(message.clone(), peer, now);
@@ -1355,6 +1475,7 @@ struct Dispatch<'a> {
     media: Option<&'a RefCell<ksip::media::Coordinator>>,
     logger: &'a Logger,
     media_failures: &'a Cell<u64>,
+    stream_flows: &'a RefCell<HashMap<SocketAddr, StreamFlow>>,
 }
 fn drive_actions(
     engine: &mut ksip_transaction::Engine,
@@ -1431,7 +1552,22 @@ fn drive_actions(
                 }
             }
             ksip_transaction::Action::Send { peer, bytes } => {
-                if socket.send_to(&bytes, peer).is_err() {
+                let flows = dispatch.stream_flows.borrow();
+                let failed = if let Some(flow) = flows.get(&peer) {
+                    // Reverse-leg requests need a stream Via and transport-aware
+                    // client transaction. Until then, fail closed on that path.
+                    let is_response =
+                        ksip_sip::Message::parse_datagram(&bytes, &ParseLimits::default())
+                            .is_ok_and(|message| {
+                                matches!(message.start_line(), ksip_sip::StartLine::Response { .. })
+                            });
+                    !is_response
+                        || !flow.alive.load(Ordering::Acquire)
+                        || flow.output.try_send(bytes).is_err()
+                } else {
+                    socket.send_to(&bytes, peer).is_err()
+                };
+                if failed {
                     *send_errors = send_errors.saturating_add(1);
                 }
             }
