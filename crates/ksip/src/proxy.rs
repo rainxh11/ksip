@@ -1,7 +1,7 @@
 //! Bounded asynchronous policy evaluation for native proxy transactions.
 use crate::generation::Generation;
-use ksip_runtime::{Decision, Header, Metadata, Request, Suspension, Transport};
-use ksip_sip::{Message, StartLine};
+use ksip_runtime::{Decision, Header, Metadata, ProxyProposal, Request, Suspension, Transport};
+use ksip_sip::{Message, ParseLimits, StartLine};
 use ksip_transaction::{RegisteredAdmission, RouteDecision, TransactionId};
 use std::{
     net::SocketAddr,
@@ -65,6 +65,7 @@ pub struct WorkerConfig {
     pub target_domain: String,
     pub group: Option<ksip_config::Group>,
     pub services: bool,
+    pub allow_edits: bool,
     pub workers: usize,
     pub capacity: usize,
 }
@@ -83,6 +84,7 @@ impl Workers {
             target_domain,
             group,
             services,
+            allow_edits,
             workers,
             capacity,
         } = config;
@@ -93,6 +95,7 @@ impl Workers {
             target_domain,
             group,
             services,
+            allow_edits,
         });
         let stats = Arc::new(Stats::default());
         let (tx, jobs) = mpsc::sync_channel::<Job>(capacity);
@@ -195,6 +198,7 @@ struct Policy {
     target_domain: String,
     group: Option<ksip_config::Group>,
     services: bool,
+    allow_edits: bool,
 }
 fn evaluate(policy: &Policy, job: &Job) -> WorkDecision {
     let failed = || WorkDecision::Native(RouteDecision::Failed);
@@ -251,6 +255,11 @@ fn evaluate(policy: &Policy, job: &Job) -> WorkDecision {
             .collect(),
         body: job.message.body().to_vec(),
     };
+    // The trusted standalone profile evaluates once with invocation-private
+    // edits. Services and local registrar admission retain their existing APIs.
+    if policy.allow_edits && !policy.services && job.admission.is_none() && job.resume.is_none() {
+        return evaluate_edited_relay(policy, job, &user, request);
+    }
     let decision = if policy.services {
         if job.admission.is_some()
             || job.fallback.is_some()
@@ -307,6 +316,125 @@ fn evaluate(policy: &Policy, job: &Job) -> WorkDecision {
             &policy.target_domain,
             policy.group.as_ref(),
         ))
+    }
+}
+/// Reconstruct a bounded candidate; it remains untrusted until the native
+/// transaction owner revalidates the header overlay, body, URI and generation.
+fn edited_message(policy: &Policy, job: &Job, request: Request) -> Option<Message> {
+    let StartLine::Request { method, .. } = job.message.start_line() else {
+        return None;
+    };
+    let transport = job.message.transaction_fields().ok()?.via.transport;
+    let protocol_matches = if transport.eq_ignore_ascii_case("TCP") {
+        matches!(&request.metadata.protocol, Transport::Tcp)
+    } else if transport.eq_ignore_ascii_case("TLS") {
+        matches!(&request.metadata.protocol, Transport::Tls)
+    } else {
+        transport.eq_ignore_ascii_case("UDP")
+            && matches!(&request.metadata.protocol, Transport::Udp)
+    };
+    if !protocol_matches
+        || request.metadata.method != *method
+        || request.metadata.source_address != job.peer.to_string()
+        || request.metadata.listener != policy.listener.to_string()
+        || request.metadata.revision != job.revision
+        || request.metadata.transaction_id.as_deref() != Some(job.id.to_string().as_str())
+        || request.headers.len() > ParseLimits::default().max_headers
+        || request.metadata.request_uri.len() > ParseLimits::default().max_uri_bytes
+        || !ksip_sip::valid_uri(&request.metadata.request_uri, method)
+    {
+        return None;
+    }
+    let mut wire = format!("{} {} SIP/2.0\r\n", method, request.metadata.request_uri).into_bytes();
+    for header in &request.headers {
+        if header.name.is_empty()
+            || header.name.len() > 256
+            || !header
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-.!%*_+`'~".contains(&b))
+            || header
+                .value
+                .iter()
+                .any(|b| (*b < 32 && *b != b'\t') || *b == 127)
+        {
+            return None;
+        }
+        let added = header
+            .name
+            .len()
+            .checked_add(header.value.len())?
+            .checked_add(4)?;
+        if wire.len().checked_add(added)? > ParseLimits::default().max_message_bytes {
+            return None;
+        }
+        wire.extend_from_slice(header.name.as_bytes());
+        wire.extend_from_slice(b": ");
+        wire.extend_from_slice(&header.value);
+        wire.extend_from_slice(b"\r\n");
+    }
+    if wire.len().checked_add(request.body.len())?.checked_add(2)?
+        > ParseLimits::default().max_message_bytes
+    {
+        return None;
+    }
+    wire.extend_from_slice(b"\r\n");
+    wire.extend_from_slice(&request.body);
+    Message::parse_datagram(&wire, &ParseLimits::default()).ok()
+}
+fn evaluate_edited_relay(policy: &Policy, job: &Job, user: &str, request: Request) -> WorkDecision {
+    let source_uri = format!("sip:{user}@{}", policy.domain);
+    let target_uri = format!("sip:{user}@{}", policy.target_domain);
+    let proposed = job.executor.runtime.invoke_for_proxy_with_staged_edits(
+        &job.executor.init,
+        request,
+        |edited_uri, target| {
+            if target.listener.is_some() || (edited_uri != source_uri && edited_uri != target_uri) {
+                return false;
+            }
+            target.uri == target_uri
+                || policy.group.as_ref().is_some_and(|group| {
+                    target.uri == format!("sip:{user}@{}", group.serial_domain)
+                        || target.uri == format!("sip:{user}@{}", group.parallel_domain)
+                })
+        },
+    );
+    match proposed {
+        Ok(Ok(ProxyProposal::Decision(decision))) => WorkDecision::Native(translate(
+            decision,
+            user,
+            &policy.target_domain,
+            policy.group.as_ref(),
+        )),
+        Ok(Ok(ProxyProposal::Relay { target, request })) => {
+            let Some(candidate) = edited_message(policy, job, request) else {
+                return WorkDecision::Native(RouteDecision::Failed);
+            };
+            let decision = translate(
+                Decision::Relay(target),
+                user,
+                &policy.target_domain,
+                policy.group.as_ref(),
+            );
+            match decision {
+                RouteDecision::Relay { uri } if candidate == job.message => {
+                    WorkDecision::Native(RouteDecision::Relay { uri })
+                }
+                RouteDecision::Relay { uri } => WorkDecision::Native(RouteDecision::EditedRelay {
+                    uri,
+                    edited: ksip_transaction::edited_relay::StagedRequest(candidate),
+                    generation: job.generation.id,
+                }),
+                fork @ RouteDecision::Fork { .. } if candidate == job.message => {
+                    WorkDecision::Native(fork)
+                }
+                _ => WorkDecision::Native(RouteDecision::Failed),
+            }
+        }
+        Err(ksip_runtime::ProxyFailure::GuestTrap) if job.fallback.is_some() => {
+            WorkDecision::GuestTrap
+        }
+        _ => WorkDecision::Native(RouteDecision::Failed),
     }
 }
 fn registered_decision(decision: Decision, recipient_user: &str) -> WorkDecision {
@@ -564,6 +692,7 @@ mod tests {
             target_domain: "asterisk-a.invalid".into(),
             group: None,
             services: true,
+            allow_edits: false,
         };
         let now = Instant::now();
         let mut job = Job {
@@ -587,6 +716,126 @@ mod tests {
         assert!(matches!(
             evaluate(&policy, &job),
             WorkDecision::Suspend { .. }
+        ));
+    }
+    #[test]
+    #[ignore = "requires the pinned host conformance component"]
+    fn real_guest_staged_relay_commits_once_through_native_owner() {
+        use ksip_runtime::{Initialization, Runtime};
+        use ksip_transaction::{Action, Config, Engine};
+        let path =
+            std::env::var_os("KSIP_HOST_CONFORMANCE_COMPONENT").expect("component path required");
+        let component = std::fs::read(path).unwrap();
+        let runtime = Arc::new(Runtime::compile(&component).unwrap());
+        let init = Arc::new(Initialization {
+            generation: 1,
+            config_json: b"{}".to_vec(),
+            config_digest: "fixture".into(),
+            state_schema: 1,
+        });
+        let generation = Generation::new(runtime, init);
+        let peer: SocketAddr = "127.0.0.1:5061".parse().unwrap();
+        let listener: SocketAddr = "127.0.0.1:5060".parse().unwrap();
+        let destination: SocketAddr = "127.0.0.1:5070".parse().unwrap();
+        let raw = "INVITE sip:100@source.invalid SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5061;branch=z9hG4bK-guest\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:100@source.invalid>\r\nCall-ID: fixture\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:a@client.invalid>\r\nX-Remove: original\r\nX-Keep: original\r\nContent-Length: 0\r\n\r\n";
+        let message = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        let mut engine = Engine::new(Config {
+            advertised: listener,
+            trusted_ingress: peer,
+            upstream: destination,
+            alternate: None,
+            domain: "source.invalid".into(),
+            target_domain: "target.invalid".into(),
+            max_transactions: 8,
+        });
+        let actions = engine.receive(message.clone(), peer, 0).actions;
+        let (id, revision) = actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Route { id, revision, .. } => Some((*id, *revision)),
+                _ => None,
+            })
+            .unwrap();
+        let mut policy = Policy {
+            listener,
+            trusted: Some(peer),
+            domain: "source.invalid".into(),
+            target_domain: "target.invalid".into(),
+            group: None,
+            services: false,
+            allow_edits: true,
+        };
+        let now = Instant::now();
+        let mut job = Job {
+            id,
+            revision,
+            message,
+            peer,
+            queued_at: now,
+            started_at: now,
+            admission: None,
+            generation: Arc::clone(&generation),
+            executor: Arc::clone(&generation),
+            fallback: None,
+            resume: None,
+        };
+        let decision = match evaluate(&policy, &job) {
+            WorkDecision::Native(decision @ RouteDecision::EditedRelay { .. }) => decision,
+            _ => panic!("real guest proposal missing"),
+        };
+        let sent = engine.complete_route(id, revision, decision, 1);
+        let bytes = sent
+            .iter()
+            .find_map(|a| match a {
+                Action::Send { peer, bytes } if *peer == destination => Some(bytes),
+                _ => None,
+            })
+            .unwrap();
+        let forwarded = Message::parse_datagram(bytes, &ParseLimits::default()).unwrap();
+        assert!(
+            matches!(forwarded.start_line(),StartLine::Request{uri,..} if uri=="sip:100@target.invalid")
+        );
+        assert_eq!(
+            forwarded.header_values("x-policy-trace").next(),
+            Some("staged")
+        );
+        assert!(forwarded.header_values("x-remove").next().is_none());
+        assert_eq!(forwarded.header_values("x-keep").next(), Some("original"));
+        for method in [
+            "BADHDR",
+            "BADURI",
+            "BADHDRDENY",
+            "BADHDRDROP",
+            "BADTARGET",
+            "DROP",
+            "TRAP",
+        ] {
+            let wire = raw
+                .replacen("INVITE ", &format!("{method} "), 1)
+                .replace("CSeq: 1 INVITE", &format!("CSeq: 1 {method}"));
+            job.message =
+                Message::parse_datagram(wire.as_bytes(), &ParseLimits::default()).unwrap();
+            assert!(
+                matches!(
+                    evaluate(&policy, &job),
+                    WorkDecision::Native(RouteDecision::Failed)
+                ),
+                "{method}"
+            );
+        }
+        let wire = raw
+            .replacen("INVITE ", "DENY ", 1)
+            .replace("CSeq: 1 INVITE", "CSeq: 1 DENY");
+        job.message = Message::parse_datagram(wire.as_bytes(), &ParseLimits::default()).unwrap();
+        assert!(matches!(
+            evaluate(&policy, &job),
+            WorkDecision::Native(RouteDecision::Reply { status: 403, .. })
+        ));
+        policy.allow_edits = false;
+        job.message = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        assert!(matches!(
+            evaluate(&policy, &job),
+            WorkDecision::Native(RouteDecision::Failed)
         ));
     }
 }

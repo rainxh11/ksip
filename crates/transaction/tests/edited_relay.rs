@@ -137,6 +137,9 @@ fn protected_headers_and_unauthorized_uri_or_target_are_denied_atomically() {
             "X-Policy-Trace: staged",
             &format!("X-Policy-Trace: {}", "x".repeat(257)),
         ),
+        String::from_utf8(edited().serialize())
+            .unwrap()
+            .replace("Content-Length: 0\r\n\r\n", "Content-Length: 1\r\n\r\nx"),
     ] {
         let mut e = engine();
         let (id, rev) = pending(&mut e);

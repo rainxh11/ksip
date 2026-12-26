@@ -1,6 +1,8 @@
 # Native transaction edit profile
 
-The standalone trusted-ingress proxy can stage a guest relay proposal. The
+When `[routing].allow_edits = true` is explicitly configured, the standalone
+trusted-ingress proxy can stage a guest relay proposal. Edits remain disabled by
+default. The
 native transaction owner rechecks its transaction revision, pinned generation,
 source authorization, logical target and message before committing a send. The
 edited request URI must retain the authorized user and use the configured source
