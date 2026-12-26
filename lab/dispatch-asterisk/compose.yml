@@ -1,0 +1,47 @@
+services:
+  control-init:
+    build: {context: ../.., dockerfile: lab/dns/Dockerfile}
+    entrypoint: ["sh", "-c", "mkdir -p /control/operator && chown 10001:10001 /control/operator && chmod 700 /control/operator"]
+    volumes: ["dispatch-control:/control"]
+    network_mode: none
+  dns:
+    build: {context: ../.., dockerfile: lab/dns/Dockerfile}
+    entrypoint: ["python3", "/test/dns.py"]
+    volumes: ["./:/test:ro"]
+    networks: {lab: {ipv4_address: 172.29.95.53}}
+  a: &asterisk
+    image: andrius/asterisk:20.22.0_debian-trixie-amd64@sha256:f7a56d5fb95f5b3438654e538c975eac4228a58c95bc5195eda0970b01e2106d
+    environment: {ASTERISK_TERMINAL_OPTS: "-n"}
+    volumes:
+      - "./pjsip.conf:/etc/asterisk/pjsip.conf:ro"
+      - "./extensions.conf:/etc/asterisk/extensions.conf:ro"
+      - "./rtp.conf:/etc/asterisk/rtp.conf:ro"
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'core show uptime' | grep -q 'System uptime'"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks: {lab: {ipv4_address: 172.29.95.11}}
+  b:
+    <<: *asterisk
+    networks: {lab: {ipv4_address: 172.29.95.12}}
+  ksip:
+    image: ksip:dispatch
+    command: ["--config", "/test/server.toml"]
+    environment: {NO_COLOR: "1"}
+    volumes:
+      - "./server.toml:/test/server.toml:ro"
+      - "../../artifacts/proxy.wasm:/test/router.wasm:ro"
+      - "dispatch-control:/control"
+    networks: {lab: {ipv4_address: 172.29.95.10}}
+  probe:
+    build: {context: ../.., dockerfile: lab/dns/Dockerfile}
+    entrypoint: ["python3", "/test/probe.py"]
+    volumes: ["./:/test:ro", "dispatch-control:/control"]
+    networks: {lab: {ipv4_address: 172.29.95.20}}
+networks:
+  lab:
+    internal: true
+    ipam: {config: [{subnet: 172.29.95.0/24}]}
+volumes:
+  dispatch-control:
