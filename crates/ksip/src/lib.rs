@@ -2,6 +2,7 @@
 pub mod access;
 pub mod admission;
 pub mod app;
+pub mod cluster;
 #[cfg(feature = "dns-pin")]
 pub mod dispatcher;
 pub mod generation;
