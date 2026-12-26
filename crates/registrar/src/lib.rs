@@ -240,6 +240,41 @@ fn sorted_active(record: &Record, now: u64) -> Vec<Binding> {
     result
 }
 
+// This namespace cannot collide with validated SIP URI keys. Keys never leave
+// the repository; routing and persistence see the original binding URI.
+fn outbound_key(instance: &str, reg_id: u32) -> String {
+    format!("\0{reg_id}:{instance}")
+}
+
+fn sorted_routing(record: &Record, now: u64, method: Option<&str>) -> Vec<RoutingBinding> {
+    let mut result: Vec<_> = record
+        .contacts
+        .iter()
+        .filter_map(|(key, binding)| {
+            if binding.expires_at <= now {
+                return None;
+            }
+            let metadata = record.metadata.get(key).cloned().unwrap_or_default();
+            if method.is_some_and(|m| {
+                !metadata.methods.is_empty() && !metadata.methods.iter().any(|allowed| allowed == m)
+            }) {
+                return None;
+            }
+            Some(RoutingBinding {
+                binding: binding.clone(),
+                metadata,
+            })
+        })
+        .collect();
+    result.sort_by(|a, b| {
+        b.binding
+            .q
+            .cmp(&a.binding.q)
+            .then_with(|| a.binding.uri.cmp(&b.binding.uri))
+    });
+    result
+}
+
 impl Registrar {
     /// Configure a fixed exact-match local AoR allowlist, established by the host.
     pub fn new(limits: Limits, local_aors: &[&str]) -> Result<Self, Error> {
@@ -304,23 +339,7 @@ impl Registrar {
             return Err(Error::InvalidRequest);
         }
         let record = self.records.get(aor).ok_or(Error::InvalidIdentity)?;
-        let bindings = sorted_active(record, now)
-            .into_iter()
-            .filter_map(|binding| {
-                let metadata = record
-                    .metadata
-                    .get(&binding.uri)
-                    .cloned()
-                    .unwrap_or_default();
-                if method.is_some_and(|m| {
-                    !metadata.methods.is_empty()
-                        && !metadata.methods.iter().any(|allowed| allowed == m)
-                }) {
-                    return None;
-                }
-                Some(RoutingBinding { binding, metadata })
-            })
-            .collect();
+        let bindings = sorted_routing(record, now, method);
         let result = RegistrationSnapshot {
             revision: record.revision,
             bindings,
@@ -423,7 +442,7 @@ impl Registrar {
             }
         }
         let (next, bindings) = self
-            .stage(now, principal, req)
+            .stage(now, principal, req, None)
             .map_err(RegisterError::Registrar)?;
         let mut next = next;
         if let Some(record) = &mut next {
@@ -445,6 +464,74 @@ impl Registrar {
         self.last_now = now;
         Ok((response, event))
     }
+    /// Stage one direct-flow registration and prepare a response with its metadata.
+    /// The caller authenticates the current flow and supplies a canonical instance.
+    /// Removal carries the identity metadata even though its expiry is zero.
+    pub fn register_flow_with_metadata<T, E>(
+        &mut self,
+        now: u64,
+        principal: &str,
+        req: Registration,
+        metadata: BTreeMap<String, ContactMetadata>,
+        prepare: impl FnOnce(&[RoutingBinding]) -> Result<T, E>,
+    ) -> Result<(T, Option<CommittedRegistration>), RegisterError<E>> {
+        let items = match &req.updates {
+            Changes::Contacts(items) if items.len() <= 1 => items,
+            _ => return Err(RegisterError::Registrar(Error::InvalidRequest)),
+        };
+        let mut key = None;
+        if let Some(item) = items.first() {
+            if metadata.len() != 1 {
+                return Err(RegisterError::Registrar(Error::InvalidRequest));
+            }
+            let meta = metadata
+                .get(&item.uri)
+                .ok_or(RegisterError::Registrar(Error::InvalidRequest))?;
+            if !valid_metadata(meta)
+                || meta.flow_id.is_none()
+                || meta
+                    .flow_id
+                    .is_some_and(|id| item.flow.as_deref() != Some(id.get().to_string().as_str()))
+            {
+                return Err(RegisterError::Registrar(Error::InvalidRequest));
+            }
+            if let (Some(instance), Some(reg_id)) = (&meta.outbound_instance, meta.outbound_reg_id)
+            {
+                key = Some(outbound_key(instance, reg_id));
+            }
+        } else if !metadata.is_empty() {
+            return Err(RegisterError::Registrar(Error::InvalidRequest));
+        }
+        let aor = req.aor.clone();
+        let item_uri = items.first().map(|item| item.uri.clone());
+        let adding = items.first().is_some_and(|item| item.expires > 0);
+        let (mut next, _) = self
+            .stage(now, principal, req, key.as_deref())
+            .map_err(RegisterError::Registrar)?;
+        if let (Some(record), Some(uri)) = (&mut next, item_uri)
+            && adding
+        {
+            let meta = metadata.get(&uri).expect("validated metadata").clone();
+            record.metadata.insert(key.unwrap_or(uri), meta);
+        }
+        let record = match &next {
+            Some(record) => record,
+            None => self.records.get(&aor).expect("stage validates AoR"),
+        };
+        let bindings = sorted_routing(record, now, None);
+        let response = prepare(&bindings).map_err(RegisterError::Prepare)?;
+        let event = next.map(|record| {
+            let event = CommittedRegistration {
+                aor: aor.clone(),
+                revision: record.revision,
+            };
+            self.records.insert(aor, record);
+            event
+        });
+        self.last_now = now;
+        Ok((response, event))
+    }
+
     /// Atomically validate and apply a registration from an already authenticated identity.
     pub fn register(
         &mut self,
@@ -470,7 +557,7 @@ impl Registrar {
     ) -> Result<T, RegisterError<E>> {
         let aor = req.aor.clone();
         let (next, bindings) = self
-            .stage(now, principal, req)
+            .stage(now, principal, req, None)
             .map_err(RegisterError::Registrar)?;
         let response = prepare(&bindings).map_err(RegisterError::Prepare)?;
         if let Some(next) = next {
@@ -484,6 +571,7 @@ impl Registrar {
         now: u64,
         principal: &str,
         req: Registration,
+        identity_key: Option<&str>,
     ) -> Result<(Option<Record>, Vec<Binding>), Error> {
         if now < self.last_now {
             return Err(Error::ClockRegression);
@@ -543,9 +631,10 @@ impl Registrar {
                     {
                         return Err(Error::InvalidRequest);
                     }
-                    next.metadata.remove(&item.uri);
+                    let key = identity_key.unwrap_or(&item.uri).to_owned();
+                    next.metadata.remove(&key);
                     if item.expires == 0 {
-                        next.contacts.remove(&item.uri);
+                        next.contacts.remove(&key);
                         continue;
                     }
                     let expires_at = now
@@ -557,7 +646,7 @@ impl Registrar {
                         flow: item.flow,
                         expires_at,
                     };
-                    next.contacts.insert(item.uri, binding);
+                    next.contacts.insert(key, binding);
                 }
             }
         }
