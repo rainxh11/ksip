@@ -12,17 +12,67 @@ P5 specialist services require a deployment-specific review before inclusion.
 | Area | Source | Acceptance | Four groups |
 |---|---:|---:|---|
 | P0 protocol | 100% | 75% | UDP admission, reference replay, inbound TCP and mTLS, outbound streams and dialog affinity |
-| P0 host | 75% | 25% | Staged relay edits, typed event ABI, deployment conformance, sustained overload and fuzzing |
-| P1 dispatch and operations | 25% | 0% | Registry and probes, live selection and drain, topology and dialog events, CDR and admin |
-| P1 media | 50% | 0% | Branch reservations, WebRTC and codecs, early and late negotiation, real fork teardown and media |
+| P0 host | 100% | 75% | Staged relay edits, typed event ABI, deployment conformance, sustained overload and fuzzing |
+| P1 dispatch and operations | 50% | 50% | Registry and probes, live selection and drain, topology and dialog events, CDR and admin |
+| P1 media | 75% | 25% | Branch reservations, WebRTC and codecs, early and late negotiation, real fork teardown and media |
 | P2 access | 75% | 50% | WS and WSS flow transport, revisioned bindings, authenticated registration and NAT, persistent state and disconnect recovery |
 | P3 deferred calls | 75% | 0% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
-| P4 operations | 0% | 0% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
+| P4 operations | 50% | 0% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
 | Saylo | 25% | 25% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
-| **Total** | **53.125%** | **21.875%** | **17 source groups, 7 integrated groups** |
+| **Total** | **68.75%** | **37.5%** | **22 source groups, 12 integrated groups** |
 
 ## Evidence and boundaries
 
+- Orchestrator, clean `f5d477c` archive in Linux Docker. Forge v0.2.2
+  formatting, strict workspace Clippy and all-feature tests below exited 0.
+  439 tests passed and eight were ignored. This includes the dispatcher,
+  ownership, registrar snapshot and host integration. The outbox, SIP
+  transfers and extended fork lab came later.
+- Host and bindings owners, `e23ad82`, `2f6af00`, `61a5ea1`. The
+  [deployment gate](../lab/host-conformance/README.md) passed with a real
+  Wasmtime component, including trap isolation, rejected deployment and
+  active lease retention. The runtime suite passed 13/13. A new build of
+  the component from `f5d477c` matched the fixture byte for byte.
+  The guest-to-native test and `scripts/edited_relay_wire.py` passed on a
+  clean server with Docker networking disabled, including the stronger
+  `37d9a64` source check. Verified opt-in changes to a same-user URI,
+  bounded policy trace and removal headers, denial, retransmission,
+  CANCEL and ACK. All commands exited 0. Typed 0.2 events remain outside
+  this 0.1 deployment acceptance.
+- Dispatch owner, `f5d477c`. [Synthetic drain](../lab/dispatch-health/README.md)
+  kept the pending INVITE pinned during drain, selected the second target
+  and returned 503 when both were down. The two-Asterisk Docker lab ran
+  twice on a clean release image, each with seven INVITE 200 responses,
+  seven ACK sends and seven BYE 200 responses. Draining A preserved its
+  established dialog, new calls reached B, and A returned after restart.
+  No RTP was measured in this lab.
+- Media owner, `712f342` and `9dacb39`. [RTP flow gate](../lab/media/RTP_FLOW.md)
+  ran twice with a real RTPengine, exit 0, 3/3 tests. PCMA and PCMU passed
+  in both directions. After deleting a losing branch, the winner forwarded
+  50 packets each way and the loser forwarded zero. Final query confirmed
+  removal. These are native branch-control tests with synthetic endpoints
+  and a role-reversed late offer. Live SIP fork, ACK answer, browser ICE,
+  SRTP and decoded audio through RTPengine remain unverified.
+- Registrar owner, `07ce50d`. Forge registrar tests passed 23/23 including
+  six snapshot tests. Recovery skips dead transport proofs. Server restart
+  acceptance requires host storage and an independent generation fence.
+- Cluster and outbox owners, `b828019` and `bb2ebe0`. Six cluster tests and
+  eight outbox tests passed in Docker, exit 0. Node epochs, transaction
+  ownership and revision checks are in memory. The file-backed outbox
+  redelivers an uncertain acknowledgment under the same event ID. No
+  cross-process broker, durable fencing authority or production CDR sink
+  has passed acceptance.
+- Private Saylo edge, `04dbdce`. The orchestrator's Docker Forge workspace
+  gate passed 426 tests, seven ignored. The permanent address now rings a
+  unique authenticated foreground phone. The live trace shows 180 and
+  matching CANCEL, 487 and ACK on both legs. All six scenarios in the
+  first complete Android run failed. Android showed the contact-loading
+  placeholder and the runner could not identify the caller. Firebase
+  accepted two invite pushes after refreshing the isolated gateway's key,
+  but neither produced an observed wake. The parked requests timed out.
+  No acceptance credit for those calls. Follow-up `2ef603a` limits 480
+  replies for unconfigured mobile forks to the verified PBX and a known
+  tenant, with three host tests and strict Clippy passing.
 - Orchestrator, clean archive `a60d96a`. The three Forge commands below passed
   with exit 0, 415 tests passed and six ignored. The focused Docker suite
   `forge test --offline --locked -p ksip --features browser-edge --test ws_upstream`

@@ -9,12 +9,13 @@ over to the replacement roadmap. The current checkout no longer includes the
 CI workflow used for the earlier release.
 
 The orchestrator's latest [replacement ledger](docs/replacement-progress.md)
-credits 17 of 32 source groups (53.125%) and seven integrated groups (21.875%).
-The orchestrator's clean Docker Forge gate at `a60d96a` passed formatting,
-strict Clippy and 415 tests with six ignored, exit 0. The Saylo browser
-peers registered and decoded audio in both directions. Re-INVITE forwarding
-has a native fix in `0ec4343` pending fresh wire verification. No full
-Android scenario has passed yet.
+credits 22 of 32 source groups (68.75%) and 12 integrated groups (37.5%).
+The orchestrator's clean Docker Forge gate at `f5d477c` passed formatting,
+strict Clippy and 439 tests with eight ignored, exit 0. Staged relay edits,
+two-Asterisk drain and native RTPengine branch cleanup have separate live
+lab evidence. The private Saylo browser peers decoded audio in both
+directions. Android registered and rang, but the complete six-case run
+failed. The next gates are native call handling, push wake and transfers.
 
 ## Initial lab release (historical)
 
