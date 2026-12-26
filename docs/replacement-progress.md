@@ -16,12 +16,33 @@ P5 specialist services require a deployment-specific review before inclusion.
 | P1 dispatch and operations | 75% | 75% | Registry and probes, live selection and drain, topology and dialog events, CDR and admin |
 | P1 media | 75% | 25% | Branch reservations, WebRTC and codecs, early and late negotiation, real fork teardown and media |
 | P2 access | 100% | 100% | WS and WSS flow transport, revisioned bindings, authenticated registration and NAT, persistent state and disconnect recovery |
-| P3 deferred calls | 75% | 75% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
+| P3 deferred calls | 100% | 100% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
 | P4 operations | 75% | 25% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
 | Saylo | 100% | 100% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
-| **Total** | **87.5%** | **71.875%** | **28 source groups, 23 integrated groups** |
+| **Total** | **90.625%** | **75%** | **29 source groups, 24 integrated groups** |
 
 ## Evidence and boundaries
+
+- Access, deferred and orchestration owners. The clean `ed6e1d5` browser
+  build failed on the new generation field until `13787f5` connected the
+  server. That archive passed the three workspace gates with 577 passed
+  and 13 ignored, then 20/20 access wire scenarios, exit 0. At clean
+  `68365e3`, `KSIP_PARKING_TARGET_VOLUME=ksip-gate-482fdcf sh lab/parking/run-reload.sh`
+  passed 6/6 process cases, exit 0. The built browser-edge binary was
+  `ebfda30ef9a321e258b21b76662b6c1fa2166e01f22a24d427c3ae4663117bb9`.
+  Two native waits survived two signed policy changes. New work was
+  denied by generation 2, a stale candidate was rejected, and generation
+  3 admitted new work. One original wait resumed and one cancelled.
+  Generations 1 and 2 retired when native state drained. This is the
+  legacy single-owner access profile. The fixture did not suspend
+  introspection in flight or simulate distributed resumption.
+- Orchestrator, separate `-Scenario 'attended transfer'` run on the
+  same private VPS release, exit 1. Registration received the mobile
+  grant. One second later the PBX INVITE was retransmitted without
+  reaching the phone. The server logged an ambiguous PBX destination.
+  At this revision the diagnostic combines zero matches and multiple
+  matches. The call ended with zero active PBX channels. This failure
+  occurred before the audio measurement in the preceding run.
 
 - Orchestrator, repeat of the matched-row `c6f7c66` deployment. Browser
   audio and five of six Android scenarios passed, exit 1. Both wake cases
