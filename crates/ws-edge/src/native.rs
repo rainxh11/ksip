@@ -638,6 +638,15 @@ fn serve(
     };
     counters.closed.record(closed);
     alive.store(false, Ordering::Release);
+    if matches!(
+        closed,
+        CloseReason::PeerNormal | CloseReason::PeerProtocol | CloseReason::PeerOther
+    ) {
+        // Tungstenite queues the peer-close reply during read. Flush it once using the
+        // configured write timeout, after preventing any further application handoff.
+        // A failed close reply does not replace the already observed terminal category.
+        let _ = socket.flush();
+    }
     let _ = events.try_send(Event::Closed { id });
 }
 #[cfg(test)]
@@ -779,6 +788,10 @@ mod tests {
                 }))
                 .unwrap();
             assert_eq!(fixture.wait_closed(), expected);
+            let Message::Close(reply) = fixture.client.read().unwrap() else {
+                panic!("expected peer-close reply");
+            };
+            assert_eq!(reply.map(|frame| frame.code), code);
             assert_eq!(fixture.finish().closed, expected);
             assert_eq!(
                 untouched.server.handshake_snapshot().closed,
