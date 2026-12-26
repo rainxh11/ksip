@@ -1,14 +1,19 @@
 //! Dedicated registration profile. The PBX socket belongs exclusively to the
 //! client transaction owner. No datagram enters the default UDP routing path.
+mod call_path;
+mod mobile;
+mod park_host;
+mod park_path;
 use ksip::{
     access::{device, policy, secrets},
     introspection,
     logging::{Level, Logger},
     push,
-    ws_access::{Incoming, Registry, WebSocketServers},
+    ws_access::{AccessIncoming, Incoming, Registry, WebSocketServers},
     ws_upstream::{self as upstream, Begin, Coordinator, Event},
 };
 use ksip_registrar::Registrar;
+use ksip_transaction::flow::{Endpoint, FlowId, ReliableTransport};
 use std::{
     net::UdpSocket,
     path::Path,
@@ -26,6 +31,12 @@ fn wall_time() -> Result<u64, Failure> {
 }
 
 struct Owner {
+    parking: Option<park_host::ParkHost>,
+    pbx: std::net::SocketAddr,
+    calls: Option<call_path::CallPath>,
+    call_errors: u64,
+    mobile: Option<mobile::Mobile>,
+    effect_failures: u64,
     refresh: secrets::RefreshWorker,
     refresh_at: u64,
     refresh_interval: u64,
@@ -39,6 +50,67 @@ struct Owner {
 }
 
 impl Owner {
+    fn with_parking(
+        &mut self,
+        logger: &Logger,
+        operation: impl FnOnce(
+            &mut park_host::ParkHost,
+            &mut park_host::Context<'_>,
+        ) -> Result<bool, &'static str>,
+    ) -> bool {
+        let (Some(park), Some(mobile)) = (&mut self.parking, &mut self.mobile) else {
+            return false;
+        };
+        let mut context = park_host::Context {
+            upstream: &self.upstream,
+            registrar: &mut self.registrar,
+            devices: &mut self.devices,
+            flows: &self.flows,
+            mobile,
+        };
+        operation(park, &mut context).unwrap_or_else(|reason| {
+            // Never replay a packet against another owner after an ambiguous result.
+            self.call_errors = self.call_errors.saturating_add(1);
+            if self.call_errors.is_power_of_two() {
+                logger.emit(
+                    Level::Warn,
+                    "SIPWS",
+                    None,
+                    reason,
+                    &[("call_errors", self.call_errors.into())],
+                );
+            }
+            true
+        })
+    }
+    fn with_calls(
+        &mut self,
+        logger: &Logger,
+        operation: impl FnOnce(
+            &mut call_path::CallPath,
+            &mut call_path::Context<'_>,
+        ) -> Result<(), &'static str>,
+    ) {
+        let Some(calls) = &mut self.calls else { return };
+        let mut context = call_path::Context {
+            upstream: &mut self.upstream,
+            registrar: &mut self.registrar,
+            devices: &mut self.devices,
+            flows: &mut self.flows,
+        };
+        if let Err(reason) = operation(calls, &mut context) {
+            self.call_errors = self.call_errors.saturating_add(1);
+            if self.call_errors.is_power_of_two() {
+                logger.emit(
+                    Level::Warn,
+                    "SIPWS",
+                    None,
+                    reason,
+                    &[("call_errors", self.call_errors.into())],
+                );
+            }
+        }
+    }
     fn send(&mut self, id: std::num::NonZeroU64, bytes: Vec<u8>) {
         if self.flows.send(id, bytes).is_err() {
             self.sent_failures = self.sent_failures.saturating_add(1);
@@ -46,9 +118,19 @@ impl Owner {
     }
 
     fn disconnected(&mut self, id: std::num::NonZeroU64, now: u64) -> Result<(), Failure> {
-        self.upstream
+        if let Some(calls) = &mut self.calls {
+            calls.disconnect(id);
+        }
+        if let Some(mobile) = &mut self.mobile {
+            mobile.disconnect(id);
+        }
+        let event = self
+            .upstream
             .disconnect(id, now, &mut self.registrar, &mut self.devices)
             .map_err(|_| "access flow invalidation failed")?;
+        if let Some(park) = &mut self.parking {
+            park.observe(&event);
+        }
         Ok(())
     }
 
@@ -68,29 +150,58 @@ impl Owner {
                 message,
             } => {
                 let reject = |code, reason| message.local_response(code, reason).ok();
-                let result = match push::contact::parse(&message) {
-                    // Wake, decline and subscription effects require an explicit
-                    // mobile profile. Never acknowledge unsupported push actions.
-                    Ok(meta)
-                        if meta.binding.is_none()
-                            && meta.wake.is_none()
-                            && !matches!(meta.action, push::contact::BindingAction::Wildcard) =>
-                    {
-                        self.upstream.begin(
-                            upstream::Ingress {
-                                flow: id,
-                                peer,
-                                secure,
-                                alive,
-                                original_digest: upstream::request_digest(&message),
-                                message: message.clone(),
-                                push: None,
-                                mobile_device: None,
-                            },
-                            now,
-                        )
+                let result = if let Some(mobile) = &mut self.mobile {
+                    match mobile.prepare(&message, secure, now) {
+                        Ok(meta) if !meta.has_wake() || self.parking.is_some() => {
+                            let result = self.upstream.begin(
+                                upstream::Ingress {
+                                    flow: id,
+                                    peer,
+                                    secure,
+                                    alive,
+                                    original_digest: meta.original_digest,
+                                    message: meta.message,
+                                    push: meta.binding,
+                                    mobile_device: meta.mobile_device,
+                                },
+                                now,
+                            );
+                            if let Ok(Begin::Pending(tx)) = result {
+                                mobile
+                                    .begin(tx, id, meta.ticket, now)
+                                    .map_err(|_| "mobile transaction tracking failed")?;
+                            }
+                            result
+                        }
+                        Err(mobile::Error::Full) => Err(upstream::Error::Busy),
+                        _ => Err(upstream::Error::Denied),
                     }
-                    _ => Err(upstream::Error::Denied),
+                } else {
+                    match push::contact::parse(&message) {
+                        Ok(meta)
+                            if meta.binding.is_none()
+                                && meta.wake.is_none()
+                                && !matches!(
+                                    meta.action,
+                                    push::contact::BindingAction::Wildcard
+                                ) =>
+                        {
+                            self.upstream.begin(
+                                upstream::Ingress {
+                                    flow: id,
+                                    peer,
+                                    secure,
+                                    alive,
+                                    original_digest: upstream::request_digest(&message),
+                                    message: message.clone(),
+                                    push: None,
+                                    mobile_device: None,
+                                },
+                                now,
+                            )
+                        }
+                        _ => Err(upstream::Error::Denied),
+                    }
                 };
                 let response = match result {
                     Ok(Begin::Pending(_) | Begin::Duplicate) => None,
@@ -136,8 +247,14 @@ impl Owner {
         }
     }
 
-    fn service(&mut self, listeners: &WebSocketServers, start: Instant) -> Result<(), Failure> {
+    fn service(
+        &mut self,
+        listeners: &WebSocketServers,
+        start: Instant,
+        logger: &Logger,
+    ) -> Result<(), Failure> {
         let now = start.elapsed().as_millis() as u64;
+        let wall = wall_time()?;
         for flow in self.flows.reap() {
             self.disconnected(flow, now)?;
         }
@@ -145,11 +262,32 @@ impl Owner {
             let Some(event) = listeners.try_recv() else {
                 break;
             };
-            if let Some(incoming) = self.flows.ingest(event) {
-                self.incoming(incoming, now)?;
+            match self.flows.ingest_access(event) {
+                Some(AccessIncoming::Registration(incoming)) => self.incoming(incoming, now)?,
+                Some(AccessIncoming::Call { id, message, .. }) => {
+                    if let Some(flow) = self.flows.flow(id) {
+                        let endpoint = Endpoint::Reliable {
+                            peer: flow.peer,
+                            transport: if flow.secure {
+                                ReliableTransport::Wss
+                            } else {
+                                ReliableTransport::Ws
+                            },
+                            id: FlowId::new(id.get()).expect("nonzero flow"),
+                        };
+                        if self.with_parking(logger, |park, ctx| {
+                            park.receive(ctx, message.clone(), endpoint, start, now)
+                        }) {
+                            continue;
+                        }
+                        self.with_calls(logger, |calls, ctx| {
+                            calls.receive_ws(ctx, flow, message, start, now, wall)
+                        });
+                    }
+                }
+                None => {}
             }
         }
-        let wall = wall_time()?;
         // A rejected or unchanged file never extends the current lease.
         // The only file reader after startup is the dedicated refresh worker.
         if let Some(Ok(candidate)) = self
@@ -190,12 +328,84 @@ impl Owner {
                 Err(_) => self.deny(done.id, done.revision),
             }
         }
-        for event in self
+        for mut event in self
             .upstream
             .poll_network(now, wall, &mut self.registrar, &mut self.devices)
             .map_err(|_| "access transaction processing failed")?
         {
+            self.with_calls(logger, |calls, ctx| calls.observe(&event, ctx.flows));
+            if let Some(park) = &mut self.parking {
+                park.observe(&event);
+            }
+            if let Some(mobile) = &mut self.mobile {
+                match mobile.observe(
+                    &mut event,
+                    now,
+                    wall,
+                    &mut self.registrar,
+                    &mut self.devices,
+                    |id| self.flows.is_live(id),
+                ) {
+                    Ok(Some(wake)) => {
+                        self.with_parking(logger, |park, ctx| {
+                            park.wake(ctx, wake, now).map(|_| true)
+                        });
+                    }
+                    Ok(None) => {}
+                    Err(_) => self.effect_failures = self.effect_failures.saturating_add(1),
+                }
+            }
             self.apply(event, start);
+        }
+        for message in self.upstream.drain_proxy() {
+            let peer = Endpoint::Udp(self.pbx);
+            if self.with_parking(logger, |park, ctx| {
+                park.receive(ctx, message.clone(), peer, start, now)
+            }) {
+                continue;
+            }
+            self.with_calls(logger, |calls, ctx| {
+                calls.receive_pbx(ctx, message, start, now, wall)
+            });
+        }
+        self.with_parking(logger, |park, ctx| {
+            park.service(ctx, start, now).map(|_| false)
+        });
+        if self.calls.is_some() {
+            self.with_calls(logger, |calls, ctx| calls.service(ctx, start, now, wall));
+        }
+        if let Some(mobile) = &mut self.mobile {
+            use push::publication::Outcome;
+            for _ in 0..32 {
+                match mobile.poll(
+                    now,
+                    wall,
+                    &mut self.registrar,
+                    &mut self.devices,
+                    |id| self.flows.is_live(id),
+                    |key| {
+                        self.parking
+                            .as_ref()
+                            .is_some_and(|p| p.effect_authorized(key, now))
+                    },
+                ) {
+                    Ok(None) => break,
+                    Ok(Some((key, outcome))) => {
+                        if outcome != Outcome::Queued
+                            && let Some(park) = &mut self.parking
+                        {
+                            park.effect_completed(&key);
+                        }
+                        if !matches!(outcome, Outcome::Queued | Outcome::Completed) {
+                            self.effect_failures = self.effect_failures.saturating_add(1);
+                        }
+                    }
+                    Err(_) => {
+                        self.effect_failures = self.effect_failures.saturating_add(1);
+                        break;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -210,11 +420,12 @@ pub fn run(
     logger: &Logger,
 ) -> Result<(), Failure> {
     let profile = config.access.as_ref().ok_or("missing access profile")?;
-    if profile.push.is_some() {
-        return Err("mobile push requires an enabled effect journal".into());
-    }
     let secret =
         secrets::EnvSecrets::load(profile).map_err(|_| "invalid access secret reference")?;
+    let mobile =
+        mobile::Mobile::new(profile, &secret).map_err(|_| "invalid mobile publication settings")?;
+    let parking =
+        park_host::ParkHost::new(config, &secret, runtime.clone(), initialization.clone())?;
     let snapshot = secrets::Snapshot::load(path, profile, wall_time()?)
         .map_err(|_| "invalid access credential snapshot")?;
     let refresh_interval = (profile.credential_max_age_seconds / 3).clamp(1, 15);
@@ -273,6 +484,9 @@ pub fn run(
         snapshot,
     )
     .map_err(|_| "invalid access transaction configuration")?;
+    let calls = (!profile.dial_users.is_empty())
+        .then(|| call_path::CallPath::new(config, runtime.clone(), initialization.clone()))
+        .transpose()?;
     let policy = policy::PolicyWorker::new(policy::Config {
         runtime,
         initialization,
@@ -284,6 +498,12 @@ pub fn run(
     })
     .map_err(|_| "access policy initialization failed")?;
     let mut owner = Owner {
+        parking,
+        pbx: profile.upstream,
+        calls,
+        call_errors: 0,
+        mobile,
+        effect_failures: 0,
         refresh,
         refresh_interval,
         refresh_at: wall_time()?.saturating_add(refresh_interval),
@@ -313,7 +533,7 @@ pub fn run(
         if stopping.load(Ordering::Acquire) {
             break Ok(());
         }
-        if let Err(error) = owner.service(&listeners, start) {
+        if let Err(error) = owner.service(&listeners, start, logger) {
             break Err(error);
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -327,6 +547,7 @@ pub fn run(
         "Upstream registrar stopped",
         &[
             ("committed", owner.committed.into()),
+            ("effect_errors", owner.effect_failures.into()),
             ("send_errors", owner.sent_failures.into()),
         ],
     );
