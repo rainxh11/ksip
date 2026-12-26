@@ -21,6 +21,10 @@ use tungstenite::{
     http::{HeaderValue, StatusCode},
 };
 
+mod close;
+pub use close::CloseSnapshot;
+use close::{CloseCounters, CloseReason};
+
 const MAX_CONNECTIONS: usize = 64;
 const MAX_MESSAGE: usize = 65_535;
 const WRITE_QUEUE: usize = 16;
@@ -138,6 +142,7 @@ pub struct Server {
 
 #[derive(Default)]
 struct HandshakeCounters {
+    closed: CloseCounters,
     accepted: AtomicU64,
     upgraded: AtomicU64,
     rejected: AtomicU64,
@@ -167,6 +172,8 @@ struct HandshakeCounters {
 /// snapshots can observe those increments at different moments.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HandshakeSnapshot {
+    /// Established-flow terminations, counted only after a successful open-event handoff.
+    pub closed: CloseSnapshot,
     pub accepted: u64,
     pub upgraded: u64,
     /// Complete requests denied by the configured path, origin, or SIP subprotocol policy.
@@ -230,6 +237,7 @@ fn invalid_reason<'a>(
 impl HandshakeCounters {
     fn snapshot(&self) -> HandshakeSnapshot {
         HandshakeSnapshot {
+            closed: self.closed.snapshot(),
             accepted: self.accepted.load(Ordering::Relaxed),
             upgraded: self.upgraded.load(Ordering::Relaxed),
             rejected: self.rejected.load(Ordering::Relaxed),
@@ -312,7 +320,7 @@ impl Server {
     pub fn local_addr(&self) -> SocketAddr {
         self.address
     }
-    /// Read this listener's bounded, aggregate handshake counters.
+    /// Read this listener's bounded, aggregate handshake and termination counters.
     pub fn handshake_snapshot(&self) -> HandshakeSnapshot {
         self.counters.snapshot()
     }
@@ -541,23 +549,26 @@ fn serve(
     }
     let mut window = Instant::now();
     let mut frames = 0u32;
-    while !stopping.load(Ordering::Acquire) {
+    let closed = loop {
+        if stopping.load(Ordering::Acquire) {
+            break CloseReason::Shutdown;
+        }
         match writes.try_recv() {
             Ok(bytes) => {
                 if bytes.len() > MAX_MESSAGE
                     || SipMessage::parse_datagram(&bytes, &ParseLimits::default()).is_err()
                 {
-                    break;
+                    break CloseReason::InvalidSip;
                 }
                 let frame = match String::from_utf8(bytes) {
                     Ok(text) => Message::Text(text.into()),
                     Err(e) => Message::Binary(e.into_bytes().into()),
                 };
-                if socket.send(frame).is_err() {
-                    break;
+                if let Err(error) = socket.send(frame) {
+                    break CloseReason::write_error(&error);
                 }
             }
-            Err(TryRecvError::Disconnected) => break,
+            Err(TryRecvError::Disconnected) => break CloseReason::OutputClosed,
             Err(TryRecvError::Empty) => {}
         }
         let received = socket.read();
@@ -568,21 +579,22 @@ fn serve(
             }
             frames += 1;
             if frames > 100 {
-                break;
+                break CloseReason::RateLimit;
             }
         }
         match received {
             Ok(Message::Text(text)) if text.as_str() == "\r\n" || text.as_str() == "\r\n\r\n" => {
-                if text.as_str() == "\r\n\r\n" && socket.send(Message::Text("\r\n".into())).is_err()
+                if text.as_str() == "\r\n\r\n"
+                    && let Err(error) = socket.send(Message::Text("\r\n".into()))
                 {
-                    break;
+                    break CloseReason::write_error(&error);
                 }
             }
             Ok(Message::Text(text)) => {
                 let Ok(message) =
                     SipMessage::parse_datagram(text.as_bytes(), &ParseLimits::default())
                 else {
-                    break;
+                    break CloseReason::InvalidSip;
                 };
                 if events
                     .try_send(Event::Message {
@@ -593,13 +605,13 @@ fn serve(
                     })
                     .is_err()
                 {
-                    break;
+                    break CloseReason::EventQueue;
                 }
             }
             Ok(Message::Binary(bytes)) => {
                 let Ok(message) = SipMessage::parse_datagram(&bytes, &ParseLimits::default())
                 else {
-                    break;
+                    break CloseReason::InvalidSip;
                 };
                 if events
                     .try_send(Event::Message {
@@ -610,19 +622,21 @@ fn serve(
                     })
                     .is_err()
                 {
-                    break;
+                    break CloseReason::EventQueue;
                 }
             }
             Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {
-                if socket.flush().is_err() {
-                    break;
+                if let Err(error) = socket.flush() {
+                    break CloseReason::write_error(&error);
                 }
             }
-            Ok(_) => break,
+            Ok(Message::Close(frame)) => break CloseReason::peer(frame.as_ref()),
+            Ok(_) => break CloseReason::Other,
             Err(ref e) if timed_out(e) => {}
-            Err(_) => break,
+            Err(error) => break CloseReason::read_error(&error),
         }
-    }
+    };
+    counters.closed.record(closed);
     alive.store(false, Ordering::Release);
     let _ = events.try_send(Event::Closed { id });
 }
@@ -661,6 +675,249 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         client(request, stream).map(|v| v.0).map_err(|_| ())
+    }
+
+    struct CloseFixture {
+        server: Server,
+        stop: Arc<AtomicBool>,
+        client: tungstenite::WebSocket<TcpStream>,
+        output: Option<Output>,
+        alive: Arc<AtomicBool>,
+        events: mpsc::Receiver<Event>,
+    }
+
+    impl CloseFixture {
+        fn open(capacity: usize) -> Self {
+            let stop = Arc::new(AtomicBool::new(false));
+            let (tx, events) = mpsc::sync_channel(capacity);
+            let server = Server::start(
+                "127.0.0.1:0".parse().unwrap(),
+                None,
+                Arc::new(AtomicU64::new(1)),
+                tx,
+                stop.clone(),
+            )
+            .unwrap();
+            let client = connect(server.local_addr(), true).unwrap();
+            let (output, alive) = match events.recv_timeout(Duration::from_secs(2)).unwrap() {
+                Event::Open { output, alive, .. } => (Some(output), alive),
+                _ => panic!("expected open"),
+            };
+            Self {
+                server,
+                stop,
+                client,
+                output,
+                alive,
+                events,
+            }
+        }
+
+        fn wait_closed(&self) -> CloseSnapshot {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while self.alive.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::yield_now();
+            }
+            assert!(!self.alive.load(Ordering::Acquire));
+            let snapshot = self.server.handshake_snapshot();
+            assert_eq!(snapshot.accepted, 1);
+            assert_eq!(snapshot.upgraded, 1);
+            assert_eq!(snapshot.invalid, 0);
+            assert_eq!(snapshot.rejected, 0);
+            assert_eq!(snapshot.io_failure, 0);
+            assert_eq!(snapshot.other_failure, 0);
+            assert_eq!(snapshot.post_upgrade_failure, 0);
+            snapshot.closed
+        }
+
+        fn finish(self) -> HandshakeSnapshot {
+            self.stop.store(true, Ordering::Release);
+            self.server.join_with_snapshot().unwrap()
+        }
+    }
+
+    #[test]
+    fn established_peer_close_codes_are_counted_once_and_listener_local() {
+        use tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+        let untouched = CloseFixture::open(4);
+        for (code, expected) in [
+            (
+                None,
+                CloseSnapshot {
+                    peer_normal: 1,
+                    ..CloseSnapshot::default()
+                },
+            ),
+            (
+                Some(CloseCode::Normal),
+                CloseSnapshot {
+                    peer_normal: 1,
+                    ..CloseSnapshot::default()
+                },
+            ),
+            (
+                Some(CloseCode::Protocol),
+                CloseSnapshot {
+                    peer_protocol: 1,
+                    ..CloseSnapshot::default()
+                },
+            ),
+            (
+                Some(CloseCode::Policy),
+                CloseSnapshot {
+                    peer_other: 1,
+                    ..CloseSnapshot::default()
+                },
+            ),
+        ] {
+            let mut fixture = CloseFixture::open(4);
+            fixture
+                .client
+                .close(code.map(|code| CloseFrame {
+                    code,
+                    reason: "synthetic private reason".into(),
+                }))
+                .unwrap();
+            assert_eq!(fixture.wait_closed(), expected);
+            assert_eq!(fixture.finish().closed, expected);
+            assert_eq!(
+                untouched.server.handshake_snapshot().closed,
+                CloseSnapshot::default()
+            );
+        }
+        assert_eq!(
+            untouched.finish().closed,
+            CloseSnapshot {
+                shutdown: 1,
+                ..CloseSnapshot::default()
+            }
+        );
+    }
+
+    #[test]
+    fn established_empty_output_queue_and_read_timeout_are_not_terminations() {
+        let mut fixture = CloseFixture::open(4);
+        // Multiple native 30ms read timeouts and empty output polls must keep the flow live.
+        thread::sleep(Duration::from_millis(120));
+        assert!(fixture.alive.load(Ordering::Acquire));
+        assert_eq!(
+            fixture.server.handshake_snapshot().closed,
+            CloseSnapshot::default()
+        );
+        fixture.client.send(Message::Text(REQUEST.into())).unwrap();
+        assert!(matches!(
+            fixture.events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::Message { .. }
+        ));
+        assert_eq!(
+            fixture.finish().closed,
+            CloseSnapshot {
+                shutdown: 1,
+                ..CloseSnapshot::default()
+            }
+        );
+    }
+
+    #[test]
+    fn established_output_disconnect_and_invalid_sip_are_separate() {
+        let mut fixture = CloseFixture::open(4);
+        drop(fixture.output.take());
+        let expected = CloseSnapshot {
+            output_closed: 1,
+            ..CloseSnapshot::default()
+        };
+        assert_eq!(fixture.wait_closed(), expected);
+        assert_eq!(fixture.finish().closed, expected);
+
+        let mut fixture = CloseFixture::open(4);
+        fixture
+            .client
+            .send(Message::Text("invalid SIP".into()))
+            .unwrap();
+        let expected = CloseSnapshot {
+            invalid_sip: 1,
+            ..CloseSnapshot::default()
+        };
+        assert_eq!(fixture.wait_closed(), expected);
+        assert_eq!(fixture.finish().closed, expected);
+    }
+
+    #[test]
+    fn established_local_protocol_capacity_and_abrupt_eof_are_separate() {
+        // Raw unmasked and oversized frame headers exercise tungstenite's native checks.
+        for (bytes, expected) in [
+            (
+                vec![0x81, 0x00],
+                CloseSnapshot {
+                    protocol: 1,
+                    ..CloseSnapshot::default()
+                },
+            ),
+            (
+                vec![0x82, 0xff, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
+                CloseSnapshot {
+                    capacity: 1,
+                    ..CloseSnapshot::default()
+                },
+            ),
+        ] {
+            let mut fixture = CloseFixture::open(4);
+            fixture.client.get_mut().write_all(&bytes).unwrap();
+            assert_eq!(fixture.wait_closed(), expected);
+            assert_eq!(fixture.finish().closed, expected);
+        }
+
+        let fixture = CloseFixture::open(4);
+        fixture
+            .client
+            .get_ref()
+            .shutdown(std::net::Shutdown::Both)
+            .unwrap();
+        let expected = CloseSnapshot {
+            abrupt: 1,
+            ..CloseSnapshot::default()
+        };
+        assert_eq!(fixture.wait_closed(), expected);
+        assert_eq!(fixture.finish().closed, expected);
+    }
+
+    #[test]
+    fn established_queue_failure_counts_even_when_closed_event_is_dropped() {
+        let mut fixture = CloseFixture::open(1);
+        fixture.client.send(Message::Text(REQUEST.into())).unwrap();
+        fixture.client.send(Message::Text(REQUEST.into())).unwrap();
+        let expected = CloseSnapshot {
+            event_queue: 1,
+            ..CloseSnapshot::default()
+        };
+        assert_eq!(fixture.wait_closed(), expected);
+        fixture.stop.store(true, Ordering::Release);
+        assert_eq!(
+            fixture.server.join_with_snapshot().unwrap().closed,
+            expected
+        );
+        assert!(matches!(
+            fixture.events.try_recv().unwrap(),
+            Event::Message { .. }
+        ));
+        assert!(matches!(
+            fixture.events.try_recv(),
+            Err(TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn established_rate_limit_counts_once() {
+        let mut fixture = CloseFixture::open(4);
+        // Single-CRLF keepalives need no response and do not consume the event queue.
+        let frames = [0x81, 0x82, 0, 0, 0, 0, b'\r', b'\n'].repeat(101);
+        fixture.client.get_mut().write_all(&frames).unwrap();
+        let expected = CloseSnapshot {
+            rate_limit: 1,
+            ..CloseSnapshot::default()
+        };
+        assert_eq!(fixture.wait_closed(), expected);
+        assert_eq!(fixture.finish().closed, expected);
     }
 
     #[test]
@@ -1087,6 +1344,7 @@ mod tests {
         assert_eq!(counters.accepted, 1);
         assert_eq!(counters.upgraded, 1);
         assert_eq!(counters.post_upgrade_failure, 1);
+        assert_eq!(counters.closed, CloseSnapshot::default());
         drop(client);
         stop.store(true, Ordering::Release);
         server.join();
