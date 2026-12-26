@@ -12,17 +12,45 @@ P5 specialist services require a deployment-specific review before inclusion.
 | Area | Source | Acceptance | Four groups |
 |---|---:|---:|---|
 | P0 protocol | 100% | 75% | UDP admission, reference replay, inbound TCP and mTLS, outbound streams and dialog affinity |
-| P0 host | 50% | 0% | Staged relay edits, typed event ABI, deployment conformance, sustained overload and fuzzing |
+| P0 host | 75% | 25% | Staged relay edits, typed event ABI, deployment conformance, sustained overload and fuzzing |
 | P1 dispatch and operations | 25% | 0% | Registry and probes, live selection and drain, topology and dialog events, CDR and admin |
 | P1 media | 50% | 0% | Branch reservations, WebRTC and codecs, early and late negotiation, real fork teardown and media |
 | P2 access | 75% | 50% | WS and WSS flow transport, revisioned bindings, authenticated registration and NAT, persistent state and disconnect recovery |
-| P3 deferred calls | 50% | 0% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
+| P3 deferred calls | 75% | 0% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
 | P4 operations | 0% | 0% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
 | Saylo | 25% | 25% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
-| **Total** | **46.875%** | **18.75%** | **15 source groups, 6 integrated groups** |
+| **Total** | **53.125%** | **21.875%** | **17 source groups, 7 integrated groups** |
 
 ## Evidence and boundaries
 
+- Orchestrator, clean archive `a60d96a`. The three Forge commands below passed
+  with exit 0, 415 tests passed and six ignored. The focused Docker suite
+  `forge test --offline --locked -p ksip --features browser-edge --test ws_upstream`
+  passed one integration test. The registration unit suite passed 20 tests.
+  The host accepts one exact permanent parking Contact for the configured
+  mobile identity and still validates the live grant against the forwarded
+  address and remaining authorization lifetime. No static Contact is exposed.
+- Ingress owner, [isolated stress gate](../lab/p0-stress/README.md), `9eb89f9`
+  with wrapper fix `d4ee48e`. `sh lab/p0-stress/run.sh` exited 0 in Git Bash.
+  All 64 malformed inputs, 20 independent probes and post-overload recovery
+  passed. Single-source and 48-source phases attempted 30,000 and 24,000 UDP
+  sends over five and four seconds. Observed RSS rose from 9,028 to 9,120 KiB.
+  Acceptance covers deterministic mutation and overload at the real UDP
+  listener. It excludes production capacity, long soaks and transaction load.
+- Access lab owner, [wire scenarios](../lab/access-server/README.md) at
+  `3dd9a33` with clean server and component from `61b2c64`, exit 0, 9/9.
+  The real listener processed Digest registration, authorization, flow
+  replacement and INVITE through BYE. Introspection and PBX were synthetic.
+- Deferred and push owners, `3acc602`, `e49a6f7`, `efa4871`. Reviewed host
+  routing to a single inactive device, cancellation authorization and the
+  bounded, persistent pre-send journal. The push suite passed 26 tests.
+  A claim prevents blind replay after uncertainty. Gateway and device
+  delivery, restart recovery and parked call completion remain separate gates.
+- Reference owner, `a586e56`. Docker SIPp passed 5/5 for each proxy.
+  The two-leg CANCEL checker passed 2/2 and its regressions passed 10/10,
+  exit 0. Strict comparison still exited 1 with 3/4 matching. Both upstream
+  captures had 180 before CANCEL. Only KSIP's caller saw the 180.
+  Both legs acknowledged 487. The build used a changing checkout.
 - Linux Docker with `ksip-dev:0.2.2` and 0xtlt Forge v0.2.2 is the KSIP
   test environment. Use `docker build --target dev -t ksip-dev:0.2.2 .`.
   The orchestrator checked a clean archive at `5c92be5` with
