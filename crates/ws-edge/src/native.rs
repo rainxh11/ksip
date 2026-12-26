@@ -16,6 +16,7 @@ use std::{
 };
 use tungstenite::{
     HandshakeError, Message, accept_hdr_with_config,
+    error::ProtocolError,
     handshake::server::{ErrorResponse, Request, Response},
     http::{HeaderValue, StatusCode},
 };
@@ -142,6 +143,16 @@ struct HandshakeCounters {
     rejected: AtomicU64,
     timeout_or_interrupted: AtomicU64,
     invalid: AtomicU64,
+    invalid_http_parse: AtomicU64,
+    invalid_http_format: AtomicU64,
+    invalid_key: AtomicU64,
+    invalid_missing_headers: AtomicU64,
+    invalid_incomplete: AtomicU64,
+    invalid_junk: AtomicU64,
+    invalid_capacity: AtomicU64,
+    invalid_attack: AtomicU64,
+    invalid_utf8: AtomicU64,
+    invalid_other: AtomicU64,
     io_failure: AtomicU64,
     other_failure: AtomicU64,
     capacity_saturation: AtomicU64,
@@ -151,7 +162,9 @@ struct HandshakeCounters {
 }
 
 /// Bounded aggregate counters for one listener; concurrent reads are not atomic as a group.
-/// Counts saturate at `u64::MAX` and contain no client metadata.
+/// Counts saturate at `u64::MAX` and contain no client metadata. Each invalid
+/// handshake increments `invalid` and one `invalid_*` reason; concurrent
+/// snapshots can observe those increments at different moments.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HandshakeSnapshot {
     pub accepted: u64,
@@ -162,6 +175,16 @@ pub struct HandshakeSnapshot {
     pub timeout_or_interrupted: u64,
     /// Invalid HTTP/WebSocket protocol, encoding or bounded-size input.
     pub invalid: u64,
+    pub invalid_http_parse: u64,
+    pub invalid_http_format: u64,
+    pub invalid_key: u64,
+    pub invalid_missing_headers: u64,
+    pub invalid_incomplete: u64,
+    pub invalid_junk: u64,
+    pub invalid_capacity: u64,
+    pub invalid_attack: u64,
+    pub invalid_utf8: u64,
+    pub invalid_other: u64,
     pub io_failure: u64,
     pub other_failure: u64,
     /// Transitions into the listener's worker limit, not a count of rejected clients.
@@ -178,6 +201,32 @@ fn increment(counter: &AtomicU64) {
     });
 }
 
+// Match variants only; never retain formatted errors, header names or request data.
+fn invalid_reason<'a>(
+    c: &'a HandshakeCounters,
+    error: &tungstenite::Error,
+) -> Option<&'a AtomicU64> {
+    Some(match error {
+        tungstenite::Error::Protocol(reason) => match reason {
+            ProtocolError::HttparseError(_) => &c.invalid_http_parse,
+            ProtocolError::InvalidSecWebSocketKey => &c.invalid_key,
+            ProtocolError::MissingConnectionUpgradeHeader
+            | ProtocolError::MissingUpgradeWebSocketHeader
+            | ProtocolError::MissingSecWebSocketVersionHeader
+            | ProtocolError::MissingSecWebSocketKey
+            | ProtocolError::InvalidHeader(_) => &c.invalid_missing_headers,
+            ProtocolError::HandshakeIncomplete => &c.invalid_incomplete,
+            ProtocolError::JunkAfterRequest => &c.invalid_junk,
+            _ => &c.invalid_other,
+        },
+        tungstenite::Error::HttpFormat(_) => &c.invalid_http_format,
+        tungstenite::Error::Capacity(_) => &c.invalid_capacity,
+        tungstenite::Error::AttackAttempt => &c.invalid_attack,
+        tungstenite::Error::Utf8(_) => &c.invalid_utf8,
+        _ => return None,
+    })
+}
+
 impl HandshakeCounters {
     fn snapshot(&self) -> HandshakeSnapshot {
         HandshakeSnapshot {
@@ -186,6 +235,16 @@ impl HandshakeCounters {
             rejected: self.rejected.load(Ordering::Relaxed),
             timeout_or_interrupted: self.timeout_or_interrupted.load(Ordering::Relaxed),
             invalid: self.invalid.load(Ordering::Relaxed),
+            invalid_http_parse: self.invalid_http_parse.load(Ordering::Relaxed),
+            invalid_http_format: self.invalid_http_format.load(Ordering::Relaxed),
+            invalid_key: self.invalid_key.load(Ordering::Relaxed),
+            invalid_missing_headers: self.invalid_missing_headers.load(Ordering::Relaxed),
+            invalid_incomplete: self.invalid_incomplete.load(Ordering::Relaxed),
+            invalid_junk: self.invalid_junk.load(Ordering::Relaxed),
+            invalid_capacity: self.invalid_capacity.load(Ordering::Relaxed),
+            invalid_attack: self.invalid_attack.load(Ordering::Relaxed),
+            invalid_utf8: self.invalid_utf8.load(Ordering::Relaxed),
+            invalid_other: self.invalid_other.load(Ordering::Relaxed),
             io_failure: self.io_failure.load(Ordering::Relaxed),
             other_failure: self.other_failure.load(Ordering::Relaxed),
             capacity_saturation: self.capacity_saturation.load(Ordering::Relaxed),
@@ -425,6 +484,14 @@ fn serve(
             socket
         }
         Err(error) => {
+            if !rejected.get()
+                && let HandshakeError::Failure(ref failure) = error
+                && let Some(reason) = invalid_reason(&counters, failure)
+            {
+                increment(&counters.invalid);
+                increment(reason);
+                return;
+            }
             let counter = if rejected.get() {
                 &counters.rejected
             } else {
@@ -439,13 +506,6 @@ fn serve(
                         &counters.timeout_or_interrupted
                     }
                     HandshakeError::Failure(tungstenite::Error::Io(_)) => &counters.io_failure,
-                    HandshakeError::Failure(
-                        tungstenite::Error::Protocol(_)
-                        | tungstenite::Error::Capacity(_)
-                        | tungstenite::Error::Utf8(_)
-                        | tungstenite::Error::HttpFormat(_)
-                        | tungstenite::Error::AttackAttempt,
-                    ) => &counters.invalid,
                     _ => &counters.other_failure,
                 }
             };
@@ -827,8 +887,181 @@ mod tests {
         let counters = server.handshake_snapshot();
         assert_eq!(counters.accepted, 1);
         assert_eq!(counters.invalid, 1);
+        assert_eq!(counters.invalid_other, 1);
         assert_eq!(counters.rejected, 0);
         assert_eq!(counters.upgraded, 0);
+        stop.store(true, Ordering::Release);
+        server.join();
+    }
+
+    #[test]
+    fn invalid_handshake_reasons_are_static_and_exhaustive_for_known_variants() {
+        use tungstenite::error::{CapacityError, ProtocolError};
+        let counters = HandshakeCounters::default();
+        let cases = [
+            (
+                tungstenite::Error::Protocol(ProtocolError::InvalidSecWebSocketKey),
+                &counters.invalid_key,
+            ),
+            (
+                tungstenite::Error::Protocol(ProtocolError::MissingConnectionUpgradeHeader),
+                &counters.invalid_missing_headers,
+            ),
+            (
+                tungstenite::Error::Protocol(ProtocolError::MissingUpgradeWebSocketHeader),
+                &counters.invalid_missing_headers,
+            ),
+            (
+                tungstenite::Error::Protocol(ProtocolError::MissingSecWebSocketVersionHeader),
+                &counters.invalid_missing_headers,
+            ),
+            (
+                tungstenite::Error::Protocol(ProtocolError::MissingSecWebSocketKey),
+                &counters.invalid_missing_headers,
+            ),
+            (
+                tungstenite::Error::Protocol(ProtocolError::InvalidHeader(Box::new(
+                    tungstenite::http::header::HOST,
+                ))),
+                &counters.invalid_missing_headers,
+            ),
+            (
+                tungstenite::Error::Protocol(ProtocolError::HandshakeIncomplete),
+                &counters.invalid_incomplete,
+            ),
+            (
+                tungstenite::Error::Protocol(ProtocolError::JunkAfterRequest),
+                &counters.invalid_junk,
+            ),
+            (
+                tungstenite::Error::Protocol(ProtocolError::WrongHttpMethod),
+                &counters.invalid_other,
+            ),
+            (
+                tungstenite::Error::Capacity(CapacityError::TooManyHeaders),
+                &counters.invalid_capacity,
+            ),
+            (tungstenite::Error::AttackAttempt, &counters.invalid_attack),
+            (
+                tungstenite::Error::Utf8(String::new()),
+                &counters.invalid_utf8,
+            ),
+        ];
+        for (error, expected) in cases {
+            assert!(std::ptr::eq(
+                invalid_reason(&counters, &error).unwrap(),
+                expected
+            ));
+        }
+        let format_error: tungstenite::Error =
+            tungstenite::http::HeaderValue::from_str("bad\nvalue")
+                .unwrap_err()
+                .into();
+        assert!(std::ptr::eq(
+            invalid_reason(&counters, &format_error).unwrap(),
+            &counters.invalid_http_format
+        ));
+        assert!(
+            invalid_reason(
+                &counters,
+                &tungstenite::Error::Io(io::Error::other("synthetic"))
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn malformed_http_and_early_eof_are_distinguished() {
+        use std::net::Shutdown;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let server = Server::start(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            Arc::new(AtomicU64::new(1)),
+            tx,
+            stop.clone(),
+        )
+        .unwrap();
+        let mut malformed = TcpStream::connect(server.local_addr()).unwrap();
+        malformed
+            .write_all(b"GET /ws HTTP/1.1\r\nBad Header: x\r\n\r\n")
+            .unwrap();
+        let mut incomplete = TcpStream::connect(server.local_addr()).unwrap();
+        incomplete
+            .write_all(b"GET /ws HTTP/1.1\r\nHost: localhost\r\n")
+            .unwrap();
+        incomplete.shutdown(Shutdown::Write).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (server.handshake_snapshot().invalid_http_parse < 1
+            || server.handshake_snapshot().invalid_incomplete < 1)
+            && Instant::now() < deadline
+        {
+            thread::yield_now();
+        }
+        let snapshot = server.handshake_snapshot();
+        assert_eq!(snapshot.invalid_http_parse, 1);
+        assert_eq!(snapshot.invalid_incomplete, 1);
+        assert_eq!(snapshot.invalid, 2);
+        stop.store(true, Ordering::Release);
+        server.join();
+    }
+
+    #[test]
+    fn canonical_websocket_keys_pass_and_noncanonical_lowercase_keys_fail() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(8);
+        let server = Server::start(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            Arc::new(AtomicU64::new(1)),
+            tx,
+            stop.clone(),
+        )
+        .unwrap();
+        let request = |key: &str| {
+            format!(
+                "GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: sip\r\n\r\n"
+            )
+        };
+        // For sixteen decoded bytes, the last Base64 character is A, Q, g or w.
+        for suffix in ['A', 'Q', 'g', 'w'] {
+            let key = format!("{}{suffix}==", "A".repeat(21));
+            let mut stream = TcpStream::connect(server.local_addr()).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream.write_all(request(&key).as_bytes()).unwrap();
+            let mut response = Vec::new();
+            while !response.ends_with(b"\r\n\r\n") && response.len() < 8192 {
+                let mut byte = [0];
+                assert_eq!(stream.read(&mut byte).unwrap(), 1);
+                response.push(byte[0]);
+            }
+            assert!(response.starts_with(b"HTTP/1.1 101 "));
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Event::Open { .. }
+            ));
+            drop(stream);
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Event::Closed { .. }
+            ));
+        }
+        for suffix in ['A', 'Q'] {
+            let key = format!("{}{suffix}==", "A".repeat(21)).to_ascii_lowercase();
+            let mut stream = TcpStream::connect(server.local_addr()).unwrap();
+            stream.write_all(request(&key).as_bytes()).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while server.handshake_snapshot().invalid_key < 2 && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let snapshot = server.handshake_snapshot();
+        assert_eq!(snapshot.upgraded, 4);
+        assert_eq!(snapshot.invalid, 2);
+        assert_eq!(snapshot.invalid_key, 2);
         stop.store(true, Ordering::Release);
         server.join();
     }

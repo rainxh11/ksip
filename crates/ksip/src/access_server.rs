@@ -93,6 +93,19 @@ impl HandshakeReporter {
                     snapshot.timeout_or_interrupted.into(),
                 ),
                 ("invalid", snapshot.invalid.into()),
+                ("invalid_http_parse", snapshot.invalid_http_parse.into()),
+                ("invalid_http_format", snapshot.invalid_http_format.into()),
+                ("invalid_key", snapshot.invalid_key.into()),
+                (
+                    "invalid_missing_headers",
+                    snapshot.invalid_missing_headers.into(),
+                ),
+                ("invalid_incomplete", snapshot.invalid_incomplete.into()),
+                ("invalid_junk", snapshot.invalid_junk.into()),
+                ("invalid_capacity", snapshot.invalid_capacity.into()),
+                ("invalid_attack", snapshot.invalid_attack.into()),
+                ("invalid_utf8", snapshot.invalid_utf8.into()),
+                ("invalid_other", snapshot.invalid_other.into()),
                 ("io_failure", snapshot.io_failure.into()),
                 ("other_failure", snapshot.other_failure.into()),
                 ("capacity_saturation", snapshot.capacity_saturation.into()),
@@ -136,6 +149,20 @@ fn handshake_reports_are_per_listener_rate_limited_and_final_only_on_change() {
     assert!(!reports.ws.changed(second, Duration::from_secs(15), false));
     assert!(reports.ws.changed(third, Duration::from_secs(16), true));
     assert!(!reports.ws.changed(third, Duration::from_secs(16), true));
+    let reason_only = HandshakeSnapshot {
+        invalid_attack: 1,
+        ..third
+    };
+    assert!(
+        !reports
+            .ws
+            .changed(reason_only, Duration::from_secs(30), false)
+    );
+    assert!(
+        reports
+            .ws
+            .changed(reason_only, Duration::from_secs(31), false)
+    );
 }
 
 fn wall_time() -> Result<u64, Failure> {
