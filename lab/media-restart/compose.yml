@@ -1,0 +1,110 @@
+services:
+  recovery-init:
+    image: ksip-dev:0.2.2
+    user: "0:0"
+    entrypoint: ["sh", "-ec", "test -z \"$$(ls -A /recovery)\"; chmod 0700 /recovery; chown 10001:10001 /recovery; test \"$$(stat -c '%u:%g:%a' /recovery)\" = '10001:10001:700'"]
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - type: volume
+        source: recovery
+        target: /recovery
+        volume: {nocopy: true}
+  relay:
+    image: ksip-rtpengine:mr26.1.1.9
+    command: ["--foreground", "--log-stderr", "--table=-1", "--interface=172.29.106.13", "--listen-ng=172.29.106.13:2223", "--port-min=30000", "--port-max=30100", "--delete-delay=0", "--num-threads=2", "--media-num-threads=2"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    networks: {lab: {ipv4_address: 172.29.106.13}}
+  ksip:
+    image: ${KSIP_MEDIA_RESTART_SERVER_IMAGE:-ksip:restart-fb099e3}
+    user: "10001:10001"
+    command: ["--config", "/lab/server.toml"]
+    environment: {NO_COLOR: "1"}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: "no"
+    volumes:
+      - type: bind
+        source: ${KSIP_MEDIA_RESTART_SOURCE:?Run lab/media-restart/run.sh}/server.toml
+        target: /lab/server.toml
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${KSIP_MEDIA_RESTART_HOST_COMPONENT:?Set the validated component path}
+        target: /lab/router.wasm
+        read_only: true
+        bind: {create_host_path: false}
+      - type: volume
+        source: recovery
+        target: /var/lib/ksip/media
+        volume: {nocopy: true}
+    depends_on: {recovery-init: {condition: service_completed_successfully}}
+    networks: {lab: {ipv4_address: 172.29.106.10}}
+  peer:
+    image: ksip-dev:0.2.2
+    user: "${KSIP_MEDIA_RESTART_UID:?}:${KSIP_MEDIA_RESTART_GID:?}"
+    entrypoint: ["python3", "/lab/peer.py"]
+    environment: {PYTHONDONTWRITEBYTECODE: "1"}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ${KSIP_MEDIA_RESTART_SOURCE}:/lab:ro
+      - ${KSIP_MEDIA_RESTART_BASE_FAULT}:/base-fault:ro
+      - ${KSIP_MEDIA_RESTART_ARTIFACTS:?}:/artifacts
+    networks: {lab: {ipv4_address: 172.29.106.11}}
+  capture-relay:
+    image: ksip-dev:0.2.2
+    user: "0:${KSIP_MEDIA_RESTART_GID:?}"
+    entrypoint: ["python3", "/lab/capture.py", "relay"]
+    network_mode: service:relay
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ${KSIP_MEDIA_RESTART_SOURCE}:/lab:ro
+      - ${KSIP_MEDIA_RESTART_BASE_FAULT}:/base-fault:ro
+      - ${KSIP_MEDIA_RESTART_ARTIFACTS}:/artifacts
+    depends_on: [relay]
+  capture-peer:
+    image: ksip-dev:0.2.2
+    user: "0:${KSIP_MEDIA_RESTART_GID:?}"
+    entrypoint: ["python3", "/lab/capture.py", "peer"]
+    network_mode: service:peer
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ${KSIP_MEDIA_RESTART_SOURCE}:/lab:ro
+      - ${KSIP_MEDIA_RESTART_BASE_FAULT}:/base-fault:ro
+      - ${KSIP_MEDIA_RESTART_ARTIFACTS}:/artifacts
+    depends_on: [peer]
+  probe:
+    image: ksip-dev:0.2.2
+    user: "${KSIP_MEDIA_RESTART_UID:?}:${KSIP_MEDIA_RESTART_GID:?}"
+    entrypoint: ["python3", "/lab/probe.py"]
+    environment: {PYTHONDONTWRITEBYTECODE: "1"}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ${KSIP_MEDIA_RESTART_SOURCE}:/lab:ro
+      - ${KSIP_MEDIA_RESTART_BASE_FAULT}:/base-fault:ro
+      - ${KSIP_MEDIA_RESTART_ARTIFACTS}:/artifacts
+    depends_on: [relay, peer, ksip, capture-relay, capture-peer]
+    networks: {lab: {ipv4_address: 172.29.106.20}}
+volumes:
+  recovery:
+networks:
+  lab:
+    internal: true
+    ipam: {config: [{subnet: 172.29.106.0/24}]}
