@@ -48,3 +48,18 @@ world late-fork-policy {
     export policy;
     export late-fork;
 }
+
+/// Optional independent decision for exactly two current mobile bindings.
+/// Both branches start together after the normal inbound routing grant.
+/// The registration revision covers the entire selected address snapshot.
+/// No wait or wake is created. No device or socket handle crosses the ABI.
+interface live-fork {
+    use policy.{admission, resolution};
+    authorize: func(input: admission) -> resolution;
+}
+
+world live-fork-policy {
+    export policy;
+    export late-fork;
+    export live-fork;
+}
