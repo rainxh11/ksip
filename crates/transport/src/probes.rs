@@ -84,9 +84,12 @@ pub fn options(pin: &StartupPin, now: u64, timeout: Duration) -> Result<Duration
     if !one("Call-ID", &call_id) || !one("CSeq", "1 OPTIONS") {
         return Err(Error::InvalidResponse);
     }
-    let mut vias = message.header_values("Via");
-    let via = vias.next().ok_or(Error::InvalidResponse)?;
-    if vias.next().is_some() || via != format!("SIP/2.0/UDP {local};branch={branch}") {
+    let vias = message.via_chain().map_err(|_| Error::InvalidResponse)?;
+    if vias.len() != 1
+        || !vias[0].transport.eq_ignore_ascii_case("udp")
+        || !vias[0].sent_by.eq_ignore_ascii_case(&local.to_string())
+        || vias[0].branch != branch
+    {
         return Err(Error::InvalidResponse);
     }
     Ok(start.elapsed())

@@ -97,7 +97,7 @@ fn real_udp_options_response_is_correlated() {
                 .unwrap()
         };
         let response = format!(
-            "SIP/2.0 200 OK\r\nVia: {}\r\nFrom: {}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
+            "SIP/2.0 200 OK\r\nVia: {};received=172.29.93.99\r\nFrom: {}\r\nTo: {}\r\nCall-ID: {}\r\nCSeq: {}\r\nContent-Length: 0\r\n\r\n",
             header("Via: "),
             header("From: "),
             header("To: "),
