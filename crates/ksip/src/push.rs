@@ -2,6 +2,8 @@
 //! the transaction owner has committed the corresponding effect. This client
 //! provides process-local duplicate suppression, not durable exactly-once delivery.
 pub mod contact;
+pub mod journal;
+pub mod publication;
 pub mod worker;
 
 use serde_json::{Value, json};

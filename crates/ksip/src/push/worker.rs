@@ -55,12 +55,14 @@ impl CallEvent {
 }
 enum Payload {
     Registration(Publication),
+    Refresh { aor: String, device: String },
     Call(CallEvent),
 }
 impl Payload {
     fn operation(&self) -> Operation<'_> {
         match self {
             Self::Registration(publication) => publication.operation(),
+            Self::Refresh { aor, device } => Operation::Refresh { aor, device },
             Self::Call(event) => event.operation(),
         }
     }
@@ -211,6 +213,17 @@ impl<A: Authenticator + 'static> Worker<A> {
             Payload::Registration(publication),
             timeout,
         )
+    }
+    /// Refresh an existing device after a committed authenticated registration.
+    pub fn submit_refresh(
+        &self,
+        tenant: &str,
+        effect_id: &str,
+        aor: String,
+        device: String,
+        timeout: Duration,
+    ) -> Result<(), SubmitError> {
+        self.submit(tenant, effect_id, Payload::Refresh { aor, device }, timeout)
     }
     /// Submit a call event only after its native transaction effect is committed.
     pub fn submit_call(
@@ -428,7 +441,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
-            for kind in ["binding", "wake", "cancel", "remove"] {
+            for kind in ["binding", "wake", "cancel", "remove", "refresh"] {
                 let (mut socket, _) = listener.accept().unwrap();
                 let (line, body) = request(&socket);
                 assert_eq!(body["tenant"], "example.test");
@@ -442,12 +455,16 @@ mod tests {
                         assert_eq!(body["event_type"], "invite");
                     }
                     "cancel" => assert_eq!(body["event_type"], "cancel"),
+                    "refresh" => {
+                        assert!(line.starts_with("POST /internal/v1/push-bindings/refresh "));
+                        assert_eq!(body["device_id"], "device");
+                    }
                     _ => {
                         assert!(line.starts_with("POST /internal/v1/push-bindings/remove "));
                         assert_eq!(body["device_id"], "device");
                     }
                 }
-                if matches!(kind, "binding" | "remove") {
+                if matches!(kind, "binding" | "remove" | "refresh") {
                     socket
                         .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
                         .unwrap();
@@ -487,6 +504,16 @@ mod tests {
                 "example.test",
                 "remove-1",
                 publication(false),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        assert_eq!(receive(&worker).result, Ok(()));
+        worker
+            .submit_refresh(
+                "example.test",
+                "refresh-1",
+                "sip:b@example.test".into(),
+                "device".into(),
                 Duration::from_secs(2),
             )
             .unwrap();
