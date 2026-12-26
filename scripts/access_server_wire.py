@@ -389,7 +389,12 @@ def hold_resume(ws, pbx, peer, initial, initial_forwarded, call_id, private_cont
     offer = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=synthetic\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=sendonly\r\n"
     resume = offer.replace("a=sendonly", "a=sendrecv")
     for seq, body in ((4, offer), (5, resume)):
-        ws.send(dialog_request("INVITE", seq, initial, call_id, body))
+        request = dialog_request("INVITE", seq, initial, call_id, body)
+        if seq == 5:
+            # SIP.js exposes an outbound Contact but may omit the flag in
+            # the 200 response to a subsequent PBX-originated re-INVITE.
+            request = request.replace(";transport=ws>", ";transport=ws;ob>")
+        ws.send(request)
         raw, source = pbx.recvfrom(65535)
         invite = raw.decode()
         assert source == peer and invite.startswith(f"INVITE {private_contact} SIP/2.0\r\n")
@@ -423,7 +428,8 @@ def hold_resume(ws, pbx, peer, initial, initial_forwarded, call_id, private_cont
         pbx.sendto(raw.encode(), peer)
         invite = ws.recv()
         assert invite.startswith("INVITE ") and fields(invite, "CSeq") == [f"{seq} INVITE"]
-        assert invite.startswith("INVITE sip:m-alice@browser.invalid;transport=ws SIP/2.0\r\n")
+        flag = ";ob" if seq == 50 else ""
+        assert invite.startswith(f"INVITE sip:m-alice@browser.invalid;transport=ws{flag} SIP/2.0\r\n")
         assert invite.split("\r\n\r\n", 1)[1] == body
         assert private_contact not in " ".join(fields(invite, "Contact"))
         ws.send(pbx_reply(invite, 200, "Contact: <sip:m-alice@browser.invalid;transport=ws>\r\nContent-Type: application/sdp\r\n", body).decode())
