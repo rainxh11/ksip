@@ -110,6 +110,53 @@ impl Store {
         let key = DeviceKey::Mobile(claim.device_key.to_owned());
         self.confirm_key(now, claim, key, registration_revision, registrar)
     }
+    /// Check an existing scoped mobile identity before sending an upstream
+    /// refresh. An identity active on a different flow cannot be taken over.
+    pub fn known_mobile(
+        &self,
+        now: u64,
+        tenant: &str,
+        aor: &str,
+        device_key: &str,
+        flow: NonZeroU64,
+    ) -> bool {
+        now >= self.last_now
+            && valid(tenant, 128)
+            && valid(aor, 512)
+            && valid(device_key, 256)
+            && self.entries.values().any(|entry| {
+                entry.identity_expires_at > now
+                    && entry.tenant == tenant
+                    && entry.aor == aor
+                    && matches!(&entry.device_key, DeviceKey::Mobile(key) if key == device_key)
+                    && entry.flow.is_none_or(|existing| existing == flow)
+            })
+    }
+    /// Tokenless refresh may revive an existing mobile identity, never create one.
+    pub fn confirm_existing_mobile(
+        &mut self,
+        now: u64,
+        claim: Claim<'_>,
+        registration_revision: u64,
+        registrar: &mut Registrar,
+    ) -> Result<DeviceEvent, Error> {
+        if !self.known_mobile(now, claim.tenant, claim.aor, claim.device_key, claim.flow) {
+            return Err(Error::Stale);
+        }
+        self.confirm(now, claim, registration_revision, registrar)
+    }
+    /// Check the exact mobile key and revision. The caller must also perform
+    /// `recheck` against registrar state and the live native flow.
+    pub fn matches_mobile_event(&self, event: &DeviceEvent, device_key: &str) -> bool {
+        event.active
+            && self.entries.get(&event.device).is_some_and(|entry| {
+                entry.tenant == event.tenant
+                    && entry.aor == event.aor
+                    && entry.revision == event.revision
+                    && entry.registration_revision == event.registration_revision
+                    && matches!(&entry.device_key, DeviceKey::Mobile(key) if key == device_key)
+            })
+    }
     /// Confirm a browser binding under an opaque, host-assigned flow ID.
     pub fn confirm_browser(
         &mut self,
@@ -603,8 +650,17 @@ mod tests {
                 &mut registrar,
             )
             .unwrap();
+        assert!(store.known_mobile(1, "t", a, "key", old_flow));
+        assert!(!store.known_mobile(1, "other", a, "key", old_flow));
+        assert!(!store.known_mobile(1, "t", b, "key", old_flow));
+        assert!(!store.known_mobile(1, "t", a, "key", new_flow));
+        assert!(store.matches_mobile_event(&original, "key"));
+        assert!(!store.matches_mobile_event(&original, "wrong"));
         registrar.invalidate_flow(2, old_flow).unwrap();
         let closed = store.invalidate_flow(2, old_flow, &mut registrar).unwrap();
+        assert!(store.known_mobile(2, "t", a, "key", new_flow));
+        assert!(!store.known_mobile(2 + IDENTITY_RETENTION, "t", a, "key", new_flow));
+        assert!(!store.matches_mobile_event(&original, "key"));
         assert_eq!(closed.len(), 1);
         assert!(!closed[0].active);
         assert!(closed[0].device == original.device);
@@ -761,6 +817,8 @@ mod tests {
             )
             .unwrap();
         assert!(browser.device != mobile.device);
+        assert!(!store.matches_mobile_event(&browser, "native-browser"));
+        assert!(store.matches_mobile_event(&mobile, "native-browser"));
         assert!(
             store
                 .recheck(1, &browser, &mut registrar, |f| f == flow)

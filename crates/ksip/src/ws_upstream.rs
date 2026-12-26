@@ -94,6 +94,8 @@ pub struct Ingress {
     /// Hash of the original parsed request, computed by trusted host code before redaction.
     pub original_digest: [u8; 32],
     pub push: Option<PushBinding>,
+    /// Host-parsed tokenless mobile instance, distinct from browser flows.
+    pub mobile_device: Option<String>,
 }
 struct Cached {
     digest: [u8; 32],
@@ -121,6 +123,7 @@ struct Pending {
     deadline_ms: u64,
     authorized: Option<Message>,
     identity: Option<introspection::Identity>,
+    mobile_device: Option<String>,
 }
 pub struct Coordinator {
     settings: Settings,
@@ -322,6 +325,7 @@ impl Coordinator {
             message,
             original_digest,
             push,
+            mobile_device,
         } = input;
         self.advance_clock(now_ms)?;
         if !alive.load(Ordering::Acquire) {
@@ -404,6 +408,7 @@ impl Coordinator {
             revision,
             deadline: deadline_ms / 1000,
             push,
+            mobile_device: mobile_device.clone(),
         };
         let id = self
             .owner
@@ -422,6 +427,7 @@ impl Coordinator {
                 deadline_ms,
                 authorized: None,
                 identity: None,
+                mobile_device,
             },
         );
         Ok(Begin::Pending(id))
@@ -503,6 +509,7 @@ impl Coordinator {
         revision: u64,
         now_ms: u64,
         wall_seconds: u64,
+        devices: &device::Store,
     ) -> Result<Option<Event>, Error> {
         self.advance_clock(now_ms)?;
         self.advance_wall(wall_seconds)?;
@@ -520,6 +527,16 @@ impl Coordinator {
                 wall_seconds,
             )
             .map_err(|_| Error::Denied)?;
+        if let Some(key) = &pending.mobile_device {
+            let account = &self.settings.accounts[pending.account];
+            let aor = format!(
+                "sip:{}.{}@{}",
+                account.sip_user, account.tenant, self.settings.domain
+            );
+            if !devices.known_mobile(now_ms / 1000, &account.tenant, &aor, key, pending.flow) {
+                return Err(Error::Denied);
+            }
+        }
         let request = pending.authorized.take().ok_or(Error::Stale)?;
         let mut random = [0u8; 16];
         if SystemRandom::new().fill(&mut random).is_err() {
@@ -699,6 +716,25 @@ impl Coordinator {
                 peer,
             };
             if matches!(status, 401 | 407) {
+                if let Some(key) = &pending.mobile_device {
+                    let account = &self.settings.accounts[account];
+                    let aor = format!(
+                        "sip:{}.{}@{}",
+                        account.sip_user, account.tenant, self.settings.domain
+                    );
+                    if !devices.known_mobile(
+                        now_ms / 1000,
+                        &account.tenant,
+                        &aor,
+                        key,
+                        pending.flow,
+                    ) {
+                        if let Some(event) = self.failure(id, 403, "Forbidden", now_ms) {
+                            events.push(event);
+                        }
+                        continue;
+                    }
+                }
                 let identity = pending.identity.as_ref().ok_or(Error::Denied)?;
                 let credentials = match self.credentials.authorize(
                     identity,

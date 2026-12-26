@@ -103,6 +103,8 @@ pub struct Start {
     pub revision: u64,
     pub deadline: u64,
     pub push: Option<PushBinding>,
+    /// Host-parsed tokenless mobile instance; never supplied by a guest.
+    pub mobile_device: Option<String>,
 }
 struct Entry {
     start: Start,
@@ -373,6 +375,15 @@ impl Owner {
         if !matches!(start.request.start_line(), StartLine::Request { method, .. } if method == "REGISTER")
         {
             return Err(Error::Invalid);
+        }
+        if let Some(device) = &start.mobile_device {
+            let parsed = push::contact::parse(&start.request).map_err(|_| Error::Invalid)?;
+            if start.push.is_some()
+                || !matches!(parsed.action, push::contact::BindingAction::Refresh)
+                || parsed.device.as_deref() != Some(device.as_str())
+            {
+                return Err(Error::Invalid);
+            }
         }
         start.request = sanitize_register(&start.request)?;
         let tx = start
@@ -745,6 +756,26 @@ impl Owner {
                     committed.revision,
                 )
                 .map_err(|_| Error::Commit)?,
+            (Some(committed), None) if entry.start.mobile_device.is_some() && !deregister => Some(
+                next_devices
+                    .confirm_existing_mobile(
+                        now,
+                        device::Claim {
+                            tenant: &entry.start.expected_tenant,
+                            aor: &entry.start.principal,
+                            device_key: entry
+                                .start
+                                .mobile_device
+                                .as_deref()
+                                .ok_or(Error::Invalid)?,
+                            contact: &contact_uri,
+                            flow: entry.start.flow,
+                        },
+                        committed.revision,
+                        &mut next_registrar,
+                    )
+                    .map_err(|_| Error::Denied)?,
+            ),
             (Some(committed), None) if !deregister => Some(
                 next_devices
                     .confirm_browser(
@@ -939,6 +970,7 @@ mod tests {
             upstream: "127.0.0.1:5060".parse().unwrap(),
             revision: 7,
             deadline: 30,
+            mobile_device: None,
             push: Some(PushBinding {
                 device: "device".into(),
                 provider: "test".into(),
@@ -1278,6 +1310,139 @@ mod tests {
             devices
                 .recheck(6, &active, &mut registrar, |_| true)
                 .is_err()
+        );
+    }
+    #[test]
+    fn tokenless_mobile_refresh_requires_prior_same_scoped_device() {
+        let mut owner = Owner::new(1).unwrap();
+        let mut registrar =
+            Registrar::new(Limits::default(), &["sip:alice.blue@lab.invalid"]).unwrap();
+        let mut devices = device::Store::new(4).unwrap();
+        let original_flow = NonZeroU64::new(9).unwrap();
+        let live = flow();
+        let id = begin(&mut owner, live.clone());
+        let sent = forwarded(&owner.authenticated(2, 10, 7, output(id)).unwrap());
+        owner.stage(id, 2, 7, sent.clone()).unwrap();
+        let ok = response(
+            &sent,
+            200,
+            "Contact: <sip:alice@proxy.invalid>;expires=40\r\nExpires: 40\r\n",
+        );
+        let first = owner
+            .complete(
+                Context {
+                    id,
+                    now: 3,
+                    wall: 11,
+                    revision: 7,
+                    peer: "127.0.0.1:5060".parse().unwrap(),
+                },
+                &ok,
+                &mut registrar,
+                &mut devices,
+            )
+            .unwrap()
+            .device_event
+            .unwrap();
+        live.store(false, Ordering::Release);
+        owner
+            .disconnect(4, original_flow, &mut registrar, &mut devices)
+            .unwrap();
+        let new_flow = NonZeroU64::new(10).unwrap();
+        let mut refresh = start(flow());
+        refresh.flow = new_flow;
+        refresh.push = None;
+        refresh.mobile_device = Some("device".into());
+        let raw = String::from_utf8(refresh.request.serialize())
+            .unwrap()
+            .replace(
+                ";expires=60",
+                ";+sip.instance=\"<urn:uuid:device>\";expires=60",
+            )
+            .replace("CSeq: 3 REGISTER", "CSeq: 4 REGISTER");
+        refresh.request = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        assert!(devices.known_mobile(5, "blue", "sip:alice.blue@lab.invalid", "device", new_flow));
+        let id = owner
+            .begin(5, refresh, "token".into(), |_, _, _, _, _| Ok(()))
+            .unwrap();
+        let sent = forwarded(&owner.authenticated(6, 12, 7, output(id)).unwrap());
+        owner.stage(id, 6, 7, sent.clone()).unwrap();
+        let ok = response(
+            &sent,
+            200,
+            "Contact: <sip:alice@proxy.invalid>;expires=40\r\n",
+        );
+        let done = owner
+            .complete(
+                Context {
+                    id,
+                    now: 7,
+                    wall: 13,
+                    revision: 7,
+                    peer: "127.0.0.1:5060".parse().unwrap(),
+                },
+                &ok,
+                &mut registrar,
+                &mut devices,
+            )
+            .unwrap();
+        assert!(done.publication.is_none());
+        let refreshed = done.device_event.unwrap();
+        assert!(refreshed.device == first.device && refreshed.active);
+        assert!(devices.matches_mobile_event(&refreshed, "device"));
+        assert!(
+            devices
+                .recheck(7, &refreshed, &mut registrar, |f| f == new_flow)
+                .is_ok()
+        );
+    }
+    #[test]
+    fn unknown_tokenless_mobile_cannot_commit_or_fall_back_to_browser() {
+        let mut owner = Owner::new(1).unwrap();
+        let mut initial = start(flow());
+        initial.push = None;
+        initial.mobile_device = Some("unknown".into());
+        let raw = String::from_utf8(initial.request.serialize())
+            .unwrap()
+            .replace(
+                ";expires=60",
+                ";+sip.instance=\"<urn:uuid:unknown>\";expires=60",
+            );
+        initial.request = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        let id = owner
+            .begin(1, initial, "token".into(), |_, _, _, _, _| Ok(()))
+            .unwrap();
+        let sent = forwarded(&owner.authenticated(2, 10, 7, output(id)).unwrap());
+        owner.stage(id, 2, 7, sent.clone()).unwrap();
+        let ok = response(
+            &sent,
+            200,
+            "Contact: <sip:alice@proxy.invalid>;expires=40\r\n",
+        );
+        let mut registrar =
+            Registrar::new(Limits::default(), &["sip:alice.blue@lab.invalid"]).unwrap();
+        let mut devices = device::Store::new(1).unwrap();
+        assert!(
+            owner
+                .complete(
+                    Context {
+                        id,
+                        now: 3,
+                        wall: 11,
+                        revision: 7,
+                        peer: "127.0.0.1:5060".parse().unwrap()
+                    },
+                    &ok,
+                    &mut registrar,
+                    &mut devices
+                )
+                .is_err()
+        );
+        assert!(
+            registrar
+                .lookup(3, "sip:alice.blue@lab.invalid")
+                .unwrap()
+                .is_empty()
         );
     }
     #[test]

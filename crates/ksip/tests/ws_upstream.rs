@@ -46,7 +46,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
     let http = TcpListener::bind("127.0.0.1:0").unwrap();
     let http_addr = http.local_addr().unwrap();
     let web = thread::spawn(move || {
-        for _ in 0..3 {
+        for _ in 0..4 {
             let (mut peer, _) = http.accept().unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let mut request = Vec::new();
@@ -154,6 +154,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         alive: live.clone(),
         message: request(),
         original_digest: request_digest(&request()),
+        mobile_device: None,
         push: Some(PushBinding {
             device: "synthetic-device".into(),
             provider: "test".into(),
@@ -206,7 +207,9 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         "upstream send preceded guest approval"
     );
     pbx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-    coordinator.approve(id, revision, 1000, wall).unwrap();
+    coordinator
+        .approve(id, revision, 1000, wall, &devices)
+        .unwrap();
     let mut buf = [0; 16384];
     let (n, from) = pbx.recv_from(&mut buf).unwrap();
     let first = Message::parse_datagram(&buf[..n], &ParseLimits::default()).unwrap();
@@ -369,6 +372,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         original_digest: request_digest(&altered),
         message: altered,
         push: None,
+        mobile_device: None,
     };
     assert!(matches!(
         coordinator.begin(spoof, 1505),
@@ -395,14 +399,21 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
     );
     let flow2 = NonZeroU64::new(18).unwrap();
     let live2 = Arc::new(AtomicBool::new(true));
+    let mobile_raw = String::from_utf8(request().serialize()).unwrap().replace(
+        ";expires=60",
+        ";+sip.instance=\"<urn:uuid:synthetic-device>\";expires=60",
+    );
+    let mobile_request =
+        Message::parse_datagram(mobile_raw.as_bytes(), &ParseLimits::default()).unwrap();
     let next = Ingress {
         flow: flow2,
         peer: "127.0.0.1:4001".parse().unwrap(),
         secure: false,
         alive: live2,
-        message: request(),
-        original_digest: request_digest(&request()),
+        original_digest: request_digest(&mobile_request),
+        message: mobile_request,
         push: None,
+        mobile_device: Some("synthetic-device".into()),
     };
     let id2 = match coordinator.begin(next, 4000).unwrap() {
         Begin::Pending(value) => value,
@@ -426,7 +437,9 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         assert!(Instant::now() < deadline);
         thread::sleep(Duration::from_millis(2));
     };
-    coordinator.approve(id2, rev2, 4000, wall).unwrap();
+    coordinator
+        .approve(id2, rev2, 4000, wall, &devices)
+        .unwrap();
     let (n, _) = pbx.recv_from(&mut buf).unwrap();
     let timed = Message::parse_datagram(&buf[..n], &ParseLimits::default()).unwrap();
     let events = coordinator
@@ -456,6 +469,48 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
             .unwrap()
             .is_empty()
     );
+    let raw = String::from_utf8(request().serialize()).unwrap().replace(
+        ";expires=60",
+        ";+sip.instance=\"<urn:uuid:unknown-device>\";expires=60",
+    );
+    let unknown = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+    let input = Ingress {
+        flow: NonZeroU64::new(20).unwrap(),
+        peer: "127.0.0.1:4003".parse().unwrap(),
+        secure: false,
+        alive: Arc::new(AtomicBool::new(true)),
+        original_digest: request_digest(&unknown),
+        message: unknown,
+        push: None,
+        mobile_device: Some("unknown-device".into()),
+    };
+    let unknown_id = match coordinator.begin(input, 36_100).unwrap() {
+        Begin::Pending(id) => id,
+        _ => panic!("expected pending"),
+    };
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let unknown_rev = loop {
+        if let Some(Event::Authorize { id, revision, .. }) = coordinator
+            .poll_auth(36_100, wall)
+            .unwrap()
+            .into_iter()
+            .next()
+        {
+            assert_eq!(id, unknown_id);
+            break revision;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(2));
+    };
+    assert!(matches!(
+        coordinator.approve(unknown_id, unknown_rev, 36_100, wall, &devices),
+        Err(ksip::ws_upstream::Error::Denied)
+    ));
+    pbx.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    assert!(pbx.recv_from(&mut buf).is_err());
+    pbx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    assert!(coordinator.deny(unknown_id, unknown_rev).is_some());
     let third = Ingress {
         flow: NonZeroU64::new(19).unwrap(),
         peer: "127.0.0.1:4002".parse().unwrap(),
@@ -464,6 +519,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         message: request(),
         original_digest: request_digest(&request()),
         push: None,
+        mobile_device: None,
     };
     let id3 = match coordinator.begin(third, 37_000).unwrap() {
         Begin::Pending(value) => value,
@@ -488,7 +544,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         thread::sleep(Duration::from_millis(2));
     };
     assert!(matches!(
-        coordinator.approve(id3, rev3, 37_000, wall + 301),
+        coordinator.approve(id3, rev3, 37_000, wall + 301, &devices),
         Err(ksip::ws_upstream::Error::Denied)
     ));
     assert!(matches!(
