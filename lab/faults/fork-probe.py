@@ -289,6 +289,57 @@ def sipp_unavailable():
                 process.wait(timeout=4)
 
 
+def sipp_redirect():
+    callid = f'fork-redirect-{uuid.uuid4().hex}@lab.invalid'
+    args = [
+        'sipp', f'{KSIP[0]}:{KSIP[1]}', '-sf', '/lab/fork-redirect.xml',
+        '-i', SOURCE[0], '-p', str(SOURCE[1]), '-cid_str', callid, '-m', '1',
+        '-timeout', '15s', '-timeout_error', '-nostdin', '-trace_msg',
+        '-message_file', str(OUT / 'redirect-messages.log'),
+    ]
+    with (OUT / 'redirect-sipp.log').open('wb') as log:
+        process = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            first = wait_event('a', callid, 'INVITE')[0]['packet']
+            no_invite('b', callid, .3)
+            control('a', 'respond', callid=callid, code=302, redirect_headers=True)
+            first_ack = wait_event('a', callid, 'ACK')[0]['packet']
+            second = wait_event('b', callid, 'INVITE')[0]['packet']
+            assert second.splitlines()[0] == 'INVITE sip:112@172.29.84.12:5060 SIP/2.0'
+            assert not re.search(r'(?im)^X-Redirect-Marker\s*:', second)
+            assert field(first, 'Max-Forwards') == '69'
+            assert field(second, 'Max-Forwards') == '69'
+            assert branch(first) != branch(second), 'redirect reused a branch'
+            reply('b', callid, 486)
+            second_ack = wait_event('b', callid, 'ACK')[0]['packet']
+            for peer, invite, ack in (('a', first, first_ack), ('b', second, second_ack)):
+                assert branch(ack) == branch(invite) and field(ack, 'CSeq') == '1 ACK'
+                assert field(ack, 'Call-ID') == callid
+                assert field(ack, 'To').endswith(f';tag=fork-{peer}')
+                assert ack.splitlines()[0] == invite.splitlines()[0].replace('INVITE ', 'ACK ', 1)
+            result = process.wait(timeout=16)
+            assert result == 0, f'SIPp redirect scenario failed ({result})'
+            trace = (OUT / 'redirect-messages.log').read_text()
+            responses = re.findall(r'(?m)^SIP/2[.]0 ([2-6][0-9][0-9]) ([^\r\n]+)\r?$', trace)
+            assert responses == [('486', 'Busy Here')], responses
+            assert 'redirect-only-secret-marker' not in trace.lower()
+            assert not re.search(r'(?im)^X-Redirect-Marker\s*:', trace)
+            assert len(re.findall(r'(?m)^ACK sip:112@sip[.]lab[.]invalid SIP/2[.]0\r?$', trace)) == 1
+            sent = [e['packet'] for e in control('a', 'events', callid=callid)['events']
+                    if e['direction'] == 'out' and e['packet'].startswith('SIP/2.0 302 ')]
+            assert len(sent) == 1 and field(sent[0], 'Contact') == '<sip:112@172.29.84.12:5060>'
+            assert field(sent[0], 'X-Redirect-Marker') == 'redirect-only-secret-marker'
+            for peer in PEERS:
+                invites = events(peer, callid, 'INVITE')
+                assert len({branch(e['packet']) for e in invites}) == 1, 'multiple logical attempts'
+                assert len(events(peer, callid, 'ACK')) == 1
+                assert not events(peer, callid, 'CANCEL')
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=4)
+
+
 def check(name, fn):
     started = time.monotonic()
     try:
@@ -307,6 +358,7 @@ if check('ready', ready):
         check(name, lambda name=name: run_case(name))
     check('sipp-mixed-challenges', sipp_challenge)
     check('sipp-serial-unavailable', sipp_unavailable)
+    check('sipp-authorized-redirect', sipp_redirect)
 (OUT / 'results.json').write_text(json.dumps(results, indent=2) + '\n', encoding='utf-8')
 suite = ET.Element('testsuite', name='ksip-fork-faults', tests=str(len(results)), failures=str(sum(bool(r['error']) for r in results)))
 for result in results:

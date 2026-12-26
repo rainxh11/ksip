@@ -25,7 +25,7 @@ def values(packet, name):
     return re.findall(rf'(?im)^{re.escape(name)}\s*:\s*([^\r\n]+)', packet)
 
 
-def respond(packet, code, reason, tag=None, contact=False, unavailable_headers=False):
+def respond(packet, code, reason, tag=None, contact=False, unavailable_headers=False, redirect_headers=False):
     lines = [f'SIP/2.0 {code} {reason}']
     for name in ('Via', 'From', 'To', 'Call-ID', 'CSeq'):
         found = values(packet, name)
@@ -41,6 +41,9 @@ def respond(packet, code, reason, tag=None, contact=False, unavailable_headers=F
     if unavailable_headers:
         assert code == 503
         lines.extend(('Retry-After: 60', f'X-Branch-Only: fork-{NAME}'))
+    if redirect_headers:
+        assert code == 302 and NAME == 'a'
+        lines.extend(('Contact: <sip:112@172.29.84.12:5060>', 'X-Redirect-Marker: redirect-only-secret-marker'))
     if contact:
         lines.extend(f'Record-Route: {v}' for v in values(packet, 'Record-Route'))
         user = re.match(r'INVITE sip:([^@]+)@', packet).group(1)
@@ -86,11 +89,11 @@ while True:
                         result = {'ok': False, 'error': 'INVITE not seen'}
                     else:
                         code = int(request['code'])
-                        reason = {180: 'Ringing', 200: 'OK', 401: 'Unauthorized',
+                        reason = {180: 'Ringing', 200: 'OK', 302: 'Moved Temporarily', 401: 'Unauthorized',
                                   403: 'Forbidden', 404: 'Not Found', 407: 'Proxy Authentication Required',
                                   486: 'Busy Here', 487: 'Request Terminated', 503: 'Service Unavailable'}[code]
                         respond(invites[callid], code, reason, f'fork-{NAME}', code in (180, 200),
-                                request.get('unavailable_headers', False))
+                                request.get('unavailable_headers', False), request.get('redirect_headers', False))
                         save()
                 elif request.get('action') != 'status':
                     result = {'ok': False, 'error': 'unknown action'}
