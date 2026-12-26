@@ -242,6 +242,53 @@ def sipp_challenge():
                 process.wait(timeout=4)
 
 
+def sipp_unavailable():
+    callid = f'fork-unavailable-{uuid.uuid4().hex}@lab.invalid'
+    args = [
+        'sipp', f'{KSIP[0]}:{KSIP[1]}', '-sf', '/lab/fork-unavailable.xml',
+        '-i', SOURCE[0], '-p', str(SOURCE[1]), '-cid_str', callid, '-m', '1',
+        '-timeout', '15s', '-timeout_error', '-nostdin', '-trace_msg',
+        '-message_file', str(OUT / 'unavailable-messages.log'),
+    ]
+    with (OUT / 'unavailable-sipp.log').open('wb') as log:
+        process = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            first = wait_event('a', callid, 'INVITE')[0]['packet']
+            no_invite('b', callid, .3)
+            control('a', 'respond', callid=callid, code=503, unavailable_headers=True)
+            first_ack = wait_event('a', callid, 'ACK')[0]['packet']
+            second = wait_event('b', callid, 'INVITE')[0]['packet']
+            assert branch(first) != branch(second), 'serial attempts reused a branch'
+            control('b', 'respond', callid=callid, code=503, unavailable_headers=True)
+            second_ack = wait_event('b', callid, 'ACK')[0]['packet']
+            for peer, invite, ack in (('a', first, first_ack), ('b', second, second_ack)):
+                assert branch(ack) == branch(invite) and field(ack, 'CSeq') == '1 ACK'
+                assert field(ack, 'To').endswith(f';tag=fork-{peer}')
+            result = process.wait(timeout=16)
+            assert result == 0, f'SIPp unavailable scenario failed ({result})'
+            trace = (OUT / 'unavailable-messages.log').read_text()
+            responses = re.findall(r'(?m)^SIP/2[.]0 ([2-6][0-9][0-9]) ([^\r\n]+)\r?$', trace)
+            assert responses == [('500', 'Server Internal Error')], responses
+            assert not re.search(r'(?im)^(Retry-After|X-Branch-Only)\s*:', trace)
+            assert '503 Service Unavailable' not in trace
+            assert re.search(r'(?im)^To:.*;tag=fork-a\s*$', trace)
+            assert len(re.findall(r'(?m)^ACK sip:110@sip[.]lab[.]invalid SIP/2[.]0\r?$', trace)) == 1
+            for peer in PEERS:
+                recorded = control(peer, 'events', callid=callid)['events']
+                sent = [e['packet'] for e in recorded if e['direction'] == 'out'
+                        and e['packet'].startswith('SIP/2.0 503 ')]
+                assert len(sent) == 1 and field(sent[0], 'Retry-After') == '60'
+                assert field(sent[0], 'X-Branch-Only') == f'fork-{peer}'
+                invites = events(peer, callid, 'INVITE')
+                assert len({branch(e['packet']) for e in invites}) == 1, 'multiple logical attempts'
+                assert len(events(peer, callid, 'ACK')) == 1
+                assert not events(peer, callid, 'CANCEL')
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=4)
+
+
 def check(name, fn):
     started = time.monotonic()
     try:
@@ -259,6 +306,7 @@ if check('ready', ready):
     for name in ('serial-deny', 'serial-retry', 'sibling-cancel', 'crossed-2xx', 'all-negative'):
         check(name, lambda name=name: run_case(name))
     check('sipp-mixed-challenges', sipp_challenge)
+    check('sipp-serial-unavailable', sipp_unavailable)
 (OUT / 'results.json').write_text(json.dumps(results, indent=2) + '\n', encoding='utf-8')
 suite = ET.Element('testsuite', name='ksip-fork-faults', tests=str(len(results)), failures=str(sum(bool(r['error']) for r in results)))
 for result in results:

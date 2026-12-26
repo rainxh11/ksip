@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<scenario name="Serial fork unavailable responses">
+  <send retrans="500"><![CDATA[
+INVITE sip:110@sip.lab.invalid SIP/2.0
+Via: SIP/2.0/UDP 172.29.84.20:5061;branch=z9hG4bK-[call_number]-unavailable;rport
+From: <sip:caller@sip.lab.invalid>;tag=caller-[call_number]
+To: <sip:110@sip.lab.invalid>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:caller@172.29.84.20:5061>
+Max-Forwards: 70
+Content-Length: 0
+
+]]></send>
+  <recv response="100" optional="true" />
+  <recv response="500">
+    <action>
+      <ereg regexp=";tag=fork-a([[:space:]]|$)" search_in="hdr" header="To:" check_it="true" assign_to="1" />
+    </action>
+  </recv>
+  <send><![CDATA[
+ACK sip:110@sip.lab.invalid SIP/2.0
+Via: SIP/2.0/UDP 172.29.84.20:5061;branch=z9hG4bK-[call_number]-unavailable;rport
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+CSeq: 1 ACK
+Max-Forwards: 70
+Content-Length: 0
+
+]]></send>
+  <Reference variables="1" />
+</scenario>
