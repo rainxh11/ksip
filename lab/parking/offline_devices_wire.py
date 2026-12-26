@@ -15,24 +15,6 @@ base = shared.base
 gate = shared.gate
 
 
-def register_b(ws, pbx, seq, wake=None):
-    # Reuse the standard upstream challenge checks while preserving B's
-    # distinct contact and synthetic push token on its tokenless wake.
-    original = gate.mobile_register
-
-    def request(sequence, **kwargs):
-        text = original(sequence, **kwargs)
-        return text.replace("m-alice@browser.invalid", fork.CONTACT_B).replace(
-            gate.PUSH_TOKEN, gate.PUSH_TOKEN + "-" + fork.DEVICE_B
-        )
-
-    gate.mobile_register = request
-    try:
-        gate.register(ws, pbx, seq, wake=wake, device=fork.DEVICE_B)
-    finally:
-        gate.mobile_register = original
-
-
 def close(ws, clients):
     ws.close()
     clients.remove(ws)
@@ -65,24 +47,31 @@ def scenario(mode):
 
         ws = fork.new_ws(ws_port, clients)
         marker = hashlib.sha256(call_id.encode()).hexdigest()
-        if mode == "wake-b":
-            register_b(ws, pbx, 5, wake=marker)
+        stale = None
+        if mode == "stale-decline":
+            stale = ws
+            fork.register_other(stale, pbx, 5, device=gate.DEVICE, contact="m-alice@browser.invalid",
+                                refresh=True, wake=marker, decline=True)
+            gate.ws_expect_no_invite(stale)
+            assert not gate.events("cancel", call_id)
+            ws = fork.new_ws(ws_port, clients)
+        if mode in ("wake-b", "stale-decline", "decline-b"):
+            fork.register_other(ws, pbx, 6, refresh=True, wake=marker, decline=mode == "decline-b")
         else:
             gate.register(ws, pbx, 5, wake=marker)
 
-        if mode == "stale-a":
-            gate.ws_expect_no_invite(ws)
-        else:
+        if mode not in ("stale-a", "decline-b"):
             branch = fork.branch_on(ws, call_id)
-            contact = fork.CONTACT_B if mode == "wake-b" else "m-alice@browser.invalid"
+            contact = "m-alice@browser.invalid" if mode == "refresh-a" else fork.CONTACT_B
             assert branch.startswith(f"INVITE sip:{contact};transport=ws SIP/2.0\r\n"), "wrong device contact"
             ws.send(base.pbx_reply(branch, 180).decode().replace(";tag=pbx", ";tag=device"))
             gate.recv_pbx(pbx, gate.status_for(180, "INVITE", call_id))
-            gate.ws_expect_no_invite(ws)
+        gate.ws_expect_no_invite(ws)
 
-        pbx.sendto(gate.pbx_cancel(invite).encode(), target)
-        gate.recv_pbx(pbx, gate.status_for(200, "CANCEL", call_id))
-        if mode != "stale-a":
+        if mode != "decline-b":
+            pbx.sendto(gate.pbx_cancel(invite).encode(), target)
+            gate.recv_pbx(pbx, gate.status_for(200, "CANCEL", call_id))
+        if mode not in ("stale-a", "decline-b"):
             cancel = ws.recv()
             assert cancel.startswith("CANCEL ") and base.fields(cancel, "Call-ID") == [call_id]
             assert base.fields(cancel, "Via")[0] == base.fields(branch, "Via")[0]
@@ -90,10 +79,13 @@ def scenario(mode):
             ws.send(base.pbx_reply(branch, 487).decode().replace(";tag=pbx", ";tag=device"))
             ack = ws.recv()
             assert ack.startswith("ACK ") and base.fields(ack, "Call-ID") == [call_id]
-        final, peer = gate.recv_pbx(pbx, gate.status_for(487, "INVITE", call_id))
+        status = 486 if mode == "decline-b" else 487
+        final, peer = gate.recv_pbx(pbx, gate.status_for(status, "INVITE", call_id))
         pbx.sendto(gate.pbx_non2xx_ack(invite, final).encode(), peer)
         gate.wait_event("cancel", call_id)
         gate.ws_expect_no_invite(ws)
+        if stale:
+            gate.ws_expect_no_invite(stale)
         assert len(gate.events("invite", call_id)) == 1
         assert len(gate.events("cancel", call_id)) == 1
         assert process.poll() is None
@@ -102,9 +94,9 @@ def scenario(mode):
 
 
 if __name__ == "__main__":
-    modes = ("wake-b", "stale-a", "refresh-a")
+    modes = ("wake-b", "stale-a", "refresh-a", "stale-decline", "decline-b")
     if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] not in modes):
-        raise SystemExit("usage: offline_devices_wire.py KSIP_BINARY typed-fork-allow.wasm [wake-b|stale-a|refresh-a]")
+        raise SystemExit("usage: offline_devices_wire.py KSIP_BINARY typed-fork-allow.wasm [" + "|".join(modes) + "]")
     selected = (sys.argv.pop(),) if len(sys.argv) == 4 else modes
     for mode in selected:
         with gate.Gateway.lock:

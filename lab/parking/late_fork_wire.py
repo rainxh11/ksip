@@ -20,9 +20,13 @@ DEVICE_B = "synthetic-device-2"
 CONTACT_B = "m-alice@browser-b.invalid"
 
 
-def register_other(ws, pbx, seq, *, device=DEVICE_B, contact=CONTACT_B, refresh=False):
+def register_other(ws, pbx, seq, *, device=DEVICE_B, contact=CONTACT_B,
+                   refresh=False, wake=None, decline=False):
     # A tokenless refresh must never bootstrap an unknown device.
-    request = gate.mobile_register(seq, full=not refresh, device=device).replace("m-alice@browser.invalid", contact)
+    request = gate.mobile_register(seq, full=not refresh, device=device, wake=wake).replace("m-alice@browser.invalid", contact)
+    if decline:
+        assert wake
+        request = request.replace("Content-Length: 0\r\n", "X-Saylo-Push-Decline: 1\r\nContent-Length: 0\r\n")
     request = request.replace(gate.PUSH_TOKEN, gate.PUSH_TOKEN + "-" + device)
     assert contact in base.fields(request, "Contact")[0]
     assert device in base.fields(request, "Contact")[0]
@@ -35,6 +39,8 @@ def register_other(ws, pbx, seq, *, device=DEVICE_B, contact=CONTACT_B, refresh=
     raw, retry_peer = pbx.recvfrom(65535)
     retry = raw.decode()
     assert retry_peer == peer and retry.startswith("REGISTER ")
+    for packet in (first, retry):
+        assert "x-saylo-push-" not in packet.lower() and gate.PUSH_TOKEN not in packet
     authorization = base.fields(retry, "Authorization")
     assert len(authorization) == 1 and authorization[0].startswith("Digest ")
     pairs = re.findall(r'(\w+)\s*=\s*(?:"([^"]*)"|([^,\s]+))', authorization[0])
