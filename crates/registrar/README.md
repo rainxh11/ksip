@@ -18,6 +18,14 @@ parse SIP Path/Outbound headers, negotiate RFC extensions, or send on flows.
 headers for flow ownership. Method restrictions use case-sensitive SIP tokens;
 an empty list is unrestricted. Active candidates sort by descending q then URI.
 
+`register_flow_with_metadata` stages a direct WebSocket update with an
+authenticated address of record, canonical device instance and reg-id.
+Supply identity metadata even for an expiry of zero. The tuple survives
+a Contact URI change. Siblings with different reg-ids can share that URI.
+The callback sees routing bindings and must finish before the update commits.
+The server handles Digest, negotiation, flow ownership and cached responses.
+See the [direct-flow decision](../../docs/adr/registered-websocket.md).
+
 `register_with_metadata` produces an event only after response preparation succeeds
 and the change commits. For deferred wakeup, insert the watcher, take `snapshot`
 under the same registrar synchronization, then process both that snapshot and all

@@ -1,20 +1,27 @@
 # Native WS/WSS registrar wire lab
 
-Run from the repository root on a Linux Docker host:
+Run both commands from the repository root on a Linux Docker host.
 
-    sh lab/ws-registrar/run.sh
+```sh
+KSIP_OUTBOUND_WIRE=1 sh lab/ws-registrar/run.sh
+KSIP_WS_CALLS=1 sh lab/ws-registrar/run.sh
+```
 
-The runner requires the existing KSIP development image ksip-dev:0.2.2,
-the ksip-registry and ksip-admit-target Docker volumes, and the previously
-built artifacts/rust-production.wasm guest. It uses Forge to build the actual
-server with browser-edge, then runs it in the same network-none container.
-The test creates disposable SHA-256 Digest credentials and a short-lived TLS
-certificate in a temporary directory and never publishes a port or logs them.
+The lab uses `ksip-dev:0.2.2`, the warmed `ksip-registry` and `ksip-cache`
+volumes, and previously built `artifacts/rust-production.wasm` and
+`artifacts/location.wasm`. Forge builds the browser-edge server offline.
+The runner uses Docker with networking disabled. Each invocation creates
+throwaway SHA-256 Digest credentials and a TLS certificate for localhost.
 
-It exercises OPTIONS, missing/wrong credentials, nonce use on another
-connection, binding ownership, refresh, disconnect cleanup, re-registration,
-and denial of an INVITE for both WS and certificate-verified WSS. It checks
-that the listener remains responsive after the unsupported INVITE. Results
-cover this isolated local registrar profile; they do not demonstrate calls,
-SIP.js browser interoperability, media, upstream registration, or production
-readiness.
+| Invocation | Cases | Assertions |
+|---|---:|---|
+| No flags | 19 | OPTIONS, authentication, connection-bound nonces, ownership, refresh, disconnect, denied INVITE and listener health |
+| `KSIP_OUTBOUND_WIRE=1` | 19 + 8 | Also checks negotiated replacements, stale CSeq, principal checks, old connection close, sibling reg-ids, removal and legacy ownership |
+| `KSIP_WS_CALLS=1` | 8 | Uses the location guest with `registrar_calls=true`. Checks successful dialogs, moving a registration during a call, subsequent routing, q preference, removal, CANCEL, forged and stale callers |
+
+Run the commands separately. The first profile deliberately denies call
+relay. The second uses live client sockets for both ends of a call and
+checks the original dialog's BYE and the next INVITE on different sockets.
+Both profiles exercise WS and certificate-verified WSS. See the
+[deployment limits](../../docs/adr/registered-websocket.md). Run the browser
+and PBX labs separately for SIP.js, media and upstream interoperation.
