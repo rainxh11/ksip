@@ -582,6 +582,29 @@ impl Cluster {
             });
         Ok(result)
     }
+    /// A missing or merely expired positive record is not an offline proof.
+    /// Only an explicitly published empty registration carries a revision.
+    pub fn offline(
+        &mut self,
+        owner: Owner,
+        scope: &Scope,
+        wall: u64,
+    ) -> Result<Option<(Owner, u64)>, Error> {
+        if wall < self.last_wall {
+            return Err(Error::ClockRegression);
+        }
+        self.last_wall = wall;
+        let node = self.node(owner)?;
+        if !node.stream.synchronized {
+            return Err(Error::NeedsReconciliation);
+        }
+        Ok(node.stream.registrations.get(scope).and_then(|record| {
+            record
+                .contacts
+                .is_empty()
+                .then_some((owner, record.revision))
+        }))
+    }
 }
 
 #[cfg(test)]

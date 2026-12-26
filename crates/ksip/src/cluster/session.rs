@@ -43,6 +43,7 @@ pub struct Session {
     side: Side,
     failed: bool,
     wall_origin: u64,
+    started: Instant,
 }
 impl Session {
     pub fn start(config: &RegistrarCluster, wall_origin: u64) -> io::Result<Self> {
@@ -137,6 +138,7 @@ impl Session {
             side,
             failed: false,
             wall_origin,
+            started: Instant::now(),
         })
     }
     /// Invoke every packet loop iteration. Registration changes are read only
@@ -266,6 +268,32 @@ impl Session {
             _ => Err(Error::NotLocal),
         }
     }
+    /// A live remote owner's durably committed explicit empty registration.
+    pub fn offline(&mut self, scope: &Scope, wall_now: u64) -> Result<Option<(Owner, u64)>, Error> {
+        if self.failed {
+            return Err(Error::NeedsReconciliation);
+        }
+        let valid = self
+            .wall_origin
+            .checked_add(self.started.elapsed().as_secs())
+            .is_some_and(|expected| expected.abs_diff(wall_now) <= 2)
+            && SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .is_some_and(|current| current.as_secs().abs_diff(wall_now) <= 2);
+        if !valid {
+            self.failed = true;
+            return Err(Error::ClockRegression);
+        }
+        match &mut self.side {
+            Side::Replica(side) => side
+                .replica
+                .as_mut()
+                .ok_or(Error::NeedsReconciliation)?
+                .offline(scope, wall_now),
+            _ => Err(Error::NotLocal),
+        }
+    }
     pub fn rejected_deliveries(&self) -> u64 {
         match &self.side {
             Side::Replica(side) => side.rejected,
@@ -318,5 +346,58 @@ impl Session {
             Side::Owner(side) => side.publisher.recheck(scope, revision, flow, mono_now),
             _ => Err(Error::NotLocal),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_requires_ready_replica_and_fences_clock_regression() {
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let local = Owner {
+            node: NonZeroU64::new(1).unwrap(),
+            epoch: NonZeroU64::new(1).unwrap(),
+        };
+        let remote = Owner {
+            node: NonZeroU64::new(2).unwrap(),
+            epoch: NonZeroU64::new(3).unwrap(),
+        };
+        let scope = Scope::new("test", "sip:bob@lab.invalid").unwrap();
+        let mut session = Session {
+            local,
+            peer: host::Peer {
+                owner: remote,
+                uid: 1,
+                pid: 1,
+            },
+            scopes: vec![scope.clone()],
+            side: Side::Replica(Box::new(ReplicaSide {
+                ready: None,
+                replica: None,
+                sender: None,
+                queue: VecDeque::new(),
+                rejected: 0,
+            })),
+            failed: false,
+            wall_origin: wall,
+            started: Instant::now(),
+        };
+        assert_eq!(
+            session.offline(&scope, wall),
+            Err(Error::NeedsReconciliation)
+        );
+        assert_eq!(
+            session.offline(&scope, wall - 10),
+            Err(Error::ClockRegression)
+        );
+        assert_eq!(
+            session.offline(&scope, wall),
+            Err(Error::NeedsReconciliation)
+        );
     }
 }

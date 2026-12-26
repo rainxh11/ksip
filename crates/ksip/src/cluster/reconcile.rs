@@ -213,6 +213,15 @@ impl Coordinator {
     ) -> Result<Vec<super::RemoteContact>, Error> {
         self.cluster.contacts(owner, scope, now)
     }
+    /// Only committed state can prove an explicit empty owner record.
+    pub fn offline(
+        &mut self,
+        owner: Owner,
+        scope: &Scope,
+        now: u64,
+    ) -> Result<Option<(Owner, u64)>, Error> {
+        self.cluster.offline(owner, scope, now)
+    }
     /// A lost owner check invalidates the whole partition until reconciliation.
     pub fn invalidate_owner(&mut self, owner: Owner) -> Result<(), Failure> {
         let watermark = self
@@ -484,6 +493,54 @@ mod tests {
             assert!(Instant::now() < until);
             thread::sleep(Duration::from_millis(1));
         }
+    }
+    #[test]
+    fn offline_requires_durable_explicit_tombstone_and_valid_owner() {
+        let a = owner(1, 1);
+        let mut cluster = Cluster::new(owner(2, 1), Default::default()).unwrap();
+        cluster.authorize_epoch(a).unwrap();
+        let mut c = Coordinator::new(cluster);
+        assert_eq!(c.offline(a, &scope(), 1), Err(Error::NeedsReconciliation));
+        let work = c.stage_authoritative(a, 0, vec![]).unwrap();
+        assert_eq!(c.offline(a, &scope(), 2), Err(Error::NeedsReconciliation));
+        c.finish(work.ticket, true).unwrap();
+        assert_eq!(c.offline(a, &scope(), 3), Ok(None));
+
+        let work = c.stage_authoritative(a, 1, vec![registration(1)]).unwrap();
+        c.finish(work.ticket, true).unwrap();
+        assert_eq!(c.offline(a, &scope(), 1000), Ok(None)); // expired positive is not a tombstone
+        let mut tombstone = registration(2);
+        tombstone.contacts.clear();
+        let work = c
+            .stage_authoritative(a, 2, vec![tombstone.clone()])
+            .unwrap();
+        assert_eq!(
+            c.offline(a, &scope(), 1000),
+            Err(Error::NeedsReconciliation)
+        );
+        assert_eq!(c.finish(work.ticket + 1, true), Err(Failure::Stale));
+        assert_eq!(
+            c.offline(a, &scope(), 1000),
+            Err(Error::NeedsReconciliation)
+        );
+        c.finish(work.ticket, true).unwrap();
+        assert_eq!(c.offline(a, &scope(), 1001), Ok(Some((a, 2))));
+        assert_eq!(c.offline(a, &scope(), 1000), Err(Error::ClockRegression));
+        let missing = Scope::new("tenant", "sip:bob@lab.invalid").unwrap();
+        assert_eq!(c.offline(a, &missing, 1001), Ok(None));
+
+        let work = c.stage_authoritative(a, 3, vec![tombstone]).unwrap();
+        assert_eq!(c.finish(work.ticket, false), Err(Failure::Storage));
+        assert_eq!(
+            c.offline(a, &scope(), 1001),
+            Err(Error::NeedsReconciliation)
+        );
+        c.authorize_epoch(owner(1, 2)).unwrap();
+        assert_eq!(c.offline(a, &scope(), 1001), Err(Error::StaleEpoch));
+        assert_eq!(
+            c.offline(owner(1, 2), &scope(), 1001),
+            Err(Error::NeedsReconciliation)
+        );
     }
     #[test]
     fn publish_requires_durable_ack_duplicate_is_no_write_and_failure_blocks_reads() {

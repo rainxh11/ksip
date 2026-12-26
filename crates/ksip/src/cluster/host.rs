@@ -612,6 +612,32 @@ impl Replica {
         }
         self.coordinator.contacts(self.owner, scope, now)
     }
+    /// A proof is available only while the authenticated peer is live and its
+    /// explicit empty record has received the matching durable acknowledgement.
+    pub fn offline(
+        &mut self,
+        scope: &Scope,
+        now: u64,
+    ) -> Result<Option<(Owner, u64)>, ClusterError> {
+        if !self.allowed.contains(scope) {
+            return Err(ClusterError::NotLocal);
+        }
+        if self.failed || !self.inbox.alive() {
+            let _ = self.fail();
+            return Err(ClusterError::NeedsReconciliation);
+        }
+        // Drain any already-observed update before offering the older proof.
+        // A newly staged checkpoint blocks all reads until its durable ack.
+        self.poll().map_err(|_| ClusterError::NeedsReconciliation)?;
+        if !self.coordinator.has_pending() {
+            self.poll().map_err(|_| ClusterError::NeedsReconciliation)?;
+        }
+        if self.failed || !self.inbox.alive() {
+            let _ = self.fail();
+            return Err(ClusterError::NeedsReconciliation);
+        }
+        self.coordinator.offline(self.owner, scope, now)
+    }
 }
 
 #[cfg(test)]

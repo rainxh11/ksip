@@ -444,6 +444,101 @@ fn submit(outbox: &mut Outbox, checkpoint: &ksip::cluster::reconcile::Checkpoint
         thread::sleep(Duration::from_millis(5));
     }
 }
+fn explicit_snapshot(
+    revision: u64,
+    contacts: Vec<Contact>,
+) -> ksip::cluster::reconcile::Checkpoint {
+    let mut owner_state = Coordinator::new(Cluster::new(owner(1, 1), Limits::default()).unwrap());
+    owner_state
+        .stage_authoritative(
+            owner(1, 1),
+            revision,
+            vec![Registration {
+                scope: allowed()[0].clone(),
+                revision,
+                contacts,
+            }],
+        )
+        .unwrap()
+        .checkpoint
+}
+#[test]
+fn offline_proof_requires_live_peer_and_new_durable_empty_snapshot() {
+    let empty = explicit_snapshot(2, vec![]);
+    let (root, dir, listener, mut output, mut replica) = local_pair("offline-proof", Some(&empty));
+    let scope = allowed()[0].clone();
+    // A persisted checkpoint alone is not live authority after restart.
+    assert_eq!(
+        replica.offline(&scope, 1000),
+        Err(Error::NeedsReconciliation)
+    );
+    submit(&mut output, &empty);
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        if replica.offline(&scope, 1000) == Ok(Some((owner(1, 1), 2))) {
+            break;
+        }
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        replica.offline(&Scope::new("wrong", "sip:alice@lab.invalid").unwrap(), 1000),
+        Err(Error::NotLocal)
+    );
+    assert_eq!(replica.offline(&scope, 999), Err(Error::ClockRegression));
+    thread::sleep(Duration::from_millis(250));
+    let positive = explicit_snapshot(
+        3,
+        vec![Contact {
+            uri: "sip:alice@192.0.2.1:5061".into(),
+            flow_id: NonZeroU64::new(9).unwrap(),
+            expires_at: 2000,
+        }],
+    );
+    submit(&mut output, &positive);
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        replica.poll().unwrap();
+        if replica.contacts(&scope, 2000).is_ok_and(|c| c.is_empty()) && !replica.pending() {
+            // Wait for the newer watermark, not the old empty record.
+            let bytes = fs::read(root.join("state/cluster.snapshot")).unwrap();
+            if ksip::cluster::reconcile::Checkpoint::decode(&bytes)
+                .unwrap()
+                .watermark()
+                == 3
+            {
+                break;
+            }
+        }
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(replica.offline(&scope, 2000), Ok(None));
+    thread::sleep(Duration::from_millis(250));
+    submit(&mut output, &explicit_snapshot(4, vec![]));
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        if replica.offline(&scope, 2000) == Ok(Some((owner(1, 1), 4))) {
+            break;
+        }
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(output);
+    let until = Instant::now() + Duration::from_secs(3);
+    while replica.offline(&scope, 2000).is_ok() {
+        assert!(Instant::now() < until);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        replica.offline(&scope, 2000),
+        Err(Error::NeedsReconciliation)
+    );
+    drop(replica);
+    drop(listener);
+    drop(dir);
+    fs::remove_dir_all(root).unwrap();
+}
 #[test]
 fn storage_write_failure_never_publishes_and_stays_failed() {
     let (root, dir, listener, mut output, mut replica) = local_pair("storage-failure", None);
