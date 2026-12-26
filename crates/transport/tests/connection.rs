@@ -1,5 +1,6 @@
 use ksip_transport::connection::{
-    Admission, Connection, Limits, Listener, client_config, server_config, server_config_pem,
+    Admission, Connection, Limits, Listener, PollEvent, client_config, server_config,
+    server_config_pem,
 };
 use ksip_transport::framing::StreamEvent;
 use rustls::RootCertStore;
@@ -162,6 +163,56 @@ fn addr() -> SocketAddr {
 }
 
 #[test]
+fn polling_retains_partial_frame_deadline_and_allows_writes() {
+    let limits = Limits {
+        read_timeout: Duration::from_millis(250),
+        ..Limits::default()
+    };
+    let listener = Listener::bind(addr(), limits).unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let mut connection = accept(&listener).unwrap();
+    peer.write_all(&REQUEST[..10]).unwrap();
+    assert!(matches!(
+        connection.poll_event(Duration::from_millis(20)).unwrap(),
+        PollEvent::Pending
+    ));
+    connection.write_frame(b"\r\n").unwrap();
+    let mut reply = [0; 2];
+    peer.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"\r\n");
+    peer.write_all(&REQUEST[10..]).unwrap();
+    loop {
+        match connection.poll_event(Duration::from_millis(20)).unwrap() {
+            PollEvent::Event(StreamEvent::Message(_)) => break,
+            PollEvent::Pending => continue,
+            _ => panic!("unexpected polling result"),
+        }
+    }
+    peer.write_all(&REQUEST[..10]).unwrap();
+    let started = Instant::now();
+    loop {
+        match connection.poll_event(Duration::from_millis(20)) {
+            Ok(PollEvent::Pending) => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                break;
+            }
+            _ => panic!("partial frame did not time out"),
+        }
+    }
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        connection.write_frame(b"x").unwrap_err().kind(),
+        io::ErrorKind::BrokenPipe
+    );
+}
+
+#[test]
 fn plaintext_fragmentation_limits_and_admission() {
     let limits = Limits {
         max_connections: 1,
@@ -270,6 +321,50 @@ fn verified_mutual_tls_and_rejection_paths() {
     assert!(server.join().unwrap().is_err());
     drop(client);
     assert_eq!(admission.active(), 0);
+}
+
+#[test]
+fn mutual_tls_polling_survives_timeout_and_writes() {
+    let f = Fixture::new();
+    let server_cfg =
+        server_config(f.roots("good"), vec![f.cert("server")], f.key("server")).unwrap();
+    let client_cfg =
+        client_config(f.roots("good"), vec![f.cert("client")], f.key("client")).unwrap();
+    let limits = Limits::default();
+    let listener = Listener::bind(addr(), limits).unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let mut conn = accept(&listener)
+            .unwrap()
+            .into_tls_server(server_cfg)
+            .unwrap();
+        assert!(matches!(
+            conn.poll_event(Duration::from_millis(20)).unwrap(),
+            PollEvent::Pending
+        ));
+        conn.write_frame(REQUEST).unwrap();
+        ready_tx.send(()).unwrap();
+        loop {
+            match conn.poll_event(Duration::from_millis(20)).unwrap() {
+                PollEvent::Event(StreamEvent::Message(_)) => break,
+                PollEvent::Pending => continue,
+                _ => panic!("unexpected TLS polling result"),
+            }
+        }
+    });
+    let admission = Admission::new(1).unwrap();
+    let mut client = Connection::connect(endpoint, &admission, limits)
+        .unwrap()
+        .into_tls_client("localhost", client_cfg)
+        .unwrap();
+    ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(matches!(
+        client.read_event().unwrap(),
+        Some(StreamEvent::Message(_))
+    ));
+    client.write_frame(REQUEST).unwrap();
+    server.join().unwrap();
 }
 
 #[test]

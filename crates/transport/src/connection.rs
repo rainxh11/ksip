@@ -198,6 +198,13 @@ enum Io {
     Client(StreamOwned<ClientConnection, DeadlineSocket>),
     Server(StreamOwned<ServerConnection, DeadlineSocket>),
 }
+
+/// Result of a bounded polling read. Pending retains the original read deadline.
+pub enum PollEvent {
+    Event(StreamEvent),
+    Pending,
+    Closed,
+}
 impl Io {
     fn socket(&self) -> &DeadlineSocket {
         match self {
@@ -249,6 +256,7 @@ pub struct Connection {
     events: VecDeque<StreamEvent>,
     failed: bool,
     plain_used: bool,
+    poll_deadline: Option<Instant>,
 }
 impl Connection {
     fn new(io: Io, permit: Permit, limits: Limits) -> io::Result<Self> {
@@ -263,6 +271,7 @@ impl Connection {
             events: VecDeque::new(),
             failed: false,
             plain_used: false,
+            poll_deadline: None,
         })
     }
     pub fn connect(addr: SocketAddr, admission: &Admission, limits: Limits) -> io::Result<Self> {
@@ -288,6 +297,7 @@ impl Connection {
             events,
             failed,
             plain_used,
+            poll_deadline,
         } = self;
         if failed {
             return Err(io::Error::new(
@@ -324,6 +334,7 @@ impl Connection {
             events,
             failed: false,
             plain_used: false,
+            poll_deadline,
         })
     }
     /// Upgrade an accepted connection; the server config requires verified client certificates.
@@ -336,6 +347,7 @@ impl Connection {
             events,
             failed,
             plain_used,
+            poll_deadline,
         } = self;
         if failed {
             return Err(io::Error::new(
@@ -371,9 +383,13 @@ impl Connection {
             events,
             failed: false,
             plain_used: false,
+            poll_deadline,
         })
     }
     pub fn read_event(&mut self) -> io::Result<Option<StreamEvent>> {
+        if self.poll_deadline.is_some() {
+            return Err(invalid("cannot switch read mode while polling"));
+        }
         if self.failed {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -388,6 +404,83 @@ impl Connection {
             self.fail();
         }
         result
+    }
+    /// Poll for a frame while allowing the connection owner to service writes.
+    /// Repeated polls share one absolute read deadline, including partial frames.
+    pub fn poll_event(&mut self, quantum: Duration) -> io::Result<PollEvent> {
+        if self.failed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection closed",
+            ));
+        }
+        if quantum.is_zero() || quantum > self.limits.read_timeout {
+            return Err(invalid("invalid poll interval"));
+        }
+        if matches!(self.io, Io::Plain(_)) {
+            self.plain_used = true;
+        }
+        let deadline = match self.poll_deadline {
+            Some(deadline) => deadline,
+            None => {
+                let deadline = Instant::now()
+                    .checked_add(self.limits.read_timeout)
+                    .ok_or_else(|| invalid("deadline overflow"))?;
+                self.poll_deadline = Some(deadline);
+                deadline
+            }
+        };
+        let result = self.poll_event_inner(deadline, quantum);
+        match &result {
+            Ok(PollEvent::Event(_)) => self.poll_deadline = None,
+            Ok(PollEvent::Pending) => {}
+            Ok(PollEvent::Closed) | Err(_) => self.fail(),
+        }
+        result
+    }
+    fn poll_event_inner(&mut self, deadline: Instant, quantum: Duration) -> io::Result<PollEvent> {
+        if let Some(event) = self.events.pop_front() {
+            return Ok(PollEvent::Event(event));
+        }
+        self.events
+            .extend(self.decoder.feed(&[]).map_err(frame_error)?);
+        if let Some(event) = self.events.pop_front() {
+            return Ok(PollEvent::Event(event));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "read deadline exceeded",
+            ));
+        }
+        let poll_until = now.checked_add(quantum).unwrap_or(deadline).min(deadline);
+        self.io.socket_mut().deadline(poll_until);
+        let mut buf = [0_u8; 4096];
+        match self.io.read(&mut buf) {
+            Ok(0) if self.decoder.buffered_bytes() == 0 => Ok(PollEvent::Closed),
+            Ok(0) => Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "incomplete SIP frame",
+            )),
+            Ok(n) => {
+                self.events
+                    .extend(self.decoder.feed(&buf[..n]).map_err(frame_error)?);
+                Ok(self
+                    .events
+                    .pop_front()
+                    .map_or(PollEvent::Pending, PollEvent::Event))
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) && Instant::now() < deadline =>
+            {
+                Ok(PollEvent::Pending)
+            }
+            Err(e) => Err(e),
+        }
     }
     fn read_event_inner(&mut self) -> io::Result<Option<StreamEvent>> {
         let deadline = Instant::now()
