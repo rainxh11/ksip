@@ -9,7 +9,7 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
-from wire import DOMAIN, INGRESS, OWNER, Endpoint, addr, cancel, invite
+from wire import DOMAIN, INGRESS, OWNER, Endpoint, addr, cancel, invite, quiet, wait_for_abort, wait_quota
 
 
 def stop(process):
@@ -93,7 +93,7 @@ def isolated(stack, root, alice, bob):
     print("PASS independent nodes cannot route to another registrar by default")
 
 
-def paired(stack, root, alice, bob, *, epoch=11, previous=None):
+def paired(stack, root, alice, bob, *, epoch=11, previous=None, wait_ms=0):
     channels = root / "sockets"
     channels.mkdir(mode=0o700)
     checkpoint = previous or root / "state"
@@ -122,6 +122,8 @@ aors = ["{bob.aor}"]
 """)
             if role == "replica":
                 config.write(f'checkpoint_dir = "{checkpoint}"\n')
+                if wait_ms:
+                    config.write(f"registration_wait_ms = {wait_ms}\n")
     start(owner)
     if previous is None:
         ready(owner[0], bob, OWNER)
@@ -212,6 +214,50 @@ def cross_node(stack, root, alice, bob):
     print("PASS registration removal preserves dialog ACK/BYE and denies new calls")
 
 
+def deferred(stack, root, alice, bob):
+    pair = paired(stack, root, alice, bob, wait_ms=2500)
+    first = published(pair, bob, True)
+    bob.register(OWNER, expires=0)
+    offline = published(pair, bob, False, first)
+    time.sleep(0.15)
+    invite(alice, bob, egress=OWNER, parked=lambda: bob.register(OWNER))
+    published(pair, bob, True, offline)
+    print("PASS offline retransmission and one late branch after remote REGISTER")
+    for cancelling in (True, False):
+        first = published(pair, bob, True, offline)
+        bob.register(OWNER, expires=0)
+        offline = published(pair, bob, False, first)
+        time.sleep(0.15)
+        wait_for_abort(alice, bob, cancel_wait=cancelling)
+        bob.register(OWNER)
+        published(pair, bob, True, offline)
+        quiet(alice, bob, seconds=0.65)
+        print("PASS late REGISTER cannot revive wait after", "CANCEL" if cancelling else "480")
+    first = published(pair, bob, True, offline)
+    bob.register(OWNER, expires=0)
+    offline = published(pair, bob, False, first)
+    time.sleep(0.15)
+
+    def replace_grants():
+        alice.register(INGRESS, expires=0)
+        alice.register(INGRESS)
+        bob.register(OWNER)
+
+    wait_for_abort(alice, bob, before_final=replace_grants)
+    published(pair, bob, True, offline)
+    invite(alice, bob, egress=OWNER)
+    print("PASS source deregistration and return fence old wait, fresh call succeeds")
+    first = published(pair, bob, True, offline)
+    bob.register(OWNER, expires=0)
+    published(pair, bob, False, first)
+    time.sleep(0.15)
+    wait_quota(alice, bob)
+    print("PASS eight simultaneous waits, excess denial and quota recovery")
+    wait_for_abort(alice, bob, before_final=lambda: stop(pair[0]))
+    invite(alice, bob, egress=OWNER, denied=(404,))
+    print("PASS owner loss during wait expires locally and denies new parking")
+
+
 def run(scenario):
     with ExitStack() as stack:
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ksip-wire-")))
@@ -228,3 +274,4 @@ if __name__ == "__main__":
     run(isolated)
     run(replication)
     run(cross_node)
+    run(deferred)

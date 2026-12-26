@@ -39,6 +39,22 @@ checkpoint and client sockets intact. Only a fresh REGISTER restores calls.
 The signaling tests check both Via hops, Max-Forwards, both Record-Route
 values, ACK/BYE, CANCEL/487 and registration removal before the caller's ACK.
 
+## Deferring a remote call
+
+The replica can set `registration_wait_ms` under `[registrar.cluster]`.
+The default 0 preserves immediate denial. Values from 1000 to 10000 allow
+the native transaction to wait for the logical location approved by WASM.
+An explicit, durable empty record on a live peer is required. An expired
+positive record, missing peer, stale checkpoint or ambiguous destination
+cannot authorize a wait. This profile issues no push notifications.
+
+The packet loop retains up to 64 waits, at most eight per address. An
+eligible new contact must have a newer revision in the same owner epoch.
+The caller must still hold its original registration revision and endpoint.
+The owner checks the destination again before sending. Terminal and cancelled
+waits cannot resume. The lab checks a retransmitted INVITE, late branch,
+CANCEL, expiry, caller re-registration, quota reuse and loss of the owner.
+
 ## Snapshot and delivery channels
 
 Only the strict volatile authenticated UDP registrar profile supports this

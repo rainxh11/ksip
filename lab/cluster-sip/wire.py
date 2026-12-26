@@ -124,7 +124,50 @@ def quiet(*endpoints, seconds=0.35):
     assert not ready, "unexpected delivery to an inactive endpoint"
 
 
-def invite(caller, callee, *, egress, denied=(), stale=(), before_ack=None):
+def wait_for_abort(caller, callee, *, cancel_wait=False, before_final=None):
+    call = token()
+    to = f"<{callee.aor}>"
+    branch = caller.send(INGRESS, "INVITE", callee.aor, to, call, 1)
+    assert caller.receive(INGRESS, call, "1 INVITE").startswith("SIP/2.0 100 ")
+    ringing = caller.receive(INGRESS, call, "1 INVITE")
+    assert ringing.startswith("SIP/2.0 180 ") and ";tag=" in field(ringing, "To")
+    if cancel_wait:
+        caller.send(INGRESS, "CANCEL", callee.aor, to, call, 1, branch=branch)
+        assert caller.receive(INGRESS, call, "1 CANCEL").startswith("SIP/2.0 200 ")
+    if before_final:
+        before_final()
+    final = caller.receive(INGRESS, call, "1 INVITE", timeout=4)
+    assert final.startswith(f"SIP/2.0 {487 if cancel_wait else 480} "), "wrong wait final"
+    assert field(final, "To") == field(ringing, "To"), "changed local transaction tag"
+    caller.send(INGRESS, "ACK", callee.aor, field(final, "To"), call, 1, branch=branch)
+    quiet(caller, callee, seconds=0.65)
+
+
+def wait_quota(caller, callee):
+    active = []
+    to = f"<{callee.aor}>"
+    for index in range(9):
+        call = token()
+        branch = caller.send(INGRESS, "INVITE", callee.aor, to, call, 1)
+        assert caller.receive(INGRESS, call, "1 INVITE").startswith("SIP/2.0 100 ")
+        result = caller.receive(INGRESS, call, "1 INVITE")
+        if index < 8:
+            assert result.startswith("SIP/2.0 180 "), "premature wait rejection"
+            active.append((call, branch, field(result, "To")))
+        else:
+            assert result.startswith("SIP/2.0 480 "), "wait quota exceeded"
+            caller.send(INGRESS, "ACK", callee.aor, field(result, "To"), call, 1, branch=branch)
+    for call, branch, tagged in active:
+        caller.send(INGRESS, "CANCEL", callee.aor, to, call, 1, branch=branch)
+        assert caller.receive(INGRESS, call, "1 CANCEL").startswith("SIP/2.0 200 ")
+        final = caller.receive(INGRESS, call, "1 INVITE")
+        assert final.startswith("SIP/2.0 487 ") and field(final, "To") == tagged
+        caller.send(INGRESS, "ACK", callee.aor, tagged, call, 1, branch=branch)
+    quiet(caller, callee, seconds=0.6)
+    wait_for_abort(caller, callee, cancel_wait=True)
+
+
+def invite(caller, callee, *, egress, denied=(), stale=(), before_ack=None, parked=None):
     call = token()
     branch = caller.send(INGRESS, "INVITE", callee.aor, f"<{callee.aor}>", call, 1)
     first = caller.receive(INGRESS, call, "1 INVITE")
@@ -136,6 +179,13 @@ def invite(caller, callee, *, egress, denied=(), stale=(), before_ack=None):
         quiet(callee, *stale)
         return
     assert first.startswith("SIP/2.0 100 "), "missing INVITE admission"
+    if parked:
+        waiting = caller.receive(INGRESS, call, "1 INVITE")
+        assert waiting.startswith("SIP/2.0 180 ") and ";tag=" in field(waiting, "To")
+        caller.send(INGRESS, "INVITE", callee.aor, f"<{callee.aor}>", call, 1, branch=branch)
+        assert caller.receive(INGRESS, call, "1 INVITE") == waiting, "wait retransmit changed"
+        quiet(callee, seconds=0.1)
+        parked()
     request = callee.receive(egress, call, "1 INVITE")
     assert request.startswith(f"INVITE {callee.contact} SIP/2.0\r\n"), "wrong registered target"
     hops = [INGRESS, OWNER] if egress == OWNER else [INGRESS]
