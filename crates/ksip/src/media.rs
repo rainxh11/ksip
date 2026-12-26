@@ -1,6 +1,7 @@
 //! Bounded RTPengine control worker. All session decisions stay on ingress.
 use ksip_media::{
     Action, Begin, BranchSessions, Client, Completion, Config, Error, Job, Request, Sessions,
+    negotiation::Policy,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -69,6 +70,24 @@ impl Coordinator {
     }
 
     pub fn begin(&mut self, request: Request) -> Result<Vec<Completion>, Error> {
+        self.begin_plain(request, None)
+    }
+
+    /// Start a media negotiation with an explicit host-authorized policy.
+    /// The caller must independently authenticate every trusted candidate address.
+    pub fn begin_negotiation(
+        &mut self,
+        request: Request,
+        policy: Policy,
+    ) -> Result<Vec<Completion>, Error> {
+        self.begin_plain(request, Some(policy))
+    }
+
+    fn begin_plain(
+        &mut self,
+        request: Request,
+        policy: Option<Policy>,
+    ) -> Result<Vec<Completion>, Error> {
         let identity = (
             request.id,
             request.revision,
@@ -82,7 +101,10 @@ impl Coordinator {
         {
             return Err(Error::Capacity);
         }
-        let begin = self.sessions.begin(request)?;
+        let begin = match policy {
+            Some(policy) => self.sessions.begin_negotiation(request, policy)?,
+            None => self.sessions.begin(request)?,
+        };
         Ok(self.start(identity, session, begin))
     }
 
@@ -92,7 +114,17 @@ impl Coordinator {
         branch: &str,
         request: Request,
     ) -> Result<Vec<Completion>, Error> {
-        self.begin_branch_checked(branch, request, false)
+        self.begin_branch_checked(branch, request, false, None)
+    }
+
+    /// Like `begin_branch`, with an explicit host-authorized negotiation policy.
+    pub fn begin_branch_negotiation(
+        &mut self,
+        branch: &str,
+        request: Request,
+        policy: Policy,
+    ) -> Result<Vec<Completion>, Error> {
+        self.begin_branch_checked(branch, request, false, Some(policy))
     }
 
     /// A late answer may cross cancellation only while native state still
@@ -119,7 +151,7 @@ impl Coordinator {
         {
             return Err(Error::Conflict);
         }
-        self.begin_branch_checked(&work.relay_branch, request, true)
+        self.begin_branch_checked(&work.relay_branch, request, true, None)
     }
 
     fn begin_branch_checked(
@@ -127,6 +159,7 @@ impl Coordinator {
         branch: &str,
         request: Request,
         allow_fenced: bool,
+        policy: Option<Policy>,
     ) -> Result<Vec<Completion>, Error> {
         let identity = (
             request.id,
@@ -151,7 +184,10 @@ impl Coordinator {
         {
             return Err(Error::Capacity);
         }
-        let begin = self.branches.begin(branch, request)?;
+        let begin = match policy {
+            Some(policy) => self.branches.begin_negotiation(branch, request, policy)?,
+            None => self.branches.begin(branch, request)?,
+        };
         Ok(self.start(identity, session, begin))
     }
 
@@ -394,6 +430,53 @@ mod tests {
             sdp: b"v=0\r\no=- 1 1 IN IP4 172.29.92.20\r\ns=KSIP\r\nc=IN IP4 172.29.92.20\r\nt=0 0\r\nm=audio 4000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n".to_vec(),
             source_ip: "172.29.92.20".parse().unwrap(),
         }
+    }
+
+    #[test]
+    fn negotiated_media_requires_trusted_input_and_uses_the_bounded_worker() {
+        use ksip_media::negotiation::{Codec, Transport};
+        let mut coordinator = Coordinator::new(settings()).unwrap();
+        let request = offer(1, "negotiation");
+        let mut policy = Policy {
+            input: Transport::PlainRtp,
+            output: Transport::WebRtc,
+            codecs: vec![Codec::Pcmu],
+            trusted_input_addresses: vec!["172.29.92.21".parse().unwrap()],
+        };
+        assert!(matches!(
+            coordinator.begin_negotiation(request.clone(), policy.clone()),
+            Err(Error::Invalid)
+        ));
+        assert!(coordinator.sessions.is_empty());
+        policy.trusted_input_addresses = vec![request.source_ip];
+        coordinator.worker.outstanding = CAPACITY;
+        let result = coordinator.begin_negotiation(request, policy).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].result, Err(Error::Unavailable));
+        assert!(coordinator.sessions.is_empty());
+    }
+
+    #[test]
+    fn negotiated_branch_obeys_existing_fence() {
+        use ksip_media::negotiation::{Codec, Transport};
+        let mut coordinator = Coordinator::new(settings()).unwrap();
+        let request = offer(1, "negotiation");
+        coordinator.fenced.insert((
+            request.call_id.clone(),
+            request.from_tag.clone(),
+            "branch".into(),
+        ));
+        let policy = Policy {
+            input: Transport::PlainRtp,
+            output: Transport::WebRtc,
+            codecs: vec![Codec::Pcmu],
+            trusted_input_addresses: vec![request.source_ip],
+        };
+        assert!(matches!(
+            coordinator.begin_branch_negotiation("branch", request, policy),
+            Err(Error::Conflict)
+        ));
+        assert!(coordinator.branches.is_empty());
     }
 
     #[test]
