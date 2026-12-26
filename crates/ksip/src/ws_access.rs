@@ -87,7 +87,8 @@ impl Registry {
                 }
                 let fields = message.transaction_fields().ok()?;
                 if !(fields.via.transport.eq_ignore_ascii_case("WS")
-                    || (secure && fields.via.transport.eq_ignore_ascii_case("WSS"))) {
+                    || (secure && fields.via.transport.eq_ignore_ascii_case("WSS")))
+                {
                     return None;
                 }
                 match message.start_line() {
