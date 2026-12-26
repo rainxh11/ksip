@@ -59,14 +59,17 @@ struct PendingResume {
     parked: u64,
     revision: u64,
     deadline_ms: u64,
-    wake: CommittedWake,
+    fingerprint: String,
+    device: DeviceEvent,
+    flow: std::num::NonZeroU64,
+    baseline: Option<DeviceEvent>,
     endpoint: Endpoint,
 }
 struct Call {
     tenant: String,
     aor: String,
     call_id: String,
-    wake: String,
+    wake: Option<String>,
     deadline_ms: u64,
     endpoint: Option<Endpoint>,
     ws_face: Option<String>,
@@ -80,6 +83,7 @@ pub struct ParkHost {
     generation: Arc<ksip::generation::Generation>,
     accounts: Vec<Account>,
     devices: BTreeMap<u64, DeviceEvent>,
+    ordinary: BTreeMap<u64, u64>,
     pending: BTreeMap<u64, Pending>,
     resumes: BTreeMap<u64, PendingResume>,
     calls: BTreeMap<u64, Call>,
@@ -135,6 +139,7 @@ impl ParkHost {
                 })
                 .collect(),
             devices: BTreeMap::new(),
+            ordinary: BTreeMap::new(),
             pending: BTreeMap::new(),
             resumes: BTreeMap::new(),
             calls: BTreeMap::new(),
@@ -188,11 +193,15 @@ impl ParkHost {
                             && device.aor == format!("sip:{}@{}", a.alias, self.domain)
                     })
                 {
+                    self.ordinary.remove(&device.device.get().get());
                     self.devices
                         .insert(device.device.get().get(), device.clone());
                 }
             }
             Event::Disconnected { devices, .. } => {
+                for device in devices {
+                    self.ordinary.remove(&device.device.get().get());
+                }
                 record_disconnected(
                     &mut self.devices,
                     &self.accounts,
@@ -202,6 +211,23 @@ impl ParkHost {
                 );
             }
             _ => {}
+        }
+    }
+    /// Classify committed registrations only after mobile authorization. A wake,
+    /// decline or failed authorization can never trigger an offline lookup race.
+    pub fn observe_registration(&mut self, event: &Event, ordinary: bool) {
+        self.observe(event);
+        if let Event::Committed {
+            device: Some(device),
+            ..
+        } = event
+        {
+            let key = device.device.get().get();
+            if ordinary && device.active && self.devices.get(&key) == Some(device) {
+                self.ordinary.insert(key, device.revision);
+            } else {
+                self.ordinary.remove(&key);
+            }
         }
     }
     fn account(&self, message: &Message) -> Option<ParkingTarget<'_>> {
@@ -486,7 +512,7 @@ impl ParkHost {
     pub fn effect_authorized(&self, effect_id: &str, now_ms: u64) -> bool {
         self.cancel_effects.contains(effect_id)
             || self.calls.iter().any(|(id, call)| {
-                call.wake == effect_id
+                call.wake.as_deref() == Some(effect_id)
                     && now_ms < call.deadline_ms
                     && self.path.is_waiting(*id, now_ms)
             })
@@ -503,17 +529,48 @@ impl ParkHost {
     ) -> Result<(), &'static str> {
         let endpoint = wake_endpoint(ctx, &wake).ok_or("closed flow")?;
         if wake.decline {
-            return self.commit_wake(ctx, wake, endpoint, now_ms);
+            return self.commit_wake(
+                ctx,
+                wake.fingerprint,
+                wake.device,
+                wake.flow,
+                true,
+                endpoint,
+                now_ms,
+            );
         }
+        self.start_resume(
+            ctx,
+            wake.fingerprint,
+            wake.device,
+            wake.flow,
+            endpoint,
+            None,
+            start,
+            now_ms,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn start_resume(
+        &mut self,
+        ctx: &mut Context<'_>,
+        fingerprint: String,
+        device: DeviceEvent,
+        flow: std::num::NonZeroU64,
+        endpoint: Endpoint,
+        baseline: Option<DeviceEvent>,
+        start: Instant,
+        now_ms: u64,
+    ) -> Result<(), &'static str> {
         let marker = ksip::push::contact::Wake {
-            fingerprint: wake.fingerprint.clone(),
+            fingerprint: fingerprint.clone(),
             decline: false,
         };
         let resume = self
             .path
             .preflight(
                 &marker,
-                &wake.device,
+                &device,
                 endpoint,
                 now_ms,
                 ctx.devices,
@@ -521,12 +578,10 @@ impl ParkHost {
                 |id| ctx.flows.is_live(id),
             )
             .map_err(|_| "park preflight rejected")?;
-        // Never enqueue the same proof twice. A newer authenticated refresh
-        // invalidates the old revision, even on the same socket.
         if self
             .resumes
             .values()
-            .any(|job| job.parked == resume.id && job.wake.device.revision >= wake.device.revision)
+            .any(|job| job.parked == resume.id && job.device.revision >= device.revision)
         {
             return Ok(());
         }
@@ -537,8 +592,6 @@ impl ParkHost {
         let job = self.next;
         self.next += 1;
         let deadline_ms = resume.deadline_ms.min(now_ms.saturating_add(2_000));
-        // Reuse the existing inbound grant. The guest sees a canonical
-        // INVITE with the wait's revision, never an address or push token.
         if self
             .policy
             .submit_inbound_with_generation(
@@ -561,7 +614,10 @@ impl ParkHost {
                 parked: resume.id,
                 revision: resume.revision,
                 deadline_ms,
-                wake,
+                fingerprint,
+                device,
+                flow,
+                baseline,
                 endpoint,
             },
         );
@@ -590,35 +646,60 @@ impl ParkHost {
         allowed: bool,
         now_ms: u64,
     ) -> Result<(), &'static str> {
-        if !self.path.is_waiting(job.parked, now_ms)
-            || wake_endpoint(ctx, &job.wake) != Some(job.endpoint)
-        {
+        if !self.path.is_waiting(job.parked, now_ms) {
             return Ok(());
         }
-        // A policy failure must not terminate a newer registration's wait.
-        if !allowed || now_ms >= job.deadline_ms {
-            if ctx
-                .devices
-                .recheck(now_ms / 1000, &job.wake.device, ctx.registrar, |flow| {
-                    flow == job.wake.flow && ctx.flows.is_live(flow)
-                })
-                .is_ok()
-            {
+        let endpoint = flow_endpoint(ctx, job.flow);
+        let current = ctx
+            .devices
+            .recheck(now_ms / 1000, &job.device, ctx.registrar, |flow| {
+                flow == job.flow && ctx.flows.is_live(flow)
+            })
+            .is_ok();
+        let unique = job.baseline.as_ref().is_none_or(|baseline| {
+            registration_race_candidate(&self.devices, &self.ordinary, baseline, ctx, now_ms)
+                .is_some_and(|(event, flow)| event == job.device && flow == job.flow)
+        });
+        if !allowed
+            || now_ms >= job.deadline_ms
+            || endpoint != Some(job.endpoint)
+            || !current
+            || !unique
+        {
+            // An ordinary-race wait has no external wake capable of retrying it.
+            if job.baseline.is_some() || (current && endpoint == Some(job.endpoint)) {
                 return self.reject_resume(ctx, job.parked, now_ms);
             }
             return Ok(());
         }
-        self.commit_wake(ctx, job.wake, job.endpoint, now_ms)
+        let ordinary_race = job.baseline.is_some();
+        let result = self.commit_wake(
+            ctx,
+            job.fingerprint,
+            job.device,
+            job.flow,
+            false,
+            job.endpoint,
+            now_ms,
+        );
+        if result.is_err() && ordinary_race {
+            self.reject_resume(ctx, job.parked, now_ms)?;
+        }
+        result
     }
+    #[allow(clippy::too_many_arguments)]
     fn commit_wake(
         &mut self,
         ctx: &mut Context<'_>,
-        wake: CommittedWake,
+        fingerprint: String,
+        device: DeviceEvent,
+        flow_id: std::num::NonZeroU64,
+        decline: bool,
         endpoint: Endpoint,
         now_ms: u64,
     ) -> Result<(), &'static str> {
-        let flow = ctx.flows.flow(wake.flow).ok_or("closed flow")?;
-        let advertised = if wake.decline {
+        let flow = ctx.flows.flow(flow_id).ok_or("closed flow")?;
+        let advertised = if decline {
             None
         } else {
             Some(
@@ -631,14 +712,14 @@ impl ParkHost {
             )
         };
         let marker = ksip::push::contact::Wake {
-            fingerprint: wake.fingerprint,
-            decline: wake.decline,
+            fingerprint,
+            decline,
         };
         let (id, actions) = self
             .path
             .registered(
                 &marker,
-                &wake.device,
+                &device,
                 endpoint,
                 now_ms,
                 ctx.devices,
@@ -674,15 +755,26 @@ impl ParkHost {
         self.cancel(ctx, id)?;
         Ok(())
     }
-    fn cancel(&mut self, ctx: &mut Context<'_>, id: u64) -> Result<(), &'static str> {
-        if self.cancel_effects.len() >= self.max {
-            return Err("cancel journal full");
+    fn try_offline_result(&mut self) -> Option<policy::Completion> {
+        #[cfg(test)]
+        if super::hold_offline_results() {
+            return None;
         }
+        self.policy.try_recv()
+    }
+    fn cancel(&mut self, ctx: &mut Context<'_>, id: u64) -> Result<(), &'static str> {
         let Some(call) = self.calls.get_mut(&id) else {
             return Ok(());
         };
         if call.cancel {
             return Ok(());
+        }
+        if call.wake.is_none() {
+            call.cancel = true;
+            return Ok(());
+        }
+        if self.cancel_effects.len() >= self.max {
+            return Err("cancel journal full");
         }
         call.cancel = true;
         let effect = format!("cancel:{}", digest(&call.call_id));
@@ -703,7 +795,7 @@ impl ParkHost {
     pub fn service(
         &mut self,
         ctx: &mut Context<'_>,
-        _start: Instant,
+        start: Instant,
         now_ms: u64,
     ) -> Result<(), &'static str> {
         self.devices.retain(|_, event| {
@@ -717,7 +809,12 @@ impl ParkHost {
                 ctx.devices.recheck_inactive(now_ms / 1000, event)
             }
         });
-        while let Some(done) = self.policy.try_recv() {
+        self.ordinary.retain(|id, revision| {
+            self.devices
+                .get(id)
+                .is_some_and(|event| event.active && event.revision == *revision)
+        });
+        while let Some(done) = self.try_offline_result() {
             if let Some(job) = self.resumes.remove(&done.id) {
                 let allowed = done.revision == job.revision && done.allow;
                 self.finish_resume(ctx, job, allowed, now_ms)?;
@@ -726,12 +823,23 @@ impl ParkHost {
             let Some(mut p) = self.pending.remove(&done.id) else {
                 continue;
             };
-            if !p.waiting
-                || done.revision != p.revision
-                || now_ms >= p.deadline_ms
-                || !done.allow
-                || !ctx.devices.recheck_inactive(now_ms / 1000, &p.event)
-                || !ctx
+            if !p.waiting || done.revision != p.revision || now_ms >= p.deadline_ms || !done.allow {
+                let actions = p.engine.complete_route(
+                    p.transaction,
+                    p.revision,
+                    RouteDecision::Reply {
+                        status: 403,
+                        reason: "Forbidden".into(),
+                    },
+                    now_ms,
+                );
+                Self::send_pbx(ctx, actions)?;
+                p.waiting = false;
+                self.pending.insert(done.id, p);
+                continue;
+            }
+            let inactive = ctx.devices.recheck_inactive(now_ms / 1000, &p.event)
+                && ctx
                     .registrar
                     .recheck(
                         now_ms / 1000,
@@ -739,8 +847,13 @@ impl ParkHost {
                         p.event.registration_revision,
                         None,
                     )
-                    .is_ok_and(|snapshot| snapshot.bindings.is_empty())
-            {
+                    .is_ok_and(|snapshot| snapshot.bindings.is_empty());
+            let race = if inactive {
+                None
+            } else {
+                registration_race_candidate(&self.devices, &self.ordinary, &p.event, ctx, now_ms)
+            };
+            if !inactive && race.is_none() {
                 let actions = p.engine.complete_route(
                     p.transaction,
                     p.revision,
@@ -766,6 +879,52 @@ impl ParkHost {
                 p.generation.clone(),
             ) {
                 Ok(staged) => {
+                    if let Some((device, flow)) = race {
+                        let fingerprint = digest(&staged.call_id);
+                        let Some(endpoint) = flow_endpoint(ctx, flow) else {
+                            let actions = self
+                                .path
+                                .abort_staged(staged.id, now_ms)
+                                .map_err(|_| "park abort failed")?;
+                            self.send_path(ctx, staged.id, actions)?;
+                            continue;
+                        };
+                        self.calls.insert(
+                            staged.id,
+                            Call {
+                                tenant: p.identity.tenant,
+                                aor: p.identity.aor,
+                                call_id: staged.call_id,
+                                wake: None,
+                                deadline_ms: staged.deadline_ms,
+                                endpoint: None,
+                                ws_face: None,
+                                ws_alias: None,
+                                pbx_alias: None,
+                                cancel: false,
+                            },
+                        );
+                        if let Err(error) = self.send_path(ctx, staged.id, staged.ringing) {
+                            let _ = self.path.abort_staged(staged.id, now_ms);
+                            return Err(error);
+                        }
+                        if self
+                            .start_resume(
+                                ctx,
+                                fingerprint,
+                                device,
+                                flow,
+                                endpoint,
+                                Some(p.event),
+                                start,
+                                now_ms,
+                            )
+                            .is_err()
+                        {
+                            self.reject_resume(ctx, staged.id, now_ms)?;
+                        }
+                        continue;
+                    }
                     let effect = format!("wake:{}", digest(&staged.call_id));
                     if ctx
                         .mobile
@@ -795,7 +954,7 @@ impl ParkHost {
                             tenant: p.identity.tenant,
                             aor: p.identity.aor,
                             call_id: staged.call_id,
-                            wake: effect,
+                            wake: Some(effect),
                             deadline_ms: staged.deadline_ms,
                             endpoint: None,
                             ws_face: None,
@@ -863,8 +1022,62 @@ impl ParkHost {
         Ok(())
     }
 }
+/// Select only the exact offline identity after a verified, newer ordinary
+/// registration. The registrar and device proof are rechecked under the owner.
+fn registration_race_candidate(
+    retained: &BTreeMap<u64, DeviceEvent>,
+    ordinary: &BTreeMap<u64, u64>,
+    baseline: &DeviceEvent,
+    ctx: &mut Context<'_>,
+    now_ms: u64,
+) -> Option<(DeviceEvent, std::num::NonZeroU64)> {
+    let event = registration_race_event(retained, ordinary, baseline)?;
+    let proof = ctx
+        .devices
+        .recheck(now_ms / 1000, event, ctx.registrar, |flow| {
+            ctx.flows.is_live(flow)
+        })
+        .ok()?;
+    let snapshot = ctx
+        .registrar
+        .recheck(now_ms / 1000, &event.aor, event.registration_revision, None)
+        .ok()?;
+    if snapshot.bindings.len() != 1
+        || snapshot.bindings[0].binding.uri != proof.contact
+        || snapshot.bindings[0].metadata.flow_id != Some(proof.flow)
+        || flow_endpoint(ctx, proof.flow).is_none()
+    {
+        return None;
+    }
+    Some((event.clone(), proof.flow))
+}
+fn registration_race_event<'a>(
+    retained: &'a BTreeMap<u64, DeviceEvent>,
+    ordinary: &BTreeMap<u64, u64>,
+    baseline: &DeviceEvent,
+) -> Option<&'a DeviceEvent> {
+    if baseline.active {
+        return None;
+    }
+    let mut scope = retained.values().filter(|event| {
+        event.active && event.tenant == baseline.tenant && event.aor == baseline.aor
+    });
+    let event = scope.next()?;
+    if scope.next().is_some()
+        || event.device != baseline.device
+        || event.revision <= baseline.revision
+        || event.registration_revision <= baseline.registration_revision
+        || ordinary.get(&event.device.get().get()) != Some(&event.revision)
+    {
+        return None;
+    }
+    Some(event)
+}
 fn wake_endpoint(ctx: &Context<'_>, wake: &CommittedWake) -> Option<Endpoint> {
-    let flow = ctx.flows.flow(wake.flow)?;
+    flow_endpoint(ctx, wake.flow)
+}
+fn flow_endpoint(ctx: &Context<'_>, flow_id: std::num::NonZeroU64) -> Option<Endpoint> {
+    let flow = ctx.flows.flow(flow_id)?;
     Some(Endpoint::Reliable {
         peer: flow.peer,
         transport: if flow.secure {
@@ -1319,7 +1532,7 @@ mod tests {
                 tenant: "2251399624".into(),
                 aor: aor.into(),
                 call_id: staged.call_id,
-                wake: "wake".into(),
+                wake: Some("wake".into()),
                 deadline_ms: staged.deadline_ms,
                 endpoint: Some(endpoint),
                 ws_face: Some(ws_face.clone()),
@@ -1452,6 +1665,28 @@ mod tests {
         assert!(devices.recheck_inactive(2, found));
         let mut newer_active = active.clone();
         newer_active.revision = found.revision + 1;
+        newer_active.registration_revision = found.registration_revision + 1;
+        let key = active.device.get().get();
+        let mut candidates = BTreeMap::from([(key, newer_active.clone())]);
+        let mut ordinary = BTreeMap::from([(key, newer_active.revision)]);
+        assert!(registration_race_event(&candidates, &ordinary, found).is_some());
+        ordinary.clear(); // Wake, decline, or unverified event cannot authorize pickup.
+        assert!(registration_race_event(&candidates, &ordinary, found).is_none());
+        ordinary.insert(key, newer_active.revision);
+        let mut stale = newer_active.clone();
+        stale.registration_revision = found.registration_revision;
+        candidates.insert(key, stale);
+        assert!(registration_race_event(&candidates, &ordinary, found).is_none());
+        candidates.insert(key, newer_active.clone());
+        let mut mixed = newer_active.clone();
+        mixed.revision += 1;
+        candidates.insert(key + 1, mixed);
+        assert!(registration_race_event(&candidates, &ordinary, found).is_none());
+        candidates.remove(&(key + 1));
+        let mut wrong_scope = newer_active.clone();
+        wrong_scope.tenant = "other".into();
+        candidates.insert(key, wrong_scope);
+        assert!(registration_race_event(&candidates, &ordinary, found).is_none());
         retained.insert(active.device.get().get(), newer_active);
         record_disconnected(&mut retained, &accounts, "example.test", 1, &offline);
         assert!(retained.get(&active.device.get().get()).unwrap().active);
