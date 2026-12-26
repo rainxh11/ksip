@@ -3,7 +3,7 @@
 use crate::{ConfigError, valid_domain};
 use serde::Deserialize;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     path::{Component, Path},
 };
@@ -189,7 +189,7 @@ impl AccessConfig {
             return Err(ConfigError("invalid access accounts"));
         }
         let mut sip = HashSet::new();
-        let mut identity = HashSet::new();
+        let mut identity = HashMap::new();
         let mut upstream = HashSet::new();
         for account in &self.accounts {
             if !atom(&account.sip_user, 128)
@@ -197,10 +197,24 @@ impl AccessConfig {
                 || !atom(&account.tenant_code, 128)
                 || !atom(&account.upstream_username, 128)
                 || !sip.insert(account.sip_user.to_ascii_lowercase())
-                || !identity.insert((
-                    account.identity_name.to_ascii_lowercase(),
-                    account.tenant_code.clone(),
-                ))
+                || !(account
+                    .sip_user
+                    .eq_ignore_ascii_case(&account.identity_name)
+                    || account
+                        .sip_user
+                        .strip_prefix("m-")
+                        .is_some_and(|alias| alias.eq_ignore_ascii_case(&account.identity_name)))
+                || account.upstream_username
+                    != format!("{}.{}", account.sip_user, account.tenant_code)
+                || identity
+                    .insert(
+                        (
+                            account.identity_name.to_ascii_lowercase(),
+                            account.tenant_code.clone(),
+                        ),
+                        account.identity_name.as_str(),
+                    )
+                    .is_some_and(|old| old != account.identity_name)
                 || !upstream.insert(account.upstream_username.to_ascii_lowercase())
             {
                 return Err(ConfigError("invalid access account mapping"));
@@ -223,10 +237,10 @@ credential_max_age_seconds = 60
 pending_capacity = 64
 registration_timeout_ms = 3000
 [[accounts]]
-sip_user = '1001'
+sip_user = 'alice'
 identity_name = 'alice'
 tenant_code = 'tenant1'
-upstream_username = '1001.tenant1'
+upstream_username = 'alice.tenant1'
 [introspection]
 endpoint = '127.0.0.1:8081'
 path = '/connect/introspect'
@@ -317,8 +331,18 @@ trusted_isolated_network = true
             ))
             .is_err()
         );
-        let duplicated = GOOD.replace("[introspection]", "[[accounts]]\nsip_user='1001'\nidentity_name='bob'\ntenant_code='tenant1'\nupstream_username='1002.tenant1'\n[introspection]");
+        let duplicated = GOOD.replace("[introspection]", "[[accounts]]\nsip_user='ALICE'\nidentity_name='alice'\ntenant_code='tenant1'\nupstream_username='ALICE.tenant1'\n[introspection]");
         assert!(check(&duplicated).is_err());
+    }
+    #[test]
+    fn permits_only_exact_named_aliases_for_same_identity() {
+        let with_mobile = GOOD.replace("[introspection]", "[[accounts]]\nsip_user='m-alice'\nidentity_name='alice'\ntenant_code='tenant1'\nupstream_username='m-alice.tenant1'\n[introspection]");
+        assert!(check(&with_mobile).is_ok());
+        assert!(
+            check(&with_mobile.replace("identity_name='alice'", "identity_name='ALICE'")).is_err()
+        );
+        assert!(check(&with_mobile.replace("m-alice.tenant1", "m-alice.other")).is_err());
+        assert!(check(&with_mobile.replace("sip_user='m-alice'", "sip_user='mallory'")).is_err());
     }
     #[test]
     fn startup_explicitly_rejects_valid_unwired_profile() {
