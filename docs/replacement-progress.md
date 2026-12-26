@@ -23,6 +23,43 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Push outcomes after ringing
+
+The previous release kept ringing until the parking deadline when
+the gateway explicitly accepted a push for zero devices. The new wire
+case exited 1 on `ecb7735` waiting for 480. The transaction owner and
+orchestrator added cached failure finals in `0958a11`. The orchestrator
+connected the pending wake, transaction revision and cancellation
+handling in `4e05a8b`. The wire owner added `7c84be4` and `be3248f`.
+The orchestrator added a failing journal writer and process restart
+in `83fab57` and `b4e6939`. See the [outcome contract](adr/upstream-access.md#push-results-while-a-phone-is-offline).
+
+| Orchestrator verification in Linux Docker, 0xtlt Forge v0.2.2 | Result |
+|---|---|
+| `forge fmt --all -- --check`, `forge clippy --locked --offline --workspace --all-features --all-targets -- -D warnings`, `forge test --offline --locked --workspace --all-features --quiet`, `forge build --offline --locked -p ksip --bin ksip --features browser-edge` | Exit 0, 681 regular tests. An initial unit test tried comparing actions without equality support. It now compares the endpoint and encoded reply. |
+| `forge test --locked --offline -p ksip -p ksip-ws-edge --all-features -- --ignored --test-threads=1 --nocapture` with the paired guests, plus the two RTPengine commands below | Exit 0, 11 access and WebSocket fixtures and 5 real relay tests, 697 Rust test executions overall. Nine deferred owner counters settled at zero. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:wake-4e05a8b .` | Exit 0, non-root Alpine 10001:10001, 40,456,743 bytes, `sha256:c7f2ca227507927fb2d0f51610180edd5b9aa5073d8eb3b039c46795b18827bc`. |
+| `python3 -Bu lab/parking/push_outcome_wire.py KSIP_BINARY COMPONENT` on the extracted release with networking disabled | Exit 0, 6/6 each with the access and typed live guests. Zero targets returned 480. Lost reply allowed a phone to finish the call. CANCEL and an established branch beat delayed zero-target replies. A Linux file limit caused 503 with no gateway send. After SIGKILL and a fresh binding, replay of the old INVITE gave 503 and no second push. A new call reached the gateway. |
+| [Parking scripts](../lab/parking/README.md) and access, topology and parking probes | Exit 0. Ten device, ten live fork, ten late fork and sixteen typed checks. The legacy reload suite passed 6/6 again after adding crash support. Access, topology and parking passed 23, 24 and 13 cases. |
+| `KSIP_SERVICES_IMAGE=ksip:wake-4e05a8b sh lab/services/run.sh` | Exit 0, twelve probe checks including REST and read-only PostgreSQL and MariaDB. Writes were denied. Database outages returned 503. Recovery passed. |
+| [SIPp reference lab](../lab/reference/README.md) | Validator fixtures 23/23, both probes 5/5 and both CANCEL reconstruction checks exited 0. Provisional forwarding passed at 0.290 ms maximum delay. Strict comparison exited 1, 3/4 matches. Only KSIP relayed the 180 between CANCEL 200 and INVITE 487. The [transaction decision](adr/transaction.md#downstream-cancellation-lifetime) still applies. |
+
+The orchestrator checked idle Asterisk before switching the Saylo edge.
+Keep `ksip:eligible-ecb7735` for rollback. The deployed and rollback
+policy SHA-256 was `9d1a1a8c1e59a5c04d49aa7e9fd4ab127064dbb6337137403e202b4db41517ad`.
+The ignored private `Invoke-KsipCalls.ps1 -Scenario all` exited 0.
+Browser audio, both transfers, push accept and reject, foreground accept
+and reject and five bidirectional audio and mute checks passed. Both
+REFERs received 202. During attended transfer the phone rejected an UPDATE
+and a crossed BYE with 403. Its two outgoing BYEs received 200. There
+were 71 lines matching SignalR errors. Asterisk ended with zero calls
+and channels. The edge ran the expected image with zero restarts.
+
+A durable reservation prevents repeat dispatch. It does not restore the
+transaction after process loss or prove provider delivery. Provider
+reconciliation, safe journal retention and cross-host mobile flow delivery
+remain open. This evidence does not change the named lab group scores.
+
 ### Live phones and registration preferences
 
 The [live authorization contract](adr/upstream-access.md#two-phones-already-registered)
@@ -231,7 +268,7 @@ establish their combined behavior in production.
 | DEF-04, 05, 06 | [Held policy decisions](../lab/parking/registration_race_wire.py) and [queued push cancellation](../crates/ksip/src/push/worker.rs). An accepted network send cannot be recalled. |
 | DEF-07, 08, 09, 10 | [Late registration](../lab/parking/late_fork_wire.py) and [native preflight](../crates/ksip/src/access_server/park_path.rs). Two WS branches at most. No arbitrary dispatcher fork extension. |
 | DEF-11, 12, 13 | [Retransmission](../lab/parking/deferred_churn_wire.py), [reload and traps](../lab/parking/typed_wire.py). Original generations drain under native retention timers. |
-| DEF-14, 20 | [Durable reservation](../crates/ksip/src/push/publication.rs) and [restart checks](../crates/ksip/src/push/journal.rs). No automatic replay after an uncertain send. Provider reconciliation and journal retention are open. |
+| DEF-14, 20 | [Durable reservation](../crates/ksip/src/push/publication.rs), [restart checks](../crates/ksip/src/push/journal.rs) and [real process loss](#push-outcomes-after-ringing). Six gateway cases passed per guest. No automatic replay after an uncertain send. Provider reconciliation and journal retention are open. |
 | DEF-15 | [Two registrar processes](../lab/cluster-sip/README.md) exercised UDP ownership on one host. Cross-host WS push delivery remains open. |
 | DEF-16, 17 | [Quota tests](../crates/transaction/src/deferred.rs), [parking lab](../scripts/parking_wire.py) and an unrelated WS call during admission. No production capacity inference. |
 | DEF-18 | [Named services probe](../lab/services/probe.py) checks cancellation and late results on the services profile. Combining remote lookup with a live mobile wake is separate work. |

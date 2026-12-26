@@ -13,8 +13,16 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
-- The Saylo lab runs `ksip:eligible-ecb7735`. Keep `ksip:live-45b7cf4`
-  and the matching policy for rollback. After reproducing a silent
+- The Saylo lab runs `ksip:wake-4e05a8b`. Keep `ksip:wake-4e05a8b` and
+  `ksip:eligible-ecb7735` with the matching policy for rollback. A gateway
+  reporting no targets now ends ringing with 480. A failed journal write
+  returns 503. An uncertain push is never retried. Six gateway checks passed
+  with each of two guests, including a process kill and restart. The
+  orchestrator verified 697 Rust test executions in Docker, browser audio,
+  six Android cases and five media and mute checks. The strict reference
+  traces match 3/4. The phone still sent two 403 responses and the app
+  logged SignalR errors. See [commands, ownership and limits](docs/replacement-progress.md#push-outcomes-after-ringing).
+- On the previous release `ksip:eligible-ecb7735`, after reproducing a silent
   timeout when every mobile Contact excluded INVITE, the orchestrator
   added a transaction-bound 480. The new Docker release passed 677
   ordinary tests, ten device cases each with two guests, ten live

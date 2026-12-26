@@ -48,6 +48,27 @@ binding. This can leave a PBX contact until its own expiry.
   journal fails closed. Gateway acceptance cannot prove handset delivery.
   Operators still need a reconciliation and retention procedure.
 
+## Push results while a phone is offline
+
+The native owner correlates a completion with the exact pending wake ID,
+wait index and transaction revision. Queue admission is provisional.
+Only the first terminal callback for that wake can settle it. Binding
+publications and cancellation callbacks cannot complete a wake.
+
+| Outcome | Handling while the original wait is active |
+|---|---|
+| Accepted with at least one target | Keep the deadline. An authenticated registration must still claim the wait. |
+| Valid accepted reply with zero targets | Send 480 and close the wait. Submit a single cancellation for the accepted gateway event. |
+| Journal failure, local rejection, pre-send expiry or suppression | Send 503 and close the wait. There was no gateway attempt to cancel. |
+| Lost or malformed reply, transport failure or uncertain disposition | Preserve the original deadline. Never retry. The device can still register, and closing the wait still requests cancellation. |
+
+A failure after ringing uses the same local To-tag, native final cache,
+ACK processing and retransmission timers. Releasing the wait also removes
+the registration fingerprint and outstanding policy claims. CANCEL,
+expiry or a committed branch wins over a later wake completion. The
+durable ID remains reserved even when the network outcome is uncertain.
+A failed cancellation cannot establish that the provider stopped ringing.
+
 ## Authorization after a mobile wake
 
 When several phones are offline for one tenant and address, KSIP pins
