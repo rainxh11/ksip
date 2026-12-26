@@ -255,6 +255,22 @@ fn evaluate(policy: &Policy, job: &Job) -> WorkDecision {
             .collect(),
         body: job.message.body().to_vec(),
     };
+    if matches!(
+        job.executor.profile(),
+        crate::generation::RoutingProfile::Scoped(_)
+    ) {
+        if policy.services
+            || job.admission.is_some()
+            || job.fallback.is_some()
+            || job.resume.is_some()
+        {
+            return failed();
+        }
+        return evaluate_typed_relay(policy, job, &user, request);
+    }
+    let Some(runtime) = job.executor.legacy_runtime() else {
+        return failed();
+    };
     // The trusted standalone profile evaluates once with invocation-private
     // edits. Services and local registrar admission retain their existing APIs.
     if policy.allow_edits && !policy.services && job.admission.is_none() && job.resume.is_none() {
@@ -274,7 +290,7 @@ fn evaluate(policy: &Policy, job: &Job) -> WorkDecision {
         {
             return failed();
         }
-        match job.executor.runtime.invoke_for_services(
+        match runtime.invoke_for_services(
             &job.executor.init,
             request,
             job.resume.as_ref().map(|resume| resume.completion.clone()),
@@ -288,21 +304,13 @@ fn evaluate(policy: &Policy, job: &Job) -> WorkDecision {
     } else if job.resume.is_some() {
         return failed();
     } else if job.fallback.is_some() {
-        match job
-            .executor
-            .runtime
-            .invoke_for_recovery_check(&job.executor.init, request)
-        {
+        match runtime.invoke_for_recovery_check(&job.executor.init, request) {
             Ok(Ok(decision)) => decision,
             Err(ksip_runtime::ProxyFailure::GuestTrap) => return WorkDecision::GuestTrap,
             _ => return failed(),
         }
     } else {
-        match job
-            .executor
-            .runtime
-            .invoke_for_proxy(&job.executor.init, request)
-        {
+        match runtime.invoke_for_proxy(&job.executor.init, request) {
             Ok(Ok(decision)) => decision,
             _ => return failed(),
         }
@@ -385,7 +393,10 @@ fn edited_message(policy: &Policy, job: &Job, request: Request) -> Option<Messag
 fn evaluate_edited_relay(policy: &Policy, job: &Job, user: &str, request: Request) -> WorkDecision {
     let source_uri = format!("sip:{user}@{}", policy.domain);
     let target_uri = format!("sip:{user}@{}", policy.target_domain);
-    let proposed = job.executor.runtime.invoke_for_proxy_with_staged_edits(
+    let Some(runtime) = job.executor.legacy_runtime() else {
+        return WorkDecision::Native(RouteDecision::Failed);
+    };
+    let proposed = runtime.invoke_for_proxy_with_staged_edits(
         &job.executor.init,
         request,
         |edited_uri, target| {
@@ -437,6 +448,33 @@ fn evaluate_edited_relay(policy: &Policy, job: &Job, user: &str, request: Reques
         _ => WorkDecision::Native(RouteDecision::Failed),
     }
 }
+fn evaluate_typed_relay(policy: &Policy, job: &Job, user: &str, request: Request) -> WorkDecision {
+    let source_uri = format!("sip:{user}@{}", policy.domain);
+    let target_uri = format!("sip:{user}@{}", policy.target_domain);
+    let result = job.executor.propose_typed(request, |edited_uri, target| {
+        target.listener.is_none()
+            && target.uri == target_uri
+            && (edited_uri == source_uri || edited_uri == target_uri)
+    });
+    let Ok(Ok((target, edited))) = result else {
+        return WorkDecision::Native(RouteDecision::Failed);
+    };
+    let Some(candidate) = edited_message(policy, job, edited) else {
+        return WorkDecision::Native(RouteDecision::Failed);
+    };
+    if candidate == job.message {
+        WorkDecision::Native(RouteDecision::Relay { uri: target.uri })
+    } else if policy.allow_edits {
+        WorkDecision::Native(RouteDecision::EditedRelay {
+            uri: target.uri,
+            edited: ksip_transaction::edited_relay::StagedRequest(candidate),
+            generation: job.generation.id,
+        })
+    } else {
+        WorkDecision::Native(RouteDecision::Failed)
+    }
+}
+
 fn registered_decision(decision: Decision, recipient_user: &str) -> WorkDecision {
     match decision {
         Decision::Relay(target)

@@ -41,7 +41,8 @@ fn request(method: &str) -> Request {
 fn assert_staged(generation: &Generation) -> Result<()> {
     let called = Cell::new(false);
     let proposal = generation
-        .runtime
+        .legacy_runtime()
+        .expect("legacy generation")
         .propose_edited_relay(&generation.init, request("INVITE"), |uri, target| {
             called.set(true);
             uri == "sip:100@target.invalid"
@@ -77,14 +78,13 @@ fn assert_staged(generation: &Generation) -> Result<()> {
 fn assert_failures(generation: &Generation) -> Result<()> {
     let called = Cell::new(false);
     for method in ["BADHDR", "BADURI"] {
-        let result = generation.runtime.propose_edited_relay(
-            &generation.init,
-            request(method),
-            |_, _| {
+        let result = generation
+            .legacy_runtime()
+            .expect("legacy generation")
+            .propose_edited_relay(&generation.init, request(method), |_, _| {
                 called.set(true);
                 true
-            },
-        )?;
+            })?;
         ensure!(
             matches!(result, Err(ref e) if matches!(e.code, ErrorCode::InvalidInput)),
             "invalid edit accepted"
@@ -96,61 +96,63 @@ fn assert_failures(generation: &Generation) -> Result<()> {
     );
     ensure!(
         generation
-            .runtime
+            .legacy_runtime()
+            .expect("legacy generation")
             .propose_edited_relay(&generation.init, request("BADTARGET"), |_, _| true)
             .is_err(),
         "invalid target accepted"
     );
     ensure!(
         generation
-            .runtime
+            .legacy_runtime()
+            .expect("legacy generation")
             .propose_edited_relay(&generation.init, request("BADREPLY"), |_, _| true)
             .is_err(),
         "invalid reply accepted"
     );
     ensure!(
-        matches!(generation.runtime.propose_edited_relay(&generation.init, request("DENY"), |_, _| true)?, Err(ref e) if matches!(e.code, ErrorCode::InvalidPhase)),
+        matches!(generation.legacy_runtime().expect("legacy generation").propose_edited_relay(&generation.init, request("DENY"), |_, _| true)?, Err(ref e) if matches!(e.code, ErrorCode::InvalidPhase)),
         "non-relay decision exposed edits"
     );
     ensure!(
-        matches!(generation.runtime.propose_edited_relay(&generation.init, request("INVITE"), |_, _| false)?, Err(ref e) if matches!(e.code, ErrorCode::Unauthorized)),
+        matches!(generation.legacy_runtime().expect("legacy generation").propose_edited_relay(&generation.init, request("INVITE"), |_, _| false)?, Err(ref e) if matches!(e.code, ErrorCode::Unauthorized)),
         "native denial bypassed"
     );
     ensure!(
         generation
-            .runtime
+            .legacy_runtime()
+            .expect("legacy generation")
             .propose_edited_relay(&generation.init, request("TRAP"), |_, _| true)
             .is_err(),
         "guest trap accepted"
     );
-    let outcome = generation.runtime.invoke_for_proxy_with_staged_edits(
-        &generation.init,
-        request("INVITE"),
-        |uri, target| uri == "sip:100@target.invalid" && target.uri == "sip:100@target.invalid",
-    );
+    let outcome = generation
+        .legacy_runtime()
+        .expect("legacy generation")
+        .invoke_for_proxy_with_staged_edits(&generation.init, request("INVITE"), |uri, target| {
+            uri == "sip:100@target.invalid" && target.uri == "sip:100@target.invalid"
+        });
     ensure!(
         matches!(outcome, Ok(Ok(ProxyProposal::Relay { ref target, request: ref edited })) if target.uri == "sip:100@target.invalid" && edited.metadata.request_uri == "sip:100@target.invalid" && edited.headers.iter().any(|h| h.name == "X-Policy-Trace" && h.value == b"staged")),
         "single-pass relay did not retain authorized edits"
     );
-    let outcome = generation.runtime.invoke_for_proxy_with_staged_edits(
-        &generation.init,
-        request("INVITE"),
-        |_, _| false,
-    );
+    let outcome = generation
+        .legacy_runtime()
+        .expect("legacy generation")
+        .invoke_for_proxy_with_staged_edits(&generation.init, request("INVITE"), |_, _| false);
     ensure!(
         matches!(outcome, Ok(Err(ref error)) if matches!(error.code, ErrorCode::Unauthorized)),
         "single-pass relay bypassed authorization"
     );
     let nonrelay_authorized = Cell::new(false);
     for (method, drop) in [("DENY", false), ("DROP", true)] {
-        let outcome = generation.runtime.invoke_for_proxy_with_staged_edits(
-            &generation.init,
-            request(method),
-            |_, _| {
+        let outcome = generation
+            .legacy_runtime()
+            .expect("legacy generation")
+            .invoke_for_proxy_with_staged_edits(&generation.init, request(method), |_, _| {
                 nonrelay_authorized.set(true);
                 false
-            },
-        );
+            });
         if drop {
             ensure!(
                 matches!(outcome, Ok(Ok(ProxyProposal::Decision(Decision::Drop)))),
@@ -168,11 +170,10 @@ fn assert_failures(generation: &Generation) -> Result<()> {
         "authorization callback ran for a non-relay decision"
     );
     for method in ["BADHDRDENY", "BADHDRDROP"] {
-        let outcome = generation.runtime.invoke_for_proxy_with_staged_edits(
-            &generation.init,
-            request(method),
-            |_, _| true,
-        );
+        let outcome = generation
+            .legacy_runtime()
+            .expect("legacy generation")
+            .invoke_for_proxy_with_staged_edits(&generation.init, request(method), |_, _| true);
         ensure!(
             matches!(outcome, Ok(Err(ref error)) if matches!(error.code, ErrorCode::InvalidInput)),
             "nonrelay with rejected edit was accepted"
@@ -180,22 +181,24 @@ fn assert_failures(generation: &Generation) -> Result<()> {
     }
     ensure!(
         matches!(
-            generation.runtime.invoke_for_proxy_with_staged_edits(
-                &generation.init,
-                request("TRAP"),
-                |_, _| true
-            ),
+            generation
+                .legacy_runtime()
+                .expect("legacy generation")
+                .invoke_for_proxy_with_staged_edits(&generation.init, request("TRAP"), |_, _| true),
             Err(ProxyFailure::GuestTrap)
         ),
         "guest trap classification lost"
     );
     ensure!(
         matches!(
-            generation.runtime.invoke_for_proxy_with_staged_edits(
-                &generation.init,
-                request("BADTARGET"),
-                |_, _| true
-            ),
+            generation
+                .legacy_runtime()
+                .expect("legacy generation")
+                .invoke_for_proxy_with_staged_edits(
+                    &generation.init,
+                    request("BADTARGET"),
+                    |_, _| true
+                ),
             Err(ProxyFailure::Other)
         ),
         "invalid target classification lost"

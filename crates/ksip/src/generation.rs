@@ -1,6 +1,8 @@
 //! Immutable router generations and bounded, single-owner activation bookkeeping.
 //! Network effects and transaction/dialog pinning remain native responsibilities.
-use ksip_runtime::{Initialization, Runtime};
+use ksip_runtime::{
+    HostError, Initialization, Request, Runtime, ScopedGrants, ScopedRuntime, Target,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -16,9 +18,26 @@ pub enum GenerationError {
     Capacity,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutingProfile {
+    Legacy,
+    Scoped(ScopedGrants),
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypedInvocationError {
+    WrongProfile,
+    Runtime,
+}
+enum GenerationRuntime {
+    Legacy(Arc<Runtime>),
+    Scoped {
+        runtime: Arc<ScopedRuntime>,
+        grants: ScopedGrants,
+    },
+}
 pub struct Generation {
     pub id: u64,
-    pub runtime: Arc<Runtime>,
+    runtime: GenerationRuntime,
     pub init: Arc<Initialization>,
 }
 
@@ -27,9 +46,59 @@ impl Generation {
     pub fn new(runtime: Arc<Runtime>, init: Arc<Initialization>) -> Arc<Self> {
         Arc::new(Self {
             id: init.generation,
-            runtime,
+            runtime: GenerationRuntime::Legacy(runtime),
             init,
         })
+    }
+
+    /// Legacy-only access; a typed generation never exposes a legacy runtime.
+    pub fn legacy_runtime(&self) -> Option<&Runtime> {
+        match &self.runtime {
+            GenerationRuntime::Legacy(runtime) => Some(runtime),
+            _ => None,
+        }
+    }
+    pub fn profile(&self) -> RoutingProfile {
+        match &self.runtime {
+            GenerationRuntime::Legacy(_) => RoutingProfile::Legacy,
+            GenerationRuntime::Scoped { grants, .. } => RoutingProfile::Scoped(*grants),
+        }
+    }
+    /// Explicitly stage a 0.2 component with immutable operator grants. The
+    /// 0.2 ABI has no initialization export; instantiate with no capabilities.
+    pub fn stage_typed(
+        component: &[u8],
+        initial: &Initialization,
+        id: u64,
+        grants: ScopedGrants,
+    ) -> Result<Arc<Self>, GenerationError> {
+        let runtime = Arc::new(
+            ScopedRuntime::compile(component).map_err(|_| GenerationError::CompileOrInstantiate)?,
+        );
+        runtime
+            .validate()
+            .map_err(|_| GenerationError::CompileOrInstantiate)?;
+        let mut init = initial.clone();
+        init.generation = id;
+        Ok(Arc::new(Self {
+            id,
+            runtime: GenerationRuntime::Scoped { runtime, grants },
+            init: Arc::new(init),
+        }))
+    }
+    /// Execute a typed generation with the grants pinned at staging. Calling
+    /// this on a legacy generation fails closed; no alternative ABI is tried.
+    pub fn propose_typed(
+        &self,
+        request: Request,
+        authorize: impl FnOnce(&str, &Target) -> bool,
+    ) -> Result<Result<(Target, Request), HostError>, TypedInvocationError> {
+        match &self.runtime {
+            GenerationRuntime::Scoped { runtime, grants } => runtime
+                .propose_relay_with_grants(request, *grants, authorize)
+                .map_err(|_| TypedInvocationError::Runtime),
+            GenerationRuntime::Legacy(_) => Err(TypedInvocationError::WrongProfile),
+        }
     }
 
     /// Compile and initialize a candidate without altering the active generation.
@@ -142,7 +211,9 @@ impl Manager {
             return Err(GenerationError::InvalidSequence);
         }
         let active = &self.versions.entries[&self.versions.current];
-        if !same_configuration(&active.init, &candidate.init) {
+        if active.profile() != candidate.profile()
+            || !same_configuration(&active.init, &candidate.init)
+        {
             return Err(GenerationError::IncompatibleConfiguration);
         }
         self.versions.activate(expected, candidate.id, candidate)

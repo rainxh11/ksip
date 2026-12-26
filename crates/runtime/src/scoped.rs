@@ -14,7 +14,7 @@ use bindings::ScopedRouter;
 use bindings::ksip::scoped::{host, model};
 
 /// Per-invocation capabilities. The default grants nothing.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScopedGrants {
     pub read_request_uri: bool,
     pub rewrite_request_uri: bool,
@@ -124,6 +124,40 @@ impl ScopedRuntime {
         })
     }
 
+    /// Instantiate a candidate without granting an event context or any capability.
+    /// The 0.2 world has no initialization export; this validates component
+    /// instantiation only, not application policy or SIP behavior.
+    pub fn validate(&self) -> Result<()> {
+        let mut store = self.store(empty_request(), ScopedGrants::default())?;
+        self.pre.instantiate(&mut store)?;
+        Ok(())
+    }
+    fn store(&self, request: Request, grants: ScopedGrants) -> Result<Store<ScopedState>> {
+        let mut store = Store::new(
+            &self.engine,
+            ScopedState {
+                inner: State {
+                    limits: Limits {
+                        max_memory: MAX_MEMORY,
+                        ..Limits::default()
+                    },
+                    request,
+                    calls: 0,
+                    copied: 0,
+                    edits: true,
+                    edit_rejected: false,
+                    active: false,
+                    clock_origin: Instant::now(),
+                },
+                grants,
+            },
+        );
+        store.limiter(|s| &mut s.inner.limits);
+        store.set_fuel(FUEL)?;
+        store.set_epoch_deadline(DEADLINE_TICKS);
+        Ok(store)
+    }
+
     /// Compatibility API: grants URI reads, safe edits and relay. New callers
     /// should use `propose_relay_with_grants` and supply an explicit policy.
     pub fn propose_relay(
@@ -157,28 +191,7 @@ impl ScopedRuntime {
             method: request.metadata.method.clone(),
             revision: request.metadata.revision,
         });
-        let mut store = Store::new(
-            &self.engine,
-            ScopedState {
-                inner: State {
-                    limits: Limits {
-                        max_memory: MAX_MEMORY,
-                        ..Limits::default()
-                    },
-                    request,
-                    calls: 0,
-                    copied: 0,
-                    edits: true,
-                    edit_rejected: false,
-                    active: false,
-                    clock_origin: Instant::now(),
-                },
-                grants,
-            },
-        );
-        store.limiter(|s| &mut s.inner.limits);
-        store.set_fuel(FUEL)?;
-        store.set_epoch_deadline(DEADLINE_TICKS);
+        let mut store = self.store(request, grants)?;
         let router = self.pre.instantiate(&mut store)?;
         store.data_mut().inner.active = true;
         let decision = router.call_handle(&mut store, Resource::new_borrow(0), &event)?;

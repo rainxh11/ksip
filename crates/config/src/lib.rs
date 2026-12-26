@@ -29,6 +29,8 @@ pub struct Config {
     pub config_json: Vec<u8>,
     pub config_digest: String,
     pub allow_edits: bool,
+    /// Explicit typed 0.2 profile; absent means legacy routing.
+    pub scoped_grants: Option<ScopedGrantsConfig>,
     /// Enables the explicitly restricted C# clock feasibility profile.
     pub csharp_clock: bool,
     /// Trusted, explicitly configured forwarding fixture; absent means no proxy.
@@ -49,6 +51,16 @@ pub struct Config {
     pub media: Option<MediaConfig>,
     /// Optional strictly pinned two-member UDP dispatcher.
     pub dispatcher: Option<DispatcherConfig>,
+}
+
+/// Operator-supplied capabilities. Missing fields grant nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ScopedGrantsConfig {
+    pub read_request_uri: bool,
+    pub rewrite_request_uri: bool,
+    pub append_header: bool,
+    pub relay: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -364,6 +376,7 @@ struct Routing {
     allow_edits: bool,
     #[serde(default)]
     profile: Profile,
+    scoped_grants: Option<ScopedGrantsConfig>,
 }
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -371,6 +384,7 @@ enum Profile {
     #[default]
     Strict,
     CsharpClock,
+    ScopedV02,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -847,6 +861,27 @@ impl Config {
             std::str::from_utf8(&bytes).map_err(|_| ConfigError("configuration is not UTF-8"))?;
         let raw: RawConfig = toml::from_str(text)
             .map_err(|_| ConfigError("invalid configuration format or fields"))?;
+        let scoped_profile = matches!(raw.routing.profile, Profile::ScopedV02);
+        if !scoped_profile && raw.routing.scoped_grants.is_some() {
+            return Err(ConfigError("scoped grants require scoped-v02 profile"));
+        }
+        let scoped_grants = scoped_profile.then(|| raw.routing.scoped_grants.unwrap_or_default());
+        if scoped_grants.is_some_and(|grants| {
+            raw.proxy.as_ref().is_none_or(|p| p.group.is_some())
+                || raw.access.is_some()
+                || raw.registrar.is_some()
+                || raw.stream.is_some()
+                || raw.outbound.is_some()
+                || raw.websocket.is_some()
+                || raw.reload.is_some()
+                || raw.services.is_some()
+                || raw.media.is_some()
+                || raw.dispatcher.is_some()
+                || ((grants.rewrite_request_uri || grants.append_header)
+                    && !raw.routing.allow_edits)
+        }) {
+            return Err(ConfigError("incompatible scoped-v02 configuration"));
+        }
         if let Some(access) = &raw.access {
             if raw.registrar.is_some()
                 || raw.server.workers > 8
@@ -1085,6 +1120,7 @@ impl Config {
                 config_json,
                 config_digest,
                 allow_edits: raw.routing.allow_edits,
+                scoped_grants,
                 csharp_clock,
                 proxy,
                 registrar,

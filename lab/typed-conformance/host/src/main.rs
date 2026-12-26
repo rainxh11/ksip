@@ -1,5 +1,8 @@
 use anyhow::{Context, Result, ensure};
-use ksip_runtime::{ErrorCode, Metadata, Request, Runtime, ScopedGrants, ScopedRuntime, Transport};
+use ksip::generation::{Generation, GenerationError, Manager, RoutingProfile};
+use ksip_runtime::{
+    ErrorCode, Initialization, Metadata, Request, Runtime, ScopedGrants, ScopedRuntime, Transport,
+};
 use std::{
     cell::Cell,
     sync::Arc,
@@ -9,7 +12,7 @@ fn request(method: &str, revision: u64) -> Request {
     Request {
         metadata: Metadata {
             method: method.into(),
-            request_uri: "sip:original@tenant.invalid".into(),
+            request_uri: "sip:100@source.invalid".into(),
             source_address: "127.0.0.1".into(),
             listener: "synthetic".into(),
             protocol: Transport::Udp,
@@ -33,6 +36,7 @@ fn main() -> Result<()> {
     let valid = std::fs::read(paths.next().context("valid component path")?)?;
     let incompatible = std::fs::read(paths.next().context("incompatible component path")?)?;
     let forbidden = std::fs::read(paths.next().context("forbidden component path")?)?;
+    let legacy = std::fs::read(paths.next().context("legacy component path")?)?;
     ensure!(
         Runtime::compile(&valid).is_err(),
         "legacy host accepted typed component"
@@ -49,26 +53,26 @@ fn main() -> Result<()> {
     for method in ["INVITE", "CUSTOM"] {
         let (target, edited) = runtime
             .propose_relay_with_grants(request(method, 7), all(), |uri, target| {
-                uri == "sip:edited@tenant.invalid" && target.uri == "sip:target@tenant.invalid"
+                uri == "sip:100@target.invalid" && target.uri == "sip:100@target.invalid"
             })?
             .map_err(|_| anyhow::anyhow!("valid event denied"))?;
         ensure!(
-            target.uri == "sip:target@tenant.invalid"
+            target.uri == "sip:100@target.invalid"
                 && edited.metadata.revision == 7
                 && edited.metadata.method == method
-                && edited.metadata.request_uri == "sip:edited@tenant.invalid"
+                && edited.metadata.request_uri == "sip:100@target.invalid"
                 && edited
                     .headers
                     .iter()
-                    .any(|h| h.name == "X-Scoped-Test" && h.value == b"yes"),
+                    .any(|h| h.name == "X-Policy-Trace" && h.value == b"yes"),
             "typed event or staged edit mismatch"
         );
     }
     ensure!(
         runtime
             .propose_relay(request("INVITE", 7), |uri, target| uri
-                == "sip:edited@tenant.invalid"
-                && target.uri == "sip:target@tenant.invalid")?
+                == "sip:100@target.invalid"
+                && target.uri == "sip:100@target.invalid")?
             .is_ok(),
         "compatibility 0.2 API changed"
     );
@@ -161,8 +165,122 @@ fn main() -> Result<()> {
             .is_ok(),
         "fresh invocation failed after trap"
     );
+    let init = Initialization {
+        generation: 1,
+        config_json: b"{}".to_vec(),
+        config_digest: "typed-test".into(),
+        state_schema: 1,
+    };
+    ensure!(
+        matches!(
+            Generation::stage(&valid, &init, 1),
+            Err(GenerationError::CompileOrInstantiate)
+        ),
+        "typed component accepted as legacy"
+    );
+    let legacy_first =
+        Generation::stage(&legacy, &init, 1).map_err(|e| anyhow::anyhow!("stage legacy: {e:?}"))?;
+    ensure!(
+        legacy_first.legacy_runtime().is_some()
+            && legacy_first
+                .propose_typed(request("INVITE", 7), |_, _| true)
+                .is_err(),
+        "legacy generation executed typed path"
+    );
+    let first = Generation::stage_typed(&valid, &init, 1, all())
+        .map_err(|e| anyhow::anyhow!("stage typed: {e:?}"))?;
+    ensure!(
+        first.legacy_runtime().is_none() && matches!(first.profile(), RoutingProfile::Scoped(_)),
+        "typed generation exposed legacy runtime"
+    );
+    let mut manager = Manager::new(first);
+    let pinned = manager.active();
+    ensure!(
+        pinned
+            .propose_typed(request("INVITE", 7), |_, _| true)
+            .is_ok_and(|r| r.is_ok()),
+        "typed generation invocation failed"
+    );
+    ensure!(
+        matches!(
+            Generation::stage_typed(&incompatible, &init, 2, all()),
+            Err(GenerationError::CompileOrInstantiate)
+        ),
+        "bad ABI staged"
+    );
+    ensure!(
+        matches!(
+            Generation::stage_typed(&forbidden, &init, 2, all()),
+            Err(GenerationError::CompileOrInstantiate)
+        ),
+        "ungranted capability staged"
+    );
+    ensure!(
+        manager.active().id == 1,
+        "rejected typed deployment changed active generation"
+    );
+    let legacy_candidate = Generation::stage(&legacy, &init, 2)
+        .map_err(|e| anyhow::anyhow!("stage legacy candidate: {e:?}"))?;
+    ensure!(
+        matches!(
+            manager.activate(1, legacy_candidate),
+            Err(GenerationError::IncompatibleConfiguration)
+        ),
+        "typed generation silently fell back to legacy"
+    );
+    let restricted = ScopedGrants {
+        relay: false,
+        ..all()
+    };
+    let changed = Generation::stage_typed(&valid, &init, 2, restricted)
+        .map_err(|e| anyhow::anyhow!("stage restricted: {e:?}"))?;
+    ensure!(
+        matches!(
+            manager.activate(1, changed),
+            Err(GenerationError::IncompatibleConfiguration)
+        ),
+        "grant change activated"
+    );
+    let second = Generation::stage_typed(&valid, &init, 2, all())
+        .map_err(|e| anyhow::anyhow!("stage second: {e:?}"))?;
+    ensure!(
+        matches!(
+            manager.activate(0, Arc::clone(&second)),
+            Err(GenerationError::StaleActive)
+        ),
+        "stale typed activation succeeded"
+    );
+    manager
+        .activate(1, second)
+        .map_err(|e| anyhow::anyhow!("activate typed: {e:?}"))?;
+    ensure!(
+        manager.active().id == 2 && pinned.id == 1,
+        "typed generation not pinned"
+    );
+    ensure!(
+        pinned
+            .propose_typed(request("INVITE", 7), |_, _| true)
+            .is_ok_and(|r| r.is_ok()),
+        "pinned typed generation stopped working"
+    );
+    ensure!(
+        manager.collect(&[]).is_empty(),
+        "live typed generation retired"
+    );
+    drop(pinned);
+    ensure!(
+        manager.collect(&[]) == vec![1],
+        "unpinned typed generation not drained"
+    );
+    let denied = Generation::stage_typed(&valid, &init, 9, ScopedGrants::default())
+        .map_err(|e| anyhow::anyhow!("stage denied: {e:?}"))?;
+    ensure!(
+        denied.legacy_runtime().is_none()
+            && matches!(denied.propose_typed(request("NOEDIT", 7), |_, _| true), Ok(Err(ref e)) if matches!(e.code, ErrorCode::Unauthorized)),
+        "default-deny typed generation fell back to legacy"
+    );
     println!(
-        "PASS typed events, explicit grants, forbidden import, ABI version, traps and isolated invocations"
+        "PASS typed events, grants, version/capability rejection, traps and pinned deployment"
     );
     Ok(())
 }

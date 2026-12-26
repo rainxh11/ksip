@@ -73,28 +73,45 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if dns_pin.is_some() && config.as_ref().is_some_and(|c| c.access.is_some()) {
         return Err("access cannot be combined with --dns-pin".into());
     }
+    #[cfg(feature = "dns-pin")]
+    if dns_pin.is_some() && config.as_ref().is_some_and(|c| c.scoped_grants.is_some()) {
+        return Err("scoped-v02 cannot be combined with --dns-pin".into());
+    }
     let address = listen
         .or_else(|| config.as_ref().map(|c| c.listen))
         .unwrap_or("0.0.0.0:5060".parse()?);
-    let prepared = if let Some(config) = config.as_ref() {
-        let runtime = if config.csharp_clock {
-            ksip_runtime::Runtime::compile_csharp_diagnostic(&config.component)
-        } else {
-            ksip_runtime::Runtime::compile(&config.component)
-        }
-        .map_err(|_| "component compilation failed")?;
+    // Compile and instantiate the explicitly selected ABI before opening any listener.
+    let (prepared, typed_prepared) = if let Some(config) = config.as_ref() {
         let initialization = ksip_runtime::Initialization {
             generation: 1,
             config_json: config.config_json.clone(),
             config_digest: config.config_digest.clone(),
             state_schema: 1,
         };
-        if !matches!(runtime.validate(&initialization), Ok(Ok(()))) {
-            return Err("component initialization failed".into());
+        if let Some(grants) = config.scoped_grants {
+            let grants = ksip_runtime::ScopedGrants {
+                read_request_uri: grants.read_request_uri,
+                rewrite_request_uri: grants.rewrite_request_uri,
+                append_header: grants.append_header,
+                relay: grants.relay,
+            };
+            let generation = Generation::stage_typed(&config.component, &initialization, 1, grants)
+                .map_err(|_| "typed component validation failed")?;
+            (None, Some(generation))
+        } else {
+            let runtime = if config.csharp_clock {
+                ksip_runtime::Runtime::compile_csharp_diagnostic(&config.component)
+            } else {
+                ksip_runtime::Runtime::compile(&config.component)
+            }
+            .map_err(|_| "component compilation failed")?;
+            if !matches!(runtime.validate(&initialization), Ok(Ok(()))) {
+                return Err("component initialization failed".into());
+            }
+            (Some((Arc::new(runtime), Arc::new(initialization))), None)
         }
-        Some((Arc::new(runtime), Arc::new(initialization)))
     } else {
-        None
+        (None, None)
     };
     let logger = Logger::from_env()?;
     #[cfg(feature = "dns-pin")]
@@ -180,8 +197,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => None,
     };
-    let (mut engine, proxy_workers) = match (prepared.as_ref(), config.as_ref()) {
-        (Some(_), Some(config)) if config.proxy.is_some() => {
+    let (mut engine, proxy_workers) = match (
+        prepared.is_some() || typed_prepared.is_some(),
+        config.as_ref(),
+    ) {
+        (true, Some(config)) if config.proxy.is_some() => {
             let proxy = config.proxy.as_ref().expect("checked proxy");
             let engine = ksip_transaction::Engine::new(ksip_transaction::Config {
                 advertised: proxy.advertised,
@@ -209,7 +229,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             });
             (Some(engine), Some(workers))
         }
-        (Some(_), Some(config)) if config.registrar.is_some() => {
+        (true, Some(config)) if config.registrar.is_some() => {
             let registrar = config.registrar.as_ref().expect("checked registrar");
             let engine = ksip_transaction::Engine::new_registered(
                 registrar.advertised,
@@ -244,12 +264,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("media requires a fresh proxy engine".into());
     }
     let generations = if engine.is_some() {
-        prepared.as_ref().map(|(runtime, initialization)| {
-            Manager::new(Generation::new(
-                Arc::clone(runtime),
-                Arc::clone(initialization),
-            ))
-        })
+        typed_prepared
+            .or_else(|| {
+                prepared.as_ref().map(|(runtime, initialization)| {
+                    Generation::new(Arc::clone(runtime), Arc::clone(initialization))
+                })
+            })
+            .map(Manager::new)
     } else {
         None
     };

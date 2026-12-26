@@ -26,7 +26,7 @@ impl Guest for Fixture {
         if event.method == "READDENIED" {
             return if matches!(ctx.request_uri(), Err(ErrorCode::Denied)) {
                 Decision::Relay(Target {
-                    uri: "sip:target@tenant.invalid".into(),
+                    uri: "sip:100@target.invalid".into(),
                 })
             } else {
                 Decision::Drop
@@ -34,7 +34,7 @@ impl Guest for Fixture {
         }
         if event.method == "NOEDIT" {
             return Decision::Relay(Target {
-                uri: "sip:target@tenant.invalid".into(),
+                uri: "sip:100@target.invalid".into(),
             });
         }
         if event.method == "BAD" {
@@ -44,36 +44,37 @@ impl Guest for Fixture {
             });
             return if matches!(result, Err(ErrorCode::Denied)) {
                 Decision::Relay(Target {
-                    uri: "sip:target@tenant.invalid".into(),
+                    uri: "sip:100@target.invalid".into(),
                 })
             } else {
                 Decision::Drop
             };
         }
-        if !matches!(event.method.as_str(), "INVITE" | "CUSTOM") || event.revision != 7 {
+        if !matches!(event.method.as_str(), "INVITE" | "CUSTOM") || !matches!(event.revision, 1 | 7)
+        {
             return Decision::Drop;
         }
-        if ctx.request_uri().as_deref() != Ok("sip:original@tenant.invalid") {
+        if ctx.request_uri().as_deref() != Ok("sip:100@source.invalid") {
             return Decision::Drop;
         }
-        if ctx.set_request_uri("sip:edited@tenant.invalid").is_err() {
+        if ctx.set_request_uri("sip:100@target.invalid").is_err() {
             return Decision::Relay(Target {
-                uri: "sip:target@tenant.invalid".into(),
+                uri: "sip:100@target.invalid".into(),
             });
         }
         if ctx
             .append_header(&Header {
-                name: "X-Scoped-Test".into(),
+                name: "X-Policy-Trace".into(),
                 value: b"yes".to_vec(),
             })
             .is_err()
         {
             return Decision::Relay(Target {
-                uri: "sip:target@tenant.invalid".into(),
+                uri: "sip:100@target.invalid".into(),
             });
         }
         Decision::Relay(Target {
-            uri: "sip:target@tenant.invalid".into(),
+            uri: "sip:100@target.invalid".into(),
         })
     }
 }

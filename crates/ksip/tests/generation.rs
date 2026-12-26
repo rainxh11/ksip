@@ -45,7 +45,8 @@ fn real_components_stage_activate_and_drain() {
     let old_worker = manager.active();
     assert!(matches!(
         old_worker
-            .runtime
+            .legacy_runtime()
+            .expect("legacy generation")
             .invoke_for_proxy(&old_worker.init, invite("100"))
             .unwrap(),
         Ok(Decision::Relay(_))
@@ -70,11 +71,12 @@ fn real_components_stage_activate_and_drain() {
     );
     let second = Generation::stage(&v2, &initial, 2).unwrap();
     assert!(
-        matches!(second.runtime.invoke_for_proxy(&second.init, invite("100")).unwrap(), Ok(Decision::Respond(ref reply)) if reply.status == 403)
+        matches!(second.legacy_runtime().expect("legacy generation").invoke_for_proxy(&second.init, invite("100")).unwrap(), Ok(Decision::Respond(ref reply)) if reply.status == 403)
     );
     assert!(matches!(
         second
-            .runtime
+            .legacy_runtime()
+            .expect("legacy generation")
             .invoke_for_proxy(&second.init, invite("101"))
             .unwrap(),
         Ok(Decision::Relay(_))
@@ -82,7 +84,8 @@ fn real_components_stage_activate_and_drain() {
     let broken = Generation::stage(&faulty, &initial, 2).unwrap();
     assert!(
         broken
-            .runtime
+            .legacy_runtime()
+            .expect("legacy generation")
             .invoke_for_proxy(&broken.init, invite("100"))
             .is_err()
     );
