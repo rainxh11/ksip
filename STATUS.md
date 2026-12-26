@@ -13,14 +13,26 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
-- Current browser-edge release candidate `ksip:late-a4962e4` supports
+- The Saylo lab runs `ksip:offline-baf136b` with the unchanged access
+  component. The device owner and orchestrator pinned one offline phone
+  by the latest confirmed registration, independent of disconnect order.
+  Docker Forge checks passed 669 regular and 14 fixture tests. The
+  release passed six device cases with each of two guest builds, ten
+  late-fork cases, sixteen typed checks, and a 12-call reload and
+  quota recovery test. REST, PostgreSQL and MariaDB probes passed.
+  Browser audio and all six Android cases passed with five media and
+  mute checks. During attended transfer the phone replied 403 to an
+  incoming BYE while its own two BYEs received 200. SignalR errors
+  remain. See [release evidence and open requirements](docs/replacement-progress.md#choosing-one-offline-phone).
+  Keep `ksip:late-a4962e4` and the matching guest for rollback.
+- Previous browser-edge release candidate `ksip:late-a4962e4` supports
   a second authenticated mobile device while the first branch rings.
   The optional policy must grant the branch. The Docker release passed
   668 ordinary tests and 14 separate fixtures, 13 forced race cases,
   nine late-fork cases with each of two policy builds, an additional
   three-device limit check and the 16 earlier typed continuation checks.
-  The private Saylo edge now runs this image. Retain `ksip:typed-2a99c16`
-  and the previous guest for rollback. After credential refresh, the
+  The private Saylo edge ran this image with `ksip:typed-2a99c16`
+  and the previous guest available for rollback. After credential refresh, the
   unchanged browser audio and six headless Android cases passed. The
   phone still returned 403 to an early UPDATE and logged SignalR errors.
   Asterisk finished with zero active channels and calls. See the

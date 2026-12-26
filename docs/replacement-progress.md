@@ -23,6 +23,64 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Choosing one offline phone
+
+The device owner added the confirmation sequence in `7bdbd65`. The
+orchestrator separated the empty address revision from the phone's
+disconnect event in `ee5f387`. The wire owner reproduced all three
+original failures against the previous Alpine executable in `70cdd96`.
+The orchestrator extended the checks in `baf136b` and `1fa2bdf`. The
+reload test owner added `5da1ea5`, integrated in `b2d2d42`. The
+[selection contract](adr/upstream-access.md#authorization-after-a-mobile-wake)
+describes why a gateway and the proxy can still disagree.
+
+| Linux Docker verification by the orchestrator | Result |
+|---|---|
+| `forge fmt --all -- --check`, `forge clippy --locked --offline --workspace --all-features --all-targets -- -D warnings`, `forge test --offline --locked --workspace --all-features --quiet` | 0xtlt Forge v0.2.2, exit 0 for each. 669 passed, 14 reserved for separate fixtures. |
+| `forge test --locked --offline -p ksip -p ksip-ws-edge --all-features -- --ignored --test-threads=1 --nocapture` with the component fixtures | Exit 0, 9 passed, including the 13 instrumented admission, wake and second-branch races. |
+| `forge test --offline --locked -p ksip-media` with `--lib` and `--test rtp_flow`, each with `-- --ignored --test-threads=1 --nocapture` | Both exited 0 against separate RTPengine containers. Two negotiation and cleanup tests and three RTP flow tests passed. All 14 reserved tests ran. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:offline-baf136b .` | Exit 0. Alpine user 10001, image `sha256:dc698d1a9d247f16dc2355c7c9abf12c555317989947d7b48a8bbe35557b439d`. No subsequent server changes in this series. |
+| [Offline device gate](../lab/parking/offline_devices_wire.py) in Docker without networking | On `a4962e4`, two correct wakes timed out and the stale device got an INVITE, exit 1 each. The new release passed 6/6 with each of two policy builds, exit 0. An initial direct-call test expected the parked Contact format. The ordinary path uses a canonical URI and restores the original PBX To. The corrected test asserts both and completes ACK and BYE with zero push events. |
+| [Typed suite](../lab/parking/README.md) individual wire commands against the extracted release | Exit 0 for 10 late-fork cases and 16 typed checks. The 12-call churn gate passed with both the synthetic and access guests. Ten cancellations, one 30-second expiry and one successful subsequent call each produced one push and one cancellation. Three replaced generations retired. |
+| `KSIP_SERVICES_IMAGE=ksip:offline-baf136b sh lab/services/run.sh` with the existing validated services guest | Exit 0. REST and both SQL adapters passed allow and deny. Writes were rejected. Taking PostgreSQL and MariaDB offline returned 503 with no completed SELECT. After restart all 12 probe assertions passed, including pending CANCEL, timeout and malformed proposals. Compose removed test containers and volumes. |
+| [Reference comparison](../lab/reference/README.md) with the packaged image and the existing proxy guest | 23 fixture tests passed. Kamailio and KSIP each passed 5/5, exit 0. Both CANCEL reconstruction checks passed. The first provisional check received an incorrectly expanded path, exit 1. With the literal `/artifacts/ksip` it passed on the same captures, maximum delay 0.214 ms. Strict comparison exited 1, 3/4 matched. Only KSIP forwarded 180 after CANCEL 200 and before INVITE 487. |
+
+The orchestrator verified zero active channels, refreshed credentials
+and replaced only the isolated Saylo edge. The deployed image hash
+matched the local release. The policy remained
+`8f3e7dc659a2ec8dbc62c7ae36e549c0889a1c3b090b10eb603127c4a9115cee`.
+Rollback uses `ksip:late-a4962e4` with that same component.
+
+The ignored `Invoke-KsipCalls.ps1 -Scenario all` run exited 0. Browser
+audio and six headless Android cases passed. Both transfer REFERs received
+202. The consultation INVITE followed the hold 200 and ACK. Two copies
+of the consultation 200 received two ACKs. The phone sent BYE on each leg
+and answered an incoming BYE with 403 before receiving both BYE 200s.
+The original summary did not retain dialog identifiers. Foreground and
+push rejections both returned 486. Five bidirectional audio and mute
+checks passed. The client still logged SignalR errors. All 19 services
+were running, Asterisk had zero calls and channels and the edge reported
+zero restarts and no logged panic. The Android lab uses one phone. The
+two-device evidence is from separate synthetic WS clients.
+
+#### Deferred-call coverage
+
+This crosswalk follows the [deferred acceptance matrix](../ksip-plan/KSIP_Module_Replacement_Plan/10-testing-plan.md).
+The tests exercise different profiles. A pass in one profile does not
+establish their combined behavior in production.
+
+| Requirement | Direct evidence and remaining limits |
+|---|---|
+| DEF-01, 02, 03 | [Online sibling and offline selection](../lab/parking/offline_devices_wire.py), [timeout and recovery](../lab/parking/deferred_churn_wire.py). The synthetic gateway records requests, not handset delivery. |
+| DEF-04, 05, 06 | [Held policy decisions](../lab/parking/registration_race_wire.py) and [queued push cancellation](../crates/ksip/src/push/worker.rs). An accepted network send cannot be recalled. |
+| DEF-07, 08, 09, 10 | [Late registration](../lab/parking/late_fork_wire.py) and [native preflight](../crates/ksip/src/access_server/park_path.rs). Two WS branches at most. No arbitrary dispatcher fork extension. |
+| DEF-11, 12, 13 | [Retransmission](../lab/parking/deferred_churn_wire.py), [reload and traps](../lab/parking/typed_wire.py). Original generations drain under native retention timers. |
+| DEF-14, 20 | [Durable reservation](../crates/ksip/src/push/publication.rs) and [restart checks](../crates/ksip/src/push/journal.rs). No automatic replay after an uncertain send. Provider reconciliation and journal retention are open. |
+| DEF-15 | [Two registrar processes](../lab/cluster-sip/README.md) exercised UDP ownership on one host. Cross-host WS push delivery remains open. |
+| DEF-16, 17 | [Quota tests](../crates/transaction/src/deferred.rs), [parking lab](../scripts/parking_wire.py) and an unrelated WS call during admission. No production capacity inference. |
+| DEF-18 | [Named services probe](../lab/services/probe.py) checks cancellation and late results on the services profile. Combining remote lookup with a live mobile wake is separate work. |
+| DEF-19 | Repeated signed reloads and quota reuse passed. Complete timer, owner and media resource accounting under sustained churn is open. |
+
 ### Second mobile branch on a ringing parked call
 
 The new [late-fork policy](adr/upstream-access.md#a-second-registered-mobile-device)
