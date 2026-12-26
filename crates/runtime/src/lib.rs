@@ -513,6 +513,11 @@ fn is_guest_unreachable(error: &wasmtime::Error) -> bool {
         Some(wasmtime::Trap::UnreachableCodeReached)
     )
 }
+/// One invocation's result. Non-relay decisions never expose staged edits.
+pub enum ProxyProposal {
+    Relay { target: Target, request: Request },
+    Decision(Decision),
+}
 struct InvocationFailure {
     error: wasmtime::Error,
     request_trap: bool,
@@ -667,6 +672,43 @@ impl Runtime {
             }
             Ok(Decision::Relay(_)) => Ok(Err(host_error(ErrorCode::Unauthorized))),
             Ok(_) => Ok(Err(host_error(ErrorCode::InvalidPhase))),
+            Err(error) => Ok(Err(error)),
+        }
+    }
+
+    /// Evaluate once for a native proxy. Successful relay edits are returned only
+    /// after `authorize` approves both URI and target. Valid non-relay decisions
+    /// retain their original semantics and discard all edits. A rejected edit
+    /// invalidates every decision, including a reply or drop. The authorization
+    /// callback must be side-effect-free. Native code still owns transaction
+    /// revision checks, serialization and all network effects.
+    pub fn invoke_for_proxy_with_staged_edits(
+        &self,
+        initialization: &Initialization,
+        request: Request,
+        authorize: impl FnOnce(&str, &Target) -> bool,
+    ) -> std::result::Result<Result<ProxyProposal, HostError>, ProxyFailure> {
+        let (decision, edited, edit_rejected) = self
+            .invoke_dispatch(initialization, request, true, true, false, None, 0)
+            .map_err(|failure| {
+                if failure.request_trap {
+                    ProxyFailure::GuestTrap
+                } else {
+                    ProxyFailure::Other
+                }
+            })?;
+        if edit_rejected {
+            return Ok(Err(host_error(ErrorCode::InvalidInput)));
+        }
+        match decision {
+            Ok(Decision::Relay(target)) if authorize(&edited.metadata.request_uri, &target) => {
+                Ok(Ok(ProxyProposal::Relay {
+                    target,
+                    request: edited,
+                }))
+            }
+            Ok(Decision::Relay(_)) => Ok(Err(host_error(ErrorCode::Unauthorized))),
+            Ok(other) => Ok(Ok(ProxyProposal::Decision(other))),
             Err(error) => Ok(Err(error)),
         }
     }
