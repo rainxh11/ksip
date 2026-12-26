@@ -5,6 +5,7 @@ mod challenges;
 mod media;
 mod proxy;
 mod registrar;
+mod unavailable;
 mod uri;
 pub use proxy::{TransactionFields, Via, ViaTransport};
 pub use registrar::{
