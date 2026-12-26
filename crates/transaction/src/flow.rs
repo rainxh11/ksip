@@ -33,6 +33,12 @@ pub enum Endpoint {
     },
 }
 
+/// A native send resolved to either a datagram or one exact connection.
+pub enum Send {
+    Datagram { peer: SocketAddr, bytes: Vec<u8> },
+    Reliable { endpoint: Endpoint, bytes: Vec<u8> },
+}
+
 impl Endpoint {
     pub fn peer(self) -> SocketAddr {
         match self {
@@ -43,6 +49,18 @@ impl Endpoint {
         match self {
             Self::Udp(_) => None,
             Self::Reliable { id, .. } => Some(id),
+        }
+    }
+
+    pub fn via_transport(self) -> ksip_sip::ViaTransport {
+        match self {
+            Self::Udp(_) => ksip_sip::ViaTransport::Udp,
+            Self::Reliable { transport, .. } => match transport {
+                ReliableTransport::Tcp => ksip_sip::ViaTransport::Tcp,
+                ReliableTransport::Tls => ksip_sip::ViaTransport::Tls,
+                ReliableTransport::Ws => ksip_sip::ViaTransport::Ws,
+                ReliableTransport::Wss => ksip_sip::ViaTransport::Wss,
+            },
         }
     }
 }

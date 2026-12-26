@@ -125,6 +125,7 @@ impl Engine {
         let original = primary.original.clone();
         let key = primary.key.clone();
         let source = primary.source;
+        let source_endpoint = primary.source_endpoint;
         let source_reliable = primary.source_reliable;
         let generation = primary.generation;
         let cached = primary.cached.clone();
@@ -144,8 +145,10 @@ impl Engine {
             key,
             original,
             source,
+            source_endpoint,
             source_reliable,
             destination: Some(alternate),
+            destination_endpoint: Some(flow::Endpoint::Udp(alternate)),
             admission: None,
             branch,
             forwarded: parallel.then_some(alternate_message.clone()),

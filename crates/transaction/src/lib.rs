@@ -128,7 +128,7 @@ struct Key {
 impl Key {
     fn from(message: &Message) -> Option<Self> {
         let f = message.transaction_fields().ok()?;
-        if !["UDP", "TCP", "TLS"]
+        if !["UDP", "TCP", "TLS", "WS", "WSS"]
             .iter()
             .any(|transport| f.via.transport.eq_ignore_ascii_case(transport))
         {
@@ -162,6 +162,8 @@ struct Dialog {
     callee_target: String,
     peer: SocketAddr,
     caller: SocketAddr,
+    caller_endpoint: flow::Endpoint,
+    peer_endpoint: flow::Endpoint,
     expires: u64,
     caller_cseq: u32,
     callee_cseq: u32,
@@ -190,8 +192,10 @@ struct Transaction {
     key: Key,
     original: Message,
     source: SocketAddr,
+    source_endpoint: flow::Endpoint,
     source_reliable: bool,
     destination: Option<SocketAddr>,
+    destination_endpoint: Option<flow::Endpoint>,
     admission: Option<RegisteredAdmission>,
     branch: String,
     forwarded: Option<Message>,
@@ -222,6 +226,18 @@ struct Transaction {
     media_deleted: bool,
     media_to_tag: Option<String>,
 }
+impl Transaction {
+    fn egress_reliable(&self) -> bool {
+        matches!(
+            self.destination_endpoint,
+            Some(flow::Endpoint::Reliable { .. })
+        )
+    }
+    fn egress_via(&self) -> ksip_sip::ViaTransport {
+        self.destination_endpoint
+            .map_or(ksip_sip::ViaTransport::Udp, flow::Endpoint::via_transport)
+    }
+}
 pub struct Engine {
     config: EngineConfig,
     transactions: Vec<Transaction>,
@@ -231,6 +247,7 @@ pub struct Engine {
     forks: Vec<ForkGroup>,
     active_generation: u64,
     media_enabled: bool,
+    reliable_endpoints: Vec<flow::Endpoint>,
 }
 
 fn user_for<'a>(uri: &'a str, domain: &str) -> Option<&'a str> {
@@ -363,7 +380,7 @@ fn start_cancel(tx: &mut Transaction, now: u64, actions: &mut Vec<Action>) {
         actions.push(send(destination, &cancel));
         tx.cancel_message = Some(cancel);
         tx.cancel_sent = true;
-        tx.cancel_retransmit = Some(now.saturating_add(T1));
+        tx.cancel_retransmit = (!tx.egress_reliable()).then_some(now.saturating_add(T1));
     }
 }
 fn handled(actions: Vec<Action>) -> Outcome {
@@ -411,6 +428,7 @@ impl Engine {
             forks: Vec::new(),
             active_generation: 1,
             media_enabled: false,
+            reliable_endpoints: Vec::new(),
         }
     }
     fn branch(&self, id: TransactionId) -> String {
@@ -548,6 +566,7 @@ impl Engine {
             return self.complete_route(id, revision, RouteDecision::Failed, now);
         };
         tx.destination = Some(destination_peer);
+        tx.destination_endpoint = Some(flow::Endpoint::Udp(destination_peer));
         tx.forwarded = Some(forwarded.clone());
         tx.revision = tx.revision.saturating_add(1);
         tx.retransmit = Some(now.saturating_add(T1));
@@ -617,6 +636,7 @@ impl Engine {
             return false;
         };
         tx.destination = Some(destination);
+        tx.destination_endpoint = Some(flow::Endpoint::Udp(destination));
         true
     }
     /// A branch remains charged while its forwarded request has no final reply.
@@ -696,7 +716,7 @@ impl Engine {
             if phase == MediaPhase::Offer {
                 tx.media_offered = true;
                 tx.forwarded = Some(message.clone());
-                tx.retransmit = Some(now.saturating_add(T1));
+                tx.retransmit = (!tx.egress_reliable()).then_some(now.saturating_add(T1));
             } else if phase == MediaPhase::Answer {
                 tx.cached = Some(message.serialize());
                 if let Some(dialog) = self.dialogs.iter_mut().find(|d| {
@@ -939,6 +959,9 @@ impl Engine {
 
     /// Accept a parsed datagram at a monotonic time in milliseconds.
     pub fn receive(&mut self, message: Message, peer: SocketAddr, now: u64) -> Outcome {
+        if self.endpoint_for_peer(peer) != flow::Endpoint::Udp(peer) {
+            return unhandled();
+        }
         if !message
             .transaction_fields()
             .is_ok_and(|fields| fields.via.transport.eq_ignore_ascii_case("UDP"))
@@ -955,7 +978,92 @@ impl Engine {
         now: u64,
         tls: bool,
     ) -> Outcome {
+        if self.endpoint_for_peer(peer) != flow::Endpoint::Udp(peer) {
+            return unhandled();
+        }
         let expected = if tls { "TLS" } else { "TCP" };
+        if !message
+            .transaction_fields()
+            .is_ok_and(|fields| fields.via.transport.eq_ignore_ascii_case(expected))
+        {
+            return unhandled();
+        }
+        self.receive_transport(message, peer, now)
+    }
+    /// Bind an established, host-authorized reliable flow to one configured peer.
+    /// A peer or flow ID cannot be replaced while native state refers to it.
+    pub fn bind_reliable_endpoint(&mut self, endpoint: flow::Endpoint) -> bool {
+        let flow::Endpoint::Reliable { peer, id, .. } = endpoint else {
+            return false;
+        };
+        if self.config.alternate.is_some()
+            || (Some(peer) != self.config.trusted_ingress && Some(peer) != self.config.upstream)
+            || self.reliable_endpoints.len() >= 128
+        {
+            return false;
+        }
+        if let Some(existing) = self.reliable_endpoints.iter().find(|e| e.peer() == peer) {
+            return *existing == endpoint;
+        }
+        if self.references_peer(peer)
+            || self.reliable_endpoints.iter().any(|e| e.flow() == Some(id))
+        {
+            return false;
+        }
+        self.reliable_endpoints.push(endpoint);
+        true
+    }
+    /// Drop a lease only after all transactions and dialogs have released it.
+    pub fn release_reliable_endpoint(&mut self, endpoint: flow::Endpoint) -> bool {
+        if self.references_endpoint(endpoint) {
+            return false;
+        }
+        let Some(index) = self.reliable_endpoints.iter().position(|e| *e == endpoint) else {
+            return false;
+        };
+        self.reliable_endpoints.swap_remove(index);
+        true
+    }
+    pub fn endpoint_for_peer(&self, peer: SocketAddr) -> flow::Endpoint {
+        self.reliable_endpoints
+            .iter()
+            .copied()
+            .find(|e| e.peer() == peer)
+            .unwrap_or(flow::Endpoint::Udp(peer))
+    }
+    /// Resolve a native send without ever replacing a pinned reliable flow.
+    pub fn resolve_send(&self, peer: SocketAddr, bytes: Vec<u8>) -> flow::Send {
+        match self.endpoint_for_peer(peer) {
+            flow::Endpoint::Udp(peer) => flow::Send::Datagram { peer, bytes },
+            endpoint @ flow::Endpoint::Reliable { .. } => flow::Send::Reliable { endpoint, bytes },
+        }
+    }
+    pub fn references_endpoint(&self, endpoint: flow::Endpoint) -> bool {
+        self.transactions
+            .iter()
+            .any(|tx| tx.source_endpoint == endpoint || tx.destination_endpoint == Some(endpoint))
+            || self.dialogs.iter().any(|dialog| {
+                dialog.caller_endpoint == endpoint || dialog.peer_endpoint == endpoint
+            })
+    }
+    /// Receive only on the currently pinned connection incarnation and protocol.
+    pub fn receive_endpoint(
+        &mut self,
+        message: Message,
+        endpoint: flow::Endpoint,
+        now: u64,
+    ) -> Outcome {
+        let peer = endpoint.peer();
+        if self.endpoint_for_peer(peer) != endpoint {
+            return unhandled();
+        }
+        let expected = match endpoint.via_transport() {
+            ksip_sip::ViaTransport::Udp => "UDP",
+            ksip_sip::ViaTransport::Tcp => "TCP",
+            ksip_sip::ViaTransport::Tls => "TLS",
+            ksip_sip::ViaTransport::Ws => "WS",
+            ksip_sip::ViaTransport::Wss => "WSS",
+        };
         if !message
             .transaction_fields()
             .is_ok_and(|fields| fields.via.transport.eq_ignore_ascii_case(expected))
@@ -1237,9 +1345,13 @@ impl Engine {
                 }
                 let branch = self.branch(TransactionId(self.next_id));
                 self.next_id += 1;
-                let Ok(forwarded) =
-                    route.forward_request(&self.config.advertised.to_string(), &branch, None, None)
-                else {
+                let Ok(forwarded) = route.forward_request_on(
+                    &self.config.advertised.to_string(),
+                    &branch,
+                    None,
+                    None,
+                    self.endpoint_for_peer(destination).via_transport(),
+                ) else {
                     return handled(vec![]);
                 };
                 if let Some(i) = matching_refresh
@@ -1460,6 +1572,8 @@ impl Engine {
                     None
                 }
             });
+        let source_endpoint = self.endpoint_for_peer(peer);
+        let destination_endpoint = destination.map(|address| self.endpoint_for_peer(address));
         let mut tx = Transaction {
             id,
             generation,
@@ -1468,7 +1582,9 @@ impl Engine {
             key,
             original: message.clone(),
             source: peer,
+            source_endpoint,
             destination,
+            destination_endpoint,
             admission: admission.clone(),
             branch,
             forwarded: None,
@@ -1521,11 +1637,12 @@ impl Engine {
                     if m.header_values("route").next().is_some() {
                         None
                     } else {
-                        m.forward_request(
+                        m.forward_request_on(
                             &self.config.advertised.to_string(),
                             &tx.branch,
                             None,
                             None,
+                            tx.egress_via(),
                         )
                         .ok()
                     }
@@ -1556,7 +1673,7 @@ impl Engine {
                     dialog.terminating = true;
                 }
                 tx.forwarded = Some(request.clone());
-                tx.retransmit = Some(now.saturating_add(T1));
+                tx.retransmit = (!tx.egress_reliable()).then_some(now.saturating_add(T1));
                 let mut actions = Vec::new();
                 if tx.refresh.is_some()
                     && let Some(Action::Send { peer, bytes }) = local(&message, peer, 100, "Trying")
@@ -1643,11 +1760,12 @@ impl Engine {
                     return reply(tx, 403, "Forbidden");
                 }
                 let record_route = format!("sip:{};lr", self.config.advertised);
-                match tx.original.forward_request(
+                match tx.original.forward_request_on(
                     &self.config.advertised.to_string(),
                     &tx.branch,
                     Some(&uri),
                     Some(&record_route),
+                    tx.egress_via(),
                 ) {
                     Ok(message) => {
                         if self.media_enabled
@@ -1671,7 +1789,7 @@ impl Engine {
                                 .into_iter()
                                 .collect();
                         }
-                        tx.retransmit = Some(now.saturating_add(T1));
+                        tx.retransmit = (!tx.egress_reliable()).then_some(now.saturating_add(T1));
                         tx.destination
                             .map(|p| vec![send(p, &message)])
                             .unwrap_or_default()
@@ -1900,6 +2018,8 @@ impl Engine {
                     callee_target,
                     peer,
                     caller: tx.source,
+                    caller_endpoint: tx.source_endpoint,
+                    peer_endpoint: tx.destination_endpoint.unwrap_or(flow::Endpoint::Udp(peer)),
                     expires: now.saturating_add(DIALOG_LIFETIME),
                     caller_cseq: tx.key.cseq,
                     callee_cseq: 0,
@@ -2022,6 +2142,8 @@ impl Engine {
                     callee_target,
                     peer,
                     caller: tx.source,
+                    caller_endpoint: tx.source_endpoint,
+                    peer_endpoint: tx.destination_endpoint.unwrap_or(flow::Endpoint::Udp(peer)),
                     expires: now.saturating_add(DIALOG_LIFETIME),
                     caller_cseq: tx.key.cseq,
                     callee_cseq: 0,
