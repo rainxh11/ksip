@@ -355,6 +355,8 @@ struct Transaction {
     cancel_sent: bool,
     cancel_message: Option<Message>,
     cancel_retransmit: Option<u64>,
+    cancel_deadline: Option<u64>,
+    cancel_invite_deadline: Option<u64>,
     cancel_interval: u64,
     server_retransmit: Option<u64>,
     server_interval: u64,
@@ -618,6 +620,9 @@ fn start_cancel(tx: &mut Transaction, now: u64, actions: &mut Vec<Action>) {
         actions.push(send(destination, &cancel));
         tx.cancel_message = Some(cancel);
         tx.cancel_sent = true;
+        let cancel_deadline = now.saturating_add(LIFETIME);
+        tx.cancel_deadline = Some(cancel_deadline);
+        tx.cancel_invite_deadline = Some(tx.deadline.min(cancel_deadline));
         tx.cancel_retransmit = (!tx.egress_reliable()).then_some(now.saturating_add(T1));
     }
 }
@@ -2525,6 +2530,8 @@ impl Engine {
             cancel_sent: false,
             cancel_message: None,
             cancel_retransmit: None,
+            cancel_deadline: None,
+            cancel_invite_deadline: None,
             cancel_interval: T1,
             server_retransmit: None,
             server_interval: T1,
@@ -3584,6 +3591,17 @@ impl Engine {
             if tx.reserved {
                 return true;
             }
+            if tx.cancel_deadline.is_some_and(|at| now >= at) {
+                tx.cancel_retransmit = None;
+            } else if tx.cancel_retransmit.is_some_and(|at| now >= at) {
+                if let Some(message) = &tx.cancel_message
+                    && let Some(destination) = tx.destination
+                {
+                    actions.push(send(destination, message));
+                }
+                tx.cancel_interval = tx.cancel_interval.saturating_mul(2).min(T2);
+                tx.cancel_retransmit = Some(now.saturating_add(tx.cancel_interval));
+            }
             if group.is_some_and(|g| !g.complete && g.terminal(tx.id)) {
                 return true;
             }
@@ -3673,16 +3691,23 @@ impl Engine {
                 }
                 return false;
             }
-            if now >= tx.deadline {
+            let invite_deadline = if tx.last_status.is_none_or(|s| s < 200) {
+                tx.cancel_invite_deadline
+                    .map_or(tx.deadline, |at| tx.deadline.min(at))
+            } else {
+                tx.deadline
+            };
+            if now >= invite_deadline {
                 if tx.last_status.is_none_or(|s| s < 200) {
                     if tx.key.method == "INVITE"
                         && tx.last_status.is_some_and(|s| s >= 100)
                         && tx.forwarded.is_some()
                         && !tx.timer_c_cancelled
+                        && !tx.cancel_sent
                     {
+                        tx.deadline = now.saturating_add(LIFETIME);
                         start_cancel(tx, now, &mut actions);
                         tx.timer_c_cancelled = true;
-                        tx.deadline = now.saturating_add(LIFETIME);
                         if tx.media_offered && tx.media_to_tag.is_none() {
                             tx.media_cleanup_at = Some(tx.deadline);
                         }
@@ -3706,6 +3731,9 @@ impl Engine {
                         tx.revision = tx.revision.saturating_add(1);
                         tx.deadline = now.saturating_add(LIFETIME);
                         tx.retransmit = None;
+                        if tx.media_offered && tx.media_to_tag.is_none() {
+                            tx.media_cleanup_at = Some(tx.deadline);
+                        }
                         if tx.key.method == "INVITE" {
                             tx.server_retransmit =
                                 (!tx.source_reliable).then_some(now.saturating_add(T1));
@@ -3717,6 +3745,14 @@ impl Engine {
                         }
                         return true;
                     }
+                }
+                if tx.cancel_retransmit.is_some()
+                    && let Some(deadline) = tx.cancel_deadline.filter(|at| now < *at)
+                {
+                    tx.deadline = deadline;
+                    tx.retransmit = None;
+                    tx.server_retransmit = None;
+                    return true;
                 }
                 if fork_media_ownership.contains(tx.id, tx.generation) {
                     expired_fork_media.push((tx.id, tx.generation));
@@ -3734,15 +3770,6 @@ impl Engine {
                     tx.interval = tx.interval.min(T2);
                 }
                 tx.retransmit = Some(now.saturating_add(tx.interval));
-            }
-            if tx.cancel_retransmit.is_some_and(|at| now >= at) {
-                if let Some(message) = &tx.cancel_message
-                    && let Some(destination) = tx.destination
-                {
-                    actions.push(send(destination, message));
-                }
-                tx.cancel_interval = tx.cancel_interval.saturating_mul(2).min(T2);
-                tx.cancel_retransmit = Some(now.saturating_add(tx.cancel_interval));
             }
             if tx.server_retransmit.is_some_and(|at| now >= at) {
                 if let Some(bytes) = group
@@ -3818,8 +3845,11 @@ impl Engine {
             .flat_map(|t| {
                 [
                     Some(t.deadline),
+                    t.cancel_invite_deadline
+                        .filter(|_| t.last_status.is_none_or(|s| s < 200)),
                     t.retransmit,
                     t.cancel_retransmit,
+                    t.cancel_deadline.filter(|_| t.cancel_retransmit.is_some()),
                     t.server_retransmit,
                     t.operation_deadline,
                     t.media_pending.as_ref().map(|p| p.deadline),

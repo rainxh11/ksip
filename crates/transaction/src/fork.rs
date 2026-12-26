@@ -274,6 +274,8 @@ impl Engine {
             cancel_sent: false,
             cancel_message: None,
             cancel_retransmit: None,
+            cancel_deadline: None,
+            cancel_invite_deadline: None,
             cancel_interval: T1,
             server_retransmit: None,
             server_interval: T1,
