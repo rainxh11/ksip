@@ -7,7 +7,7 @@
 use super::{
     Authenticator, PushError,
     contact::{self, BindingAction, Wake},
-    worker::{CompletionError, Worker},
+    worker::{CallEvent, CompletionError, Worker},
 };
 use crate::access::{
     device::DeviceEvent,
@@ -107,6 +107,7 @@ pub enum Submitted {
 enum Task {
     Publication(Publication),
     Refresh { aor: String, device: String },
+    Call(CallEvent),
 }
 struct Pending {
     tenant: String,
@@ -143,6 +144,33 @@ impl<A: Authenticator + 'static> Owner<A> {
         publication: Option<Publication>,
         timeout: Duration,
     ) -> Result<Submitted, Error> {
+        let gateway_aor = registration.map_or("", |r| r.aor.as_str()).to_owned();
+        self.publish_mapped(
+            tenant,
+            effect_id,
+            intent,
+            registration,
+            device,
+            publication,
+            timeout,
+            tenant,
+            &gateway_aor,
+        )
+    }
+    /// Apply a host-validated gateway identity after checking native registration scope.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_mapped(
+        &mut self,
+        tenant: &str,
+        effect_id: &str,
+        intent: Intent,
+        registration: Option<&CommittedRegistration>,
+        device: Option<&DeviceEvent>,
+        publication: Option<Publication>,
+        timeout: Duration,
+        gateway_tenant: &str,
+        gateway_aor: &str,
+    ) -> Result<Submitted, Error> {
         if matches!(intent.action, BindingAction::None | BindingAction::Wildcard) {
             return if publication.is_none() {
                 Ok(Submitted::NoEffect)
@@ -158,16 +186,20 @@ impl<A: Authenticator + 'static> Owner<A> {
             return Err(Error::Invalid);
         }
         let registration = registration.ok_or(Error::Denied)?;
+        if !super::valid(gateway_tenant, 128) || !super::valid(gateway_aor, 256) {
+            return Err(Error::Invalid);
+        }
         let device_id = intent.device.ok_or(Error::Denied)?;
         let task = match intent.action {
             BindingAction::Upsert | BindingAction::RevokeDevice => {
-                let p = publication.ok_or(Error::Denied)?;
+                let mut p = publication.ok_or(Error::Denied)?;
                 if p.aor != registration.aor
                     || p.binding.device != device_id
                     || p.active != (intent.action == BindingAction::Upsert)
                 {
                     return Err(Error::Denied);
                 }
+                p.aor = gateway_aor.to_owned();
                 Task::Publication(p)
             }
             BindingAction::Refresh => {
@@ -183,7 +215,7 @@ impl<A: Authenticator + 'static> Owner<A> {
                     return Err(Error::Denied);
                 }
                 Task::Refresh {
-                    aor: registration.aor.clone(),
+                    aor: gateway_aor.to_owned(),
                     device: device_id,
                 }
             }
@@ -200,13 +232,64 @@ impl<A: Authenticator + 'static> Owner<A> {
         self.pending.insert(
             effect_id.to_owned(),
             Pending {
-                tenant: tenant.to_owned(),
+                tenant: gateway_tenant.to_owned(),
                 task,
                 deadline: std::time::Instant::now() + timeout,
                 reported_expiry: false,
             },
         );
         Ok(Submitted::ReservationPending)
+    }
+    /// The native owner commits and journals a wake/cancel intent before network I/O.
+    /// The caller must bind `event` to its exact tenant, AoR and transaction.
+    pub fn submit_call(
+        &mut self,
+        tenant: &str,
+        effect_id: &str,
+        event: CallEvent,
+        timeout: Duration,
+    ) -> Result<(), Error> {
+        let valid_event = match &event {
+            CallEvent::Wake {
+                call_id,
+                callee,
+                caller,
+                display,
+            } => {
+                super::valid(call_id, 256)
+                    && super::valid(callee, 256)
+                    && super::valid(caller, 256)
+                    && (display.is_empty() || super::valid(display, 256))
+            }
+            CallEvent::Cancel { call_id, callee } => {
+                super::valid(call_id, 256) && super::valid(callee, 256)
+            }
+        };
+        if !super::valid(tenant, 128)
+            || !valid_event
+            || timeout.is_zero()
+            || timeout > Duration::from_secs(5)
+        {
+            return Err(Error::Invalid);
+        }
+        if self.pending.contains_key(effect_id) {
+            return Err(Error::Duplicate);
+        }
+        self.journal.reserve(effect_id).map_err(|e| match e {
+            super::journal::Error::Duplicate => Error::Duplicate,
+            super::journal::Error::Invalid => Error::Invalid,
+            _ => Error::Journal,
+        })?;
+        self.pending.insert(
+            effect_id.to_owned(),
+            Pending {
+                tenant: tenant.to_owned(),
+                task: Task::Call(event),
+                deadline: std::time::Instant::now() + timeout,
+                reported_expiry: false,
+            },
+        );
+        Ok(())
     }
     /// Poll regularly. Each returned event contains only an effect ID and status.
     /// Journal failure and expiration both suppress the network attempt.
@@ -236,6 +319,10 @@ impl<A: Authenticator + 'static> Owner<A> {
                 Task::Publication(p) => {
                     self.worker
                         .submit_registration(&pending.tenant, &reservation.id, p, remaining)
+                }
+                Task::Call(event) => {
+                    self.worker
+                        .submit_call(&pending.tenant, &reservation.id, event, remaining)
                 }
                 Task::Refresh { aor, device } => self.worker.submit_refresh(
                     &pending.tenant,
@@ -471,6 +558,116 @@ mod tests {
         let mut journal = FileJournal::open(&path).unwrap();
         assert_eq!(
             journal.reserve("denied-effect"),
+            Err(super::super::journal::Error::Duplicate)
+        );
+        drop(journal);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn native_registration_uses_explicit_gateway_mapping() {
+        let prepared = prepare(&message()).unwrap();
+        let dir = directory();
+        let path = dir.join("effects");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut bytes = Vec::new();
+            let mut buf = [0; 1024];
+            loop {
+                let n = socket.read(&mut buf).unwrap();
+                assert!(n > 0);
+                bytes.extend_from_slice(&buf[..n]);
+                if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let h = std::str::from_utf8(&bytes[..end]).unwrap();
+                    let len: usize = h
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Content-Length: "))
+                        .unwrap()
+                        .parse()
+                        .unwrap();
+                    if bytes.len() >= end + 4 + len {
+                        let body: serde_json::Value =
+                            serde_json::from_slice(&bytes[end + 4..]).unwrap();
+                        assert_eq!(body["tenant"], "public.example");
+                        assert_eq!(body["aor"], "sip:a@public.example");
+                        break;
+                    }
+                }
+            }
+            socket
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+        let worker = Worker::new(
+            PushClient::new(addr, "public.example", GatewayAuth::new(&[1; 32]).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let mut owner = Owner::new(worker, FileJournal::open(&path).unwrap());
+        let reg = CommittedRegistration {
+            aor: "sip:a.customer@public.example".into(),
+            revision: 2,
+        };
+        let publication = Publication {
+            aor: reg.aor.clone(),
+            binding: prepared.binding.unwrap(),
+            active: true,
+        };
+        assert_eq!(
+            owner.publish_mapped(
+                "customer",
+                "mapped",
+                prepared.intent,
+                Some(&reg),
+                None,
+                Some(publication),
+                Duration::from_secs(2),
+                "public.example",
+                "sip:a@public.example"
+            ),
+            Ok(Submitted::ReservationPending)
+        );
+        assert_eq!(event(&mut owner).1, Outcome::Queued);
+        assert_eq!(event(&mut owner).1, Outcome::Completed);
+        server.join().unwrap();
+        drop(owner);
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn call_effect_is_durably_reserved_before_sending_and_not_replayed() {
+        let dir = directory();
+        let path = dir.join("effects");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let check = path.clone();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            assert_eq!(fs::read_to_string(check).unwrap(), "wake-1\n");
+            let mut data = [0; 4096];
+            assert!(socket.read(&mut data).unwrap() > 0);
+            socket.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 34\r\n\r\n{\"accepted\":true,\"target_count\":1}").unwrap();
+        });
+        let worker = Worker::new(
+            PushClient::new(addr, "public.example", GatewayAuth::new(&[1; 32]).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let mut owner = Owner::new(worker, FileJournal::open(&path).unwrap());
+        let call = CallEvent::Wake {
+            call_id: "call-1".into(),
+            callee: "sip:m-a@public.example".into(),
+            caller: "sip:a@public.example".into(),
+            display: "".into(),
+        };
+        owner
+            .submit_call("public.example", "wake-1", call, Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(event(&mut owner).1, Outcome::Queued);
+        assert_eq!(event(&mut owner).1, Outcome::Completed);
+        server.join().unwrap();
+        drop(owner);
+        let mut journal = FileJournal::open(&path).unwrap();
+        assert_eq!(
+            journal.reserve("wake-1"),
             Err(super::super::journal::Error::Duplicate)
         );
         drop(journal);
