@@ -129,8 +129,11 @@ impl<G> Owner<G> {
             event.registration_revision,
             now_ms,
             |_, revision| {
+                // A second device may have advanced the AoR after preflight.
+                // The event revision, binding, expiry and flow must still
+                // match this precise device, independent of other contacts.
                 let proof = devices
-                    .recheck(now_ms / 1000, event, registrar, flow_live)
+                    .recheck_route(now_ms / 1000, event, registrar, flow_live)
                     .ok()?;
                 let Endpoint::Reliable {
                     transport: ReliableTransport::Ws | ReliableTransport::Wss,

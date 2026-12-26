@@ -65,6 +65,7 @@ struct PendingResume {
     flow: std::num::NonZeroU64,
     baseline: Option<DeviceEvent>,
     endpoint: Endpoint,
+    allow_siblings: bool,
 }
 struct Call {
     tenant: String,
@@ -623,6 +624,7 @@ impl ParkHost {
             expires: start + Duration::from_millis(resume.deadline_ms),
             saved,
         };
+        let allow_siblings = baseline.is_none() && resume.generation.has_late_fork_policy();
         if self
             .policy
             .submit_registered(
@@ -651,6 +653,7 @@ impl ParkHost {
                 flow,
                 baseline,
                 endpoint,
+                allow_siblings,
             },
         );
         Ok(())
@@ -682,12 +685,15 @@ impl ParkHost {
             return Ok(());
         }
         let endpoint = flow_endpoint(ctx, job.flow);
-        let current = ctx
-            .devices
-            .recheck(now_ms / 1000, &job.device, ctx.registrar, |flow| {
-                flow == job.flow && ctx.flows.is_live(flow)
-            })
-            .is_ok();
+        let live = |flow| flow == job.flow && ctx.flows.is_live(flow);
+        let now = now_ms / 1000;
+        let current = if job.allow_siblings {
+            ctx.devices
+                .recheck_route(now, &job.device, ctx.registrar, live)
+        } else {
+            ctx.devices.recheck(now, &job.device, ctx.registrar, live)
+        }
+        .is_ok();
         let unique = job.baseline.as_ref().is_none_or(|baseline| {
             registration_race_candidate(&self.devices, &self.ordinary, baseline, ctx, now_ms)
                 .is_some_and(|(event, flow)| event == job.device && flow == job.flow)

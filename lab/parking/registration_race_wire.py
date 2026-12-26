@@ -227,8 +227,8 @@ exec "$KSIP_RACE_TEST_BINARY" --exact access_server::registration_admission_race
         if "KSIP_RACE_FORK_COMPONENT" in os.environ:
             import late_fork_wire
             sys.argv[2] = os.environ["KSIP_RACE_FORK_COMPONENT"]
-            for action in ("success", "cancel", "expiry", "disconnect"):
+            for action in ("first-pending", "held-success", "held-cancel", "held-expiry", "held-disconnect"):
                 with gate.Gateway.lock:
                     gate.Gateway.requests.clear()
                     gate.Gateway.error = None
-                shared.main(late_fork_wire.scenario("held-" + action), ("fork.wasm",))
+                shared.main(late_fork_wire.scenario(action), ("fork.wasm",))

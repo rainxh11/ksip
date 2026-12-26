@@ -43,10 +43,15 @@ docker run --rm --network none \
     if [ "$KSIP_PARK_SUITE" = typed ]; then
       dir=/cache/guest/parking-generations
       forge run --offline --locked -p ksip-runtime --bin failure_conformance -- --deferred "$dir"
+      forge run --offline --locked -p ksip-runtime --bin failure_conformance -- --late-fork "$dir"
       export KSIP_RACE_COMPONENT="$dir/typed-registration-only.wasm"
       export KSIP_RACE_WAKE_COMPONENT="$dir/typed-allow.wasm"
+      export KSIP_RACE_FORK_COMPONENT="$dir/typed-fork-allow.wasm"
       forge test --offline --locked -p ksip --bin ksip --all-features -- \
         --exact access_server::registration_admission_race --ignored --nocapture
+      timeout 210 python3 -Bu lab/parking/late_fork_wire.py /cache/forge-target/debug/ksip \
+        "$dir/typed-allow.wasm" "$dir/typed-fork-allow.wasm" \
+        "$dir/typed-fork-deny.wasm" "$dir/typed-fork-trap.wasm"
       exec timeout 180 python3 -Bu lab/parking/typed_wire.py /cache/forge-target/debug/ksip \
         "$dir/typed-allow.wasm" "$dir/typed-deny.wasm" "$dir/typed-trap.wasm" \
         "$dir/typed-oversize.wasm" "$dir/typed-schema.wasm" "$dir/typed-reject.wasm" \

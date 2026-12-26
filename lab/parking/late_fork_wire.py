@@ -110,7 +110,17 @@ def scenario(mode):
         gate.recv_pbx(pbx, gate.status_for(180, "INVITE", call_id))
         gate.wait_event("invite", call_id)
         a = new_ws(ws_port, clients)
+        overlap = mode == "first-pending"
+        if overlap:
+            hold = root / "hold-offline"
+            hold.touch(exist_ok=False)
+            started = time.monotonic()
         gate.register(a, pbx, 2, wake=hashlib.sha256(call_id.encode()).hexdigest())
+        if overlap:
+            b = new_ws(ws_port, clients)
+            register_b(b, pbx, 3)
+            assert time.monotonic() - started < 2, "first authorization expired"
+            hold.unlink()
         first = branch_on(a, call_id)
         a.send(base.pbx_reply(first, 180).decode().replace(";tag=pbx", ";tag=device-a"))
         gate.recv_pbx(pbx, gate.status_for(180, "INVITE", call_id))
@@ -158,11 +168,11 @@ def scenario(mode):
             if mode != "held-expiry":
                 assert time.monotonic() - started < 2, "decision expired before competing event"
             hold.unlink()
-        else:
+        elif not overlap:
             b = new_ws(ws_port, clients)
             register_b(b, pbx, 3)
         assert a.sock.getsockname() != b.sock.getsockname()
-        if mode in ("winner-a", "winner-b", "two-successes", "pinned"):
+        if mode in ("winner-a", "winner-b", "two-successes", "pinned", "first-pending"):
             second = branch_on(b, call_id)
             assert base.fields(first, "Via")[0] != base.fields(second, "Via")[0]
             b.send(base.pbx_reply(second, 180).decode().replace(";tag=pbx", ";tag=device-b"))
