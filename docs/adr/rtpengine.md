@@ -1,4 +1,4 @@
-# RTPengine single-branch media lab
+# RTPengine signaling and relay ownership
 
 This slice uses a fixed private IPv4 RTPengine NG UDP endpoint and the NG JSON
 format. Each command has a fresh cookie, one UDP send, bounded packet and
@@ -8,13 +8,13 @@ replayed. Worker queue rejection is recorded as definitely unsent. The
 listener-owned session table sequences deferred deletion after an in-flight
 operation and bounds retained sessions.
 
-Only an initial trusted, single-upstream UDP INVITE with a single PCMU audio
-stream is supported. The input SDP connection must match the authenticated SIP
-peer IP; the returned SDP must use the configured relay IP and port range. ICE,
-additional media, arbitrary codecs, non-UDP transport, guest-selected media
-addresses, early-media SDP, ACK SDP and re-INVITE media renegotiation are not
-supported. SDP is carried as bytes without diagnostic logging; native SIP body
-replacement recomputes Content-Length.
+The default plain profile expects a trusted, single-upstream UDP INVITE
+with a single PCMU audio stream. Input SDP must match the configured SIP
+peer IP. Returned SDP must use the configured relay IP and port range.
+The plain profile excludes ICE, additional media, arbitrary codecs,
+guest-selected media addresses and re-INVITE media renegotiation.
+Native SIP body replacement recomputes Content-Length. Diagnostic output
+omits SDP.
 
 Offer and answer are staged before their corresponding SIP sends and fenced by
 transaction revision and pinned generation. CANCEL before the offer is sent
@@ -27,16 +27,36 @@ until that bound and is not a complete recovery or production-readiness claim.
 A failed initial INVITE schedules deletion after transaction retention so that a
 crossed late 2xx can still be handled. No media effect is blindly retried.
 
-The media profile is mutually exclusive with registrar, proxy groups, guest
+The media profile is mutually exclusive with registrar, guest
 edits, named services and signed reload. Queued work invalidated by CANCEL or
 timeout must be suppressed before the worker sends it. During shutdown, queued
 work is stopped rather than starting new cleanup; RTPengine's external expiry
 is needed for any allocations that remain. An ambiguous delete remains in the
 journal until process restart.
 
-## Proposed bounded fork profile
+## Delayed offers
 
-Media with proxy groups remains disabled. A future opt-in may admit only
+Set `delayed_offer = true` in `[media]` only for a fixed single-peer UDP
+proxy. This additionally admits an initial INVITE with no body or Content-Type.
+No relay operation occurs until a tagged 2xx with a Contact and SDP arrives.
+The callee becomes the NG offerer. The caller answers in ACK. The native
+owner verifies both tags, endpoint, target, transaction CSeq, route and
+deadline before staging the answer. An exact duplicate ACK reuses the
+forwarded bytes. A changed ACK cannot start another answer.
+
+An unconfirmed allocation expires after 32 seconds. Each operation has
+a two-second deadline bounded by transaction retention. Failed work
+cannot send raw SDP or a reply to ACK. Cleanup uses the original relay
+direction and only an established answer supplies the second tag.
+Once a peer has sent a successful final response, a relay failure can
+leave the SIP leg unanswered at that peer until its own timeout. This
+mode excludes groups, WebRTC and reliable transports.
+See the [delayed offer lab](../../lab/media-late/README.md).
+
+## Bounded fork profile
+
+Media with proxy groups requires `proxy.group.media_single_dialog = true`.
+Operators may admit only
 operator-configured direct, trusted endpoints with a verified single-dialog
 fanout bound for each native branch. The endpoint contract must rule out
 downstream proxies that can produce additional successful To-tags; an address
@@ -53,15 +73,17 @@ ordinary and forked calls together. A branch can be sealed only once its native
 late-response window has closed; deletion and reclamation require confirmed
 cleanup. Dialogs retain their exact peer, target, generation and relay identity.
 
-The implemented opt-in media journal retains up to eight tags per branch, but
-the transaction engine does not yet stage forked media or support independent
-per-tag answer completions. The journal's capacity is not permission to discard
-an additional valid 2xx. A downstream that violates the single-dialog contract
-can produce more successes than any finite local bound. The proxy cannot both
-guarantee forwarding every such response with rewritten SDP and guarantee a
-fixed allocation bound without another enforced upstream constraint or a
-specified safe overflow mechanism. In particular, forwarding raw SDP, replaying
-an uncertain relay operation, or silently dropping a valid 2xx is not an
-acceptable overflow policy. Media plus forking must remain denied until native
-ownership, late and simultaneous 2xx/ACK routing, loser cleanup, and the
-operator contract have been validated together end to end.
+The transaction engine reserves independent completion and deletion IDs
+for up to eight tags per branch. Each branch uses a separate NG Call-ID
+derived from its native Via branch. The SIP Call-ID stays unchanged.
+Overflow reports media failure and withholds raw SDP. A peer violating
+the fanout contract can therefore lose a valid success response.
+
+For a native fork, tagged 18x with a Contact and SDP stages an answer
+without confirming the dialog. The same tag's final 2xx can repeat the
+original SDP or omit the body. A final arriving during relay processing
+waits for the same result. A changed SDP fails closed. A negative final
+retires the early mapping and invalidates its cached provisional response.
+The [two-target lab](../../lab/media-fork/README.md) exercises early media,
+crossed successes, late answers and cleanup. This scope excludes PRACK
+negotiation, downstream forking proxies and migration of relay sessions.

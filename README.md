@@ -66,6 +66,7 @@ See the [Rust](sdks/rust/README.md), [Go](sdks/go/README.md) and
 
 For integrated scenarios, see the [two-registrar lab](lab/cluster-sip/README.md),
 [forked calls with RTPengine](lab/media-fork/README.md),
+[delayed offers answered in ACK](lab/media-late/README.md),
 [access route privacy checks](lab/topology/README.md) and
 [rolling upgrade and rollback lab](lab/maintenance/README.md).
 
