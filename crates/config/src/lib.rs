@@ -33,7 +33,7 @@ pub struct Config {
     pub allow_edits: bool,
     /// Explicit typed 0.2 profile; absent means legacy routing.
     pub scoped_grants: Option<ScopedGrantsConfig>,
-    /// Enables the explicitly restricted C# clock feasibility profile.
+    /// Enables the restricted C# clock linker for an explicitly selected profile.
     pub csharp_clock: bool,
     /// Trusted, explicitly configured forwarding fixture; absent means no proxy.
     pub proxy: Option<Proxy>,
@@ -459,6 +459,7 @@ enum Profile {
     #[default]
     Strict,
     CsharpClock,
+    CsharpProxy,
     ScopedV02,
 }
 #[derive(Deserialize, Serialize)]
@@ -1071,11 +1072,39 @@ impl Config {
         if !valid_domain(&raw.application.domain) {
             return Err(ConfigError("invalid application domain"));
         }
-        let csharp_clock = matches!(raw.routing.profile, Profile::CsharpClock);
-        if csharp_clock
+        let csharp_clock = matches!(
+            raw.routing.profile,
+            Profile::CsharpClock | Profile::CsharpProxy
+        );
+        if matches!(raw.routing.profile, Profile::CsharpClock)
             && (raw.server.workers > 2 || raw.routing.allow_edits || raw.proxy.is_some())
         {
             return Err(ConfigError("incompatible C# clock profile configuration"));
+        }
+        if matches!(raw.routing.profile, Profile::CsharpProxy)
+            && (raw.server.workers > 2
+                || raw.server.queue_capacity > 16
+                || raw.routing.allow_edits
+                || raw.proxy.is_none()
+                || raw
+                    .proxy
+                    .as_ref()
+                    .and_then(|p| p.group.as_ref())
+                    .is_some_and(|g| g.media_single_dialog)
+                || raw.access.is_some()
+                || raw.registrar.is_some()
+                || raw.stream.is_some()
+                || raw.outbound.is_some()
+                || raw.websocket.is_some()
+                || raw.reload.is_some()
+                || raw.services.is_some()
+                || raw.media.is_some()
+                || raw.media_webrtc.is_some()
+                || raw.dispatcher.is_some()
+                || raw.cdr.is_some()
+                || raw.maintenance.is_some())
+        {
+            return Err(ConfigError("incompatible C# proxy profile configuration"));
         }
         if let Some(cdr) = &raw.cdr
             && (raw.proxy.as_ref().is_none_or(|p| p.group.is_some())

@@ -278,6 +278,68 @@ fn csharp_clock_profile_is_explicit_and_restricted() {
 const GROUP: &str = "[proxy.group]\nalternate = '172.29.83.13:5060'\nserial_domain = 'serial.lab.invalid'\nparallel_domain = 'parallel.lab.invalid'\n";
 
 #[test]
+fn csharp_proxy_requires_bounded_static_proxy_and_restricted_profile() {
+    let lab = Lab::new();
+    let base = VALID.replace(
+        "component = 'router.wasm'",
+        "component = 'router.wasm'\nprofile = 'csharp-proxy'",
+    );
+    let proxy = format!("{base}{PROXY}");
+    let config = lab.load(&proxy).unwrap();
+    assert!(config.csharp_clock);
+    assert!(config.proxy.is_some());
+    let grouped = lab.load(&format!("{proxy}{GROUP}")).unwrap();
+    assert!(grouped.csharp_clock);
+    assert!(grouped.proxy.unwrap().group.is_some());
+    for bad in [
+        base.clone(),
+        proxy.replace("workers = 2", "workers = 3"),
+        proxy.replace("queue_capacity = 16", "queue_capacity = 17"),
+        proxy.replace(
+            "profile = 'csharp-proxy'",
+            "profile = 'csharp-proxy'\nallow_edits = true",
+        ),
+        proxy
+            .lines()
+            .filter(|line| !line.starts_with("trusted_ingress"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        proxy
+            .lines()
+            .filter(|line| !line.starts_with("upstream"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        format!("{proxy}{GROUP}media_single_dialog = true\n"),
+        format!("{proxy}[websocket]\nws_listen = '127.0.0.1:8080'\n"),
+        format!(
+            "{proxy}[registrar]\ncredentials = 'users.ha1'\nnonce_ttl_seconds = 30\nadvertised = '127.0.0.1:5060'\n"
+        ),
+        format!(
+            "{proxy}[media]\nendpoint = '172.29.83.14:2223'\nrelay_ip = '172.29.83.14'\nport_min = 30000\nport_max = 30100\n"
+        ),
+        format!("{proxy}[maintenance]\ntimeout_ms = 1000\n"),
+        format!("{proxy}[routing.scoped_grants]\nrelay = true\n"),
+    ] {
+        assert!(lab.load(&bad).is_err(), "accepted {bad}");
+    }
+    for section in [
+        "[stream]\ntcp_listen='127.0.0.1:5061'\n",
+        "[outbound]\ntransport='tcp'\n",
+        "[reload]\npublic_key='signing.pub'\nmanifest='candidate.toml'\n",
+        "[services]\nrest='172.29.89.30:8080'\npostgres='172.29.89.31:8080'\nmariadb='172.29.89.32:8080'\n",
+        "[media_webrtc]\nbrowser_ip='172.29.83.20'\npbx_ip='172.29.83.11'\n",
+        "[dispatcher]\ninterval_ms=1000\ntimeout_ms=200\nfailures=2\nsuccesses=2\nmembers=[]\n",
+        "[cdr]\nproducer_dir='/tmp/ksip-outbox'\nconsumer_dir='/tmp/ksip-ledger'\nrecords=64\nbytes=131072\nretention_seconds=3600\n",
+    ] {
+        let error = lab.load(&format!("{proxy}{section}")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "incompatible C# proxy profile configuration"
+        );
+    }
+}
+
+#[test]
 fn proxy_group_is_strict_and_host_only() {
     let lab = Lab::new();
     let base = lab.load(&format!("{VALID}{PROXY}")).unwrap();
