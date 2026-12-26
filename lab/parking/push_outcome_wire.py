@@ -140,6 +140,49 @@ def scenario(mode, *, announce=True):
     return run
 
 
+def capacity_scenario(slots):
+    def run(root, key, process, logpath, udp, ws_port, pbx, clients):
+        journal = root / "push.journal"
+        before = journal.read_text().splitlines()
+        assert len(before) == len(set(before)) == 4096 - slots
+        assert before[-1].startswith("reg-")
+        call_id = "capacity-" + secrets.token_hex(8) + "@parking.invalid"
+        fingerprint = hashlib.sha256(call_id.encode()).hexdigest()
+        invite = gate.pbx_invite(udp, call_id, "z9hG4bK-" + secrets.token_hex(8))
+        address = (gate.HOST, udp)
+        gate.Gateway.call_reply = staticmethod(lambda payload: ZERO)
+        try:
+            pbx.sendto(invite.encode(), address)
+            if slots == 2:
+                ringing, _ = receive(pbx, gate.status_for(180, "INVITE", call_id), call_id, 480)
+                final, peer = receive(pbx, gate.status_for(480, "INVITE", call_id), call_id, 480)
+                assert base.fields(ringing, "To") == base.fields(final, "To")
+                gate.wait_event("invite", call_id)
+                gate.wait_event("cancel", call_id)
+            else:
+                final, peer = receive(pbx, gate.status_for(503, "INVITE", call_id), call_id, 503)
+            pbx.sendto(invite.encode(), address)
+            expected = 480 if slots == 2 else 503
+            replay, source = receive(pbx, gate.status_for(expected, "INVITE", call_id), call_id, expected)
+            assert replay == final and source == peer
+            pbx.sendto(gate.pbx_non2xx_ack(invite, final).encode(), peer)
+            time.sleep(.5)
+            after = journal.read_text().splitlines()
+            if slots == 2:
+                assert after == before + ["wake:" + fingerprint, "cancel:" + fingerprint]
+                assert len(gate.events("invite", call_id)) == 1
+                assert len(gate.events("cancel", call_id)) == 1
+            else:
+                assert after == before
+                assert not gate.events(), "dispatch despite insufficient journal capacity"
+            assert len(after) == len(set(after))
+            assert process.poll() is None
+            print(f"PASS journal capacity with {slots} slot(s) remaining", flush=True)
+        finally:
+            gate.Gateway.call_reply = None
+    return run
+
+
 def journal_failure(root, key, process, logpath, udp, ws_port, pbx, clients):
     journal = root / "push.journal"
     original = journal.read_bytes()
@@ -240,6 +283,11 @@ def main():
                 gate.Gateway.requests.clear()
                 gate.Gateway.error = None
             shared.main(scenario(mode), ("allow.wasm",))
+        for slots in (1, 2):
+            with gate.Gateway.lock:
+                gate.Gateway.requests.clear()
+                gate.Gateway.error = None
+            shared.main(capacity_scenario(slots), ("allow.wasm",), initial_records=4095 - slots)
         run_failed_writer()
         run_crash_recovery()
     finally:
