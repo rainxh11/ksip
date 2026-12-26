@@ -64,6 +64,11 @@ impl Generation {
         self.legacy_runtime()
             .is_some_and(Runtime::has_deferred_policy)
     }
+    /// A reload cannot remove authorization for a previously enabled late fork.
+    pub fn has_late_fork_policy(&self) -> bool {
+        self.legacy_runtime()
+            .is_some_and(Runtime::has_late_fork_policy)
+    }
     pub fn profile(&self) -> RoutingProfile {
         match &self.runtime {
             GenerationRuntime::Legacy(_) => RoutingProfile::Legacy,
@@ -219,6 +224,7 @@ impl Manager {
         let active = &self.versions.entries[&self.versions.current];
         if active.profile() != candidate.profile()
             || (active.has_deferred_policy() && !candidate.has_deferred_policy())
+            || (active.has_late_fork_policy() && !candidate.has_late_fork_policy())
             || !same_configuration(&active.init, &candidate.init)
         {
             return Err(GenerationError::IncompatibleConfiguration);

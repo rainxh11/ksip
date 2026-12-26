@@ -1,6 +1,6 @@
 //! Typed, optional deferred-policy export. Native code retains all authority.
 use super::*;
-use wasmtime::component::InstancePre;
+use wasmtime::component::{ComponentExportIndex, InstancePre};
 
 pub(super) mod bindings {
     wasmtime::component::bindgen!({
@@ -13,22 +13,34 @@ pub use bindings::exports::ksip::deferred::policy::{
 };
 
 const EXPORT: &str = "ksip:deferred/policy@0.1.0";
+const LATE_FORK_EXPORT: &str = "ksip:deferred/late-fork@0.1.0";
 
 pub(super) fn inspect(
     component: &Component,
     engine: &Engine,
     pre: &InstancePre<State>,
     profile: Profile,
-) -> Result<Option<bindings::DeferredPolicyIndices>> {
+) -> Result<(
+    Option<bindings::DeferredPolicyIndices>,
+    Option<ComponentExportIndex>,
+)> {
     let ty = component.component_type();
     let mut found = false;
+    let mut late_fork = false;
     for (name, _) in ty.exports(engine) {
         if name.starts_with("ksip:deferred/") {
-            if name != EXPORT || found || profile != Profile::Strict {
+            if profile != Profile::Strict {
                 bail!("unsupported deferred policy export");
             }
-            found = true;
+            match name {
+                EXPORT if !found => found = true,
+                LATE_FORK_EXPORT if !late_fork => late_fork = true,
+                _ => bail!("unsupported deferred policy export"),
+            }
         }
+    }
+    if late_fork && !found {
+        bail!("late-fork requires deferred policy");
     }
     if found {
         // For nested interfaces the generated indices check names at staging
@@ -48,10 +60,34 @@ pub(super) fn inspect(
         let ty = pre.instance_type();
         callback("admit")?.typecheck::<(&Admission,), (Option<Continuation>,)>(&ty)?;
         callback("resume")?.typecheck::<(&RegistrationEvent,), (Resolution,)>(&ty)?;
-        Ok(Some(bindings::DeferredPolicyIndices::new(pre)?))
+        let late_fork_index = if late_fork {
+            Some(inspect_late_fork(component, pre)?)
+        } else {
+            None
+        };
+        Ok((
+            Some(bindings::DeferredPolicyIndices::new(pre)?),
+            late_fork_index,
+        ))
     } else {
-        Ok(None)
+        Ok((None, None))
     }
+}
+
+fn inspect_late_fork(
+    component: &Component,
+    pre: &InstancePre<State>,
+) -> Result<ComponentExportIndex> {
+    let interface = component
+        .get_export_index(None, LATE_FORK_EXPORT)
+        .ok_or_else(|| wasmtime::format_err!("missing late-fork policy"))?;
+    let Some((wasmtime::component::types::ComponentItem::ComponentFunc(func), index)) =
+        component.get_export(Some(&interface), "authorize")
+    else {
+        bail!("missing late-fork callback");
+    };
+    func.typecheck::<(&RegistrationEvent,), (Resolution,)>(&pre.instance_type())?;
+    Ok(index)
 }
 
 fn valid_common(init: &Initialization, generation: u64, uri: &str, revision: u64) -> bool {
@@ -64,6 +100,13 @@ fn valid_common(init: &Initialization, generation: u64, uri: &str, revision: u64
         })
         && init_size(init) <= MAX_INPUT
 }
+fn valid_registration(init: &Initialization, input: &RegistrationEvent) -> bool {
+    valid_common(init, input.generation, &input.request_uri, input.revision)
+        && input.registration_revision != 0
+        && (1..=30_000).contains(&input.remaining_ms)
+        && valid_continuation(init, &input.saved)
+}
+
 fn valid_continuation(init: &Initialization, saved: &Continuation) -> bool {
     saved.schema == init.state_schema && saved.state.len() <= 256
 }
@@ -74,10 +117,19 @@ impl Runtime {
         self.deferred.is_some()
     }
 
+    /// Whether the strict deferred policy also authorizes a second branch.
+    pub fn has_late_fork_policy(&self) -> bool {
+        self.late_fork.is_some()
+    }
+
     fn deferred_instance(
         &self,
         init: &Initialization,
-    ) -> Result<(Store<State>, bindings::DeferredPolicy)> {
+    ) -> Result<(
+        Store<State>,
+        bindings::DeferredPolicy,
+        wasmtime::component::Instance,
+    )> {
         let indices = self
             .deferred
             .as_ref()
@@ -92,7 +144,7 @@ impl Runtime {
             }
             bail!("deferred policy initialization failed");
         }
-        Ok((store, policy))
+        Ok((store, policy, instance))
     }
 
     /// Ask the guest to admit a wait. The caller must authorize and commit it.
@@ -104,7 +156,7 @@ impl Runtime {
         if !valid_common(init, input.generation, &input.request_uri, input.revision) {
             bail!("invalid deferred admission");
         }
-        let (mut store, policy) = self.deferred_instance(init)?;
+        let (mut store, policy, _) = self.deferred_instance(init)?;
         let result = policy
             .ksip_deferred_policy()
             .call_admit(&mut store, input)?;
@@ -124,15 +176,31 @@ impl Runtime {
         init: &Initialization,
         input: &RegistrationEvent,
     ) -> Result<Resolution> {
-        if !valid_common(init, input.generation, &input.request_uri, input.revision)
-            || input.registration_revision == 0
-            || !(1..=30_000).contains(&input.remaining_ms)
-            || !valid_continuation(init, &input.saved)
-        {
+        if !valid_registration(init, input) {
             bail!("invalid deferred registration event");
         }
-        let (mut store, policy) = self.deferred_instance(init)?;
+        let (mut store, policy, _) = self.deferred_instance(init)?;
         policy.ksip_deferred_policy().call_resume(&mut store, input)
+    }
+
+    /// Authorize only a registration-triggered additional branch. The caller
+    /// remains responsible for revalidating and committing the native branch.
+    pub fn authorize_late_fork(
+        &self,
+        init: &Initialization,
+        input: &RegistrationEvent,
+    ) -> Result<Resolution> {
+        if !valid_registration(init, input) || !matches!(input.cause, Trigger::Registration) {
+            bail!("invalid late-fork registration event");
+        }
+        let index = self
+            .late_fork
+            .as_ref()
+            .ok_or_else(|| wasmtime::format_err!("late-fork policy unavailable"))?;
+        let (mut store, _, instance) = self.deferred_instance(init)?;
+        let authorize =
+            instance.get_typed_func::<(&RegistrationEvent,), (Resolution,)>(&mut store, index)?;
+        Ok(authorize.call(&mut store, (input,))?.0)
     }
 }
 
@@ -178,6 +246,34 @@ mod tests {
         ));
     }
     #[test]
+    fn registration_event_bounds_are_shared() {
+        let i = init();
+        let mut event = RegistrationEvent {
+            generation: 4,
+            request_uri: "sip:a@example.invalid".into(),
+            revision: 1,
+            registration_revision: 1,
+            cause: Trigger::Registration,
+            remaining_ms: 30_000,
+            saved: Continuation {
+                schema: 0,
+                state: vec![],
+            },
+        };
+        assert!(valid_registration(&i, &event));
+        event.registration_revision = 0;
+        assert!(!valid_registration(&i, &event));
+        event.registration_revision = 1;
+        for ms in [0, 30_001] {
+            event.remaining_ms = ms;
+            assert!(!valid_registration(&i, &event));
+        }
+        event.remaining_ms = 1;
+        event.saved.schema = 1;
+        assert!(!valid_registration(&i, &event));
+    }
+
+    #[test]
     fn named_callbacks_with_wrong_signatures_are_rejected_before_publication() {
         let engine = Engine::default();
         let wat = format!(
@@ -197,9 +293,54 @@ mod tests {
         assert!(inspect(&component, &engine, &pre, Profile::Strict).is_err());
     }
     #[test]
+    fn late_fork_wrong_signature_is_rejected() {
+        let engine = Engine::default();
+        let wat = format!(
+            r#"(component
+                (core module $m (func (export "wrong")))
+                (core instance $i (instantiate $m))
+                (func $wrong (canon lift (core func $i "wrong")))
+                (instance $policy (export "authorize" (func $wrong)))
+                (export "{LATE_FORK_EXPORT}" (instance $policy)))"#
+        );
+        let component = Component::new(&engine, wat::parse_str(wat).unwrap()).unwrap();
+        let pre = Linker::<State>::new(&engine)
+            .instantiate_pre(&component)
+            .unwrap();
+        assert!(inspect_late_fork(&component, &pre).is_err());
+    }
+
+    #[test]
+    fn extra_deferred_version_is_rejected() {
+        let engine = Engine::default();
+        let wat = format!(
+            r#"(component (instance $e) (export "{EXPORT}" (instance $e))
+                (export "ksip:deferred/late-fork@0.2.0" (instance $e)))"#
+        );
+        let component = Component::new(&engine, wat::parse_str(wat).unwrap()).unwrap();
+        let pre = Linker::<State>::new(&engine)
+            .instantiate_pre(&component)
+            .unwrap();
+        let error = match inspect(&component, &engine, &pre, Profile::Strict) {
+            Ok(_) => panic!("extra version must be rejected"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported deferred policy export")
+        );
+    }
+
+    #[test]
     fn unsupported_and_malformed_deferred_exports_are_rejected() {
         let engine = Engine::default();
-        for export in ["ksip:deferred/policy@0.2.0", EXPORT] {
+        for export in [
+            "ksip:deferred/policy@0.2.0",
+            "ksip:deferred/late-fork@0.2.0",
+            LATE_FORK_EXPORT,
+            EXPORT,
+        ] {
             let wat = format!(
                 r#"(component (core module $m) (core instance $i (instantiate $m)) (instance $e) (export "{export}" (instance $e)))"#
             );
