@@ -1,5 +1,21 @@
 # Reference signaling lab
 
+## Clean comparison at `26a155c`
+
+The individual Linux Docker build, Compose and validation commands ran
+against a Git archive with the validated proxy guest. Both SIPp probes
+passed 5/5 checks. The strict comparator returned 1. Retransmission,
+successful-answer race and timeout matched. For early CANCEL both peers
+returned 200 for CANCEL and 487 for INVITE. Only KSIP forwarded the
+intervening 180. The independent transaction checks passed for both
+captures and the KSIP provisional check passed with 0.563 ms maximum
+observed forwarding delay. The timeout case produced one logical branch
+on each server, with seven KSIP and eleven reference INVITE datagrams.
+The strict difference remains open. The comparison does not grant
+general protocol equivalence.
+
+## Method and previous observations
+
 This is a synthetic, isolated differential experiment, not a parity or production-readiness gate. It runs the existing `lab/faults` SIPp UAS, UAC driver and packet-capture assertions against a package-pinned Kamailio 6.0.1 reference and a real KSIP image built from the checkout using the root multistage Dockerfile and Forge 0.2.2. The `proxy-lab` component is built with the existing pinned SDK image and validated with wasm-tools. The local CANCEL fixture accepts a legal extra Via parameter added by Kamailio; the remainder of the fault harness is reused unchanged.
 
 On a Linux Docker host, from the repository root, run `sh lab/reference/run.sh`. It builds both images and the fixture, uses a unique Compose project and fresh artifact directory, runs the two systems sequentially, compares traces, returns nonzero if any required scenario or comparison fails, and cleans its own containers and network. It prints the artifact directory. This lab uses the fixed internal subnet `172.29.84.0/24`; do not run it concurrently with `lab/faults` or another lab using that subnet. No SIP port is published. The reference route allows only the synthetic peer addresses and exists solely inside this network. It is not a production configuration.

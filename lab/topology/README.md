@@ -4,6 +4,14 @@ This isolated gate enables `access.hide_via_topology` with no push or parking pr
 
 The exposed proxy face remains reachable and visible. From/To, Call-ID, SDP addresses and other identifying fields are not hidden. Route mappings are process-local and do not survive restart or transfer to another node.
 
+The concurrent-dialog check holds two answered calls on the same WebSocket
+for 33 seconds so the INVITE transactions can expire. A valid route from
+the other call, a repeated route and a second Route header must all fail
+to reach the PBX. Both valid BYEs must still reach their respective
+private targets with the proxy Route removed. The native owner reclaims an
+alias once it has neither a live reservation nor a retained transaction or
+dialog. The 512-slot capacity check uses a deterministic native test.
+
 The following uses existing KSIP cache volumes and the synthetic policy component built by the access-server lab:
 
 ```sh
