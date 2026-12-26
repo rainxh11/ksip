@@ -1,8 +1,9 @@
 //! Bounded RTPengine control worker. All session decisions stay on ingress.
-use ksip_media::{Action, Begin, Client, Completion, Config, Error, Job, Request, Sessions};
-pub mod branch;
+use ksip_media::{
+    Action, Begin, BranchSessions, Client, Completion, Config, Error, Job, Request, Sessions,
+};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -12,14 +13,24 @@ use std::{
 };
 
 type Identity = (u64, u64, u64, Action);
+type Branch = (String, String, String);
+
+#[derive(PartialEq, Eq)]
+enum Session {
+    Plain(String, String),
+    Branch(Branch),
+}
 
 /// Listener-owned operation journal. Completion is recorded even after SIP
 /// cancellation, so any deferred delete follows the in-flight network effect.
 pub struct Coordinator {
     sessions: Sessions,
+    branches: BranchSessions,
     worker: Worker,
-    identities: HashMap<Identity, (String, String)>,
+    identities: HashMap<Identity, Session>,
     pending: HashMap<Identity, Arc<AtomicBool>>,
+    fenced: HashSet<Branch>,
+    max_sessions: usize,
 }
 
 impl Coordinator {
@@ -34,9 +45,12 @@ impl Coordinator {
         };
         Ok(Self {
             sessions: Sessions::new(config)?,
+            branches: BranchSessions::new(config)?,
             worker: Worker::new(config)?,
             identities: HashMap::new(),
             pending: HashMap::new(),
+            fenced: HashSet::new(),
+            max_sessions: config.max_sessions,
         })
     }
 
@@ -47,8 +61,62 @@ impl Coordinator {
             request.generation,
             request.action,
         );
-        let session = (request.call_id.clone(), request.from_tag.clone());
+        let session = Session::Plain(request.call_id.clone(), request.from_tag.clone());
+        self.check_identity(identity, &session)?;
+        if !self.sessions.contains(&request.call_id, &request.from_tag)
+            && self.sessions.len() + self.branches.len() >= self.max_sessions
+        {
+            return Err(Error::Capacity);
+        }
         let begin = self.sessions.begin(request)?;
+        Ok(self.start(identity, session, begin))
+    }
+
+    /// Begin an operation using the same worker and quota as ordinary calls.
+    pub fn begin_branch(
+        &mut self,
+        branch: &str,
+        request: Request,
+    ) -> Result<Vec<Completion>, Error> {
+        let identity = (
+            request.id,
+            request.revision,
+            request.generation,
+            request.action,
+        );
+        let key = (
+            request.call_id.clone(),
+            request.from_tag.clone(),
+            branch.to_owned(),
+        );
+        if request.action != Action::Delete && self.fenced.contains(&key) {
+            return Err(Error::Conflict);
+        }
+        let session = Session::Branch(key);
+        self.check_identity(identity, &session)?;
+        if !self
+            .branches
+            .contains(&request.call_id, &request.from_tag, branch)
+            && self.sessions.len() + self.branches.len() >= self.max_sessions
+        {
+            return Err(Error::Capacity);
+        }
+        let begin = self.branches.begin(branch, request)?;
+        Ok(self.start(identity, session, begin))
+    }
+
+    fn check_identity(&self, identity: Identity, session: &Session) -> Result<(), Error> {
+        if self
+            .identities
+            .get(&identity)
+            .is_some_and(|old| old != session)
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+
+    fn start(&mut self, identity: Identity, session: Session, begin: Begin) -> Vec<Completion> {
         self.identities.insert(identity, session);
         match begin {
             Begin::Dispatch(job) => {
@@ -56,14 +124,31 @@ impl Coordinator {
                 if identity.3 != Action::Delete {
                     self.pending.insert(identity, Arc::clone(&cancel));
                 }
-                Ok(self.dispatch(job, cancel))
+                self.dispatch(job, cancel)
             }
             Begin::Cached(completion) => {
                 self.identities.remove(&identity);
-                Ok(vec![completion])
+                vec![completion]
             }
-            Begin::Pending | Begin::Deferred => Ok(Vec::new()),
+            Begin::Pending | Begin::Deferred => Vec::new(),
         }
+    }
+
+    /// Prevent new branch effects and cancel its queued offer/answer jobs.
+    /// The native transaction owner must also fence its revision before cleanup.
+    pub fn fence_branch(&mut self, call_id: &str, from_tag: &str, branch: &str) -> bool {
+        if !self.branches.contains(call_id, from_tag, branch) {
+            return false;
+        }
+        let key = (call_id.to_owned(), from_tag.to_owned(), branch.to_owned());
+        self.fenced.insert(key.clone());
+        for (identity, cancel) in &self.pending {
+            if matches!(self.identities.get(identity), Some(Session::Branch(existing)) if existing == &key)
+            {
+                cancel.store(true, Ordering::Release);
+            }
+        }
+        true
     }
 
     pub fn poll(&mut self) -> Result<Vec<Completion>, TryRecvError> {
@@ -100,22 +185,39 @@ impl Coordinator {
     }
 
     fn finish(&mut self, completion: Completion, unsent: bool) -> Vec<Completion> {
-        let Some(finished) = self.sessions.finish(completion) else {
-            return Vec::new();
-        };
-        let completion = finished.completion;
         let key = (
             completion.id,
             completion.revision,
             completion.generation,
             completion.action,
         );
+        let finished = match self.identities.get(&key) {
+            Some(Session::Plain(..)) => self.sessions.finish(completion),
+            Some(Session::Branch(..)) => self.branches.finish(completion),
+            None => None,
+        };
+        let Some(finished) = finished else {
+            return Vec::new();
+        };
+        let completion = finished.completion;
         self.pending.remove(&key);
-        if let Some((call_id, from_tag)) = self.identities.remove(&key) {
-            if completion.action == Action::Delete && completion.result.is_ok() {
-                self.sessions.forget_deleted(&call_id, &from_tag);
-            } else if completion.action == Action::Offer && unsent {
-                self.sessions.forget_unsent(&call_id, &from_tag);
+        if let Some(session) = self.identities.remove(&key) {
+            match session {
+                Session::Plain(call_id, from_tag) => {
+                    if completion.action == Action::Delete && completion.result.is_ok() {
+                        self.sessions.forget_deleted(&call_id, &from_tag);
+                    } else if completion.action == Action::Offer && unsent {
+                        self.sessions.forget_unsent(&call_id, &from_tag);
+                    }
+                }
+                Session::Branch((call_id, from_tag, branch)) => {
+                    if ((completion.action == Action::Delete && completion.result.is_ok())
+                        || (completion.action == Action::Offer && unsent))
+                        && self.branches.forget(&call_id, &from_tag, &branch)
+                    {
+                        self.fenced.remove(&(call_id, from_tag, branch));
+                    }
+                }
             }
         }
         let mut completed = vec![completion];
@@ -223,6 +325,166 @@ mod tests {
             port_min: 30000,
             port_max: 30100,
         }
+    }
+
+    fn offer(id: u64, call_id: &str) -> Request {
+        Request {
+            id,
+            revision: 1,
+            generation: 1,
+            call_id: call_id.into(),
+            from_tag: "caller".into(),
+            to_tag: None,
+            action: Action::Offer,
+            sdp: b"v=0\r\no=- 1 1 IN IP4 172.29.92.20\r\ns=KSIP\r\nc=IN IP4 172.29.92.20\r\nt=0 0\r\nm=audio 4000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n".to_vec(),
+            source_ip: "172.29.92.20".parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn ordinary_and_branch_sessions_share_one_admission_limit() {
+        let mut coordinator = Coordinator::new(settings()).unwrap();
+        coordinator.max_sessions = 2;
+        assert!(matches!(
+            coordinator.sessions.begin(offer(1, "ordinary")),
+            Ok(Begin::Dispatch(_))
+        ));
+        assert!(matches!(
+            coordinator.branches.begin("branch-a", offer(2, "fork")),
+            Ok(Begin::Dispatch(_))
+        ));
+        assert!(matches!(
+            coordinator.begin(offer(3, "another")),
+            Err(Error::Capacity)
+        ));
+        assert!(matches!(
+            coordinator.begin_branch("branch-b", offer(4, "fork")),
+            Err(Error::Capacity)
+        ));
+        assert!(coordinator.begin(offer(1, "ordinary")).unwrap().is_empty());
+        assert!(
+            coordinator
+                .begin_branch("branch-a", offer(2, "fork"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn shared_worker_capacity_failure_does_not_release_another_session() {
+        let mut coordinator = Coordinator::new(settings()).unwrap();
+        assert!(matches!(
+            coordinator.sessions.begin(offer(1, "ordinary")),
+            Ok(Begin::Dispatch(_))
+        ));
+        coordinator.worker.outstanding = CAPACITY;
+        let completions = coordinator
+            .begin_branch("branch-a", offer(2, "fork"))
+            .unwrap();
+        assert_eq!(completions.len(), 1);
+        assert!(completions[0].result.is_err());
+        assert!(coordinator.branches.is_empty());
+        assert_eq!(coordinator.sessions.len(), 1);
+    }
+
+    #[test]
+    fn concurrent_operation_identity_cannot_cross_session_modes_or_branches() {
+        let mut coordinator = Coordinator::new(settings()).unwrap();
+        let identity = (1, 1, 1, Action::Offer);
+        coordinator.identities.insert(
+            identity,
+            Session::Branch(("fork".into(), "caller".into(), "first".into())),
+        );
+        assert!(matches!(
+            coordinator.begin(offer(1, "fork")),
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(
+            coordinator.begin_branch("second", offer(1, "fork")),
+            Err(Error::Conflict)
+        ));
+        assert!(coordinator.branches.is_empty());
+        assert!(coordinator.sessions.is_empty());
+    }
+
+    #[test]
+    fn fenced_definitely_unsent_branch_is_reclaimed() {
+        let mut coordinator = Coordinator::new(settings()).unwrap();
+        let Begin::Dispatch(job) = coordinator
+            .branches
+            .begin("first", offer(1, "fork"))
+            .unwrap()
+        else {
+            panic!()
+        };
+        coordinator.identities.insert(
+            (1, 1, 1, Action::Offer),
+            Session::Branch(("fork".into(), "caller".into(), "first".into())),
+        );
+        assert!(coordinator.fence_branch("fork", "caller", "first"));
+        assert_eq!(coordinator.finish(Client::fail_unsent(job), true).len(), 1);
+        assert!(coordinator.branches.is_empty());
+        assert!(coordinator.fenced.is_empty());
+    }
+
+    #[test]
+    fn fenced_branch_keeps_failed_deferred_cleanup_and_preserves_sibling() {
+        let mut coordinator = Coordinator::new(settings()).unwrap();
+        let Begin::Dispatch(job) = coordinator
+            .branches
+            .begin("first", offer(1, "fork"))
+            .unwrap()
+        else {
+            panic!()
+        };
+        let Begin::Dispatch(_other) = coordinator
+            .branches
+            .begin("second", offer(2, "fork"))
+            .unwrap()
+        else {
+            panic!()
+        };
+        let first = (1, 1, 1, Action::Offer);
+        let second = (2, 1, 1, Action::Offer);
+        coordinator.identities.insert(
+            first,
+            Session::Branch(("fork".into(), "caller".into(), "first".into())),
+        );
+        coordinator.identities.insert(
+            second,
+            Session::Branch(("fork".into(), "caller".into(), "second".into())),
+        );
+        let first_cancel = Arc::new(AtomicBool::new(false));
+        let second_cancel = Arc::new(AtomicBool::new(false));
+        coordinator.pending.insert(first, Arc::clone(&first_cancel));
+        coordinator
+            .pending
+            .insert(second, Arc::clone(&second_cancel));
+        assert!(!coordinator.fence_branch("other", "caller", "first"));
+        assert!(coordinator.fence_branch("fork", "caller", "first"));
+        assert!(first_cancel.load(Ordering::Acquire));
+        assert!(!second_cancel.load(Ordering::Acquire));
+        assert!(matches!(
+            coordinator.begin_branch("first", offer(1, "fork")),
+            Err(Error::Conflict)
+        ));
+        let mut delete = offer(1, "fork");
+        delete.revision = 2;
+        delete.action = Action::Delete;
+        delete.sdp.clear();
+        assert!(
+            coordinator
+                .begin_branch("first", delete)
+                .unwrap()
+                .is_empty()
+        );
+        coordinator.worker.outstanding = CAPACITY;
+        let completions = coordinator.finish(Client::fail_unsent(job), true);
+        assert_eq!(completions.len(), 2);
+        assert_eq!(completions[1].action, Action::Delete);
+        assert!(completions[1].result.is_err());
+        assert_eq!(coordinator.fenced.len(), 1);
+        assert_eq!(coordinator.branches.len(), 2);
     }
 
     #[test]

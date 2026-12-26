@@ -396,6 +396,14 @@ impl Sessions {
     pub fn is_empty(&self) -> bool {
         self.sessions.is_empty()
     }
+
+    /// Whether a call and caller tag already own a session journal entry.
+    pub fn contains(&self, call_id: &str, from_tag: &str) -> bool {
+        self.sessions.contains_key(&SessionKey {
+            call_id: call_id.to_owned(),
+            from_tag: from_tag.to_owned(),
+        })
+    }
 }
 /// Independent, explicitly identified fork reservations. A branch identity must
 /// be stable for every offer, answer and delete belonging to that branch.
