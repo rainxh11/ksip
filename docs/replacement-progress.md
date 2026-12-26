@@ -23,6 +23,82 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Typed deployment and reload validation
+
+The orchestrator found that finding nested export names did not ensure
+that the callbacks had the expected types before publication. A component
+could activate and fail on first use. Commit `2a99c16` checks both signatures
+before activation. Commit `38abc7a` adds a valid component whose resume
+result includes an extra variant. Commit `3a4acf8` strengthens the held
+decision race fixture. The two fixture commits leave the release binary
+unchanged.
+
+| Linux Docker verification by the orchestrator | Result |
+|---|---|
+| `forge test --offline --locked -p ksip-runtime --lib named_callbacks_with_wrong_signatures_are_rejected_before_publication` | Before the fix, exit 101. With the fix, the complete runtime library suite passed 16/16. The deferred and both real access guest conformance runs below exited 0. |
+| Clean `2a99c16`, 0xtlt Forge v0.2.2, `forge fmt --all -- --check`, `forge clippy --locked --offline --workspace --all-targets --all-features -- -D warnings`, `forge test --offline --locked --workspace --all-features --quiet` | All exited 0. 659 regular tests and 14 separately run tests passed (9 Wasm and access, 2 relay, 3 RTP), 673 total. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:typed-2a99c16 .` | Exit 0. Alpine UID/GID 10001. Image `sha256:245654ed219154847085240391d0c4525410868c9fd387c9fc170d42ce0f2da1`. |
+| `sh lab/parking/build-generations.sh` and `typed_wire.py` with the signed incompatible candidate | 12 real components built. The previous `5dbc748` binary failed the new gate with exit 1. The corrected release passed 16/16 including rejection, pinned calls, upgrade and retirement. The typed WS loopback guest passed 13 parking, 22 access and 23 topology probes. All corrected commands exited 0. |
+| `forge test --locked --offline -p ksip --bin ksip --all-features -- --exact access_server::registration_admission_race --ignored --nocapture` | 8/8 twice, exit 0 each. Used `KSIP_RACE_COMPONENT` and `KSIP_RACE_WAKE_COMPONENT` with registration-only and allow policies, then the real loopback policy for both. In addition to five admission cases, held wake decisions covered CANCEL (487), expiry (503) and binding replacement (one INVITE, 488). Checked replay and gateway effect counts. |
+| Linux Docker SIPp reference suite on both typed releases | Both engines passed 5/5 each. The strict comparator exited 1, matching 3/4 traces. After CANCEL 200 and before INVITE 487, KSIP forwarded the downstream 180 and Kamailio 6.0.1 suppressed it. Both CANCEL reconstruction checks, 23 fixture tests and the KSIP provisional gate passed. Maximum observed 180 forwarding delay on the corrected release was 0.272 ms. |
+| Isolated services Compose lab with the corrected image, prebuilt services guest and the stages of `lab/services/run.sh` | Probe exited 0 with 12 passes. Exercised routes 100–109, real PostgreSQL, MariaDB and REST, denied writes, cancellation, timeout, malformed replies and 503. Both database outage probes failed closed without a completed SELECT. Removed the temporary project and lab volumes. |
+
+The orchestrator verified the image and guest hashes and replaced only
+the idle edge in the private Saylo lab. The current image is
+`ksip:typed-2a99c16`. The rollback image `ksip:typed-5dbc748` uses the
+same guest with SHA-256
+`5a4215e08d3c0d2a907d4606bc9961ec3dec720a77255ae1c498b73a9d8a9f3d`.
+The private `Invoke-KsipCalls.ps1 -Scenario all` run on that earlier image
+exited 1 after a controller connection abort during push acceptance.
+An unchanged rerun exited 0 with browser audio, six Android scenarios,
+five bidirectional audio and mute checks, two REFER 202s and both attended
+BYE 200s. The phone again returned 403 to an early UPDATE.
+
+On the corrected image the first run exited 1. Browser audio, push and
+foreground accept and reject passed. Both transfer calls reached INVITE
+200 and ACK, but Android had no inbound audio report at the first sample.
+The test stopped each case before REFER. Asterisk was idle afterward.
+
+An isolated repeat on the same image and guest with unchanged tests
+exited 0. Browser audio and all six headless Android cases passed. The
+five bidirectional audio and mute checks included both attended legs.
+Both REFERs received 202, the two attended BYEs received 200 and both
+rejections returned 486. The phone still rejected the consultation
+UPDATE with 403. The client logged SignalR errors. The successful run
+does not establish a cause for the intermittent startup failure. No
+audio thresholds or time windows changed. The final checks found the
+same image and guest, 19 running containers, no edge restart or logged
+panic and zero active Asterisk channels or calls. All private test
+sources and logs remain ignored.
+
+### Typed mobile admission and resume
+
+The orchestrator defined the [optional interface](../wit/deferred/policy.wit)
+in `16cff53` and connected both decisions to the bounded access worker
+and native owner in `5dbc748`. The runtime owner added strict export
+validation and fresh Wasmtime invocations in `ede2028`. The guest owner
+delivered the synthetic policies in `d30f640` and the opt-in WS policy in
+`5197f6b`. The conformance and wire owners delivered `2eeb94c` and
+`925d2af`. The orchestrator added upgrade and trigger tests in `9dfcf09`,
+verified the actual access guests in `41131e4` and documented the
+[deployment boundary](adr/upstream-access.md#typed-registration-continuations)
+in `6e07716`.
+
+| Linux Docker gate | Evidence |
+|---|---|
+| Clean `5dbc748` using 0xtlt Forge v0.2.2, `forge fmt --all -- --check`, locked offline workspace Clippy with all features, all targets and `-D warnings`, workspace tests with all features and browser-edge build | All exited 0. 658 regular tests and 14 separately executed fixtures (9 component and access, 2 relay, 3 RTP flow) passed, 672 total. The five forced race cases used the registration-only policy. The unrelated call completed while the first result was queued. The 503 arrived at 2.002 seconds. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:typed-5dbc748 .` | Exit 0. Alpine UID/GID 10001. Image `sha256:93ac2ebbc081e14dfaf375d5032ca32a43366dd404a83c5e5b4e09f23103c47f`. |
+| Rust SDK image, `sh lab/parking/build-generations.sh` and `KSIP_WS_DEFERRED=1 sh lab/ws-upstream-policy/build.sh` | Forge built 11 synthetic components and two access components for different private targets. Component validation exited 0. The latter two exported the expected versioned interface. An invalid opt-in value was rejected. |
+| `forge run --offline --locked -p ksip-runtime --bin failure_conformance -- --deferred DIR` and `--access-deferred COMPONENT` for each actual access guest | All exited 0. Verified the unreachable instruction trap, explicit deny, rejected state, fresh admission after trap, both triggers, stale revisions, changed tenant and missing state. Strict Clippy for the updated verifier exited 0. |
+| [Typed gate](../lab/parking/README.md#typed-admission-and-resume), `typed_wire.py` against the extracted Alpine executable | Exit 0. Passed 15 checks across six processes. The signed downgrade was rejected, old waits completed through a typed upgrade and the previous generations retired. The earlier `2a6a655` executable exited 1 in the same fixture because no downgrade rejection appeared. Shell syntax and the individual Docker stages were checked separately. |
+| Other network-disabled process gates against that release | Earlier-ABI resume 4/4 and reload 6/6. With the typed loopback access guest, parking 13/13, access 22/22 and topology 23/23. All exited 0. |
+
+The typed event covers registration for one selected mobile binding.
+Guest-selected deadlines, rearming, terminal events, multiple eligible
+devices, adding to an existing fork and cross-process continuation
+recovery remain open. These tests strengthen the existing deferred-call
+group without changing the denominator.
+
 ### Registration during offline admission
 
 The parking owner implemented pickup of a verified registration in

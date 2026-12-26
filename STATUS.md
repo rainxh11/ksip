@@ -13,16 +13,32 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- The runtime, guest, conformance and wire owners and the orchestrator
+  added optional typed Wasm admission and registration resume for one
+  mobile binding. The host rejects an incompatible signed callback before
+  publication. Clean `2a99c16` passed format, strict Clippy, 673 tests,
+  16 typed wire checks and 58 WS access, parking and topology checks.
+  The expanded held-decision fixture passed 8/8 twice. Real PostgreSQL,
+  MariaDB and REST probes passed. Both SIPp suites passed 5/5. Strict
+  replay still matches 3/4 traces because KSIP forwards an eligible
+  INVITE 180 after CANCEL 200 that the reference suppresses.
+  The private Saylo edge runs `ksip:typed-2a99c16`, with
+  `ksip:typed-5dbc748` retained for rollback. The first run lacked
+  Android inbound audio reports before either transfer. An isolated
+  repeat passed browser audio, all six Android cases and five audio
+  and mute checks without test changes. The early UPDATE 403, client
+  SignalR errors and intermittent startup remain open. See the
+  [release evidence](docs/replacement-progress.md#typed-deployment-and-reload-validation).
+  Remaining work includes multiple eligible devices, late additions to
+  existing forks, guest deadlines, rearming and terminal events.
 - The parking owners and orchestrator fixed a missed registration during
   offline authorization. The prior logic returned 403. The new path
   connects one eligible device without a push. Clean `2a6a655` passed
   670 tests, strict Clippy, format, the Alpine build and 68 release
   wire scenarios. The expanded `b6dbf44` fixture passed 5/5 three times.
-  The private Saylo VPS now runs `2a6a655`. Browser audio and all six
+  On that earlier Saylo deployment, browser audio and all six
   headless Android scenarios passed. The phone still rejected an early
   UPDATE, and client SignalR errors remain. See the [race evidence](docs/replacement-progress.md#registration-during-offline-admission).
-  Remaining gates include multi-device delivery, late additions to an
-  existing fork, typed continuation events and strict reference replay.
 - The parking owners and orchestrator added a second Wasm policy check
   before delivering a woken mobile call. Clean `3b81ddd` passed format,
   strict Clippy, 669 tests, the Alpine build, 3 Wasmtime classifications
