@@ -23,6 +23,48 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Mobile resume authorization
+
+The path and lab owners added a non-consuming registration check
+(`57f5864`) and signed reload fixtures (`2bc9da3`). The orchestrator
+connected the pinned inbound decision (`60fb840`), tested cancellation,
+disconnect and expiry during policy execution (`17febb7`), and checked
+concurrent waits, retransmissions and distinct Wasm failures (`709e9d7`,
+`3b81ddd`). See the [migration requirements](adr/upstream-access.md#authorization-after-a-mobile-wake).
+
+| Linux Docker check on clean `3b81ddd` unless indicated | Result |
+|---|---|
+| `forge fmt --all -- --check`, locked offline workspace Clippy with all features and targets and `-D warnings`, workspace tests with all features and browser-edge build | Forge v0.2.2, exits 0. 656 regular tests and 13 separately executed fixtures (8 Wasm, 2 relay and 3 RTP flow) passed, 669 total. |
+| `sh lab/parking/build-generations.sh` in the Rust SDK image and `forge run --offline --locked -p ksip-runtime --bin failure_conformance -- --parking DIR` | Four components built and validated. Offline admission, inbound relay, drop or trap and recovery passed 3/3, exits 0. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:park-3b81ddd .` and isolated wire checks using the resulting Alpine executable | Build exited 0. `lab/parking/resume_wire.py` 4/4, `lab/parking/reload_wire.py` 6/6 and `scripts/parking_wire.py` 13/13, exits 0. The shell launchers were syntax checked. The build and process steps ran separately. |
+| Earlier `9021549` executable with the new resume fixture | Exit 1. The parked call lacked the expected 503 from the pinned inbound denial. |
+
+The first fixture attempts exposed an incomplete guest mode list, line
+endings in a mounted script, a fifth generation exceeding the configured
+limit of four, and a 503 retransmission while the harness delayed its ACK.
+The corrected test parks two simultaneous calls under different generations,
+activates the fourth generation, acknowledges each 503 immediately and
+checks byte-identical replay without repeating a push or sending an INVITE.
+No generation limit or retransmission timer changed.
+
+The orchestrator verified the image archive and local and remote image ID
+`sha256:4404331a65cf07604fc3ca9613f8dd51f80b0e7dd8f706bbb1fcade7a0addd8c`,
+retained the prior image for rollback and recreated only the private Saylo
+edge. The policy remained unchanged. The ignored copy of
+`Invoke-KsipCalls.ps1 -Scenario all` exited 0 against that edge. Browser
+audio, both transfers and foreground and push accept and reject passed
+(six headless Android cases). Both REFERs received 202, both attended
+legs passed bidirectional audio and mute, and the incoming and outgoing
+BYEs during attended transfer received 200. The phone returned 403 to an
+early UPDATE during that transfer. The SignalR connection also logged
+an error. These remain interoperation concerns. Post-run checks showed
+19 running lab containers including the edge at UID/GID 10001, zero
+edge restarts or logged panics and zero active Asterisk channels or calls.
+
+This exercises the single-device access policy. It leaves the general
+typed continuation, multiple eligible devices, appending to an existing
+fork and strict reference comparison open. The lab group score is unchanged.
+
 ### CANCEL timers and the reference trace
 
 The transaction and regression owners delivered `c4c3d42` and `403c94f`.

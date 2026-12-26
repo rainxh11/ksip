@@ -13,6 +13,14 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- The parking owners and orchestrator added a second Wasm policy check
+  before delivering a woken mobile call. Clean `3b81ddd` passed format,
+  strict Clippy, 669 tests, the Alpine build, 3 Wasmtime classifications
+  and 23 real-process parking scenarios. The private Saylo edge now runs
+  that image. Browser audio and all six headless Android cases passed.
+  The phone returned 403 to an early UPDATE during attended transfer.
+  Both hangups succeeded and Asterisk finished with zero active channels
+  and calls. See [evidence and scope](docs/replacement-progress.md#mobile-resume-authorization).
 - The transaction owners and orchestrator bounded the wait for a
   missing INVITE final after CANCEL. Clean `9021549` passed 666 tests,
   strict Clippy, format and the Alpine build with Docker Forge v0.2.2.
@@ -67,7 +75,7 @@ owners, commands, exit codes and previous failures.
   Identical peer heartbeats now preserve the committed view. Separate
   UDP proxies passed a rolling upgrade and rollback with the same ABI.
   Neither lab transfers live calls to a new owner after a crash.
-- The private Saylo VPS runs the non-root Alpine build of `6895c92`.
+- The earlier private Saylo run used the non-root Alpine build of `6895c92`.
   Browser audio and all six headless Android cases passed. Asterisk
   finished with zero calls and channels. During attended transfer,
   both BYEs sent by the phone received 200. The 491 seen on `db4dc57`
@@ -76,7 +84,7 @@ owners, commands, exit codes and previous failures.
   UPDATE.
 - Chromium and a synthetic PCMU peer exchanged audio via KSIP and
   RTPengine at `5a77aa2`. The two-Asterisk lab and the browser media
-  lab exercise separate paths. The private VPS remains on `6895c92`.
+  lab exercise separate paths.
 - Signed generation recovery, the CDR outbox and received-tuple registration
   have scoped single-owner evidence. Recovery relies on external fencing.
   The outbox requires reconciliation after an uncertain write.
