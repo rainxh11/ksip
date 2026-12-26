@@ -67,6 +67,8 @@ pub enum Event {
         id: u64,
         revision: u64,
         flow: NonZeroU64,
+        sip_user: String,
+        identity: introspection::Identity,
         tenant: String,
         registration: Option<ksip_registrar::CommittedRegistration>,
         device: Option<device::DeviceEvent>,
@@ -88,6 +90,8 @@ pub struct Ingress {
     pub secure: bool,
     pub alive: Arc<AtomicBool>,
     pub message: Message,
+    /// Hash of the original parsed request, computed by trusted host code before redaction.
+    pub original_digest: [u8; 32],
     pub push: Option<PushBinding>,
 }
 struct Cached {
@@ -137,6 +141,11 @@ fn private(ip: IpAddr) -> bool {
         IpAddr::V4(v) => v.is_private() || v.is_loopback(),
         IpAddr::V6(v) => v.is_loopback() || v.is_unique_local(),
     }
+}
+
+/// Stable replay fingerprint for the original request; never log it or accept it from a peer.
+pub fn request_digest(message: &Message) -> [u8; 32] {
+    Sha256::digest(message.serialize()).into()
 }
 fn atom(value: &str, max: usize) -> bool {
     !value.is_empty()
@@ -266,6 +275,11 @@ impl Coordinator {
         self.proxy_dropped
     }
 
+    /// Host-only credential snapshot; authorization must be repeated at each use.
+    pub fn credentials(&self) -> &secrets::Snapshot {
+        &self.credentials
+    }
+
     /// Revalidate and atomically replace the host credential snapshot.
     pub fn replace_credentials(
         &mut self,
@@ -305,13 +319,14 @@ impl Coordinator {
             secure,
             alive,
             message,
+            original_digest,
             push,
         } = input;
         self.advance_clock(now_ms)?;
         if !alive.load(Ordering::Acquire) {
             return Err(Error::Busy);
         }
-        let digest: [u8; 32] = Sha256::digest(message.serialize()).into();
+        let digest = original_digest;
         let tx = message.transaction_fields().map_err(|_| Error::Invalid)?;
         let key = TxKey {
             flow,
@@ -757,6 +772,7 @@ impl Coordinator {
                     }
                     continue;
                 }
+                let confirmed_identity = pending.identity.clone().ok_or(Error::Stale)?;
                 match self.owner.complete(context, &response, registrar, devices) {
                     Ok(committed) => {
                         let Some(pending) = self.pending.remove(&id) else {
@@ -789,6 +805,8 @@ impl Coordinator {
                             id,
                             revision,
                             flow: pending.flow,
+                            sip_user: self.settings.accounts[pending.account].sip_user.clone(),
+                            identity: confirmed_identity,
                             tenant: self.settings.accounts[pending.account].tenant.clone(),
                             registration: committed.event,
                             device: committed.device_event,

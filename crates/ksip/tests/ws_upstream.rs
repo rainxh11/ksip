@@ -2,7 +2,7 @@
 use ksip::{
     access::{device, registration::PushBinding, secrets::Snapshot},
     introspection::{self, ClaimsSource},
-    ws_upstream::{Account, Begin, Coordinator, Event, Ingress, Settings},
+    ws_upstream::{Account, Begin, Coordinator, Event, Ingress, Settings, request_digest},
 };
 use ksip_config::{AccessAccount, AccessConfig, IntrospectionConfig};
 use ksip_registrar::{Limits, Registrar};
@@ -150,6 +150,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         secure: false,
         alive: live.clone(),
         message: request(),
+        original_digest: request_digest(&request()),
         push: Some(PushBinding {
             device: "synthetic-device".into(),
             provider: "test".into(),
@@ -293,8 +294,10 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
             registration: Some(_),
             device: Some(_),
             publication: Some(_),
+            sip_user,
+            identity,
             ..
-        }
+        } if sip_user == "m-alice" && identity.user == "alice" && identity.tenant == "blue"
     ));
     assert_eq!(
         registrar
@@ -360,11 +363,18 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         peer: "127.0.0.1:4000".parse().unwrap(),
         secure: false,
         alive: live.clone(),
+        original_digest: request_digest(&altered),
         message: altered,
         push: None,
     };
     assert!(matches!(
         coordinator.begin(spoof, 1505),
+        Err(ksip::ws_upstream::Error::Invalid)
+    ));
+    let mut same_sanitized = ingress();
+    same_sanitized.original_digest = [7; 32];
+    assert!(matches!(
+        coordinator.begin(same_sanitized, 1505),
         Err(ksip::ws_upstream::Error::Invalid)
     ));
     assert!(
@@ -388,6 +398,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         secure: false,
         alive: live2,
         message: request(),
+        original_digest: request_digest(&request()),
         push: None,
     };
     let id2 = match coordinator.begin(next, 4000).unwrap() {
@@ -448,6 +459,7 @@ fn real_http_and_udp_auth_retry_timer_dedup_and_disconnect() {
         secure: false,
         alive: Arc::new(AtomicBool::new(true)),
         message: request(),
+        original_digest: request_digest(&request()),
         push: None,
     };
     let id3 = match coordinator.begin(third, 37_000).unwrap() {
