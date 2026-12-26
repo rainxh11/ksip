@@ -3,7 +3,10 @@
 Usage: python3 -Bu lab/parking/push_outcome_wire.py KSIP_BINARY COMPONENT
 """
 import hashlib
+import os
+from pathlib import Path
 import secrets
+import tempfile
 import socket
 import sys
 import threading
@@ -136,6 +139,62 @@ def scenario(mode):
     return run
 
 
+def journal_failure(root, key, process, logpath, udp, ws_port, pbx, clients):
+    journal = root / "push.journal"
+    original = journal.read_bytes()
+    assert len(original) == 65536 + 69 and original.splitlines()[-1].startswith(b"reg-")
+    address = (gate.HOST, udp)
+    for attempt in range(2):
+        call_id = "journal-" + secrets.token_hex(8) + "@parking.invalid"
+        invite = gate.pbx_invite(udp, call_id, "z9hG4bK-" + secrets.token_hex(8))
+        pbx.sendto(invite.encode(), address)
+        if attempt == 0:
+            # The journal accepted the reservation but failed its actual write.
+            ringing, _ = receive(pbx, gate.status_for(180, "INVITE", call_id), call_id, 503)
+        final, peer = receive(pbx, gate.status_for(503, "INVITE", call_id), call_id, 503)
+        if attempt == 0:
+            assert base.fields(ringing, "To") == base.fields(final, "To")
+        pbx.sendto(invite.encode(), address)
+        replay, source = receive(pbx, gate.status_for(503, "INVITE", call_id), call_id, 503)
+        assert replay == final and source == peer
+        pbx.sendto(gate.pbx_non2xx_ack(invite, final).encode(), peer)
+    assert not gate.events() and journal.read_bytes() == original
+    assert process.poll() is None
+    print("PASS journal write failure and subsequent admission fail closed without dispatch", flush=True)
+
+
+def run_failed_writer():
+    # Set a real kernel file-size limit in the disposable child only. Leave
+    # room for server logs and exactly one initial registration reservation.
+    with tempfile.TemporaryDirectory(prefix="ksip-journal-") as tmp:
+        adapter = Path(tmp) / "limit"
+        adapter.write_text("""#!/usr/bin/env python3
+import os, resource, signal, sys
+from pathlib import Path
+assert sys.argv[1] == "--config"
+journal = Path(sys.argv[2]).with_name("push.journal")
+with journal.open("xb") as out:
+    journal.chmod(0o600)
+    for i in range(512):
+        out.write(f"{i:0127d}\\n".encode())
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (65536 + 69, 65536 + 69))
+os.execv(os.environ["KSIP_WIRE_EXEC"], ["ksip", *sys.argv[1:]])
+""")
+        adapter.chmod(0o700)
+        executable = sys.argv[1]
+        os.environ["KSIP_WIRE_EXEC"] = str(Path(executable).resolve())
+        sys.argv[1] = str(adapter)
+        try:
+            with gate.Gateway.lock:
+                gate.Gateway.requests.clear()
+                gate.Gateway.error = None
+            shared.main(journal_failure, ("allow.wasm",))
+        finally:
+            sys.argv[1] = executable
+            del os.environ["KSIP_WIRE_EXEC"]
+
+
 def main():
     if len(sys.argv) != 3:
         raise SystemExit(__doc__)
@@ -145,6 +204,7 @@ def main():
                 gate.Gateway.requests.clear()
                 gate.Gateway.error = None
             shared.main(scenario(mode), ("allow.wasm",))
+        run_failed_writer()
     finally:
         gate.Gateway.call_reply = None
 

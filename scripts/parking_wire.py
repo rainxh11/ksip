@@ -36,6 +36,8 @@ class Gateway(BaseHTTPRequestHandler):
     lock = threading.Lock()
     requests = []
     error = None
+    # Optional fault response for a validated, recorded call event only.
+    call_reply = None
 
     def log_message(self, *_):
         pass
@@ -54,8 +56,13 @@ class Gateway(BaseHTTPRequestHandler):
             with self.lock:
                 self.requests.append((self.command, self.path, payload))
             if self.path == "/internal/v1/call-events":
-                result = b'{"accepted":true,"target_count":1}'
-                self.send_response(202)
+                reply = type(self).call_reply
+                response = reply(payload) if reply else (202, b'{"accepted":true,"target_count":1}')
+                if response is None:
+                    self.close_connection = True
+                    return
+                status, result = response
+                self.send_response(status)
             else:
                 assert self.path in ("/internal/v1/push-bindings", "/internal/v1/push-bindings/refresh", "/internal/v1/push-bindings/remove")
                 result = b""
