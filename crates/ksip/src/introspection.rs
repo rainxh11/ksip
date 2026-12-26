@@ -109,7 +109,12 @@ impl Adapter {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"/-_.".contains(&b))
             || !valid_atom(&config.tenant_header, 128)
-            || !valid_atom(&config.basic_secret_ref, 128)
+            || config.basic_secret_ref.is_empty()
+            || config.basic_secret_ref.len() > 132
+            || !config
+                .basic_secret_ref
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.@:".contains(&b))
             || config.issuer.is_empty()
             || config.issuer.len() > 512
             || !valid_atom(&config.audience, 128)
@@ -428,9 +433,17 @@ fn run(shared: &Shared, job: &Job) -> Result<Identity, Error> {
         }
     }
     remaining(deadline)?;
+    let body = parse_http(&bytes)?;
+    validate(&body, job, &shared.config)
+}
+
+fn parse_http(bytes: &[u8]) -> Result<Vec<u8>, Error> {
+    if bytes.len() > LIMIT {
+        return Err(Error::Invalid);
+    }
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut res = httparse::Response::new(&mut headers);
-    let end = match res.parse(&bytes) {
+    let end = match res.parse(bytes) {
         Ok(httparse::Status::Complete(n)) if n <= 8192 => n,
         _ => return Err(Error::Invalid),
     };
@@ -444,6 +457,7 @@ fn run(shared: &Shared, job: &Job) -> Result<Identity, Error> {
         return Err(Error::Unavailable);
     }
     let mut len = None;
+    let mut chunked = false;
     for h in res.headers.iter() {
         if h.value
             .iter()
@@ -451,10 +465,14 @@ fn run(shared: &Shared, job: &Job) -> Result<Identity, Error> {
         {
             return Err(Error::Invalid);
         }
-        if h.name.eq_ignore_ascii_case("transfer-encoding")
-            || h.name.eq_ignore_ascii_case("content-encoding")
-        {
+        if h.name.eq_ignore_ascii_case("content-encoding") {
             return Err(Error::Invalid);
+        }
+        if h.name.eq_ignore_ascii_case("transfer-encoding") {
+            if chunked || !h.value.trim_ascii().eq_ignore_ascii_case(b"chunked") {
+                return Err(Error::Invalid);
+            }
+            chunked = true;
         }
         if h.name.eq_ignore_ascii_case("content-length") {
             if len.is_some() {
@@ -469,10 +487,68 @@ fn run(shared: &Shared, job: &Job) -> Result<Identity, Error> {
             len = Some(s.parse::<usize>().map_err(|_| Error::Invalid)?);
         }
     }
+    if chunked {
+        if len.is_some() {
+            return Err(Error::Invalid);
+        }
+        return decode_chunks(&bytes[end..]);
+    }
     if len != Some(bytes.len() - end) {
         return Err(Error::Invalid);
     }
-    validate(&bytes[end..], job, &shared.config)
+    Ok(bytes[end..].to_vec())
+}
+
+fn decode_chunks(mut input: &[u8]) -> Result<Vec<u8>, Error> {
+    let mut decoded = Vec::new();
+    loop {
+        let end = input
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or(Error::Invalid)?;
+        let size = &input[..end];
+        // Extensions are intentionally unsupported; they are not needed for the
+        // identity endpoint and are rejected instead of interpreted loosely.
+        if size.is_empty() || size.len() > 16 || !size.iter().all(u8::is_ascii_hexdigit) {
+            return Err(Error::Invalid);
+        }
+        let size =
+            usize::from_str_radix(std::str::from_utf8(size).map_err(|_| Error::Invalid)?, 16)
+                .map_err(|_| Error::Invalid)?;
+        input = &input[end + 2..];
+        if size == 0 {
+            let mut trailers = [httparse::EMPTY_HEADER; 32];
+            let (used, headers) = match httparse::parse_headers(input, &mut trailers) {
+                Ok(httparse::Status::Complete(v)) => v,
+                _ => return Err(Error::Invalid),
+            };
+            if used != input.len()
+                || input[..used].iter().enumerate().any(|(i, b)| {
+                    (*b == b'\n' && (i == 0 || input[i - 1] != b'\r'))
+                        || (*b == b'\r' && input.get(i + 1) != Some(&b'\n'))
+                })
+                || headers.iter().any(|h| {
+                    h.name.eq_ignore_ascii_case("content-length")
+                        || h.name.eq_ignore_ascii_case("transfer-encoding")
+                        || h.name.eq_ignore_ascii_case("content-encoding")
+                        || h.value
+                            .iter()
+                            .any(|b| (*b < 32 && *b != b'\t') || *b == 127)
+                })
+            {
+                return Err(Error::Invalid);
+            }
+            return Ok(decoded);
+        }
+        if size > LIMIT.saturating_sub(decoded.len())
+            || input.len() < size.saturating_add(2)
+            || &input[size..size + 2] != b"\r\n"
+        {
+            return Err(Error::Invalid);
+        }
+        decoded.extend_from_slice(&input[..size]);
+        input = &input[size + 2..];
+    }
 }
 
 #[cfg(test)]
@@ -562,6 +638,77 @@ mod tests {
             Adapter::new(cfg, &SyntheticSecrets),
             Err(Error::Invalid)
         ));
+    }
+    #[test]
+    fn accepts_environment_secret_reference() {
+        struct EnvFixture;
+        impl Secrets for EnvFixture {
+            fn resolve(&self, name: &str) -> Option<String> {
+                (name == "env:KSIP_BASIC").then(|| "dGVzdDpwdw==".into())
+            }
+        }
+        let mut cfg = config("127.0.0.1:1234".parse().unwrap());
+        cfg.basic_secret_ref = "env:KSIP_BASIC".into();
+        assert!(Adapter::new(cfg, &EnvFixture).is_ok());
+    }
+    #[test]
+    fn chunked_framing_rejects_ambiguous_or_malformed_responses() {
+        let good = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n4\r\ntest\r\n1\r\n!\r\n0\r\nX-Trace: fine\r\n\r\n";
+        assert_eq!(parse_http(good).unwrap(), b"test!");
+        let invalid: &[&[u8]] = &[
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\nextra",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nx\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10000000000000000\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;ext=1\r\nx\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n0\r\n\r\n",
+        ];
+        for raw in invalid {
+            assert!(parse_http(raw).is_err());
+        }
+    }
+    #[test]
+    fn split_chunked_response_processes_realistic_string_claims() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut buffer = [0; 4096];
+            assert!(s.read(&mut buffer).unwrap() > 0);
+            let body = claims().replace("subject-1", "a12b34cd-1234-5678-9abc-1234567890ab");
+            let (one, two) = body.split_at(body.len() / 2);
+            write!(s, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/json\r\n\r\n{:X}\r\n{}\r\n", one.len(), one).unwrap();
+            write!(s, "{:X}\r\n{}\r\n0\r\n\r\n", two.len(), two).unwrap();
+        });
+        let adapter = Adapter::new(config(address), &SyntheticSecrets).unwrap();
+        adapter
+            .submit(
+                11,
+                "synthetic".into(),
+                "tenant-a".into(),
+                "alice".into(),
+                Duration::from_secs(2),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let output = loop {
+            if let Some(out) = adapter.try_recv() {
+                break out;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(output.id, 11);
+        let identity = output.result.unwrap();
+        assert_eq!(identity.tenant, "tenant-a");
+        assert_eq!(identity.user, "alice");
+        assert_eq!(identity.subject, "a12b34cd-1234-5678-9abc-1234567890ab");
+        server.join().unwrap();
     }
     #[test]
     fn attested_jwt_never_accepts_inactive_unsigned_or_mismatched_identity() {
@@ -670,6 +817,38 @@ mod tests {
         adapter
             .submit(
                 1,
+                "token".into(),
+                "tenant-a".into(),
+                "alice".into(),
+                Duration::from_millis(80),
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let result = loop {
+            if let Some(out) = adapter.try_recv() {
+                break out.result;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(result, Err(Error::Timeout));
+        server.join().unwrap();
+    }
+    #[test]
+    fn stalled_chunk_body_obeys_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n20\r\n{")
+                .unwrap();
+            thread::sleep(Duration::from_millis(300));
+        });
+        let adapter = Adapter::new(config(address), &SyntheticSecrets).unwrap();
+        adapter
+            .submit(
+                2,
                 "token".into(),
                 "tenant-a".into(),
                 "alice".into(),
