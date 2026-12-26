@@ -23,6 +23,31 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+- Orchestrator, same private `c6f7c66` release after changing only the
+  dedicated Asterisk ODBC fixture to matched rows. The verified non-root
+  VPS image was `sha256:e1ed6dd366d51527c34a1b3fc950dc1356e775bc98b9a80c0dbc617fe4c59cba`.
+  `Invoke-KsipCalls.ps1 -Scenario all` passed browser audio and 6/6 Android
+  scenarios, exit 0. Both transfer modes, foreground accept and decline,
+  and both disconnected wake scenarios passed. Each wake had two grants
+  in one second, both with the mobile Contact. No failed contact updates
+  or registration warnings occurred. All 13 connections since the edge
+  restart upgraded, including the preceding diagnostic run. Push accept
+  received 105, zero and 107 packets across the three mute windows.
+  FCM accepted two invite and two cancellation pushes. All three observed
+  PBX re-INVITEs reached 200 and ACK. Asterisk ended with zero channels
+  and zero active calls. This uses the adapted private client and isolated
+  DSN. It does not demonstrate an unchanged production installation.
+- Push owner, `98f47b1`, isolated Docker access wire suite on the verified
+  `5457664` binary and guest, 20/20 passed, exit 0. A static-only 200
+  after a valid mobile grant yielded 502 with no Contact or new push
+  publication. The next valid refresh succeeded. No real wake was sent.
+- Accounting owner and orchestrator, `a550e52`. Clean workspace formatting,
+  strict Clippy and all-feature tests passed, 558 passed and 11 ignored.
+  The CDR capacity probe and `sh lab/cdr/restart.sh` on that same archive
+  exited 0. A clean shutdown allowed restart. A forced kill with an active
+  dialog left a durable marker that blocked startup. An operator must
+  reconcile uncertain calls. The marker cannot reconstruct lost records.
+
 - Registrar owner and orchestrator, `6881adf`, `4310e93` and `546da83`.
   Clean `c88d8b4` passed formatting, strict workspace Clippy and 550 tests
   with 11 ignored, exit 0. At clean `546da83`, `docker build` produced

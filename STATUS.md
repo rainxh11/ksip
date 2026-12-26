@@ -12,8 +12,10 @@ The orchestrator's latest [replacement ledger](docs/replacement-progress.md)
 credits 28 of 32 source groups (87.5%) and 23 integrated groups (71.875%).
 The optional typed 0.2 profile passed its real-component and process gates
 for a single trusted UDP proxy. The existing 0.1 profile remains the default.
-The orchestrator's clean Docker Forge gate at `c88d8b4` passed formatting,
-strict Clippy and 550 tests with 11 ignored, exit 0. The received-UDP
+The orchestrator's clean Docker Forge gate at `a550e52` passed formatting,
+strict Clippy and 558 tests with 11 ignored, exit 0. The CDR process gate
+passed clean restart and blocked startup after a crash during a call.
+The received-UDP
 registrar and SIPp call gate passed on the non-root Alpine image built
 from `546da83`. Strict reference replay still differs on the 180 sent
 after caller cancellation. The preceding combined revision `5457664`
@@ -27,11 +29,12 @@ directions. Both `596b1ab` and `6330d2b` passed all six Android scenarios
 with zero active Asterisk calls afterward. The newer release completed
 all three observed PBX re-INVITEs. The ledger records the private fixture
 changes, invalid WebSocket key handling and client-side early UPDATE denial.
-After the private key-format correction, all seven upgrades succeeded but
-one of six scenarios failed on a second REGISTER. The focused push-accept
-rerun passed. The diagnostic build then recorded two refresh failures when
-Asterisk removed the dynamic contact on an unchanged expiry. Reproducible
-wake and re-registration remain release gates.
+The `c6f7c66` diagnostic build identified a second problem. Asterisk
+removed the dynamic contact on a same-second expiry update. With matched
+rows enabled in the private Asterisk DSN, the same build passed browser
+audio and all six Android scenarios in one run. Both wake scenarios
+registered twice in a single second, with zero registration errors.
+Production reproducibility on an unmodified client remains an open gate.
 
 ## Initial lab release (historical)
 
