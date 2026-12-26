@@ -1,16 +1,25 @@
 //! Bounded, native REGISTER processing. No guest execution or relay occurs here.
 use ksip_registrar::{
-    Changes, ContactUpdate, Error as RegistrarError, Limits, RegisterError as CommitError,
-    Registrar, Registration,
+    Changes, CommittedRegistration, ContactMetadata, ContactUpdate, Error as RegistrarError,
+    Limits, RegisterError as CommitError, Registrar, Registration,
     auth::{AuthError, Authenticator, Credentials, DigestFields},
 };
-use ksip_sip::{Message, RegisterContact, RegisterError, StartLine};
+use ksip_sip::{Message, ParseLimits, RegisterContact, RegisterError, StartLine};
 use sha2::{Digest, Sha256};
-use std::net::SocketAddr;
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    num::NonZeroU64,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 const CACHE_LIMIT: usize = 1024;
 const CACHE_SECONDS: u64 = 32;
 const MAX_REGISTER_DATAGRAM: usize = 8192;
+const MAX_REGISTER_FLOWS: usize = 1024;
 enum PrepareError {
     InvalidResponse,
     Allocation,
@@ -26,11 +35,40 @@ pub struct Resolved {
     pub uri: String,
     pub peer: SocketAddr,
 }
+/// Connection identity allocated by the native transport, never by a guest.
+#[derive(Clone)]
+pub struct Flow {
+    pub id: NonZeroU64,
+    pub peer: SocketAddr,
+    pub secure: bool,
+    pub alive: Arc<AtomicBool>,
+}
+pub struct FlowReply {
+    pub response: Vec<u8>,
+    /// Delivered once, outside the registrar owner; retransmissions have no event.
+    pub event: Option<CommittedRegistration>,
+}
+pub struct ResolvedFlow {
+    pub uri: String,
+    pub id: NonZeroU64,
+}
+struct FlowState {
+    flow: Flow,
+    auth: Authenticator,
+    cache: Vec<CachedFlow>,
+}
+struct CachedFlow {
+    request_digest: [u8; 32],
+    response: Vec<u8>,
+    expires_at: u64,
+}
 /// Exclusive ownership serializes nonce use, binding commits and transaction cache updates.
 pub struct Server {
     domain: String,
     nonce_ttl_seconds: u32,
     auth: Authenticator,
+    flow_credentials: Credentials,
+    flows: BTreeMap<NonZeroU64, FlowState>,
     registrar: Registrar,
     cache: Vec<Cached>,
 }
@@ -44,15 +82,275 @@ impl Server {
         let borrowed: Vec<_> = aors.iter().map(String::as_str).collect();
         let registrar = Registrar::new(Limits::default(), &borrowed)
             .map_err(|_| "invalid registrar configuration")?;
-        let auth = Authenticator::new(credentials, nonce_ttl_seconds)
+        let auth = Authenticator::new(credentials.clone(), nonce_ttl_seconds)
             .map_err(|_| "invalid registrar configuration")?;
         Ok(Self {
             domain,
             nonce_ttl_seconds,
             auth,
+            flow_credentials: credentials,
+            flows: BTreeMap::new(),
             registrar,
             cache: Vec::new(),
         })
+    }
+    /// Remove all bindings and authentication state for a closed connection.
+    pub fn disconnect_flow(
+        &mut self,
+        id: NonZeroU64,
+        now: u64,
+    ) -> Result<Vec<CommittedRegistration>, RegistrarError> {
+        let events = self.registrar.invalidate_flow(now, id)?;
+        self.flows.remove(&id);
+        Ok(events)
+    }
+    /// A source can exercise a binding only while its exact native flow is alive.
+    pub fn source_active_flow(&mut self, aor: &str, contact: &str, flow: &Flow, now: u64) -> bool {
+        if !self.flow_matches(flow) {
+            return false;
+        }
+        self.registrar
+            .snapshot(now, aor, None)
+            .is_ok_and(|snapshot| {
+                snapshot
+                    .bindings
+                    .iter()
+                    .any(|b| b.binding.uri == contact && b.metadata.flow_id == Some(flow.id))
+            })
+    }
+    fn flow_matches(&self, flow: &Flow) -> bool {
+        flow.alive.load(Ordering::Acquire)
+            && self.flows.get(&flow.id).is_some_and(|state| {
+                state.flow.peer == flow.peer
+                    && state.flow.secure == flow.secure
+                    && Arc::ptr_eq(&state.flow.alive, &flow.alive)
+                    && state.flow.alive.load(Ordering::Acquire)
+            })
+    }
+    /// Resolve only currently live WS/WSS bindings; never reinterpret a flow as UDP.
+    pub fn resolve_flow(&mut self, aor: &str, now: u64) -> Option<ResolvedFlow> {
+        let snapshot = self.registrar.snapshot(now, aor, None).ok()?;
+        snapshot.bindings.into_iter().find_map(|binding| {
+            let id = binding.metadata.flow_id?;
+            let state = self.flows.get(&id)?;
+            state
+                .flow
+                .alive
+                .load(Ordering::Acquire)
+                .then_some(ResolvedFlow {
+                    uri: binding.binding.uri,
+                    id,
+                })
+        })
+    }
+
+    /// Authenticate and commit a local REGISTER on one native WS/WSS connection.
+    /// The caller must serialize access and recheck liveness before sending.
+    pub fn handle_flow(
+        &mut self,
+        message: &Message,
+        raw: &[u8],
+        flow: &Flow,
+        now: u64,
+    ) -> Option<FlowReply> {
+        let reply = |response| {
+            Some(FlowReply {
+                response,
+                event: None,
+            })
+        };
+        if !flow.alive.load(Ordering::Acquire)
+            || raw.len() > MAX_REGISTER_DATAGRAM
+            || Message::parse_datagram(raw, &ParseLimits::default())
+                .ok()
+                .as_ref()
+                != Some(message)
+        {
+            return None;
+        }
+        let fields = match message.register_fields_websocket(&self.domain, flow.secure) {
+            Ok(fields) => fields,
+            Err(RegisterError::Malformed) => return None,
+            Err(RegisterError::Unauthorized) => return reply(local(message, 403, "Forbidden")?),
+        };
+        // Wildcard removes other devices as well, which is not authorized by a flow.
+        if matches!(fields.contact, RegisterContact::Wildcard) {
+            return reply(local(message, 403, "Forbidden")?);
+        }
+        for state in self.flows.values_mut() {
+            state.cache.retain(|item| item.expires_at > now);
+        }
+        let cached_count: usize = self.flows.values().map(|state| state.cache.len()).sum();
+        if !self.flows.contains_key(&flow.id) {
+            if self.flows.len() >= MAX_REGISTER_FLOWS {
+                return reply(local(message, 503, "Service Unavailable")?);
+            }
+            let auth =
+                Authenticator::new(self.flow_credentials.clone(), self.nonce_ttl_seconds).ok()?;
+            self.flows.insert(
+                flow.id,
+                FlowState {
+                    flow: flow.clone(),
+                    auth,
+                    cache: Vec::new(),
+                },
+            );
+        }
+        if !self.flow_matches(flow) {
+            return None;
+        }
+        let request_digest: [u8; 32] = Sha256::digest(raw).into();
+        let state = self.flows.get_mut(&flow.id)?;
+        if let Some(cached) = state
+            .cache
+            .iter()
+            .find(|c| c.request_digest == request_digest)
+        {
+            return flow.alive.load(Ordering::Acquire).then(|| FlowReply {
+                response: cached.response.clone(),
+                event: None,
+            });
+        }
+        if cached_count >= CACHE_LIMIT || state.cache.try_reserve(1).is_err() {
+            return reply(local(message, 503, "Service Unavailable")?);
+        }
+        let Some(authorization) = fields.authorization else {
+            let response = match state.auth.challenge(now, flow.peer, fields.user) {
+                Ok(challenge) => message
+                    .register_challenge(&challenge.realm, &challenge.nonce)
+                    .ok()?,
+                Err(AuthError::Unauthorized) => return reply(local(message, 403, "Forbidden")?),
+                Err(_) => return reply(local(message, 503, "Service Unavailable")?),
+            };
+            if !flow.alive.load(Ordering::Acquire) {
+                return None;
+            }
+            state.cache.push(CachedFlow {
+                request_digest,
+                response: response.clone(),
+                expires_at: now
+                    .saturating_add(u64::from(self.nonce_ttl_seconds).min(CACHE_SECONDS)),
+            });
+            return reply(response);
+        };
+        let digest = match DigestFields::parse(authorization) {
+            Ok(fields) => fields,
+            Err(_) => return reply(local(message, 403, "Forbidden")?),
+        };
+        let StartLine::Request { uri, .. } = message.start_line() else {
+            return None;
+        };
+        let principal =
+            match state
+                .auth
+                .verify(now, flow.peer, fields.user, "REGISTER", uri, digest)
+            {
+                Ok(principal) => principal,
+                Err(_) => return reply(local(message, 403, "Forbidden")?),
+            };
+        let snapshot = self.registrar.snapshot(now, &principal, None).ok()?;
+        let owned: Vec<String> = snapshot
+            .bindings
+            .iter()
+            .filter(|b| b.metadata.flow_id == Some(flow.id))
+            .map(|b| b.binding.uri.clone())
+            .collect();
+        let mut metadata = BTreeMap::new();
+        let changes = match fields.contact {
+            RegisterContact::Query => Changes::Contacts(Vec::new()),
+            RegisterContact::Wildcard => return None,
+            RegisterContact::Binding { uri, expires } => {
+                if snapshot
+                    .bindings
+                    .iter()
+                    .any(|b| b.binding.uri == uri && b.metadata.flow_id != Some(flow.id))
+                {
+                    return reply(local(message, 403, "Forbidden")?);
+                }
+                if expires > 0 {
+                    metadata.insert(
+                        uri.to_owned(),
+                        ContactMetadata {
+                            flow_id: Some(flow.id),
+                            received: Some(flow.peer),
+                            ..ContactMetadata::default()
+                        },
+                    );
+                }
+                Changes::Contacts(vec![ContactUpdate {
+                    uri: uri.to_owned(),
+                    expires,
+                    q: 1000,
+                    flow: Some(flow.id.to_string()),
+                }])
+            }
+        };
+        let changed_uri = match fields.contact {
+            RegisterContact::Binding { uri, expires } if expires > 0 => Some(uri),
+            _ => None,
+        };
+        let registration = Registration {
+            aor: principal.clone(),
+            call_id: fields.call_id.to_owned(),
+            cseq: fields.cseq,
+            updates: changes,
+        };
+        let prepared = self.registrar.register_with_metadata(
+            now,
+            &principal,
+            registration,
+            metadata,
+            |bindings| {
+                if !flow.alive.load(Ordering::Acquire) {
+                    return Err(PrepareError::InvalidResponse);
+                }
+                let contacts: Vec<_> = bindings
+                    .iter()
+                    .filter(|b| owned.contains(&b.uri) || changed_uri == Some(b.uri.as_str()))
+                    .map(|b| {
+                        (
+                            b.uri.as_str(),
+                            b.expires_at.saturating_sub(now).min(u64::from(u32::MAX)) as u32,
+                        )
+                    })
+                    .collect();
+                let response = message
+                    .register_ok(&contacts)
+                    .map_err(|_| PrepareError::InvalidResponse)?;
+                let mut saved = Vec::new();
+                saved
+                    .try_reserve_exact(response.len())
+                    .map_err(|_| PrepareError::Allocation)?;
+                saved.extend_from_slice(&response);
+                Ok((response, saved))
+            },
+        );
+        let ((response, saved), event) = match prepared {
+            Ok(value) => value,
+            Err(CommitError::Registrar(RegistrarError::StaleSequence)) => {
+                return reply(local(message, 500, "Server Internal Error")?);
+            }
+            Err(CommitError::Registrar(
+                RegistrarError::Unauthorized | RegistrarError::InvalidIdentity,
+            )) => return reply(local(message, 403, "Forbidden")?),
+            Err(_) => return reply(local(message, 503, "Service Unavailable")?),
+        };
+        if !flow.alive.load(Ordering::Acquire) {
+            self.disconnect_flow(flow.id, now).ok()?;
+            return None;
+        }
+        let retention = match fields.contact {
+            RegisterContact::Binding { expires, .. } if expires > 0 => {
+                CACHE_SECONDS.min(u64::from(expires))
+            }
+            _ => CACHE_SECONDS,
+        };
+        self.flows.get_mut(&flow.id)?.cache.push(CachedFlow {
+            request_digest,
+            response: saved,
+            expires_at: now.saturating_add(retention),
+        });
+        Some(FlowReply { response, event })
     }
     /// Check that an authenticated registration still contains this exact source flow.
     pub fn source_active(&mut self, aor: &str, contact: &str, peer: SocketAddr, now: u64) -> bool {
@@ -236,6 +534,257 @@ fn local(message: &Message, status: u16, reason: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use ksip_sip::ParseLimits;
+    fn flow(id: u64, secure: bool) -> Flow {
+        Flow {
+            id: NonZeroU64::new(id).unwrap(),
+            peer: "127.0.0.1:5061".parse().unwrap(),
+            secure,
+            alive: Arc::new(AtomicBool::new(true)),
+        }
+    }
+    fn ws_request(
+        seq: u32,
+        branch: &str,
+        contact: &str,
+        auth: Option<&str>,
+        secure: bool,
+    ) -> Vec<u8> {
+        String::from_utf8(request(seq, branch, contact, auth))
+            .unwrap()
+            .replace(
+                "SIP/2.0/UDP",
+                if secure { "SIP/2.0/WSS" } else { "SIP/2.0/WS" },
+            )
+            .into_bytes()
+    }
+    fn send_flow(server: &mut Server, raw: &[u8], flow: &Flow, now: u64) -> Option<FlowReply> {
+        let message = Message::parse_datagram(raw, &ParseLimits::default()).unwrap();
+        server.handle_flow(&message, raw, flow, now)
+    }
+    #[test]
+    fn websocket_contact_rejects_ambiguous_and_unsafe_forms() {
+        for contact in [
+            "Contact: <sip:x@client.invalid;transport=udp>;expires=60\r\n",
+            "Contact: <sip:x@client.invalid;transport=ws>;expires=60;expires=60\r\n",
+            "Contact: <sip:x@client.invalid;transport=ws>;+sip.instance=\"\r\n",
+            "Contact: <sip:x@client.invalid?subject=evil>;expires=60\r\n",
+            "Contact: <sip:x@client.invalid;transport=ws>;q=0.5\r\n",
+        ] {
+            let raw = ws_request(1, "bad", contact, None, false);
+            let message = Message::parse_datagram(&raw, &ParseLimits::default()).unwrap();
+            assert!(
+                message
+                    .register_fields_websocket("sip.lab.invalid", false)
+                    .is_err()
+            );
+        }
+    }
+    #[test]
+    fn websocket_short_binding_expiry_does_not_replay_cached_success() {
+        let credentials = Credentials::parse(
+            format!(
+                "alice:sip.lab.invalid:{}\n",
+                hash("alice:sip.lab.invalid:synthetic-password")
+            )
+            .as_bytes(),
+            "sip.lab.invalid",
+        )
+        .unwrap();
+        let mut server = Server::new("sip.lab.invalid".into(), credentials, 30).unwrap();
+        let connection = flow(6, false);
+        let contact = "Contact: <sip:random@client.invalid;transport=ws>;expires=1\r\n";
+        let challenge = send_flow(
+            &mut server,
+            &ws_request(1, "short-c", contact, None, false),
+            &connection,
+            0,
+        )
+        .unwrap();
+        let authorized = ws_request(
+            2,
+            "short-r",
+            contact,
+            Some(&authorization(&nonce(&challenge.response), None)),
+            false,
+        );
+        assert!(
+            send_flow(&mut server, &authorized, &connection, 0)
+                .unwrap()
+                .response
+                .starts_with(b"SIP/2.0 200 ")
+        );
+        assert!(
+            server
+                .resolve_flow("sip:alice@sip.lab.invalid", 1)
+                .is_none()
+        );
+        assert!(
+            send_flow(&mut server, &authorized, &connection, 1)
+                .unwrap()
+                .response
+                .starts_with(b"SIP/2.0 403 ")
+        );
+    }
+    #[test]
+    fn websocket_auth_is_scoped_to_connection_and_disconnect_invalidates() {
+        let credentials = Credentials::parse(
+            format!(
+                "alice:sip.lab.invalid:{}\n",
+                hash("alice:sip.lab.invalid:synthetic-password")
+            )
+            .as_bytes(),
+            "sip.lab.invalid",
+        )
+        .unwrap();
+        let mut server = Server::new("sip.lab.invalid".into(), credentials, 30).unwrap();
+        let a = flow(1, false);
+        let b = flow(2, false);
+        let contact = "Contact: <sip:browser@client.invalid;transport=ws>;expires=60\r\n";
+        let challenge = ws_request(1, "challenge-ws", contact, None, false);
+        let first = send_flow(&mut server, &challenge, &a, 0).unwrap();
+        assert!(first.response.starts_with(b"SIP/2.0 401 "));
+        assert_eq!(
+            first.response,
+            send_flow(&mut server, &challenge, &a, 0).unwrap().response
+        );
+        let authorized = ws_request(
+            2,
+            "auth-ws",
+            contact,
+            Some(&authorization(&nonce(&first.response), None)),
+            false,
+        );
+        assert!(
+            send_flow(&mut server, &authorized, &b, 1)
+                .unwrap()
+                .response
+                .starts_with(b"SIP/2.0 403 ")
+        );
+        let success = send_flow(&mut server, &authorized, &a, 1).unwrap();
+        assert!(success.response.starts_with(b"SIP/2.0 200 "));
+        assert!(success.event.is_some());
+        assert!(
+            send_flow(&mut server, &authorized, &a, 1)
+                .unwrap()
+                .event
+                .is_none()
+        );
+        assert!(server.source_active_flow(
+            "sip:alice@sip.lab.invalid",
+            "sip:browser@client.invalid;transport=ws",
+            &a,
+            1
+        ));
+        assert!(!server.source_active_flow(
+            "sip:alice@sip.lab.invalid",
+            "sip:browser@client.invalid;transport=ws",
+            &b,
+            1
+        ));
+        assert!(server.resolve("sip:alice@sip.lab.invalid", 1).is_none());
+        assert_eq!(
+            server
+                .resolve_flow("sip:alice@sip.lab.invalid", 1)
+                .unwrap()
+                .id,
+            a.id
+        );
+        a.alive.store(false, Ordering::Release);
+        assert!(send_flow(&mut server, &authorized, &a, 2).is_none());
+        assert!(
+            server
+                .resolve_flow("sip:alice@sip.lab.invalid", 2)
+                .is_none()
+        );
+        assert_eq!(server.disconnect_flow(a.id, 2).unwrap().len(), 1);
+        assert!(
+            server
+                .resolve_flow("sip:alice@sip.lab.invalid", 2)
+                .is_none()
+        );
+    }
+    #[test]
+    fn secure_contact_forms_and_cross_flow_binding_protection() {
+        let credentials = Credentials::parse(
+            format!(
+                "alice:sip.lab.invalid:{}\n",
+                hash("alice:sip.lab.invalid:synthetic-password")
+            )
+            .as_bytes(),
+            "sip.lab.invalid",
+        )
+        .unwrap();
+        let mut server = Server::new("sip.lab.invalid".into(), credentials, 30).unwrap();
+        let a = flow(3, true);
+        let b = flow(4, true);
+        let contact = "Contact: <sips:random@client.invalid;transport=wss>;+sip.instance=\"<urn:uuid:test>\";reg-id=1;expires=60\r\n";
+        for (index, current) in [&a, &b].into_iter().enumerate() {
+            let n = send_flow(
+                &mut server,
+                &ws_request(
+                    1,
+                    if index == 0 { "a-c" } else { "b-c" },
+                    contact,
+                    None,
+                    true,
+                ),
+                current,
+                index as u64,
+            )
+            .unwrap();
+            assert!(n.response.starts_with(b"SIP/2.0 401 "));
+            let response = send_flow(
+                &mut server,
+                &ws_request(
+                    2,
+                    if index == 0 { "a-r" } else { "b-r" },
+                    contact,
+                    Some(&authorization(&nonce(&n.response), None)),
+                    true,
+                ),
+                current,
+                index as u64,
+            )
+            .unwrap();
+            assert!(response.response.starts_with(if index == 0 {
+                b"SIP/2.0 200 "
+            } else {
+                b"SIP/2.0 403 "
+            }));
+        }
+        assert_eq!(
+            server
+                .resolve_flow("sip:alice@sip.lab.invalid", 1)
+                .unwrap()
+                .id,
+            a.id
+        );
+        let insecure = flow(5, false);
+        assert!(
+            send_flow(
+                &mut server,
+                &ws_request(1, "bad", contact, None, false),
+                &insecure,
+                2
+            )
+            .is_none()
+        );
+        let impersonator = Flow {
+            id: a.id,
+            peer: a.peer,
+            secure: true,
+            alive: Arc::new(AtomicBool::new(true)),
+        };
+        assert!(
+            send_flow(
+                &mut server,
+                &ws_request(3, "fake", contact, None, true),
+                &impersonator,
+                2
+            )
+            .is_none()
+        );
+    }
     fn hash(s: &str) -> String {
         Sha256::digest(s.as_bytes())
             .iter()
