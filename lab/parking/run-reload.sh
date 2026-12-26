@@ -2,8 +2,8 @@
 # Build the real server and policy generations, then exercise signed reloads.
 set -eu
 case "${1:-reload}" in
-  reload|resume|race) suite=${1:-reload} ;;
-  *) echo 'usage: run-reload.sh [reload|resume|race]' >&2; exit 2 ;;
+  reload|resume|race|typed) suite=${1:-reload} ;;
+  *) echo 'usage: run-reload.sh [reload|resume|race|typed]' >&2; exit 2 ;;
 esac
 target_volume=${KSIP_PARKING_TARGET_VOLUME:-ksip-parking-target}
 guest_volume=${KSIP_PARKING_GUEST_VOLUME:-ksip-access-server-guest}
@@ -40,6 +40,17 @@ docker run --rm --network none \
     fi
     forge build --offline --locked -p ksip --features browser-edge --bin ksip
     sha256sum /cache/forge-target/debug/ksip /cache/guest/parking-generations/*.wasm
+    if [ "$KSIP_PARK_SUITE" = typed ]; then
+      dir=/cache/guest/parking-generations
+      forge run --offline --locked -p ksip-runtime --bin failure_conformance -- --deferred "$dir"
+      export KSIP_RACE_COMPONENT="$dir/typed-registration-only.wasm"
+      forge test --offline --locked -p ksip --bin ksip --all-features -- \
+        --exact access_server::registration_admission_race --ignored --nocapture
+      exec timeout 180 python3 -Bu lab/parking/typed_wire.py /cache/forge-target/debug/ksip \
+        "$dir/typed-allow.wasm" "$dir/typed-deny.wasm" "$dir/typed-trap.wasm" \
+        "$dir/typed-oversize.wasm" "$dir/typed-schema.wasm" "$dir/typed-reject.wasm" \
+        "$dir/allow.wasm" "$dir/typed-registration-only.wasm"
+    fi
     if [ "$KSIP_PARK_SUITE" = resume ]; then
       forge run --offline --locked -p ksip-runtime --bin failure_conformance -- \
         --parking /cache/guest/parking-generations

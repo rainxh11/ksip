@@ -1,9 +1,9 @@
 """Isolated real-process typed parking policy gate; run in Docker --network none.
 
 Arguments are the KSIP executable followed by typed allow, deny, trap,
-oversize, schema-mismatch and reject components, and a legacy allow component,
-in that order. The allow
-fixture must validate its saved state on resume; deny and trap must grant
+oversize, schema-mismatch, reject, legacy allow and registration-only components,
+in that order. The allow fixture must validate its saved state on resume.
+Deny and trap must grant
 the initial request and fail only when the parked call is resumed.
 """
 import hashlib
@@ -62,10 +62,37 @@ def admission_scenario(label):
     return scenario
 
 
+def upgrade_scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
+    # Start with two earlier-ABI waits, then require typed admission for new
+    # calls. A pinned legacy wake must not be interpreted as missing state.
+    (root / "deny.wasm").write_bytes((root / "typed-reject.wasm").read_bytes())
+    (root / "allow.wasm").write_bytes((root / "typed-allow.wasm").read_bytes())
+    shared.legacy_scenario(root, key, process, logpath, udp, ws_port, pbx, clients)
+
+
+def wake_scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
+    # This exact component must also *allow* a registration in the race gate.
+    call_id = "wake-" + secrets.token_hex(8) + "@parking.invalid"
+    invite = gate.pbx_invite(udp, call_id, "z9hG4bK-" + secrets.token_hex(8))
+    pbx.sendto(invite.encode(), (gate.HOST, udp))
+    gate.recv_pbx(pbx, shared.response(180, call_id))
+    gate.wait_event("invite", call_id)
+    ws = base.Ws(ws_port)
+    clients.append(ws)
+    gate.register(ws, pbx, 2, wake=hashlib.sha256(call_id.encode()).hexdigest())
+    final, peer = gate.recv_pbx(pbx, shared.response(503, call_id))
+    pbx.sendto(gate.pbx_non2xx_ack(invite, final).encode(), peer)
+    gate.ws_expect_no_invite(ws)
+    gate.wait_event("cancel", call_id)
+    assert len(gate.events("invite", call_id)) == len(gate.events("cancel", call_id)) == 1
+    assert process.poll() is None
+    print("PASS registration-only policy denies a wake trigger", flush=True)
+
+
 def main():
     names = ("typed-allow.wasm", "typed-deny.wasm", "typed-trap.wasm",
              "typed-oversize.wasm", "typed-schema.wasm", "typed-reject.wasm",
-             "legacy-allow.wasm")
+             "legacy-allow.wasm", "typed-registration-only.wasm")
     if len(sys.argv) != len(names) + 2:
         raise SystemExit("usage: typed_wire.py KSIP_BINARY " + " ".join(names))
     executable = sys.argv[1]
@@ -77,6 +104,8 @@ def main():
             (names[3], admission_scenario("oversize")),
             (names[4], admission_scenario("schema")),
             (names[5], admission_scenario("reject")),
+            (names[7], wake_scenario),
+            (names[6], upgrade_scenario),
         ):
             # main() uses the first component as the initial router. Reset its
             # in-memory mock gateway history between otherwise isolated runs.
