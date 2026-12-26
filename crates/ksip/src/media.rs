@@ -1,4 +1,5 @@
 //! Bounded RTPengine control worker. All session decisions stay on ingress.
+mod webrtc_bridge;
 use ksip_media::{
     Action, Begin, BranchSessions, Client, Completion, Config, Error, Job, Request, Sessions,
     negotiation::Policy,
@@ -32,6 +33,7 @@ pub struct Coordinator {
     pending: HashMap<Identity, Arc<AtomicBool>>,
     fenced: HashSet<Branch>,
     max_sessions: usize,
+    webrtc: Option<webrtc_bridge::Bridge>,
 }
 
 impl Coordinator {
@@ -66,11 +68,40 @@ impl Coordinator {
             pending: HashMap::new(),
             fenced: HashSet::new(),
             max_sessions: config.max_sessions,
+            webrtc: None,
         })
     }
 
+    /// Fixed media addresses are operator-approved; signaling authorization remains native.
+    pub fn new_webrtc(
+        settings: ksip_config::MediaConfig,
+        ingress: std::net::IpAddr,
+        browser: std::net::IpAddr,
+        pbx: std::net::IpAddr,
+    ) -> Result<Self, Error> {
+        if [settings.endpoint.ip(), settings.relay_ip]
+            .iter()
+            .any(|ip| *ip == ingress || *ip == browser || *ip == pbx)
+        {
+            return Err(Error::Invalid);
+        }
+        let bridge = webrtc_bridge::Bridge::new(ingress, browser, pbx)?;
+        let mut coordinator = Self::with_mode(settings, false)?;
+        coordinator.webrtc = Some(bridge);
+        Ok(coordinator)
+    }
+
     pub fn begin(&mut self, request: Request) -> Result<Vec<Completion>, Error> {
-        self.begin_plain(request, None)
+        let policy = self
+            .webrtc
+            .as_ref()
+            .map(|bridge| bridge.policy(&request))
+            .transpose()?
+            .flatten();
+        match policy {
+            Some(policy) => self.begin_negotiation(request, policy),
+            None => self.begin_plain(request, None),
+        }
     }
 
     /// Start a media negotiation with an explicit host-authorized policy.
@@ -457,6 +488,39 @@ mod tests {
     }
 
     #[test]
+    fn webrtc_bridge_is_opt_in_and_checks_native_source_before_dispatch() {
+        let mut coordinator = Coordinator::new_webrtc(
+            settings(),
+            "172.29.92.21".parse().unwrap(),
+            "172.29.92.20".parse().unwrap(),
+            "172.29.92.11".parse().unwrap(),
+        )
+        .unwrap();
+        let mut request = offer(1, "webrtc");
+        // The ordinary plain SDP and wrong signaling IP cannot enter the bridge.
+        assert!(matches!(
+            coordinator.begin(request.clone()),
+            Err(Error::Invalid)
+        ));
+        request.source_ip = "172.29.92.21".parse().unwrap();
+        assert!(matches!(
+            coordinator.begin(request.clone()),
+            Err(Error::Invalid)
+        ));
+        assert!(coordinator.sessions.is_empty());
+        let fingerprint = vec!["AB"; 32].join(":");
+        request.sdp = format!("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nc=IN IP4 172.29.92.20\r\nm=audio 12000 UDP/TLS/RTP/SAVPF 0 8\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:8 PCMA/8000\r\na=ice-ufrag:test\r\na=ice-pwd:abcdefghijklmnopqrstuvwx\r\na=fingerprint:sha-256 {fingerprint}\r\na=setup:actpass\r\na=rtcp-mux\r\na=candidate:1 1 udp 1 172.29.92.20 12000 typ host generation 0 network-id 1\r\n").into_bytes();
+        coordinator.worker.outstanding = CAPACITY;
+        let result = coordinator.begin(request).unwrap();
+        assert_eq!(result[0].result, Err(Error::Unavailable));
+        assert!(coordinator.sessions.is_empty());
+        let mut legacy = Coordinator::new(settings()).unwrap();
+        legacy.worker.outstanding = CAPACITY;
+        let result = legacy.begin(offer(2, "legacy")).unwrap();
+        assert_eq!(result[0].result, Err(Error::Unavailable));
+    }
+
+    #[test]
     fn negotiated_branch_obeys_existing_fence() {
         use ksip_media::negotiation::{Codec, Transport};
         let mut coordinator = Coordinator::new(settings()).unwrap();
@@ -591,6 +655,7 @@ mod tests {
             call_id: request.call_id.clone(),
             from_tag: request.from_tag.clone(),
             relay_branch: "branch".into(),
+            seal_branch: false,
             to_tag: request.to_tag.clone(),
             sdp: request.sdp.clone(),
             source_ip: request.source_ip,

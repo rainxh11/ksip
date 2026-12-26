@@ -279,7 +279,21 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .and_then(|c| c.media)
         .map(|settings| {
-            ksip::media::Coordinator::new(settings)
+            let coordinator = if let Some(bridge) = config.as_ref().and_then(|c| c.media_webrtc) {
+                let proxy = config
+                    .as_ref()
+                    .and_then(|c| c.proxy.as_ref())
+                    .ok_or("WebRTC media requires proxy")?;
+                ksip::media::Coordinator::new_webrtc(
+                    settings,
+                    proxy.trusted_ingress.ip(),
+                    bridge.browser_ip,
+                    bridge.pbx_ip,
+                )
+            } else {
+                ksip::media::Coordinator::new(settings)
+            };
+            coordinator
                 .map(RefCell::new)
                 .map_err(|_| "media initialization failed")
         })

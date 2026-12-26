@@ -1,7 +1,9 @@
 //! Strict, bounded configuration for the local routing fixture.
 mod access;
+mod media_webrtc;
 mod reload;
 pub use access::{AccessAccount, AccessConfig, IntrospectionConfig, PushConfig};
+pub use media_webrtc::MediaWebRtc;
 pub use reload::{Candidate, ReloadConfig, Startup as ReloadStartup};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -49,6 +51,8 @@ pub struct Config {
     pub services: Option<Services>,
     /// Fixed RTPengine endpoint and approved relay address, unavailable to guests.
     pub media: Option<MediaConfig>,
+    /// Explicit private browser and PBX media addresses for the standalone UDP bridge.
+    pub media_webrtc: Option<MediaWebRtc>,
     /// Optional strictly pinned two-member UDP dispatcher.
     pub dispatcher: Option<DispatcherConfig>,
     /// Optional single-tenant synthetic CDR profile for the standalone UDP proxy.
@@ -273,6 +277,7 @@ struct RawConfig {
     reload: Option<reload::RawReload>,
     services: Option<Services>,
     media: Option<MediaConfig>,
+    media_webrtc: Option<MediaWebRtc>,
     dispatcher: Option<DispatcherConfig>,
     cdr: Option<CdrConfig>,
 }
@@ -1091,6 +1096,24 @@ impl Config {
         {
             return Err(ConfigError("incompatible media configuration"));
         }
+        if raw.media_webrtc.is_some()
+            && (raw.media.is_none()
+                || raw.proxy.as_ref().is_none_or(|proxy| proxy.group.is_some())
+                || raw.access.is_some()
+                || raw.registrar.is_some()
+                || raw.stream.is_some()
+                || raw.outbound.is_some()
+                || raw.websocket.is_some()
+                || raw.reload.is_some()
+                || raw.services.is_some()
+                || raw.dispatcher.is_some()
+                || raw.cdr.is_some()
+                || scoped_profile)
+        {
+            return Err(ConfigError(
+                "incompatible WebRTC media bridge configuration",
+            ));
+        }
         let registrar = raw
             .registrar
             .map(|setting| load_registrar(path, setting, &raw.application.domain))
@@ -1141,6 +1164,20 @@ impl Config {
                         .as_ref()
                         .ok_or(ConfigError("media requires a proxy"))?,
                     stream.as_ref(),
+                )
+            })
+            .transpose()?;
+        let media_webrtc = raw
+            .media_webrtc
+            .map(|value| {
+                media_webrtc::validate(
+                    value,
+                    proxy
+                        .as_ref()
+                        .ok_or(ConfigError("WebRTC media requires proxy"))?,
+                    media
+                        .as_ref()
+                        .ok_or(ConfigError("WebRTC media requires relay"))?,
                 )
             })
             .transpose()?;
@@ -1211,6 +1248,7 @@ impl Config {
                 reload,
                 services,
                 media,
+                media_webrtc,
                 dispatcher: raw.dispatcher,
                 cdr: raw.cdr,
             })
