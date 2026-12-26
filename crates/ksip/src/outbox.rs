@@ -7,6 +7,10 @@
 //! The host must poll completions and schedule retries outside SIP locks. Retention
 //! pruning removes acknowledged records only, after a host-chosen cutoff; IDs
 //! must never be reused, including after pruning. No automatic expiry occurs.
+pub mod consumer;
+pub mod driver;
+#[cfg(test)]
+mod integration_tests;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -192,6 +196,25 @@ struct Storage {
     poisoned: bool,
 }
 
+// Linux process status is bounded and avoids spawning a subprocess or using unsafe code.
+fn effective_uid() -> io::Result<u32> {
+    let mut status = String::new();
+    File::open("/proc/self/status")?
+        .take(8193)
+        .read_to_string(&mut status)?;
+    if status.len() > 8192 {
+        return Err(io::Error::other("cannot inspect process identity"));
+    }
+    status
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Uid:")
+                .and_then(|value| value.split_ascii_whitespace().nth(1))
+                .and_then(|value| value.parse().ok())
+        })
+        .ok_or_else(|| io::Error::other("cannot inspect process identity"))
+}
+
 fn safe_file(path: &Path, directory_uid: u32, create: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options
@@ -247,7 +270,11 @@ impl Storage {
             return Err(io::Error::other("invalid outbox limits"));
         }
         let meta = fs::symlink_metadata(directory)?;
-        if !meta.is_dir() || meta.mode() & 0o077 != 0 {
+        if !meta.is_dir()
+            || meta.file_type().is_symlink()
+            || meta.mode() & 0o077 != 0
+            || meta.uid() != effective_uid()?
+        {
             return Err(io::Error::other("outbox directory is not private"));
         }
         let lock = safe_file(&directory.join(LOCK), meta.uid(), true)?;
