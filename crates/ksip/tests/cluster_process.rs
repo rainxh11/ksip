@@ -21,6 +21,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[path = "../../../lab/cluster/durable.rs"]
+mod durable;
 
 const MAX_FRAME: usize = 4096;
 const LAB_KEYS: [[u8; 32]; 2] = [[0x11; 32], [0x22; 32]];
@@ -152,7 +154,10 @@ struct Node {
     peer_watermark: u64,
     live: bool,
     pending_check: Option<(u64, u64, u64, u64)>,
+    pending_durable_check: Option<(u64, u64, u64, u64)>,
     last_check: u64,
+    durable: Option<durable::Durable>,
+    registrar: ksip_registrar::Registrar,
 }
 impl Node {
     fn new(id: u8, epoch: u64) -> Self {
@@ -174,7 +179,14 @@ impl Node {
             peer_watermark: 0,
             live: false,
             pending_check: None,
+            pending_durable_check: None,
             last_check: 0,
+            durable: None,
+            registrar: ksip_registrar::Registrar::new(
+                ksip_registrar::Limits::default(),
+                &["sip:alice@lab.invalid"],
+            )
+            .unwrap(),
         }
     }
     fn send(&self, payload: &Payload, corrupt: bool) -> String {
@@ -287,6 +299,32 @@ impl Node {
                 epoch,
                 allowed,
             } => {
+                if let Some((expected, expected_epoch, revision, flow)) = self.pending_durable_check
+                {
+                    if request != expected {
+                        return "CHECK_UNMATCHED".into();
+                    }
+                    self.pending_durable_check = None;
+                    let current = self
+                        .durable
+                        .as_mut()
+                        .and_then(|d| d.contact(expected_epoch));
+                    if epoch != expected_epoch
+                        || current.is_none_or(|c| {
+                            c.revision != revision || c.contact.flow_id.get() != flow
+                        })
+                    {
+                        return "CHECK_STALE".into();
+                    }
+                    if !allowed && let Some(durable) = &mut self.durable {
+                        durable.owner_unreachable(expected_epoch);
+                    }
+                    return if allowed {
+                        "CHECK_ALLOWED".into()
+                    } else {
+                        "CHECK_DENIED".into()
+                    };
+                }
                 let Some((expected_request, expected_epoch, revision, flow)) = self.pending_check
                 else {
                     return "CHECK_UNMATCHED".into();
@@ -319,9 +357,173 @@ impl Node {
     fn command(&mut self, line: &str, frames: &mpsc::Receiver<Vec<u8>>) -> String {
         let p: Vec<_> = line.split_ascii_whitespace().collect();
         match p.as_slice() {
+            ["DURABLE_INIT", path, epoch] if self.id == 2 => {
+                let Ok(epoch) = epoch.parse::<u64>() else {
+                    return "INVALID".into();
+                };
+                match durable::Durable::new(self.epoch, epoch, std::path::PathBuf::from(path)) {
+                    Ok((durable, state)) => {
+                        self.durable = Some(durable);
+                        state.into()
+                    }
+                    Err(_) => "STORAGE_INVALID".into(),
+                }
+            }
+            ["DURABLE_FAIL"] => match &self.durable {
+                Some(d) => {
+                    d.fail_next();
+                    "OK".into()
+                }
+                None => "INVALID".into(),
+            },
+            ["DURABLE_REOPEN"] => match &mut self.durable {
+                Some(d) => {
+                    if d.reopen().is_ok() {
+                        "OK".into()
+                    } else {
+                        "INVALID".into()
+                    }
+                }
+                None => "INVALID".into(),
+            },
+            ["DURABLE_WRITES"] => self
+                .durable
+                .as_ref()
+                .map_or_else(|| "INVALID".into(), |d| format!("{}", d.writes())),
+            ["DURABLE_FENCE", epoch] => match (self.durable.as_mut(), epoch.parse::<u64>()) {
+                (Some(d), Ok(epoch)) => d.fence(epoch),
+                _ => "INVALID".into(),
+            },
+            ["DURABLE_LOOKUP", epoch] => match (self.durable.as_mut(), epoch.parse::<u64>()) {
+                (Some(d), Ok(epoch)) => d.lookup(epoch),
+                _ => "INVALID".into(),
+            },
+            ["DURABLE_PUMP"] => match (
+                self.durable.as_mut(),
+                frames.recv_timeout(Duration::from_secs(3)),
+            ) {
+                (Some(d), Ok(frame)) => d.receive(frame),
+                _ => "NO_FRAME".into(),
+            },
+            ["DURABLE_CHECK", epoch, request] => {
+                let (Ok(epoch), Ok(request)) = (epoch.parse::<u64>(), request.parse::<u64>())
+                else {
+                    return "INVALID".into();
+                };
+                if request <= self.last_check
+                    || self.pending_check.is_some()
+                    || self.pending_durable_check.is_some()
+                {
+                    return "INVALID".into();
+                }
+                let Some(contact) = self.durable.as_mut().and_then(|d| d.contact(epoch)) else {
+                    return "NO_CONTACT".into();
+                };
+                let payload = Payload::Check {
+                    epoch,
+                    revision: contact.revision,
+                    flow: contact.contact.flow_id.get(),
+                    request,
+                };
+                let result = self.send(&payload, false);
+                if result == "SENT" {
+                    self.pending_durable_check = Some((
+                        request,
+                        epoch,
+                        contact.revision,
+                        contact.contact.flow_id.get(),
+                    ));
+                    self.last_check = request;
+                } else if let Some(durable) = &mut self.durable {
+                    durable.owner_unreachable(epoch);
+                }
+                result
+            }
             ["PEER", addr] => {
                 self.peer = addr.parse().ok();
                 if self.peer.is_some() { "OK" } else { "INVALID" }.into()
+            }
+            ["REAL_UPDATE", seq, rev, flow] if self.id == 1 => {
+                let (Ok(sequence), Ok(revision), Ok(flow)) =
+                    (seq.parse::<u64>(), rev.parse::<u32>(), flow.parse::<u64>())
+                else {
+                    return "INVALID".into();
+                };
+                let Some(flow_id) = NonZeroU64::new(flow) else {
+                    return "INVALID".into();
+                };
+                if sequence == 0 || revision == 0 || self.events.len() >= 16 {
+                    return "INVALID".into();
+                }
+                let uri = "sip:device@client.invalid;transport=ws";
+                let mut registrar = self.registrar.clone();
+                let mut metadata = BTreeMap::new();
+                metadata.insert(
+                    uri.to_owned(),
+                    ksip_registrar::ContactMetadata {
+                        flow_id: Some(flow_id),
+                        ..Default::default()
+                    },
+                );
+                let request = ksip_registrar::Registration {
+                    aor: "sip:alice@lab.invalid".into(),
+                    call_id: "synthetic-cluster".into(),
+                    cseq: revision,
+                    updates: ksip_registrar::Changes::Contacts(vec![
+                        ksip_registrar::ContactUpdate {
+                            uri: uri.into(),
+                            expires: 1000,
+                            q: 1000,
+                            flow: Some(flow.to_string()),
+                        },
+                    ]),
+                };
+                if registrar
+                    .register_with_metadata(
+                        sequence,
+                        "sip:alice@lab.invalid",
+                        request,
+                        metadata,
+                        |_| Ok::<_, ()>(()),
+                    )
+                    .is_err()
+                {
+                    return "REGISTRAR_ERROR".into();
+                }
+                let Ok(snapshot) = registrar.snapshot(sequence, "sip:alice@lab.invalid", None)
+                else {
+                    return "REGISTRAR_ERROR".into();
+                };
+                let contacts = snapshot
+                    .bindings
+                    .into_iter()
+                    .map(|binding| Contact {
+                        uri: binding.binding.uri,
+                        flow_id: binding.metadata.flow_id.expect("native flow"),
+                        expires_at: 1000 + binding.binding.expires_at - sequence,
+                    })
+                    .collect();
+                let reg = Registration {
+                    scope: scope(),
+                    revision: snapshot.revision,
+                    contacts,
+                };
+                let event = RegistrationEvent {
+                    owner: owner(u64::from(self.id), self.epoch),
+                    sequence,
+                    registration: reg.clone(),
+                };
+                match self.cluster.apply(event.clone()) {
+                    Ok(Applied::Applied) => {
+                        self.registrar = registrar;
+                        self.watermark = sequence;
+                        self.latest = Some(reg);
+                        self.events.insert(sequence, event);
+                        self.live = true;
+                        "UPDATED".into()
+                    }
+                    other => format!("UPDATE_{other:?}"),
+                }
             }
             ["UPDATE", seq, rev, flow] => {
                 let (Ok(sequence), Ok(revision), Ok(flow)) =
@@ -802,4 +1004,112 @@ fn authenticated_two_process_reconciliation_and_epoch_restart() {
     assert_eq!(b.command("LOOKUP 2"), "CONTACT 1 1 201");
     a.quit();
     b.quit();
+}
+
+#[test]
+fn durable_two_process_registrar_reconciliation_fails_closed_on_storage_loss() {
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let path = std::env::temp_dir().join(format!("ksip-cluster-durable-{}", std::process::id()));
+    std::fs::create_dir(&path).unwrap();
+    let scratch = Scratch(path);
+    let init = |epoch| format!("DURABLE_INIT {} {epoch}", scratch.0.display());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut a = spawn_node(&listener, 1, 1);
+    let mut b = spawn_node(&listener, 2, 1);
+    assert_ne!(a.child.id(), b.child.id());
+    assert_eq!(a.command(&format!("PEER {}", b.address)), "OK");
+    assert_eq!(b.command(&format!("PEER {}", a.address)), "OK");
+    assert_eq!(b.command(&init(1)), "DURABLE_EMPTY");
+    assert_eq!(b.command("DURABLE_LOOKUP 1"), "LOOKUP_NeedsReconciliation");
+    assert_eq!(a.command("SNAPSHOT"), "SENT");
+    assert_eq!(b.command("DURABLE_PUMP"), "SNAPSHOT_OK");
+    assert_eq!(a.command("REAL_UPDATE 1 1 101"), "UPDATED");
+    assert_eq!(a.command("EVENT 1"), "SENT");
+    assert_eq!(b.command("DURABLE_PUMP"), "EVENT_APPLIED");
+    assert_eq!(b.command("DURABLE_LOOKUP 1"), "CONTACT 1 1 101");
+    assert_eq!(b.command("DURABLE_WRITES"), "2");
+    assert_eq!(a.command("EVENT 1"), "SENT");
+    assert_eq!(b.command("DURABLE_PUMP"), "EVENT_DUPLICATE");
+    assert_eq!(b.command("DURABLE_WRITES"), "2");
+    assert_eq!(a.command("CORRUPT 1"), "SENT");
+    assert_eq!(b.command("DURABLE_PUMP"), "AUTH");
+    assert_eq!(b.command("DURABLE_CHECK 1 1"), "SENT");
+    assert_eq!(a.command("PUMP"), "CHECK_PROCESSED");
+    assert_eq!(b.command("PUMP"), "CHECK_ALLOWED");
+    assert_eq!(a.command("DROP_FLOW"), "DROPPED");
+    assert_eq!(b.command("DURABLE_CHECK 1 2"), "SENT");
+    assert_eq!(a.command("PUMP"), "CHECK_PROCESSED");
+    assert_eq!(b.command("PUMP"), "CHECK_DENIED");
+    assert_eq!(b.command("DURABLE_LOOKUP 1"), "LOOKUP_NeedsReconciliation");
+    assert_eq!(a.command("REAL_UPDATE 2 2 102"), "UPDATED");
+    assert_eq!(a.command("SNAPSHOT"), "SENT");
+    assert_eq!(b.command("DURABLE_PUMP"), "SNAPSHOT_OK");
+    assert_eq!(b.command("DURABLE_FAIL"), "OK");
+    assert_eq!(a.command("REAL_UPDATE 3 3 103"), "UPDATED");
+    assert_eq!(a.command("EVENT 3"), "SENT");
+    assert_eq!(b.command("DURABLE_PUMP"), "STORAGE_FAILED");
+    assert_eq!(b.command("DURABLE_LOOKUP 1"), "LOOKUP_NeedsReconciliation");
+    assert_eq!(b.command("DURABLE_REOPEN"), "OK");
+    assert_eq!(a.command("SNAPSHOT"), "SENT");
+    assert_eq!(b.command("DURABLE_PUMP"), "SNAPSHOT_OK");
+    let prior_epoch_checkpoint = std::fs::read(scratch.0.join("replica.snapshot")).unwrap();
+    b.quit();
+    drop(b);
+    let mut b = spawn_node(&listener, 2, 2);
+    assert_eq!(a.command(&format!("PEER {}", b.address)), "OK");
+    assert_eq!(b.command(&format!("PEER {}", a.address)), "OK");
+    assert_eq!(b.command(&init(1)), "DURABLE_LOADED_UNTRUSTED");
+    assert_eq!(b.command("DURABLE_LOOKUP 1"), "LOOKUP_NeedsReconciliation");
+    assert_eq!(a.command("SNAPSHOT"), "SENT");
+    assert_eq!(b.command("DURABLE_PUMP"), "SNAPSHOT_OK");
+    assert_eq!(b.command("DURABLE_CHECK 1 3"), "SENT");
+    assert_eq!(a.command("PUMP"), "CHECK_PROCESSED");
+    assert_eq!(b.command("PUMP"), "CHECK_ALLOWED");
+    a.quit();
+    drop(a);
+    let mut a = spawn_node(&listener, 1, 2);
+    assert_eq!(a.command(&format!("PEER {}", b.address)), "OK");
+    assert_eq!(b.command(&format!("PEER {}", a.address)), "OK");
+    assert_eq!(a.command("SNAPSHOT"), "SENT");
+    assert_eq!(b.command("DURABLE_PUMP"), "SNAPSHOT_StaleEpoch");
+    assert_eq!(b.command("DURABLE_FENCE 2"), "FENCED");
+    assert_eq!(b.command("DURABLE_LOOKUP 1"), "LOOKUP_StaleEpoch");
+    assert_eq!(b.command("DURABLE_LOOKUP 2"), "LOOKUP_NeedsReconciliation");
+    assert_eq!(a.command("SNAPSHOT"), "SENT");
+    assert_eq!(b.command("DURABLE_PUMP"), "SNAPSHOT_OK");
+    assert_eq!(b.command("DURABLE_LOOKUP 2"), "EMPTY");
+    let stale = seal(
+        1,
+        &Payload::Event {
+            epoch: 1,
+            sequence: 4,
+            revision: 4,
+            flow: Some(104),
+        },
+    );
+    send(b.address, &stale).unwrap();
+    assert_eq!(b.command("DURABLE_PUMP"), "EVENT_StaleEpoch");
+    b.quit();
+    drop(b);
+    let file = scratch.0.join("replica.snapshot");
+    std::fs::write(&file, &prior_epoch_checkpoint).unwrap();
+    let mut b = spawn_node(&listener, 2, 3);
+    assert_eq!(b.command(&init(2)), "DURABLE_STALE");
+    assert_eq!(b.command("DURABLE_LOOKUP 2"), "LOOKUP_NeedsReconciliation");
+    b.quit();
+    drop(b);
+    let mut bytes = std::fs::read(&file).unwrap();
+    bytes[0] ^= 1;
+    std::fs::write(&file, bytes).unwrap();
+    let mut b = spawn_node(&listener, 2, 4);
+    assert_eq!(b.command(&init(2)), "STORAGE_INVALID");
+    assert_eq!(b.command("DURABLE_LOOKUP 2"), "INVALID");
+    b.quit();
+    a.quit();
 }

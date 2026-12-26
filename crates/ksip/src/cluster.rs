@@ -2,6 +2,7 @@
 //! No broker, durable fence, remote delivery, or socket migration is provided.
 use ksip_sip::SipUri;
 use std::{collections::BTreeMap, num::NonZeroU64};
+pub mod reconcile;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Owner {
@@ -126,7 +127,7 @@ impl Default for Limits {
         }
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Stream {
     watermark: u64,
     required_through: u64,
@@ -134,6 +135,7 @@ struct Stream {
     registrations: BTreeMap<Scope, Registration>,
     last_event: Option<RegistrationEvent>,
 }
+#[derive(Clone)]
 struct Node {
     epoch: NonZeroU64,
     active: bool,
@@ -153,6 +155,7 @@ impl std::fmt::Debug for Transaction {
         f.write_str("Transaction([redacted])")
     }
 }
+#[derive(Clone)]
 struct TransactionState {
     handle: Transaction,
     revision: u64,
@@ -161,6 +164,7 @@ struct TransactionState {
 
 /// Caller authenticates all node-control and event sources before invoking this
 /// single-owner object. Epoch admission requires an external fencing authority.
+#[derive(Clone)]
 pub struct Cluster {
     local: Owner,
     limits: Limits,
