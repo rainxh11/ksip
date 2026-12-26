@@ -57,6 +57,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .as_deref()
         .map(ksip_config::Config::load)
         .transpose()?;
+    #[cfg(not(feature = "browser-edge"))]
+    if config.as_ref().is_some_and(|c| c.websocket.is_some()) {
+        return Err("native websocket listeners require browser-edge".into());
+    }
     let address = listen
         .or_else(|| config.as_ref().map(|c| c.listen))
         .unwrap_or("0.0.0.0:5060".parse()?);
@@ -260,11 +264,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         )?),
         None => None,
     };
-    // Start stream listeners only after all other fallible server initialization.
+    // Allocate reliable flow IDs once per server, across all listener types.
+    let flow_ids = Arc::new(std::sync::atomic::AtomicU64::new(1));
     let (stream_servers, stream_input) = match config.as_ref().and_then(|c| c.stream.as_ref()) {
         Some(stream) if engine.is_some() && config.as_ref().is_some_and(|c| c.proxy.is_some()) => {
-            let (servers, input) =
-                ksip::stream::StreamServers::start_proxy(stream, Arc::clone(&stopping))?;
+            let (servers, input) = ksip::stream::StreamServers::start_proxy_with_ids(
+                stream,
+                Arc::clone(&stopping),
+                Arc::clone(&flow_ids),
+            )?;
             (Some(servers), Some(input))
         }
         Some(stream) => (
@@ -298,6 +306,25 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         socket,
         route_uri,
         pool,
+    #[cfg(feature = "browser-edge")]
+    let web = match config.as_ref().and_then(|c| c.websocket.as_ref()) {
+        None => None,
+        Some(settings) => {
+            match ksip::ws_access::WebSocketServers::start(settings, stopping.clone(), flow_ids) {
+                Ok(listeners) => Some(WebListeners {
+                    listeners,
+                    flows: Default::default(),
+                }),
+                Err(error) => {
+                    stopping.store(true, Ordering::Release);
+                    if let Some(servers) = stream_servers {
+                        servers.join();
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
+    };
         engine,
         proxy_workers,
         generations,
@@ -332,6 +359,8 @@ struct LoopState {
     route_uri: Option<String>,
     pool: Option<WorkerPool>,
     engine: Option<ksip_transaction::Engine>,
+        #[cfg(feature = "browser-edge")]
+        web,
     proxy_workers: Option<proxy::Workers>,
     generations: Option<Manager>,
     reload: Option<crate::reload::Controller>,
@@ -369,6 +398,8 @@ fn service_reload(state: &mut LoopState) {
 }
 fn service_timers(state: &mut LoopState) {
     if let (Some(engine), Some(workers), Some(generations)) = (
+    #[cfg(feature = "browser-edge")]
+    web: Option<WebListeners>,
         state.engine.as_mut(),
         state.proxy_workers.as_ref(),
         state.generations.as_ref(),
@@ -923,6 +954,63 @@ fn ingress_loop(state: &mut LoopState) {
             socket,
             route_uri,
             pool,
+#[cfg(feature = "browser-edge")]
+struct WebListeners {
+    listeners: ksip::ws_access::WebSocketServers,
+    flows: ksip::ws_access::Registry,
+}
+
+/// Consume only a bounded batch before returning control to native timers.
+/// Closed events are best effort, so always reap failed flows as well.
+#[cfg(feature = "browser-edge")]
+fn service_web(state: &mut LoopState) {
+    use ksip::ws_access::Incoming;
+    let (Some(web), Some(registrar)) = (&mut state.web, &mut state.registrar) else {
+        return;
+    };
+    let now = state.clock_start.elapsed().as_secs();
+    for id in web.flows.reap() {
+        let _ = registrar.disconnect_flow(id, now);
+    }
+    for _ in 0..32 {
+        let Some(event) = web.listeners.try_recv() else {
+            break;
+        };
+        let Some(incoming) = web.flows.ingest(event) else {
+            continue;
+        };
+        let (id, response) = match incoming {
+            Incoming::Disconnected { id } => {
+                let _ = registrar.disconnect_flow(id, now);
+                continue;
+            }
+            Incoming::LocalOptions { id, message } => (id, process_message(&message).response),
+            Incoming::Register {
+                id,
+                peer,
+                secure,
+                alive,
+                message,
+            } => {
+                state.registrar_received = state.registrar_received.saturating_add(1);
+                let flow = registration::Flow {
+                    id,
+                    peer,
+                    secure,
+                    alive,
+                };
+                let reply = registrar.handle_flow(&message, &message.serialize(), &flow, now);
+                (id, reply.map(|r| r.response))
+            }
+        };
+        if let Some(bytes) = response
+            && web.flows.send(id, bytes).is_err()
+        {
+            state.registrar_send_errors = state.registrar_send_errors.saturating_add(1);
+        }
+    }
+}
+
             engine,
             proxy_workers,
             generations,
@@ -1038,6 +1126,8 @@ fn ingress_loop(state: &mut LoopState) {
                         engine,
                         dispatch,
                         socket,
+        #[cfg(feature = "browser-edge")]
+        service_web(state);
                         outcome.actions,
                         now,
                         proxy_send_errors,
@@ -1408,6 +1498,8 @@ fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
 }
 fn elapsed_ms(start: Instant) -> u64 {
     start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+        #[cfg(feature = "browser-edge")]
+        web,
 }
 fn recover_or_fail(
     engine: &mut ksip_transaction::Engine,
@@ -1440,6 +1532,10 @@ fn recover_or_fail(
     else {
         return failure(engine);
     };
+    #[cfg(feature = "browser-edge")]
+    if let Some(web) = web {
+        web.listeners.join();
+    }
     let generation_id = result.generation.id;
     let queued_at = Instant::now();
     let job = proxy::Job {
