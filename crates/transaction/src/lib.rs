@@ -3,6 +3,7 @@
 use ksip_sip::{Message, ParseLimits, StartLine};
 use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
+pub mod deferred;
 mod fork;
 use fork::ForkGroup;
 
