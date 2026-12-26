@@ -32,6 +32,7 @@ pub struct Coordinator {
     identities: HashMap<Identity, Session>,
     pending: HashMap<Identity, Arc<AtomicBool>>,
     fenced: HashSet<Branch>,
+    unsent_branches: HashMap<Branch, (u64, u64)>,
     max_sessions: usize,
     fork_mode: bool,
     webrtc: Option<webrtc_bridge::Bridge>,
@@ -68,6 +69,7 @@ impl Coordinator {
             identities: HashMap::new(),
             pending: HashMap::new(),
             fenced: HashSet::new(),
+            unsent_branches: HashMap::new(),
             max_sessions: config.max_sessions,
             fork_mode,
             webrtc: None,
@@ -174,7 +176,7 @@ impl Coordinator {
         let session = Session::Plain(request.call_id.clone(), request.from_tag.clone());
         self.check_identity(identity, &session)?;
         if !self.sessions.contains(&request.call_id, &request.from_tag)
-            && self.sessions.len() + self.branches.len() >= self.max_sessions
+            && self.used_slots() >= self.max_sessions
         {
             return Err(Error::Capacity);
         }
@@ -252,6 +254,18 @@ impl Coordinator {
         {
             return Err(Error::Conflict);
         }
+        let key = (
+            work.call_id.clone(),
+            work.from_tag.clone(),
+            work.relay_branch.clone(),
+        );
+        if let Some(identity) = self.unsent_branches.get(&key) {
+            if *identity != (work.id.0, work.generation) {
+                return Err(Error::Conflict);
+            }
+            self.unsent_branches.remove(&key);
+            return Ok(Vec::new());
+        }
         if !self.seal_branch(&work.call_id, &work.from_tag, &work.relay_branch) {
             return Err(Error::Invalid);
         }
@@ -276,6 +290,9 @@ impl Coordinator {
             request.from_tag.clone(),
             branch.to_owned(),
         );
+        if self.unsent_branches.contains_key(&key) {
+            return Err(Error::Conflict);
+        }
         if request.action != Action::Delete && self.fenced.contains(&key) && !allow_fenced {
             return Err(Error::Conflict);
         }
@@ -284,7 +301,7 @@ impl Coordinator {
         if !self
             .branches
             .contains(&request.call_id, &request.from_tag, branch)
-            && self.sessions.len() + self.branches.len() >= self.max_sessions
+            && self.used_slots() >= self.max_sessions
         {
             return Err(Error::Capacity);
         }
@@ -293,6 +310,10 @@ impl Coordinator {
             None => self.branches.begin(branch, request)?,
         };
         Ok(self.start(identity, session, begin))
+    }
+
+    fn used_slots(&self) -> usize {
+        self.sessions.len() + self.branches.len() + self.unsent_branches.len()
     }
 
     fn check_identity(&self, identity: Identity, session: &Session) -> Result<(), Error> {
@@ -410,7 +431,12 @@ impl Coordinator {
                         || (completion.action == Action::Offer && unsent))
                         && self.branches.forget(&call_id, &from_tag, &branch)
                     {
-                        self.fenced.remove(&(call_id, from_tag, branch));
+                        let key = (call_id, from_tag, branch);
+                        self.fenced.remove(&key);
+                        if self.fork_mode && completion.action == Action::Offer && unsent {
+                            self.unsent_branches
+                                .insert(key, (completion.id, completion.generation));
+                        }
                     }
                 }
             }
@@ -660,6 +686,78 @@ mod tests {
         assert!(completions[0].result.is_err());
         assert!(coordinator.branches.is_empty());
         assert_eq!(coordinator.sessions.len(), 1);
+    }
+
+    #[test]
+    fn definitely_unsent_fork_tombstone_is_bounded_and_not_forgeable() {
+        let mut coordinator = Coordinator::new_fork(settings()).unwrap();
+        coordinator.max_sessions = 1;
+        coordinator.worker.outstanding = CAPACITY;
+        let result = coordinator
+            .begin_branch("branch", offer(1, "fork"))
+            .unwrap();
+        assert_eq!(result.len(), 1);
+        assert!(result[0].result.is_err());
+        assert!(coordinator.branches.is_empty());
+        assert_eq!(coordinator.unsent_branches.len(), 1);
+        assert!(matches!(
+            coordinator.begin_branch("branch", offer(1, "fork")),
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(
+            coordinator.begin(offer(2, "other")),
+            Err(Error::Capacity)
+        ));
+        let engine = ksip_transaction::Engine::new(ksip_transaction::Config {
+            advertised: "127.0.0.1:5060".parse().unwrap(),
+            trusted_ingress: "127.0.0.1:5061".parse().unwrap(),
+            upstream: "127.0.0.1:5070".parse().unwrap(),
+            alternate: None,
+            domain: "sip.lab.invalid".into(),
+            target_domain: "asterisk-a.invalid".into(),
+            max_transactions: 8,
+        });
+        let work = ksip_transaction::MediaWork {
+            id: ksip_transaction::TransactionId(1),
+            revision: 2,
+            generation: 1,
+            phase: ksip_transaction::MediaPhase::Delete,
+            call_id: "fork".into(),
+            from_tag: "caller".into(),
+            relay_branch: "branch".into(),
+            seal_branch: true,
+            to_tag: None,
+            sdp: Vec::new(),
+            source_ip: "172.29.92.20".parse().unwrap(),
+        };
+        assert!(matches!(
+            coordinator.begin_native(&engine, &work, 0),
+            Err(Error::Conflict)
+        ));
+        assert_eq!(coordinator.unsent_branches.len(), 1);
+    }
+
+    #[test]
+    fn uncertain_fork_completion_stays_in_its_journal() {
+        let mut coordinator = Coordinator::new_fork(settings()).unwrap();
+        let Begin::Dispatch(job) = coordinator
+            .branches
+            .begin("branch", offer(1, "fork"))
+            .unwrap()
+        else {
+            panic!()
+        };
+        coordinator.identities.insert(
+            (1, 1, 1, Action::Offer),
+            Session::Branch(("fork".into(), "caller".into(), "branch".into())),
+        );
+        assert_eq!(coordinator.finish(Client::fail_unsent(job), false).len(), 1);
+        assert_eq!(coordinator.branches.len(), 1);
+        assert!(coordinator.unsent_branches.is_empty());
+        assert!(matches!(
+            coordinator.branches.begin("branch", offer(2, "fork")),
+            Err(Error::Conflict)
+        ));
     }
 
     #[test]
