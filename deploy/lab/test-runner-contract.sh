@@ -17,7 +17,7 @@ case "$1 $2" in
 esac
 SH
 chmod 755 bin/docker
-for suite in basic media deferred cluster reference fault load; do
+for suite in basic media deferred cluster reference fault load services; do
     cat > "deploy/lab/suites/$suite.sh" <<'SH'
 #!/bin/sh
 set -eu
@@ -50,6 +50,9 @@ first=$(awk '/^Evidence /{print $2}' driver.log)
 run 0 --suite load
 [ "$(cat attempts)" = load ]
 grep -qx 'load 0' "$(awk '/^Evidence /{print $2}' driver.log)/results"
+: > attempts
+run 0 --suite services
+[ "$(cat attempts)" = services ]
 : > attempts
 export FAIL_CASE=deferred
 run 23 --suite all

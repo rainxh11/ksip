@@ -48,6 +48,18 @@ while the other suites use Compose. This command does not exercise the
 private mobile application, production service failover across machines
 or the separate instrumented Forge race fixtures.
 
+## REST and database adapters
+
+Run `sh deploy/lab/run-tests.sh --suite services` separately with
+`artifacts/services.wasm` and the same release. Reserve 172.29.89.0/24.
+This opt-in suite uses the [named-service fixtures](../../lab/services/README.md).
+It verifies allow and deny decisions, read-only roles and HTTP 503 responses
+during actual PostgreSQL and MariaDB outages. It then restores both databases,
+resets adapter counters and requires all 12 SIP checks, service evidence,
+a packet capture and a JUnit report. The test removes its project, data
+volumes and temporary probe image. The SQL clients run in fixed adapters.
+The guest has no database credentials or ambient network access.
+
 ## Low-rate SIPp baseline
 
 Run `sh deploy/lab/run-tests.sh --suite load` separately. The six release

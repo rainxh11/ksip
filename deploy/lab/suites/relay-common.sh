@@ -8,7 +8,9 @@ case "$KSIP_LAB_OUTPUT" in /*) ;; *) echo 'Output must be absolute' >&2; exit 2;
 case "$COMPOSE_PROJECT_NAME" in ksip-*) ;; *) echo 'Expected a ksip- project' >&2; exit 2;; esac
 case "$COMPOSE_PROJECT_NAME" in *[!a-z0-9_-]*) echo 'Invalid project name' >&2; exit 2;; esac
 [ -d "$KSIP_LAB_OUTPUT" ] && [ -z "$(ls -A "$KSIP_LAB_OUTPUT")" ] || { echo 'Output must be an empty directory' >&2; exit 2; }
-[ -s artifacts/proxy.wasm ] || { echo 'Missing artifacts/proxy.wasm' >&2; exit 2; }
+component=artifacts/proxy.wasm
+if [ "$suite" = services ]; then component=artifacts/services.wasm; fi
+[ -s "$component" ] || { echo "Missing $component" >&2; exit 2; }
 for resource in container network volume; do
     flag=-q
     [ "$resource" != container ] || flag=-aq
@@ -62,9 +64,13 @@ p = Path('/artifacts')
 required = {
     'media': {'capture-ready', 'readiness', 'sipp-answer', 'sipp-reject', 'sipp-cancel', 'bidirectional-rtp-and-retransmit', 'rejected-refresh-downstream-isolation', 'capture-and-ng-lifecycle'},
     'fault': {'ready', 'retransmit', 'cancel', 'race', 'timeout'},
+    'services': {'ready', 'allow-100', 'allow-101', 'allow-102', 'deny-103', 'deny-104',
+                 'deny-105', 'pending-cancel-106-and-options', 'timeout-107',
+                 'service-error-108', 'malformed-proposal-109', 'service-and-signaling-evidence'},
 }[sys.argv[1]]
 files = {'media': ('junit.xml', 'capture-summary.json', 'relay.pcap', 'asterisk.pcap'),
-         'fault': ('junit.xml', 'upstream.pcap')}[sys.argv[1]]
+         'fault': ('junit.xml', 'upstream.pcap'),
+         'services': ('junit.xml', 'upstream.pcap', 'evidence.json')}[sys.argv[1]]
 try:
     rows = json.loads((p / 'results.json').read_text())
     assert len(rows) == len(required) and {r['name'] for r in rows} == required
