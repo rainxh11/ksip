@@ -184,6 +184,117 @@ fn cancel_fences_both_unsent_offers_before_sealed_cleanup() {
 }
 
 #[test]
+fn timed_out_and_failed_offers_are_fenced_and_aggregated() {
+    for timeout in [false, true] {
+        let ingress = addr("127.0.0.1:5061");
+        let mut engine = Engine::new(Config {
+            advertised: addr("127.0.0.1:5060"),
+            trusted_ingress: ingress,
+            upstream: addr("127.0.0.1:5070"),
+            alternate: Some(addr("127.0.0.1:5071")),
+            domain: "sip.lab.invalid".into(),
+            target_domain: "asterisk-a.invalid".into(),
+            max_transactions: 8,
+        });
+        let invite = parse(
+            "INVITE sip:111@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-timeout\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:111@sip.lab.invalid>\r\nCall-ID: media-timeout\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\nContact: <sip:a@client.invalid>\r\nContent-Length: 0\r\n\r\n",
+        );
+        let incoming = engine.receive(with_body(invite, &body("10.2.0.4")), ingress, 0);
+        let (id, revision) = incoming
+            .actions
+            .iter()
+            .find_map(|action| match action {
+                Action::Route { id, revision, .. } => Some((*id, *revision)),
+                _ => None,
+            })
+            .unwrap();
+        engine.media_enabled = true;
+        let staged =
+            engine.fork_start_admitted(id, revision, "sip:111@asterisk-a.invalid".into(), true, 1);
+        let offers: Vec<_> = staged
+            .iter()
+            .filter_map(|action| match action {
+                Action::Media(work) => Some(work.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(offers.len(), 2);
+        let mut actions = Vec::new();
+        if timeout {
+            actions.extend(engine.tick(2001));
+        } else {
+            let first = &offers[0];
+            let result = engine.complete_media(
+                first.id,
+                first.revision,
+                first.generation,
+                first.phase,
+                Err(()),
+                2,
+            );
+            assert!(
+                !result
+                    .iter()
+                    .any(|action| matches!(action, Action::Send { peer, .. } if *peer == ingress))
+            );
+            actions.extend(result);
+            let second = &offers[1];
+            actions.extend(engine.complete_media(
+                second.id,
+                second.revision,
+                second.generation,
+                second.phase,
+                Err(()),
+                3,
+            ));
+        }
+        let cleanups: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Media(work) if work.phase == MediaPhase::Delete => Some(work),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(cleanups.len(), 2);
+        assert!(
+            cleanups
+                .iter()
+                .all(|work| work.seal_branch && engine.media_unsent_fork_cleanup_current(work))
+        );
+        let statuses: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Send { bytes, .. } => {
+                    Message::parse_datagram(bytes, &ksip_sip::ParseLimits::default())
+                        .ok()
+                        .and_then(|message| match message.start_line() {
+                            StartLine::Response { status, .. } => Some(*status),
+                            _ => None,
+                        })
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(statuses, vec![if timeout { 504 } else { 500 }]);
+        for offer in offers {
+            assert!(!engine.media_work_current(&offer, 2001));
+            assert!(
+                engine
+                    .complete_media(
+                        offer.id,
+                        offer.revision,
+                        offer.generation,
+                        offer.phase,
+                        Ok(body("10.2.0.12")),
+                        2002
+                    )
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
 fn distinct_branches_complete_answers_without_staling_each_other() {
     let ingress = addr("127.0.0.1:5061");
     let mut engine = Engine::new(Config {

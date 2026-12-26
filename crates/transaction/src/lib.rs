@@ -1086,6 +1086,8 @@ impl Engine {
         result: Result<Vec<u8>, ()>,
         now: u64,
     ) -> Vec<Action> {
+        let fork_offer =
+            phase == MediaPhase::Offer && self.forks.iter().any(|group| group.contains(id));
         let Some(tx) = self
             .transactions
             .iter_mut()
@@ -1147,6 +1149,11 @@ impl Engine {
             return actions;
         }
         tx.media_failed = true;
+        if fork_offer {
+            // The staged INVITE was never emitted, even if the relay result is
+            // indeterminate. Its exact branch can be sealed before deletion.
+            tx.forwarded = None;
+        }
         let mut actions = vec![Action::MediaFailure {
             id,
             revision: tx.revision,
@@ -1163,13 +1170,26 @@ impl Engine {
                 actions.push(Action::Send { peer, bytes });
             }
             if !tx.media_deleted
-                && let Some(delete) = media_work(tx, MediaPhase::Delete, &tx.original, tx.source)
+                && let Some(Action::Media(mut delete)) =
+                    media_work(tx, MediaPhase::Delete, &tx.original, tx.source)
             {
                 tx.media_deleted = true;
-                actions.push(delete);
+                delete.seal_branch = fork_offer;
+                actions.push(Action::Media(delete));
             }
         } else {
             tx.cached = None;
+        }
+        if fork_offer
+            && let Some(position) = actions
+                .iter()
+                .position(|action| matches!(action, Action::Send { .. }))
+        {
+            let response = actions.remove(position);
+            actions.extend(
+                self.fork_response(id, 500, handled(vec![response]), now)
+                    .actions,
+            );
         }
         actions
     }
@@ -3151,14 +3171,21 @@ impl Engine {
                         tx.deadline = now.saturating_add(LIFETIME);
                         tx.server_retransmit =
                             (!tx.source_reliable).then_some(now.saturating_add(T1));
-                        actions.push(Action::Send { peer, bytes });
+                        if group.is_some_and(|g| !g.complete && !g.terminal(tx.id)) {
+                            tx.forwarded = None;
+                            tx.server_retransmit = None;
+                            timeouts.push((tx.id, peer, bytes, 504));
+                        } else {
+                            actions.push(Action::Send { peer, bytes });
+                        }
                     }
                     if !tx.media_deleted
-                        && let Some(delete) =
+                        && let Some(Action::Media(mut delete)) =
                             media_work(tx, MediaPhase::Delete, &tx.original, tx.source)
                     {
                         tx.media_deleted = true;
-                        actions.push(delete);
+                        delete.seal_branch = group.is_some() && tx.forwarded.is_none();
+                        actions.push(Action::Media(delete));
                     }
                 } else {
                     tx.cached = None;
@@ -3228,7 +3255,7 @@ impl Engine {
                                 (!tx.source_reliable).then_some(now.saturating_add(T1));
                         }
                         if group.is_some_and(|g| !g.complete && !g.terminal(tx.id)) {
-                            timeouts.push((tx.id, peer, bytes));
+                            timeouts.push((tx.id, peer, bytes, 408));
                         } else {
                             actions.push(Action::Send { peer, bytes });
                         }
@@ -3284,11 +3311,11 @@ impl Engine {
                 dialog.terminating = false;
             }
         }
-        for (id, source, bytes) in timeouts {
+        for (id, source, bytes, status) in timeouts {
             actions.extend(
                 self.fork_response(
                     id,
-                    408,
+                    status,
                     handled(vec![Action::Send {
                         peer: source,
                         bytes,
