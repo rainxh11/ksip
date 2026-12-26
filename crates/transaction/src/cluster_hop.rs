@@ -2,7 +2,7 @@
 //! The host authenticates the fixed IPC peer and serializes registrar rechecks.
 use super::{
     Action, Engine, Key, Outcome, RegisteredAdmission, RouteDecision, TransactionId, flow, handled,
-    send,
+    local, send,
 };
 use ksip_sip::{Message, StartLine};
 use std::net::{IpAddr, SocketAddr};
@@ -81,10 +81,69 @@ struct Entry {
     call_id: String,
     identity: Identity,
 }
+/// Host-verified offline destination and the current authenticated source revision.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OfflineIdentity {
+    owner_node: u64,
+    owner_epoch: u64,
+    tenant: String,
+    aor: String,
+    source_revision: u64,
+    destination_revision: u64,
+}
+impl OfflineIdentity {
+    pub fn new(
+        owner_node: u64,
+        owner_epoch: u64,
+        tenant: &str,
+        aor: &str,
+        source_revision: u64,
+        destination_revision: u64,
+    ) -> Option<Self> {
+        if source_revision == 0 {
+            return None;
+        }
+        let checked = Identity::new(
+            owner_node,
+            owner_epoch,
+            tenant,
+            aor,
+            destination_revision,
+            1,
+        )?;
+        Some(Self {
+            owner_node,
+            owner_epoch,
+            tenant: checked.tenant,
+            aor: checked.aor,
+            source_revision,
+            destination_revision,
+        })
+    }
+}
+#[derive(Clone)]
+struct Wait {
+    id: TransactionId,
+    revision: u64,
+    generation: u64,
+    deadline: u64,
+    guest_uri: String,
+    admission: RegisteredAdmission,
+    offline: OfflineIdentity,
+}
+/// The host publishes the wait before dispatching these native effects.
+pub struct ClusterWait {
+    pub revision: u64,
+    pub generation: u64,
+    pub deadline: u64,
+    pub actions: Vec<Action>,
+}
 pub(crate) struct State {
     owner: bool,
     peer: SocketAddr,
     entries: Vec<Entry>,
+    waits: Vec<Wait>,
+    wait_clock: u64,
 }
 impl State {
     pub(crate) fn reject_raw(&self, peer: SocketAddr) -> bool {
@@ -158,6 +217,8 @@ impl Engine {
             owner,
             peer,
             entries: Vec::new(),
+            waits: Vec::new(),
+            wait_clock: 0,
         });
         true
     }
@@ -185,6 +246,257 @@ impl Engine {
             .iter()
             .find(|entry| entry.call_id == call_id)
             .map(|entry| entry.identity.clone())
+    }
+
+    /// Install a bounded wait after the host has verified offline state and
+    /// source registration. Call the expiry method before packets and timers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn park_cluster_registered(
+        &mut self,
+        id: TransactionId,
+        revision: u64,
+        guest_uri: &str,
+        admission: &RegisteredAdmission,
+        offline: OfflineIdentity,
+        now: u64,
+        wait_ms: u64,
+    ) -> Option<ClusterWait> {
+        if !(1..=10_000).contains(&wait_ms) {
+            return None;
+        }
+        let state = self.cluster_hop.as_ref().filter(|state| !state.owner)?;
+        if now < state.wait_clock
+            || state.waits.len() >= self.config.max_transactions
+            || state.waits.iter().any(|wait| wait.id == id)
+        {
+            return None;
+        }
+        let tx = self.transactions.iter_mut().find(|tx| {
+            tx.id == id
+                && tx.revision == revision
+                && tx.key.method == "INVITE"
+                && tx.admission.as_ref() == Some(admission)
+                && tx.received_proof.is_none()
+                && tx.forwarded.is_none()
+                && tx.last_status.is_none()
+                && tx.operation_deadline.is_none()
+                && !tx.operation_attempted
+                && !tx.relay_attempted
+                && !tx.cancel_pending
+                && !tx.reserved
+                && now < tx.deadline
+        })?;
+        if offline.aor != admission.recipient_aor
+            || tx.source == state.peer
+            || tx.original.header_values("record-route").next().is_some()
+            || tx.original.header_values("via").count() != 1
+            || tx
+                .original
+                .header_values("via")
+                .any(|via| via.contains(','))
+            || !tx
+                .original
+                .location_invite(&self.config.domain, tx.source)
+                .ok()
+                .is_some_and(|fields| {
+                    fields.source_aor == admission.source_aor
+                        && fields.caller_contact_uri == admission.source_contact
+                        && fields.recipient_aor == admission.recipient_aor
+                        && ksip_sip::valid_location_target(guest_uri, fields.recipient_user)
+                })
+        {
+            return None;
+        }
+        let deadline = now.checked_add(wait_ms)?.min(tx.deadline.checked_sub(1)?);
+        if deadline <= now {
+            return None;
+        }
+        let fallback_deadline = deadline.checked_add(super::LIFETIME)?;
+        let next = tx.revision.checked_add(1)?;
+        let Action::Send { peer, bytes } = local(&tx.original, tx.source, 180, "Ringing")? else {
+            return None;
+        };
+        let generation = tx.generation;
+        tx.cached = Some(bytes.clone());
+        tx.last_status = Some(180);
+        tx.operation_attempted = true;
+        tx.deadline = fallback_deadline;
+        tx.revision = next;
+        let state = self.cluster_hop.as_mut()?;
+        state.wait_clock = now;
+        state.waits.push(Wait {
+            id,
+            revision: next,
+            generation,
+            deadline,
+            guest_uri: guest_uri.to_owned(),
+            admission: admission.clone(),
+            offline,
+        });
+        Some(ClusterWait {
+            revision: next,
+            generation,
+            deadline,
+            actions: vec![Action::Send { peer, bytes }],
+        })
+    }
+
+    /// A wait is live only while its original native transaction still owns it.
+    pub fn cluster_wait_pending(&self, id: TransactionId, revision: u64, now: u64) -> bool {
+        let Some(state) = self.cluster_hop.as_ref().filter(|state| !state.owner) else {
+            return false;
+        };
+        if now < state.wait_clock {
+            return false;
+        }
+        let Some(wait) = state
+            .waits
+            .iter()
+            .find(|wait| wait.id == id && wait.revision == revision && now < wait.deadline)
+        else {
+            return false;
+        };
+        self.transactions.iter().any(|tx| {
+            tx.id == id
+                && tx.revision == revision
+                && tx.generation == wait.generation
+                && tx.admission.as_ref() == Some(&wait.admission)
+                && tx.forwarded.is_none()
+                && tx.last_status == Some(180)
+                && !tx.cancel_pending
+                && now < tx.deadline
+        })
+    }
+
+    /// Expire waits at or after their deadline and collect cancelled/terminal
+    /// waits. Invoke on the owner loop before processing packets or native tick.
+    /// It is a no-op when no replica cluster profile is enabled.
+    pub fn expire_cluster_waits(&mut self, now: u64) -> Vec<Action> {
+        let Some(mut state) = self.cluster_hop.take() else {
+            return vec![];
+        };
+        if state.owner {
+            self.cluster_hop = Some(state);
+            return vec![];
+        }
+        if now < state.wait_clock {
+            self.cluster_hop = Some(state);
+            return vec![];
+        }
+        state.wait_clock = now;
+        let mut actions = Vec::new();
+        state.waits.retain(|wait| {
+            let Some(tx) = self.transactions.iter_mut().find(|tx| {
+                tx.id == wait.id
+                    && tx.revision == wait.revision
+                    && tx.generation == wait.generation
+                    && tx.admission.as_ref() == Some(&wait.admission)
+                    && tx.forwarded.is_none()
+                    && tx.last_status == Some(180)
+                    && !tx.cancel_pending
+            }) else {
+                return false;
+            };
+            if now < wait.deadline {
+                return true;
+            }
+            if let Some(Action::Send { peer, bytes }) =
+                local(&tx.original, tx.source, 480, "Temporarily Unavailable")
+            {
+                tx.cached = Some(bytes.clone());
+                tx.last_status = Some(480);
+                tx.deadline = now.saturating_add(super::LIFETIME);
+                tx.server_retransmit =
+                    (!tx.source_reliable).then_some(now.saturating_add(super::T1));
+                tx.revision = tx.revision.saturating_add(1);
+                actions.push(Action::Send { peer, bytes });
+            }
+            false
+        });
+        self.cluster_hop = Some(state);
+        actions
+    }
+
+    /// Resume only after the host rechecks the same source and a newer live
+    /// owner binding in the same serialized turn. No guest or I/O runs here.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_cluster_wait(
+        &mut self,
+        id: TransactionId,
+        revision: u64,
+        current_source_revision: u64,
+        current_admission: &RegisteredAdmission,
+        identity: Identity,
+        remote_contact: &str,
+        now: u64,
+    ) -> Vec<Action> {
+        let Some(state) = self.cluster_hop.as_mut().filter(|state| !state.owner) else {
+            return vec![];
+        };
+        if now < state.wait_clock {
+            return vec![];
+        }
+        state.wait_clock = now;
+        if !self.cluster_wait_pending(id, revision, now) {
+            return vec![];
+        }
+        let Some(wait) = self
+            .cluster_hop
+            .as_ref()
+            .and_then(|state| {
+                state
+                    .waits
+                    .iter()
+                    .find(|wait| wait.id == id && wait.revision == revision)
+            })
+            .cloned()
+        else {
+            return vec![];
+        };
+        if current_source_revision != wait.offline.source_revision
+            || current_admission != &wait.admission
+            || identity.owner_node != wait.offline.owner_node
+            || identity.owner_epoch != wait.offline.owner_epoch
+            || identity.tenant != wait.offline.tenant
+            || identity.aor != wait.offline.aor
+            || identity.revision <= wait.offline.destination_revision
+        {
+            return vec![];
+        }
+        let Some(tx) = self
+            .transactions
+            .iter_mut()
+            .find(|tx| tx.id == id && tx.revision == revision)
+        else {
+            return vec![];
+        };
+        tx.last_status = None;
+        let actions = self.complete_cluster_replica(
+            id,
+            revision,
+            &wait.guest_uri,
+            current_admission,
+            identity,
+            remote_contact,
+            now,
+        );
+        let terminal = self
+            .transactions
+            .iter()
+            .find(|tx| tx.id == id)
+            .is_none_or(|tx| tx.forwarded.is_some() || tx.last_status.is_some());
+        if terminal {
+            if let Some(state) = self.cluster_hop.as_mut() {
+                state.waits.retain(|w| w.id != id);
+            }
+        } else if let Some(tx) = self
+            .transactions
+            .iter_mut()
+            .find(|tx| tx.id == id && tx.revision == revision)
+        {
+            tx.last_status = Some(180);
+        }
+        actions
     }
 
     /// Complete a replica's already-admitted local transaction only after the
