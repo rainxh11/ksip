@@ -1,0 +1,36 @@
+package ksip:deferred@0.1.0;
+
+/// Optional extension of the routing world for one selected mobile binding.
+/// The host validates both normal routing grants independently.
+interface policy {
+    record admission {
+        generation: u64,
+        request-uri: string,
+        revision: u64,
+        registration-revision: u64,
+    }
+    /// Opaque application state, at most 256 bytes. No native handles.
+    record continuation {
+        schema: u32,
+        state: list<u8>,
+    }
+    enum trigger { wake, registration }
+    record registration-event {
+        generation: u64,
+        request-uri: string,
+        revision: u64,
+        registration-revision: u64,
+        cause: trigger,
+        remaining-ms: u32,
+        saved: continuation,
+    }
+    enum resolution { append, deny }
+    /// None refuses the wait. Schema must match the pinned initialization.
+    admit: func(input: admission) -> option<continuation>;
+    /// Append can only authorize the one binding revalidated by the host.
+    resume: func(input: registration-event) -> resolution;
+}
+
+world deferred-policy {
+    export policy;
+}
