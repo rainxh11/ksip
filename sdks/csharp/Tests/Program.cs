@@ -14,17 +14,20 @@ foreach (var (uri, target) in new[] {
     ("sip:101@sip.lab.invalid", "sip:101@asterisk-a.invalid"),
     ("sip:102@sip.lab.invalid", "sip:102@asterisk-a.invalid"),
     ("sip:110@sip.lab.invalid", "sip:110@serial.invalid"),
-    ("sip:111@sip.lab.invalid", "sip:111@parallel.invalid") })
+    ("sip:111@sip.lab.invalid", "sip:111@parallel.invalid"),
+    ("sip:112@sip.lab.invalid", "sip:112@redirect.invalid") })
     Check(Router.RouteProxyLab("INVITE", uri) == new Relay(target), uri);
 Check(Router.RouteProxyLab("OPTIONS", "sip:health@sip.lab.invalid") == new Respond(new Reply(200, "OK")), "lab OPTIONS");
 foreach (var (method, uri) in new[] {
     ("INVITE", "sip:100@other.invalid"), ("INVITE", "sip:103@sip.lab.invalid"),
     ("INVITE", "sip:111@sip.lab.invalid;transport=udp"),
+    ("INVITE", "sip:112@sip.lab.invalid;transport=udp"),
+    ("INVITE", "sip:112@other.invalid"), ("BYE", "sip:112@sip.lab.invalid"),
     ("INVITE", "sip:100@sip.lab.invalid\r\nX: bad"),
     ("BYE", "sip:100@sip.lab.invalid"), ("invite", "sip:100@sip.lab.invalid"),
     ("TRAP", "sip:100@sip.lab.invalid") })
     Check(Router.RouteProxyLab(method, uri) == new Respond(new Reply(403, "Forbidden")), $"denial: {method} {uri}");
-Console.WriteLine("native mock tests: legacy, errors, five relay routes, OPTIONS and seven denials passed");
+Console.WriteLine("native mock tests: legacy, errors, six relay routes, OPTIONS and ten denials passed");
 
 sealed record MockRequest(string Value) : IRequest { public string Method() => Value; }
 sealed class FailingRequest : IRequest { public string Method() => throw new InvalidOperationException("unavailable"); }

@@ -33,6 +33,7 @@ public static class Router
                 "sip:102@sip.lab.invalid" => "sip:102@asterisk-a.invalid",
                 "sip:110@sip.lab.invalid" => "sip:110@serial.invalid",
                 "sip:111@sip.lab.invalid" => "sip:111@parallel.invalid",
+                "sip:112@sip.lab.invalid" => "sip:112@redirect.invalid",
                 _ => null
             };
             if (target is not null) return new Relay(target);

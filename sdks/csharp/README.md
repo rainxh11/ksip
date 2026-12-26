@@ -39,7 +39,8 @@ KSIP_CSHARP_SERVER_IMAGE=ksip:lab KSIP_CSHARP_PROXY_COMPONENT="$(pwd)/artifacts/
 
 The deployable lab file is `artifacts/csharp-proxy.wasm`. The raw file is
 an intermediate. The [sample policy](Sdk/Router.cs) returns a typed
-`Respond` or `Relay`. It maps five exact INVITE URIs to logical targets,
+`Respond` or `Relay`. It maps six exact INVITE URIs to logical targets,
+including `sip:112@sip.lab.invalid` to `sip:112@redirect.invalid`,
 answers OPTIONS and rejects unknown requests. Native code checks the peer
 and destination and owns every send, transaction, ACK and CANCEL.
 The [example configuration](../../lab/csharp/proxy-asterisk.toml) pins

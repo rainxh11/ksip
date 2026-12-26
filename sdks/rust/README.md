@@ -31,7 +31,8 @@ host-controlled and the tests do not establish SIP transaction correctness.
 The separately built `artifacts/proxy.wasm` uses the `proxy-lab` feature. It
 only relays exact INVITE URIs for users 100, 101 and 102 at `sip.lab.invalid`
 to their corresponding `asterisk-a.invalid` targets. It also routes exact INVITEs
-for 110 and 111 to `sip:110@serial.invalid` and `sip:111@parallel.invalid`.
+for 110, 111 and 112 to `sip:110@serial.invalid`, `sip:111@parallel.invalid`
+and `sip:112@redirect.invalid`.
 These are logical service URIs requiring separate native authorization. OPTIONS receives 200 and
 all other requests receive 403. This fixture relies on independent native host
 authorization and target configuration. It does not enable fixture traps.

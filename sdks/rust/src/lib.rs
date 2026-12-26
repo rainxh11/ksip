@@ -183,6 +183,7 @@ pub fn route_proxy_lab(method: &str, uri: &str) -> LabDecision {
                 "sip:102@sip.lab.invalid" => Some("sip:102@asterisk-a.invalid"),
                 "sip:110@sip.lab.invalid" => Some("sip:110@serial.invalid"),
                 "sip:111@sip.lab.invalid" => Some("sip:111@parallel.invalid"),
+                "sip:112@sip.lab.invalid" => Some("sip:112@redirect.invalid"),
                 _ => None,
             };
             if let Some(target) = target {
@@ -720,6 +721,7 @@ mod tests {
             ("sip:102@sip.lab.invalid", "sip:102@asterisk-a.invalid"),
             ("sip:110@sip.lab.invalid", "sip:110@serial.invalid"),
             ("sip:111@sip.lab.invalid", "sip:111@parallel.invalid"),
+            ("sip:112@sip.lab.invalid", "sip:112@redirect.invalid"),
         ] {
             if cfg!(feature = "phase5-deny") && uri == "sip:100@sip.lab.invalid" {
                 continue;
@@ -731,6 +733,9 @@ mod tests {
             ("INVITE", "sip:103@sip.lab.invalid"),
             ("INVITE", "sip:110@other.invalid"),
             ("INVITE", "sip:111@sip.lab.invalid;transport=udp"),
+            ("INVITE", "sip:112@sip.lab.invalid;transport=udp"),
+            ("INVITE", "sip:112@other.invalid"),
+            ("BYE", "sip:112@sip.lab.invalid"),
             ("BYE", "sip:110@sip.lab.invalid"),
             ("BYE", "sip:100@sip.lab.invalid"),
             ("invite", "sip:100@sip.lab.invalid"),
