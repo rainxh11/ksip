@@ -1,0 +1,13 @@
+services:
+  sipp:
+    image: ${KSIP_PRACK_SIPP_IMAGE:-ksip-prack-sipp:3.7.3}
+    build: {context: ../.., dockerfile: lab/prack-sipp/Dockerfile}
+    user: "${KSIP_PRACK_UID:?}:${KSIP_PRACK_GID:?}"
+    environment: {PYTHONDONTWRITEBYTECODE: "1"}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ${KSIP_PRACK_ARTIFACTS:?}:/artifacts
+    depends_on: [ksip, capture]
+    networks: {lab: {ipv4_address: 172.29.107.20}}
