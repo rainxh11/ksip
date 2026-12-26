@@ -1859,13 +1859,6 @@ impl CallPath {
                 }
             }
         }
-        if let Some(topology) = &mut self.topology {
-            topology.reap(
-                &self.owner,
-                |id| self.proofs.get(&id).map(|proof| proof.flow.clone()),
-                now_ms,
-            );
-        }
         self.policy_records
             .retain(|(_, direction, transaction), record| {
                 self.owner.transaction_or_dialog_live(
@@ -1876,6 +1869,17 @@ impl CallPath {
                     now_ms,
                 )
             });
+        if let Some(topology) = &mut self.topology {
+            topology.reap(
+                &self.owner,
+                |id| self.proofs.get(&id).map(|proof| proof.flow.clone()),
+                |(flow, direction, transaction)| {
+                    self.policy_records
+                        .contains_key(&(flow, direction, transaction.0))
+                },
+                now_ms,
+            );
+        }
         first_error.map_or(Ok(()), Err)
     }
 }

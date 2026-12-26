@@ -252,9 +252,9 @@ impl State {
         &mut self,
         owner: &calls::Owner,
         proofs: impl Fn(NonZeroU64) -> Option<calls::Flow>,
+        live: impl Fn((NonZeroU64, Direction, TransactionId)) -> bool,
         now: u64,
     ) {
-        self.routes.reap(now);
         self.entries.retain(|e| {
             let keep = e.native.is_some_and(|(id, dir, tx)| {
                 proofs(id).is_some_and(|f| owner.transaction_live(&f, dir, tx))
@@ -265,6 +265,15 @@ impl State {
             }
             keep
         });
+        self.routes.reap(
+            now,
+            |reservation| {
+                self.entries
+                    .binary_search_by_key(&reservation, |entry| entry.token)
+                    .is_ok()
+            },
+            live,
+        );
     }
 }
 

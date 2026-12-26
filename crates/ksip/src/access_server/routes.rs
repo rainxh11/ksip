@@ -322,8 +322,15 @@ impl Routes {
             &format!("<{visible}>"),
         )
     }
-    pub fn reap(&mut self, now: u64) {
-        self.routes.retain(|route| route.expires > now);
+    pub fn reap(
+        &mut self,
+        now: u64,
+        reserved: impl Fn(u64) -> bool,
+        live: impl Fn((NonZeroU64, Direction, TransactionId)) -> bool,
+    ) {
+        self.routes.retain(|route| {
+            route.expires > now && (reserved(route.reservation) || route.native.is_some_and(&live))
+        });
     }
     pub fn disconnect(&mut self, flow: NonZeroU64) {
         self.routes.retain(|r| {
@@ -353,6 +360,46 @@ mod tests {
             transport: ReliableTransport::Ws,
             id: FlowId::new(id).unwrap(),
         }
+    }
+    #[test]
+    fn reap_reclaims_dead_dialogs_but_preserves_reservations_and_live_forks() {
+        let mut routes = Routes::new();
+        let native = |id| {
+            (
+                NonZeroU64::new(id).unwrap(),
+                Direction::WsToPbx,
+                TransactionId(id),
+            )
+        };
+        for id in 1..=MAX_ROUTES as u64 {
+            routes.stage(id, source(1), &invite(), 0).unwrap();
+            let route = routes.routes.last_mut().unwrap();
+            route.native = Some(native(id));
+            route.tags.push(Tag {
+                value: "early".into(),
+                confirmed: false,
+            });
+            route.tags.push(Tag {
+                value: "confirmed".into(),
+                confirmed: true,
+            });
+            route.expires = DIALOG_TTL;
+        }
+        assert_eq!(
+            routes.stage(9999, source(1), &invite(), 1),
+            Err("route capacity")
+        );
+        // Reservation 1 is still in flight; the original transaction of 2 has
+        // expired, but one of its forked dialogs still owns the route.
+        routes.reap(32_100, |id| id == 1, |key| key == native(2));
+        assert_eq!(routes.routes.len(), 2);
+        assert_eq!(routes.routes[1].tags.len(), 2);
+        routes.stage(9999, source(1), &invite(), 32_100).unwrap();
+        routes.reap(32_101, |id| id == 9999, |_| false);
+        assert_eq!(routes.routes.len(), 1);
+        assert_eq!(routes.routes[0].reservation, 9999);
+        routes.reap(32_100 + INITIAL_TTL, |_| true, |_| true);
+        assert!(routes.routes.is_empty());
     }
     #[test]
     fn route_alias_is_flow_peer_tag_and_expiry_bound() {
@@ -451,6 +498,10 @@ mod tests {
             )
             .unwrap();
         assert!(routes.request(ws, &forged, 15).is_ok());
+        // The INVITE transaction can have expired while either fork remains live.
+        routes.reap(32_100, |_| false, |owner| owner == native);
+        assert!(routes.request(ws, &in_dialog, 32_100).is_ok());
+        assert!(routes.request(ws, &forged, 32_100).is_ok());
         let changed = parse(
             &String::from_utf8(in_dialog.serialize())
                 .unwrap()
