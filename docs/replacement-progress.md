@@ -71,6 +71,41 @@ CANCEL. Kamailio 6.0.1 suppressed it. Both sides returned 200 for
 CANCEL and 487 for INVITE. The isolated diagnosis exited 0. The
 comparison, inputs and acceptance threshold are unchanged.
 
+### Saylo on the ACK release
+
+The orchestrator checked the test PBX was idle, verified the uploaded
+image digest and saved the previous policy. Only the KSIP edge was
+recreated. The startup check confirmed `ksip:ack-85625ff`, user
+10001:10001, zero restarts, the unchanged policy and all 416 journal
+entries. Retain `ksip:close-5d7b86d` and its matching policy for rollback.
+
+The first private headless `Invoke-KsipCalls.ps1 -Scenario all` run
+exited 1. Browser audio and both transfers passed. During push rejection
+the phone reported an HTTP connection abort to the local emulator
+controller's `/pushReject` operation. The aggregate audit failed, with
+two SignalR error lines. The edge reported an abrupt WS termination.
+The emulator reported Wi-Fi availability events around this time. These
+observations do not identify a cause. Asterisk had no active calls or
+channels, the edge had no restart and the journal had 422 entries.
+
+With no service, image, policy or test changes the full retry exited 0.
+The orchestrator ran `python3 -B -m unittest test_transfer_audit test_call_suite_audit`
+and both [call](../scripts/call_suite_audit.py) and
+[transfer](../scripts/transfer_audit.py) audits in isolated Linux Docker,
+exit 0. All 36 audit tests passed. Browser audio, six Android cases,
+two background disconnects, four incoming sequences, five audio and
+mute checks and both transfers passed. The transfer audit verified
+two REFER, five NOTIFY, two local BYE and one remote BYE transactions.
+There were zero SignalR errors and no BYE 403. The phone still returned
+403 to one consultation UPDATE. This is separate from the confirmed
+UDP relay case. One additional abrupt WS termination was observed.
+A successful repeat does not establish reliable emulator connectivity.
+
+After the retry all 19 containers were running, the journal held 434
+entries and the edge had zero restarts. Asterisk reported 235 calls
+processed cumulatively, zero active calls and zero active channels.
+All private code, logs and packet captures remain outside Git.
+
 ### Learned routes across transports
 
 The [fixed proxy policy](adr/transaction.md#fixed-proxy-stream-route-sets)

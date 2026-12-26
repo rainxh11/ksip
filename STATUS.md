@@ -15,7 +15,13 @@ owners, commands, exit codes and previous failures.
 
 - The private Saylo test edge runs `ksip:ack-85625ff` as 10001:10001.
   The previous image `ksip:close-5d7b86d` and its policy are available
-  for rollback. Preserve the 65,536-ID journal.
+  for rollback. Preserve the 65,536-ID journal. On the first run
+  the emulator's local push rejection request aborted. The unchanged
+  retry passed all six Android cases and both independent audits.
+  The [Saylo evidence](docs/replacement-progress.md#saylo-on-the-ack-release)
+  records the unexplained abort and a client-side UPDATE 403.
+  Asterisk finished with no active calls or channels.
+
 - Sol 6.1 and the orchestrator fixed ACK routing and rejected UDP
   media refreshes in `85625ff`. The orchestrator reproduced both
   failures on the old release, then verified 804 Rust tests, all
