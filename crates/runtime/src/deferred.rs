@@ -14,6 +14,7 @@ pub use bindings::exports::ksip::deferred::policy::{
 
 const EXPORT: &str = "ksip:deferred/policy@0.1.0";
 const LATE_FORK_EXPORT: &str = "ksip:deferred/late-fork@0.1.0";
+const LIVE_FORK_EXPORT: &str = "ksip:deferred/live-fork@0.1.0";
 
 pub(super) fn inspect(
     component: &Component,
@@ -23,10 +24,12 @@ pub(super) fn inspect(
 ) -> Result<(
     Option<bindings::DeferredPolicyIndices>,
     Option<ComponentExportIndex>,
+    Option<ComponentExportIndex>,
 )> {
     let ty = component.component_type();
     let mut found = false;
     let mut late_fork = false;
+    let mut live_fork = false;
     for (name, _) in ty.exports(engine) {
         if name.starts_with("ksip:deferred/") {
             if profile != Profile::Strict {
@@ -35,12 +38,16 @@ pub(super) fn inspect(
             match name {
                 EXPORT if !found => found = true,
                 LATE_FORK_EXPORT if !late_fork => late_fork = true,
+                LIVE_FORK_EXPORT if !live_fork => live_fork = true,
                 _ => bail!("unsupported deferred policy export"),
             }
         }
     }
     if late_fork && !found {
         bail!("late-fork requires deferred policy");
+    }
+    if live_fork && (!found || !late_fork) {
+        bail!("live-fork requires deferred and late-fork policy");
     }
     if found {
         // For nested interfaces the generated indices check names at staging
@@ -65,13 +72,35 @@ pub(super) fn inspect(
         } else {
             None
         };
+        let live_fork_index = if live_fork {
+            Some(inspect_live_fork(component, pre)?)
+        } else {
+            None
+        };
         Ok((
             Some(bindings::DeferredPolicyIndices::new(pre)?),
             late_fork_index,
+            live_fork_index,
         ))
     } else {
-        Ok((None, None))
+        Ok((None, None, None))
     }
+}
+
+fn inspect_live_fork(
+    component: &Component,
+    pre: &InstancePre<State>,
+) -> Result<ComponentExportIndex> {
+    let interface = component
+        .get_export_index(None, LIVE_FORK_EXPORT)
+        .ok_or_else(|| wasmtime::format_err!("missing live-fork policy"))?;
+    let Some((wasmtime::component::types::ComponentItem::ComponentFunc(func), index)) =
+        component.get_export(Some(&interface), "authorize")
+    else {
+        bail!("missing live-fork callback");
+    };
+    func.typecheck::<(&Admission,), (Resolution,)>(&pre.instance_type())?;
+    Ok(index)
 }
 
 fn inspect_late_fork(
@@ -107,6 +136,11 @@ fn valid_registration(init: &Initialization, input: &RegistrationEvent) -> bool 
         && valid_continuation(init, &input.saved)
 }
 
+fn valid_live_admission(init: &Initialization, input: &Admission) -> bool {
+    valid_common(init, input.generation, &input.request_uri, input.revision)
+        && input.registration_revision != 0
+}
+
 fn valid_continuation(init: &Initialization, saved: &Continuation) -> bool {
     saved.schema == init.state_schema && saved.state.len() <= 256
 }
@@ -120,6 +154,11 @@ impl Runtime {
     /// Whether the strict deferred policy also authorizes a second branch.
     pub fn has_late_fork_policy(&self) -> bool {
         self.late_fork.is_some()
+    }
+
+    /// Whether the strict deferred policy authorizes simultaneous live branches.
+    pub fn has_live_fork_policy(&self) -> bool {
+        self.live_fork.is_some()
     }
 
     fn deferred_instance(
@@ -202,6 +241,26 @@ impl Runtime {
             instance.get_typed_func::<(&RegistrationEvent,), (Resolution,)>(&mut store, index)?;
         Ok(authorize.call(&mut store, (input,))?.0)
     }
+
+    /// Authorize a current registration snapshot; native code revalidates it
+    /// and commits any branches independently of this guest decision.
+    pub fn authorize_live_fork(
+        &self,
+        init: &Initialization,
+        input: &Admission,
+    ) -> Result<Resolution> {
+        if !valid_live_admission(init, input) {
+            bail!("invalid live-fork admission");
+        }
+        let index = self
+            .live_fork
+            .as_ref()
+            .ok_or_else(|| wasmtime::format_err!("live-fork policy unavailable"))?;
+        let (mut store, _, instance) = self.deferred_instance(init)?;
+        let authorize =
+            instance.get_typed_func::<(&Admission,), (Resolution,)>(&mut store, index)?;
+        Ok(authorize.call(&mut store, (input,))?.0)
+    }
 }
 
 #[cfg(test)]
@@ -274,6 +333,33 @@ mod tests {
     }
 
     #[test]
+    fn live_fork_admission_requires_current_bounded_metadata() {
+        let i = init();
+        let mut input = Admission {
+            generation: 4,
+            request_uri: "sip:a@example.invalid".into(),
+            revision: 1,
+            registration_revision: 1,
+        };
+        assert!(valid_live_admission(&i, &input));
+        input.registration_revision = 0;
+        assert!(!valid_live_admission(&i, &input));
+        input.registration_revision = 1;
+        input.generation = 5;
+        assert!(!valid_live_admission(&i, &input));
+        input.generation = 4;
+        input.revision = 0;
+        assert!(!valid_live_admission(&i, &input));
+        input.revision = 1;
+        input.request_uri = "sip:a@example.invalid\r\nX:y".into();
+        assert!(!valid_live_admission(&i, &input));
+        input.request_uri = "sip:a@example.invalid".into();
+        let mut oversized = i;
+        oversized.config_json = vec![0; MAX_INPUT + 1];
+        assert!(!valid_live_admission(&oversized, &input));
+    }
+
+    #[test]
     fn named_callbacks_with_wrong_signatures_are_rejected_before_publication() {
         let engine = Engine::default();
         let wat = format!(
@@ -311,6 +397,44 @@ mod tests {
     }
 
     #[test]
+    fn live_fork_wrong_signature_is_rejected() {
+        let engine = Engine::default();
+        let wat = format!(
+            r#"(component
+                (core module $m (func (export "wrong")))
+                (core instance $i (instantiate $m))
+                (func $wrong (canon lift (core func $i "wrong")))
+                (instance $policy (export "authorize" (func $wrong)))
+                (export "{LIVE_FORK_EXPORT}" (instance $policy)))"#
+        );
+        let component = Component::new(&engine, wat::parse_str(wat).unwrap()).unwrap();
+        let pre = Linker::<State>::new(&engine)
+            .instantiate_pre(&component)
+            .unwrap();
+        assert!(inspect_live_fork(&component, &pre).is_err());
+    }
+
+    #[test]
+    fn live_fork_requires_both_predecessor_exports() {
+        let engine = Engine::default();
+        for predecessor in ["", EXPORT, LATE_FORK_EXPORT] {
+            let other = if predecessor.is_empty() {
+                String::new()
+            } else {
+                format!(r#"(export "{predecessor}" (instance $e))"#)
+            };
+            let wat = format!(
+                r#"(component (instance $e) {other} (export "{LIVE_FORK_EXPORT}" (instance $e)))"#
+            );
+            let component = Component::new(&engine, wat::parse_str(wat).unwrap()).unwrap();
+            let pre = Linker::<State>::new(&engine)
+                .instantiate_pre(&component)
+                .unwrap();
+            assert!(inspect(&component, &engine, &pre, Profile::Strict).is_err());
+        }
+    }
+
+    #[test]
     fn extra_deferred_version_is_rejected() {
         let engine = Engine::default();
         let wat = format!(
@@ -338,6 +462,8 @@ mod tests {
         for export in [
             "ksip:deferred/policy@0.2.0",
             "ksip:deferred/late-fork@0.2.0",
+            "ksip:deferred/live-fork@0.2.0",
+            LIVE_FORK_EXPORT,
             LATE_FORK_EXPORT,
             EXPORT,
         ] {

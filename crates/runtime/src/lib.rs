@@ -547,6 +547,7 @@ pub struct Runtime {
     pre: bindings::RouterPre<State>,
     deferred: Option<deferred::bindings::DeferredPolicyIndices>,
     late_fork: Option<wasmtime::component::ComponentExportIndex>,
+    live_fork: Option<wasmtime::component::ComponentExportIndex>,
     _ticker: Ticker,
     profile: Profile,
 }
@@ -587,7 +588,8 @@ impl Runtime {
             add_diagnostic_clocks(&mut linker)?;
         }
         let pre = linker.instantiate_pre(&component)?;
-        let (deferred, late_fork) = deferred::inspect(&component, &engine, &pre, profile)?;
+        let (deferred, late_fork, live_fork) =
+            deferred::inspect(&component, &engine, &pre, profile)?;
         let pre = bindings::RouterPre::new(pre)?;
         let ticker = Ticker::start(engine.clone())?;
         Ok(Self {
@@ -595,6 +597,7 @@ impl Runtime {
             pre,
             deferred,
             late_fork,
+            live_fork,
             _ticker: ticker,
             profile,
         })

@@ -69,6 +69,11 @@ impl Generation {
         self.legacy_runtime()
             .is_some_and(Runtime::has_late_fork_policy)
     }
+    /// A reload cannot remove authorization for simultaneous live branches.
+    pub fn has_live_fork_policy(&self) -> bool {
+        self.legacy_runtime()
+            .is_some_and(Runtime::has_live_fork_policy)
+    }
     pub fn profile(&self) -> RoutingProfile {
         match &self.runtime {
             GenerationRuntime::Legacy(_) => RoutingProfile::Legacy,
@@ -225,6 +230,7 @@ impl Manager {
         if active.profile() != candidate.profile()
             || (active.has_deferred_policy() && !candidate.has_deferred_policy())
             || (active.has_late_fork_policy() && !candidate.has_late_fork_policy())
+            || (active.has_live_fork_policy() && !candidate.has_live_fork_policy())
             || !same_configuration(&active.init, &candidate.init)
         {
             return Err(GenerationError::IncompatibleConfiguration);
