@@ -1,8 +1,9 @@
-//! Bounded in-memory registrar foundation. This crate does not authenticate users,
-//! send SIP responses, persist registrations, or implement transaction deduplication.
+//! Bounded registrar foundation. Snapshot I/O is explicit and caller-owned; this
+//! crate does not authenticate users, send responses or deduplicate transactions.
 //! The caller must supply an authenticated principal and a monotonic clock.
 
 pub mod auth;
+pub mod persistence;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
