@@ -23,6 +23,75 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Reliable provisional responses and PRACK
+
+Sol 6.1 implemented [bounded SIP headers](../crates/sip/src/reliable.rs)
+in `0bd8b63`, [native correlation](../crates/transaction/src/prack.rs)
+and [transaction tests](../crates/transaction/tests/prack.rs) in
+`b2bc844`, and the probes in `596f97b`, `41365a0` and `289304f`.
+The orchestrator reviewed and integrated the implementations, enforced
+unambiguous payload metadata and fixed the SIPp ACK transaction link.
+The [protocol decision](adr/transaction.md#reliable-provisional-responses-on-the-fixed-udp-route)
+describes the fixed single-backend profile, retained sequence state
+and scope of acknowledgments crossing a final response.
+
+On the prior Alpine image `ksip:restart-fb099e3`, the same real Asterisk
+lab exited 1. Its caller trace contained nine PRACK sends and the
+Asterisk capture contained none. Asterisk retransmitted its reliable
+183 and the caller ultimately received 603. The candidate retained
+the same guest and configuration. The first transaction runs exited
+101 because a fixture required the plain proxy to reject an opaque
+body. The corrected tests verify byte preservation for SDP and binary
+bodies and reject duplicate Content-Type. One intermediate Clippy run
+caught a then-unused fixture helper. The first SIPp run exited 1 before
+sending calls because the ACK lacked SIPp's `ack_txn` association.
+The corrected XML keeps a distinct ACK branch on the wire.
+
+| Orchestrator check in Linux Docker | Observed result |
+|---|---|
+| Forge v0.2.2 `fmt --all -- --check`, `clippy --locked --offline --workspace --all-features --all-targets -- -D warnings`, `test --offline --locked --workspace --all-features --quiet`, `build --offline --locked -p ksip --bin ksip --features browser-edge` | Exit 0. 856 regular tests including seven header and eleven transaction cases. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:prack-b2bc844 .` | Exit 0. Alpine 3.24.3, user 10001:10001, 40,760,565 bytes. Image ID `sha256:d3bb08b340e4eb1dc1e84018ea968bf7d2af7e99eaba1169843d80526bf0ca16`. |
+| `python3 -Bu scripts/prack_wire.py KSIP_BINARY artifacts/proxy.wasm OUTPUT_DIR` in `ksip-dev:0.2.2` with network disabled and the extracted release | Exit 0. 46 checks across 17 flows, including the final spoofed 183 case. Covered malicious or stale identities, lost responses, two reliable responses with reversed PRACK completion, sequence boundaries and both CANCEL orderings. |
+| [Asterisk 20.22.0](../lab/prack/README.md) via `KSIP_PRACK_SERVER_IMAGE=ksip:prack-b2bc844 sh lab/prack/run.sh` | Exit 0, 3/3 checks. Asterisk capture confirmed one logical INVITE, reliable 183, matching PRACK, PRACK 200 before INVITE 200, ACK and BYE/200. Zero active channels. |
+| [SIPp 3.7.3](../lab/prack-sipp/README.md) via `KSIP_PRACK_SERVER_IMAGE=ksip:prack-b2bc844 sh lab/prack-sipp/run.sh` | Exit 0. Eight overlapping calls to extension 101, eight reliable 180 responses acknowledged, eight successful calls, zero failures and zero remaining channels. |
+
+These signaling checks exclude RTP quality, WS and TLS PRACK, forking
+and early SDP negotiation through RTPengine. No change was deployed
+to Saylo. The tests extend the existing UDP group and do not resolve
+the strict reference difference.
+
+The [isolated Forge profiles](#lost-confirmation-of-a-successful-relay-delete)
+passed twelve guest and WebSocket tests and six real relay tests, exit 0.
+The three Rust profiles total 874 tests. On the same extracted release,
+`python3 -Bu scripts/cancel_window_wire.py KSIP_BINARY artifacts/proxy.wasm`
+exited 0. A 180 and three 183 responses after early cancellation did
+not extend the deadline. One 408 arrived at 32.004 seconds and the
+subsequent ACK and late 487 produced no additional caller final.
+
+### Strict replay with reusable build inputs
+
+Sol 6.1 implemented the [reference runner](../lab/reference/README.md)
+in `7265523`. The orchestrator ran `sh lab/reference/run.sh` twice in
+Linux Docker. One run used `KSIP_REFERENCE_SERVER_IMAGE=ksip:prack-b2bc844`
+and `KSIP_REFERENCE_COMPONENT="$PWD/artifacts/proxy.wasm"` in a minimal
+copy containing the two lab directories and the component. The other
+used the default fresh builds in an archive of the tracked build inputs at
+`7265523`. Both produced the same component SHA-256,
+`daf07d33587c183683fab7914f81e7ec4e49b8d53c9a763e35d7541e7cb289c7`.
+Each run built its probe once, recorded input identities and removed
+the disposable tags and project, cleanup exit 0. A malformed component
+control exited 1 before either proxy ran.
+
+Both runs passed 61 validator cases, both 5/5 probes, both transaction
+reconstructions, the KSIP provisional gate and the separate strict
+after-ringing comparison. Both original comparisons and wrappers exited
+1 with three of four traces matching. After the early CANCEL, KSIP
+forwarded a 180 in 0.290 ms with the reused release and 0.221 ms with
+the default build. Kamailio 6.0.1 suppressed it. Both sent 200 for
+CANCEL and 487 for INVITE. The exact difference diagnostic exited 0
+on each run. The original comparison, independent forwarding requirement
+and the migration approval requirement are unchanged.
+
 ### Durable relay ownership after a crash
 
 The orchestrator reviewed and integrated Sol 6.1 work on the [strict

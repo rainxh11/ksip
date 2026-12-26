@@ -13,6 +13,17 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
+- Sol 6.1 and the orchestrator verified [reliable UDP provisional
+  responses](docs/replacement-progress.md#reliable-provisional-responses-and-prack)
+  on Alpine `ksip:prack-b2bc844`. Forge and isolated profiles passed
+  874 Rust tests. All 46 socket checks, three real Asterisk checks and
+  eight concurrent SIPp calls passed. Asterisk ended with zero active
+  channels. This profile covers one fixed UDP backend without RTPengine.
+  [Strict replay](docs/replacement-progress.md#strict-replay-with-reusable-build-inputs)
+  reproduced the early-CANCEL 180 difference on both the reused image
+  and the fresh build. Each matched 3/4 and exited 1. Approval of that
+  specific difference remains open. No change was deployed to Saylo.
+
 - Sol 6.1 and the orchestrator verified [durable relay ownership after
   a crash](docs/replacement-progress.md#durable-relay-ownership-after-a-crash)
   on local Alpine `ksip:restart-fb099e3`. All 856 Rust tests passed,

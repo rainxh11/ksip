@@ -20,6 +20,49 @@ finals after branches finish, prefers a 6xx, forwards 2xx responses and cancels
 pending siblings. It preserves each accepted dialog's peer and Contact. Dormant
 and completed branches are bounded; groups expire if their peers never finish.
 
+## Reliable provisional responses on the fixed UDP route
+
+In the plain single-backend UDP profile a trusted caller can acknowledge
+a reliable provisional response before the INVITE completes. The
+[header views](../../crates/sip/src/reliable.rs) parse repeated option
+lists, compact Supported, RSeq and RAck. The [transaction owner](../../crates/transaction/src/prack.rs)
+tracks one early dialog per initial INVITE, bounded by the native
+transaction limit. The latest reliable response is retained for exact
+duplicate checking until the INVITE leaves the transaction table.
+
+The caller must advertise or require 100rel. A matched 101–199 must
+require 100rel and supply a To tag, one UDP Contact and one valid RSeq.
+The first value is in 1 through 2147483647. Each new value increments
+by one without wrap and requires that the previous PRACK was sent.
+The previous PRACK's 200 may arrive later. A stale duplicate cannot
+consume the current acknowledgment. Conflicting early tags, changed
+retransmissions or ambiguous sequences stop further PRACK admission.
+
+The native owner checks the original ingress, Call-ID, both tags, the
+exact Contact URI, the local loose route, increasing caller CSeq and
+all three RAck fields. The destination is the pinned upstream socket.
+Each admitted PRACK uses the INVITE generation and a distinct non-INVITE
+transaction with its own Via, timers and cached response. PRACK bodies
+pass through as opaque bytes with a single nonempty Content-Type when a
+body is present. Neither a PRACK nor its retransmission invokes policy.
+The highest admitted caller CSeq follows the matching tag into the
+confirmed dialog. ACK still uses the accepted INVITE sequence.
+
+An outstanding acknowledgment learned before CANCEL or the final
+response can still cross either while the INVITE is retained. It cannot
+reopen the INVITE, replace its final response or create a new branch.
+The proxy never generates a PRACK or its success on behalf of an
+endpoint. See [RFC 3262 sections 3–4](https://www.rfc-editor.org/rfc/rfc3262.html#section-3).
+
+This is a restricted relay policy. Unknown RAcks and ambiguous early
+dialogs are dropped locally. A general-purpose proxy would relay more
+cases to the UAS for matching. The profile excludes forked early
+dialogs, authenticated CSeq translation, registered access flows,
+streams and media relay negotiation. No WASM or configuration change
+is required. The [Asterisk](../../lab/prack/README.md) and
+[SIPp](../../lab/prack-sipp/README.md) labs cover signaling only.
+Drain these dialogs before rollback to a release without PRACK.
+
 ## Dialog ACKs and refused media changes
 
 A dialog records the last successfully accepted INVITE CSeq in each
