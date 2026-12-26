@@ -32,6 +32,7 @@ pub struct Coordinator {
     identities: HashMap<Identity, Session>,
     pending: HashMap<Identity, Arc<AtomicBool>>,
     fenced: HashSet<Branch>,
+    unsent_sessions: HashMap<(String, String), (u64, u64, u64)>,
     unsent_branches: HashMap<Branch, (u64, u64)>,
     rejected_answers: HashSet<(Branch, String, u64, u64)>,
     max_sessions: usize,
@@ -70,6 +71,7 @@ impl Coordinator {
             identities: HashMap::new(),
             pending: HashMap::new(),
             fenced: HashSet::new(),
+            unsent_sessions: HashMap::new(),
             unsent_branches: HashMap::new(),
             rejected_answers: HashSet::new(),
             max_sessions: config.max_sessions,
@@ -223,6 +225,20 @@ impl Coordinator {
         );
         let session = Session::Plain(request.call_id.clone(), request.from_tag.clone());
         self.check_identity(identity, &session)?;
+        let key = (request.call_id.clone(), request.from_tag.clone());
+        // A queue-rejected offer cannot have allocated media. Keep its bounded
+        // owner proof until the native transaction's fresh cleanup consumes it.
+        if let Some(owner) = self.unsent_sessions.get(&key) {
+            if request.action != Action::Delete
+                || (owner.0, owner.1) != (request.id, request.generation)
+                || request.revision <= owner.2
+            {
+                return Err(Error::Conflict);
+            }
+            let completion = Completion::proven_unsent_delete(&request)?;
+            self.unsent_sessions.remove(&key);
+            return Ok(vec![completion]);
+        }
         if request.action != Action::Offer && !self.sessions.owns(&request) {
             return Err(Error::Conflict);
         }
@@ -366,7 +382,10 @@ impl Coordinator {
     }
 
     fn used_slots(&self) -> usize {
-        self.sessions.len() + self.branches.len() + self.unsent_branches.len()
+        self.sessions.len()
+            + self.branches.len()
+            + self.unsent_sessions.len()
+            + self.unsent_branches.len()
     }
 
     fn check_identity(&self, identity: Identity, session: &Session) -> Result<(), Error> {
@@ -460,6 +479,10 @@ impl Coordinator {
             completion.generation,
             completion.action,
         );
+        let unsent_plain_offer = completion.action == Action::Offer
+            && unsent
+            && completion.is_unsent()
+            && matches!(self.identities.get(&key), Some(Session::Plain(..)));
         let finished = match self.identities.get(&key) {
             Some(Session::Plain(..)) => self.sessions.finish(completion),
             Some(Session::Branch(..)) => self.branches.finish(completion),
@@ -475,8 +498,14 @@ impl Coordinator {
                 Session::Plain(call_id, from_tag) => {
                     if completion.action == Action::Delete && completion.result.is_ok() {
                         self.sessions.forget_deleted(&call_id, &from_tag);
-                    } else if completion.action == Action::Offer && unsent {
-                        self.sessions.forget_unsent(&call_id, &from_tag);
+                    } else if completion.action == Action::Offer
+                        && unsent
+                        && self.sessions.forget_unsent(&call_id, &from_tag)
+                    {
+                        self.unsent_sessions.insert(
+                            (call_id, from_tag),
+                            (completion.id, completion.generation, completion.revision),
+                        );
                     }
                 }
                 Session::Branch((call_id, from_tag, branch)) => {
@@ -496,7 +525,17 @@ impl Coordinator {
         }
         let mut completed = vec![completion];
         if let Some(job) = finished.next {
-            completed.extend(self.dispatch(job, Arc::new(AtomicBool::new(false))));
+            if unsent_plain_offer {
+                // Sessions only defers deletes. Its exact one-shot job token
+                // proves ownership; no answer can precede an unsent offer.
+                let mut cleanup = Client::fail_unsent(job);
+                if cleanup.action == Action::Delete {
+                    cleanup.result = Ok(None);
+                }
+                completed.extend(self.finish(cleanup, true));
+            } else {
+                completed.extend(self.dispatch(job, Arc::new(AtomicBool::new(false))));
+            }
         }
         completed
     }
@@ -615,6 +654,226 @@ mod tests {
             sdp: b"v=0\r\no=- 1 1 IN IP4 172.29.92.20\r\ns=KSIP\r\nc=IN IP4 172.29.92.20\r\nt=0 0\r\nm=audio 4000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n".to_vec(),
             source_ip: "172.29.92.20".parse().unwrap(),
         }
+    }
+
+    fn cleanup(request: &Request) -> Request {
+        let mut delete = request.clone();
+        delete.revision += 1;
+        delete.action = Action::Delete;
+        delete.sdp.clear();
+        delete
+    }
+
+    #[test]
+    fn definitely_unsent_plain_cleanup_is_exact_bounded_and_releases_capacity() {
+        let mut coordinator = Coordinator::new(settings()).unwrap();
+        coordinator.max_sessions = 1;
+        coordinator.worker.outstanding = CAPACITY;
+        let request = offer(1, "ordinary");
+        let result = coordinator.begin(request.clone()).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].result, Err(Error::Unavailable));
+        assert!(result[0].is_unsent());
+        assert!(coordinator.sessions.is_empty());
+        assert_eq!(coordinator.used_slots(), 1);
+        assert!(matches!(
+            coordinator.begin(request.clone()),
+            Err(Error::Conflict)
+        ));
+        assert!(matches!(
+            coordinator.begin(offer(2, "other")),
+            Err(Error::Capacity)
+        ));
+
+        let delete = cleanup(&request);
+        for field in 0..5 {
+            let mut forged = delete.clone();
+            match field {
+                0 => forged.id += 1,
+                1 => forged.generation += 1,
+                2 => forged.from_tag = "other".into(),
+                3 => forged.call_id = "other".into(),
+                4 => forged.revision = request.revision,
+                _ => unreachable!(),
+            }
+            assert!(matches!(coordinator.begin(forged), Err(Error::Conflict)));
+            assert_eq!(coordinator.used_slots(), 1);
+        }
+        let result = coordinator.begin(delete).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].action, Action::Delete);
+        assert_eq!(result[0].result, Ok(None));
+        assert!(result[0].is_unsent());
+        assert_eq!(coordinator.worker.outstanding, CAPACITY);
+        assert!(coordinator.unsent_sessions.is_empty());
+        assert_eq!(coordinator.used_slots(), 0);
+        assert!(coordinator.begin(offer(2, "other")).is_ok());
+    }
+
+    #[test]
+    fn malformed_unsent_plain_delete_cannot_consume_its_owner_proof() {
+        let mut coordinator = Coordinator::new(settings()).unwrap();
+        coordinator.worker.outstanding = CAPACITY;
+        let request = offer(1, "ordinary");
+        assert_eq!(coordinator.begin(request.clone()).unwrap().len(), 1);
+        let mut delete = cleanup(&request);
+        delete.sdp = b"not a delete".to_vec();
+        assert!(matches!(coordinator.begin(delete), Err(Error::Invalid)));
+        assert_eq!(coordinator.unsent_sessions.len(), 1);
+        assert_eq!(
+            coordinator.begin(cleanup(&request)).unwrap()[0].result,
+            Ok(None)
+        );
+        assert_eq!(coordinator.used_slots(), 0);
+    }
+
+    #[test]
+    fn uncertain_plain_offer_is_cached_without_reallocation_or_unsent_proof() {
+        let mut coordinator = Coordinator::new(settings()).unwrap();
+        let request = offer(1, "ordinary");
+        let Begin::Dispatch(job) = coordinator.sessions.begin(request.clone()).unwrap() else {
+            panic!("expected reservation")
+        };
+        coordinator.identities.insert(
+            (
+                request.id,
+                request.revision,
+                request.generation,
+                Action::Offer,
+            ),
+            Session::Plain(request.call_id.clone(), request.from_tag.clone()),
+        );
+        let mut completion = Client::fail_unsent(job);
+        completion.result = Err(Error::Indeterminate);
+        // Model the worker reporting that a send was attempted. This must not
+        // authorize a no-op delete even though the synthetic token is unsent.
+        assert_eq!(coordinator.finish(completion, false).len(), 1);
+        assert!(coordinator.unsent_sessions.is_empty());
+        assert_eq!(coordinator.sessions.len(), 1);
+        for _ in 0..2 {
+            let cached = coordinator.begin(request.clone()).unwrap();
+            assert_eq!(cached.len(), 1);
+            assert_eq!(cached[0].result, Err(Error::Indeterminate));
+            assert_eq!(coordinator.worker.outstanding, 0);
+        }
+        let mut changed = request.clone();
+        changed.revision += 1;
+        assert!(matches!(coordinator.begin(changed), Err(Error::Conflict)));
+        assert!(matches!(
+            coordinator.begin(offer(2, "ordinary")),
+            Err(Error::Conflict)
+        ));
+        let mut forged = cleanup(&request);
+        forged.id += 1;
+        assert!(matches!(coordinator.begin(forged), Err(Error::Conflict)));
+        assert_eq!(coordinator.sessions.len(), 1);
+    }
+
+    #[test]
+    fn uncertain_plain_delete_retains_reconciliation_reservation_without_retry() {
+        let mut coordinator = Coordinator::new(settings()).unwrap();
+        let request = offer(1, "ordinary");
+        let Begin::Dispatch(job) = coordinator.sessions.begin(request.clone()).unwrap() else {
+            panic!("expected reservation")
+        };
+        coordinator.identities.insert(
+            (
+                request.id,
+                request.revision,
+                request.generation,
+                Action::Offer,
+            ),
+            Session::Plain(request.call_id.clone(), request.from_tag.clone()),
+        );
+        let mut completion = Client::fail_unsent(job);
+        completion.result = Err(Error::Indeterminate);
+        assert_eq!(coordinator.finish(completion, false).len(), 1);
+
+        let delete = cleanup(&request);
+        let Begin::Dispatch(job) = coordinator.sessions.begin(delete.clone()).unwrap() else {
+            panic!("cleanup must reach relay after an uncertain offer")
+        };
+        coordinator.identities.insert(
+            (
+                delete.id,
+                delete.revision,
+                delete.generation,
+                Action::Delete,
+            ),
+            Session::Plain(delete.call_id.clone(), delete.from_tag.clone()),
+        );
+        let mut completion = Client::fail_unsent(job);
+        completion.result = Err(Error::Indeterminate);
+        assert_eq!(coordinator.finish(completion, false).len(), 1);
+        assert_eq!(coordinator.used_slots(), 1);
+        assert!(coordinator.unsent_sessions.is_empty());
+        let cached = coordinator.begin(delete).unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].result, Err(Error::Indeterminate));
+        assert_eq!(coordinator.worker.outstanding, 0);
+        assert!(matches!(
+            coordinator.begin(offer(2, "ordinary")),
+            Err(Error::Conflict)
+        ));
+    }
+
+    #[test]
+    fn definitely_unsent_plain_offer_completes_already_deferred_cleanup_without_io() {
+        let mut coordinator = Coordinator::new(settings()).unwrap();
+        let request = offer(1, "ordinary");
+        let Begin::Dispatch(job) = coordinator.sessions.begin(request.clone()).unwrap() else {
+            panic!("expected reservation")
+        };
+        coordinator.identities.insert(
+            (
+                request.id,
+                request.revision,
+                request.generation,
+                Action::Offer,
+            ),
+            Session::Plain(request.call_id.clone(), request.from_tag.clone()),
+        );
+        assert!(coordinator.begin(cleanup(&request)).unwrap().is_empty());
+        assert_eq!(coordinator.identities.len(), 2);
+        let result = coordinator.finish(Client::fail_unsent(job), true);
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].action, Action::Offer);
+        assert_eq!(result[0].result, Err(Error::Unavailable));
+        assert_eq!(result[1].action, Action::Delete);
+        assert_eq!(result[1].result, Ok(None));
+        assert!(result[1].is_unsent());
+        assert_eq!(coordinator.worker.outstanding, 0);
+        assert_eq!(coordinator.used_slots(), 0);
+        assert!(coordinator.identities.is_empty());
+    }
+
+    #[test]
+    fn uncertain_plain_offer_cannot_suppress_deferred_relay_cleanup() {
+        let mut coordinator = Coordinator::new(settings()).unwrap();
+        let request = offer(1, "ordinary");
+        let Begin::Dispatch(job) = coordinator.sessions.begin(request.clone()).unwrap() else {
+            panic!("expected reservation")
+        };
+        coordinator.identities.insert(
+            (
+                request.id,
+                request.revision,
+                request.generation,
+                Action::Offer,
+            ),
+            Session::Plain(request.call_id.clone(), request.from_tag.clone()),
+        );
+        assert!(coordinator.begin(cleanup(&request)).unwrap().is_empty());
+        coordinator.worker.outstanding = CAPACITY;
+        let mut completion = Client::fail_unsent(job);
+        completion.result = Err(Error::Indeterminate);
+        let result = coordinator.finish(completion, false);
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].result, Err(Error::Indeterminate));
+        assert_eq!(result[1].action, Action::Delete);
+        assert_eq!(result[1].result, Err(Error::Unavailable));
+        assert_eq!(coordinator.used_slots(), 1);
+        assert!(coordinator.unsent_sessions.is_empty());
     }
 
     #[test]
