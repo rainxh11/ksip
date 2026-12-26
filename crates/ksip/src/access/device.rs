@@ -464,6 +464,27 @@ impl Store {
         registrar: &mut Registrar,
         flow_live: impl FnOnce(NonZeroU64) -> bool,
     ) -> Result<DeviceProof, Error> {
+        self.recheck_inner(now, event, registrar, flow_live, true)
+    }
+    /// Recheck a route against the current exact binding. An unrelated Contact
+    /// may advance the AoR revision without invalidating this device or flow.
+    pub fn recheck_route(
+        &mut self,
+        now: u64,
+        event: &DeviceEvent,
+        registrar: &mut Registrar,
+        flow_live: impl FnOnce(NonZeroU64) -> bool,
+    ) -> Result<DeviceProof, Error> {
+        self.recheck_inner(now, event, registrar, flow_live, false)
+    }
+    fn recheck_inner(
+        &mut self,
+        now: u64,
+        event: &DeviceEvent,
+        registrar: &mut Registrar,
+        flow_live: impl FnOnce(NonZeroU64) -> bool,
+        exact_aor_revision: bool,
+    ) -> Result<DeviceProof, Error> {
         if now < self.last_now || !event.active {
             return Err(Error::Stale);
         }
@@ -479,9 +500,12 @@ impl Store {
         {
             return Err(Error::Stale);
         }
-        let snapshot = registrar
-            .recheck(now, &entry.aor, entry.registration_revision, None)
-            .map_err(|_| Error::Stale)?;
+        let snapshot = if exact_aor_revision {
+            registrar.recheck(now, &entry.aor, entry.registration_revision, None)
+        } else {
+            registrar.snapshot(now, &entry.aor, None)
+        }
+        .map_err(|_| Error::Stale)?;
         if !snapshot.bindings.iter().any(|b| {
             b.binding.uri == entry.contact
                 && b.metadata.flow_id == Some(flow)
@@ -611,6 +635,97 @@ mod tests {
             store.recheck(12, &refreshed, &mut registrar, |_| true),
             Err(Error::Stale)
         ));
+    }
+
+    #[test]
+    fn route_recheck_preserves_other_live_contacts_and_rejects_replaced_device() {
+        let aor = "sip:a@lab.invalid";
+        let first_contact = "sip:a@one.invalid;transport=ws";
+        let second_contact = "sip:a@two.invalid;transport=ws";
+        let first_flow = NonZeroU64::new(201).unwrap();
+        let second_flow = NonZeroU64::new(202).unwrap();
+        let replacement_flow = NonZeroU64::new(203).unwrap();
+        let mut registrar = Registrar::new(Limits::default(), &[aor]).unwrap();
+        let mut store = Store::new(4).unwrap();
+        let first_revision = register(&mut registrar, aor, first_contact, first_flow, 1, 1);
+        let first = store
+            .confirm(
+                1,
+                claim("tenant", aor, "device-one", first_contact, first_flow),
+                first_revision,
+                &mut registrar,
+            )
+            .unwrap();
+        let second_revision = register(&mut registrar, aor, second_contact, second_flow, 2, 2);
+        let second = store
+            .confirm(
+                2,
+                claim("tenant", aor, "device-two", second_contact, second_flow),
+                second_revision,
+                &mut registrar,
+            )
+            .unwrap();
+        assert!(store.recheck(2, &first, &mut registrar, |_| true).is_err());
+        assert_eq!(
+            store
+                .recheck_route(2, &first, &mut registrar, |id| id == first_flow)
+                .unwrap()
+                .flow,
+            first_flow
+        );
+        assert_eq!(
+            store
+                .recheck_route(2, &second, &mut registrar, |id| id == second_flow)
+                .unwrap()
+                .flow,
+            second_flow
+        );
+        let replacement_revision =
+            register(&mut registrar, aor, first_contact, replacement_flow, 3, 3);
+        let replacement = store
+            .confirm(
+                3,
+                claim("tenant", aor, "device-one", first_contact, replacement_flow),
+                replacement_revision,
+                &mut registrar,
+            )
+            .unwrap();
+        assert!(
+            store
+                .recheck_route(3, &first, &mut registrar, |_| true)
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .recheck_route(3, &replacement, &mut registrar, |id| id == replacement_flow)
+                .unwrap()
+                .flow,
+            replacement_flow
+        );
+        assert_eq!(
+            store
+                .recheck_route(3, &second, &mut registrar, |id| id == second_flow)
+                .unwrap()
+                .flow,
+            second_flow
+        );
+        assert!(
+            store
+                .recheck_route(3, &replacement, &mut registrar, |_| false)
+                .is_err()
+        );
+        let mut forged = replacement.clone();
+        forged.registration_revision = second.registration_revision;
+        assert!(
+            store
+                .recheck_route(3, &forged, &mut registrar, |_| true)
+                .is_err()
+        );
+        assert!(
+            store
+                .recheck_route(13, &replacement, &mut registrar, |_| true)
+                .is_err()
+        );
     }
     #[test]
     fn capacity_and_removal_are_tenant_and_flow_scoped() {

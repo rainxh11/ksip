@@ -507,7 +507,7 @@ impl Owner {
             return Err(Error::Stale);
         }
         let proof = devices
-            .recheck(now_seconds, event, registrar, |id| {
+            .recheck_route(now_seconds, event, registrar, |id| {
                 id == flow.id && flow.alive.load(Ordering::Acquire)
             })
             .map_err(|_| Error::Unauthorized)?;
@@ -1894,7 +1894,7 @@ mod tests {
         ));
     }
     #[test]
-    fn established_dialog_ack_and_reverse_bye_follow_pinned_flow() {
+    fn established_dialog_ack_and_reverse_bye_survive_registration_expiry() {
         let (mut owner, flow, event, mut devices, mut registrar) = setup();
         let peer = "127.0.0.1:5060".parse().unwrap();
         let actions = receive_ws(
@@ -1952,6 +1952,13 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a,Event::SendWs{bytes,..} if bytes.starts_with(b"SIP/2.0 200 ")))
         );
+        assert!(
+            registrar
+                .lookup(301, "sip:alice.blue@lab.invalid")
+                .unwrap()
+                .is_empty()
+        );
+        owner.tick(301_000).unwrap();
         let ack = format!(
             "ACK sip:bob@pbx.invalid SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK-ack\r\nFrom: <sip:alice.blue@lab.invalid>;tag=from\r\nTo: <sip:bob@ws.invalid>;tag={tag}\r\nCall-ID: call-1\r\nCSeq: 1 ACK\r\nRoute: <sip:127.0.0.1:5062;lr>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
         );
@@ -1963,7 +1970,7 @@ mod tests {
             ack,
             &mut devices,
             &mut registrar,
-            4,
+            301_001,
         )
         .unwrap();
         assert!(
@@ -1978,7 +1985,7 @@ mod tests {
         let actions = owner
             .receive_pbx(
                 PbxIngress {
-                    times: times(5),
+                    times: times(301_002),
                     peer,
                     message: bye,
                     target: None,
@@ -2003,8 +2010,16 @@ mod tests {
             &ParseLimits::default(),
         )
         .unwrap();
-        let actions =
-            receive_ws(&mut owner, &flow, None, ok, &mut devices, &mut registrar, 6).unwrap();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            None,
+            ok,
+            &mut devices,
+            &mut registrar,
+            301_003,
+        )
+        .unwrap();
         assert!(
             actions.iter().any(
                 |a| matches!(a,Event::SendPbx{bytes,..} if bytes.starts_with(b"SIP/2.0 200 "))

@@ -43,6 +43,40 @@ struct Proof {
     identity: Identity,
     sip_user: String,
 }
+/// A route is selected only when exactly one current, authorized device proof exists.
+fn select_proof(
+    proofs: &BTreeMap<NonZeroU64, Proof>,
+    sip_user: &str,
+    tenant: &str,
+    mut current: impl FnMut(&Proof) -> bool,
+) -> Result<Proof, &'static str> {
+    let mut selected = None;
+    for proof in proofs
+        .values()
+        .filter(|proof| proof.sip_user == sip_user && proof.event.tenant == tenant)
+    {
+        if !current(proof) {
+            continue;
+        }
+        if selected.replace(proof.clone()).is_some() {
+            return Err("ambiguous PBX target");
+        }
+    }
+    selected.ok_or("no eligible PBX target")
+}
+fn select_expected_proof(
+    proofs: &BTreeMap<NonZeroU64, Proof>,
+    sip_user: &str,
+    tenant: &str,
+    expected: NonZeroU64,
+    current: impl FnMut(&Proof) -> bool,
+) -> Result<Proof, &'static str> {
+    let selected = select_proof(proofs, sip_user, tenant, current)?;
+    if selected.flow.id != expected {
+        return Err("PBX target changed");
+    }
+    Ok(selected)
+}
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
 struct Key {
     flow: NonZeroU64,
@@ -90,6 +124,7 @@ struct Pending {
     transaction: TransactionId,
     revision: u64,
     uri: String,
+    pbx_scope: Option<(String, String)>,
     deadline_ms: u64,
 }
 pub struct CallPath {
@@ -813,23 +848,54 @@ impl CallPath {
             _ => Err("ambiguous dialog target"),
         }
     }
-    fn current_proof<'a>(
-        &'a self,
-        flow: NonZeroU64,
-        ctx: &Context<'_>,
-        wall: u64,
-    ) -> Result<&'a Proof, &'static str> {
-        let proof = self.proofs.get(&flow).ok_or("unregistered flow")?;
-        if !ctx.flows.is_live(flow)
+    fn proof_current(proof: &Proof, ctx: &mut Context<'_>, now_ms: u64, wall: u64) -> bool {
+        let Some(native) = ctx.flows.flow(proof.flow.id) else {
+            return false;
+        };
+        if native.peer != proof.flow.peer
+            || native.secure != proof.flow.secure
+            || !Arc::ptr_eq(&native.alive, &proof.flow.alive)
             || ctx
                 .upstream
                 .credentials()
                 .authorize(&proof.identity, &proof.sip_user, wall)
                 .is_err()
         {
+            return false;
+        }
+        let live = ctx.flows.is_live(proof.flow.id);
+        ctx.devices
+            .recheck_route(now_ms / 1000, &proof.event, ctx.registrar, |id| {
+                id == proof.flow.id && live
+            })
+            .is_ok_and(|current| current.flow == proof.flow.id)
+    }
+    fn current_proof<'a>(
+        &'a self,
+        flow: NonZeroU64,
+        ctx: &mut Context<'_>,
+        now_ms: u64,
+        wall: u64,
+    ) -> Result<&'a Proof, &'static str> {
+        let proof = self.proofs.get(&flow).ok_or("unregistered flow")?;
+        if !Self::proof_current(proof, ctx, now_ms, wall) {
             return Err("stale call proof");
         }
         Ok(proof)
+    }
+    /// Repeat uniqueness and binding checks at the asynchronous policy commit.
+    fn current_unique_pbx_proof(
+        &self,
+        flow: NonZeroU64,
+        sip_user: &str,
+        tenant: &str,
+        ctx: &mut Context<'_>,
+        now_ms: u64,
+        wall: u64,
+    ) -> Result<Proof, &'static str> {
+        select_expected_proof(&self.proofs, sip_user, tenant, flow, |proof| {
+            Self::proof_current(proof, ctx, now_ms, wall)
+        })
     }
     fn capture_refresh(
         &mut self,
@@ -950,10 +1016,10 @@ impl CallPath {
         }
         if matches!(message.start_line(), StartLine::Request { method, .. } if matches!(method.as_str(), "REFER" | "NOTIFY"))
         {
-            self.current_proof(flow.id, ctx, wall)?;
+            self.current_proof(flow.id, ctx, now_ms, wall)?;
         }
         let transformed = if initial(&message) {
-            let proof = self.current_proof(flow.id, ctx, wall)?.clone();
+            let proof = self.current_proof(flow.id, ctx, now_ms, wall)?.clone();
             let target = user_uri(&message, &self.domain).ok_or("invalid destination")?;
             if !self.dial_users.contains(&target) {
                 return Err("destination denied");
@@ -1067,7 +1133,7 @@ impl CallPath {
                 .owner
                 .correlated_leg(now_ms, Endpoint::Udp(self.pbx), &message)
                 .ok_or("transfer correlation denied")?;
-            self.current_proof(flow, ctx, wall)?;
+            self.current_proof(flow, ctx, now_ms, wall)?;
         }
         let (message, proof) = if initial(&message) {
             let StartLine::Request { uri, .. } = message.start_line() else {
@@ -1087,22 +1153,10 @@ impl CallPath {
                             && upstream == to)
                 })
                 .ok_or("unknown PBX target")?;
-            let matches: Vec<_> = self
-                .proofs
-                .values()
-                .filter(|p| {
-                    p.sip_user == account.0
-                        && p.event.tenant == account.1
-                        && ctx.flows.is_live(p.flow.id)
-                })
-                .cloned()
-                .collect();
-            if matches.len() != 1 {
-                return Err("ambiguous PBX target");
-            }
+            let proof = select_proof(&self.proofs, &account.0, &account.1, |proof| {
+                Self::proof_current(proof, ctx, now_ms, wall)
+            })?;
             let qualified_user = account.2.clone();
-            let proof = matches.into_iter().next().ok_or("unknown PBX target")?;
-            self.current_proof(proof.flow.id, ctx, wall)?;
             let canonical = canonicalize_pbx_target(
                 &message,
                 &proof.sip_user,
@@ -1553,6 +1607,12 @@ impl CallPath {
                             }
                             self.apply(ctx, denial, start, now_ms, wall)?;
                         } else {
+                            let pbx_scope = if direction == Direction::PbxToWs {
+                                let proof = self.proofs.get(&flow).ok_or("missing flow")?;
+                                Some((proof.sip_user.clone(), proof.event.tenant.clone()))
+                            } else {
+                                None
+                            };
                             self.pending.insert(
                                 id,
                                 Pending {
@@ -1561,6 +1621,7 @@ impl CallPath {
                                     transaction,
                                     revision,
                                     uri,
+                                    pbx_scope,
                                     deadline_ms,
                                 },
                             );
@@ -1628,11 +1689,24 @@ impl CallPath {
                     reason: "Forbidden".into(),
                 }
             };
-            if completion.allow && self.current_proof(pending.flow, ctx, wall).is_err() {
-                if first_error.is_none() {
-                    first_error = Some("stale call proof");
+            if completion.allow {
+                let result = match pending.direction {
+                    Direction::WsToPbx => self
+                        .current_proof(pending.flow, ctx, now_ms, wall)
+                        .map(|_| ()),
+                    Direction::PbxToWs => match pending.pbx_scope.as_ref() {
+                        Some((user, tenant)) => self
+                            .current_unique_pbx_proof(pending.flow, user, tenant, ctx, now_ms, wall)
+                            .map(|_| ()),
+                        None => Err("missing PBX target scope"),
+                    },
+                };
+                if let Err(error) = result {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    continue;
                 }
-                continue;
             }
             let committed_decision = decision.clone();
             match self.owner.complete_route(
@@ -1704,6 +1778,180 @@ mod tests {
     use super::*;
     fn invite(uri: &str, from: &str, to: &str, via: &str) -> Message {
         parse(format!("INVITE {uri} SIP/2.0\r\nVia: SIP/2.0/{via} peer.invalid;branch=z9hG4bK-one\r\nFrom: <sip:{from}@local.sip>;tag=from\r\nTo: <sip:{to}@local.sip>\r\nCall-ID: one\r\nCSeq: 1 INVITE\r\nContact: <sip:{from}@peer.invalid>\r\nContent-Length: 0\r\n\r\n").as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn inbound_selection_rechecks_live_replaced_and_distinct_device_bindings() {
+        use ksip_registrar::{Changes, ContactMetadata, ContactUpdate, Limits, Registration};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let aor = "sip:alice.blue@local.sip";
+        let mut registrar = Registrar::new(Limits::default(), &[aor]).unwrap();
+        let mut devices = device::Store::new(4).unwrap();
+        let flow = |id, port| calls::Flow {
+            id: NonZeroU64::new(id).unwrap(),
+            peer: format!("127.0.0.1:{port}").parse().unwrap(),
+            secure: false,
+            alive: Arc::new(AtomicBool::new(true)),
+        };
+        let old = flow(301, 4301);
+        let replacement = flow(302, 4302);
+        let other = flow(303, 4303);
+        let rebound = flow(304, 4304);
+        let register = |devices: &mut device::Store,
+                        registrar: &mut Registrar,
+                        flow: &calls::Flow,
+                        contact: &str,
+                        key: &str,
+                        cseq: u32| {
+            let metadata = BTreeMap::from([(
+                contact.to_owned(),
+                ContactMetadata {
+                    flow_id: Some(flow.id),
+                    ..Default::default()
+                },
+            )]);
+            let (_, event) = registrar
+                .register_with_metadata(
+                    1,
+                    aor,
+                    Registration {
+                        aor: aor.into(),
+                        call_id: "synthetic".into(),
+                        cseq,
+                        updates: Changes::Contacts(vec![ContactUpdate {
+                            uri: contact.into(),
+                            expires: 60,
+                            q: 1000,
+                            flow: Some(flow.id.to_string()),
+                        }]),
+                    },
+                    metadata,
+                    |_| Ok::<_, ()>(()),
+                )
+                .unwrap();
+            devices
+                .confirm(
+                    1,
+                    device::Claim {
+                        tenant: "blue",
+                        aor,
+                        device_key: key,
+                        contact,
+                        flow: flow.id,
+                    },
+                    event.unwrap().revision,
+                    registrar,
+                )
+                .unwrap()
+        };
+        let first_event = register(
+            &mut devices,
+            &mut registrar,
+            &old,
+            "sip:alice@one.invalid;transport=ws",
+            "one",
+            1,
+        );
+        let replacement_event = register(
+            &mut devices,
+            &mut registrar,
+            &replacement,
+            "sip:alice@one.invalid;transport=ws",
+            "one",
+            2,
+        );
+        let proof = |flow: calls::Flow, event| Proof {
+            flow,
+            event,
+            sip_user: "alice".into(),
+            identity: Identity {
+                subject: "synthetic".into(),
+                user: "alice".into(),
+                tenant: "blue".into(),
+                expires_at: 9999,
+            },
+        };
+        let mut proofs = BTreeMap::from([
+            (old.id, proof(old.clone(), first_event)),
+            (
+                replacement.id,
+                proof(replacement.clone(), replacement_event),
+            ),
+        ]);
+        let select = |proofs: &BTreeMap<NonZeroU64, Proof>,
+                      devices: &mut device::Store,
+                      registrar: &mut Registrar| {
+            select_proof(proofs, "alice", "blue", |candidate| {
+                devices
+                    .recheck_route(1, &candidate.event, registrar, |id| {
+                        id == candidate.flow.id && candidate.flow.alive.load(Ordering::Acquire)
+                    })
+                    .is_ok()
+            })
+        };
+        assert_eq!(
+            select(&proofs, &mut devices, &mut registrar)
+                .unwrap()
+                .flow
+                .id,
+            replacement.id
+        );
+        assert!(old.alive.load(Ordering::Acquire));
+        let other_event = register(
+            &mut devices,
+            &mut registrar,
+            &other,
+            "sip:alice@two.invalid;transport=ws",
+            "two",
+            3,
+        );
+        proofs.insert(other.id, proof(other.clone(), other_event));
+        assert!(matches!(
+            select(&proofs, &mut devices, &mut registrar),
+            Err("ambiguous PBX target")
+        ));
+        assert!(matches!(
+            select_expected_proof(&proofs, "alice", "blue", replacement.id, |candidate| {
+                devices
+                    .recheck_route(1, &candidate.event, &mut registrar, |id| {
+                        id == candidate.flow.id && candidate.flow.alive.load(Ordering::Acquire)
+                    })
+                    .is_ok()
+            }),
+            Err("ambiguous PBX target")
+        ));
+        other.alive.store(false, Ordering::Release);
+        assert_eq!(
+            select(&proofs, &mut devices, &mut registrar)
+                .unwrap()
+                .flow
+                .id,
+            replacement.id
+        );
+        let rebound_event = register(
+            &mut devices,
+            &mut registrar,
+            &rebound,
+            "sip:alice@one.invalid;transport=ws",
+            "one",
+            4,
+        );
+        proofs.insert(rebound.id, proof(rebound.clone(), rebound_event));
+        assert!(matches!(
+            select_expected_proof(&proofs, "alice", "blue", replacement.id, |candidate| {
+                devices
+                    .recheck_route(1, &candidate.event, &mut registrar, |id| {
+                        id == candidate.flow.id && candidate.flow.alive.load(Ordering::Acquire)
+                    })
+                    .is_ok()
+            }),
+            Err("PBX target changed")
+        ));
+        registrar.invalidate_flow(1, rebound.id).unwrap();
+        assert!(matches!(
+            select(&proofs, &mut devices, &mut registrar),
+            Err("no eligible PBX target")
+        ));
     }
     #[test]
     fn outgoing_dial_is_numeric_exact_domain_and_cannot_use_uri_parameters() {

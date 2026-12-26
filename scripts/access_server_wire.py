@@ -660,6 +660,56 @@ def finish_failed_refresh(ws, pbx, peer, call_id, context):
         pbx.settimeout(4)
     check("PBX non-2xx ACK stops refresh response retransmissions")
 
+
+def stale_live_reconnect(old, replacement, pbx, server):
+    # Both WS sockets remain open. The same synthetic mobile identity obtains
+    # a freshly confirmed binding on the replacement flow.
+    register(replacement, pbx, 1, call_id=secrets.token_hex(8), mobile="full")
+    call_id = secrets.token_hex(8) + "@lab.invalid"
+    branch = "z9hG4bK-inbound-reconnect"
+    target = f"sip:m-alice@{HOST}:{server[1]}"
+    invite = (f"INVITE {target} SIP/2.0\r\nVia: SIP/2.0/UDP {HOST}:{PBX_PORT};branch={branch}\r\n"
+              f"From: <sip:caller@local.sip>;tag=pbx-caller\r\nTo: <sip:m-alice.blue@local.sip>\r\n"
+              f"Call-ID: {call_id}\r\nCSeq: 1 INVITE\r\nMax-Forwards: 70\r\n"
+              f"Contact: <sip:caller@{HOST}:{PBX_PORT}>\r\nContent-Length: 0\r\n\r\n")
+    pbx.sendto(invite.encode(), server)
+    trying, peer = pbx.recvfrom(65535)
+    assert peer == server and trying.startswith(b"SIP/2.0 100 ")
+    forwarded = replacement.recv()
+    assert forwarded.startswith("INVITE ") and fields(forwarded, "Call-ID") == [call_id]
+    old.sock.settimeout(0.4)
+    try:
+        old.recv()
+        raise AssertionError("stale live WS received inbound INVITE")
+    except socket.timeout:
+        pass
+    finally:
+        old.sock.settimeout(4)
+    routes = fields(forwarded, "Record-Route")
+    assert len(routes) == 1
+    replacement.send(pbx_reply(forwarded, 200, f"Record-Route: {routes[0]}\r\nContact: <sip:m-alice@browser.invalid;transport=ws>\r\n").decode())
+    response, peer = pbx.recvfrom(65535)
+    response = response.decode()
+    assert peer == server and response.startswith("SIP/2.0 200 ")
+    assert fields(response, "Call-ID") == [call_id]
+    exposed_target = fields(response, "Contact")[0].split("<", 1)[1].split(">", 1)[0]
+    route = fields(response, "Record-Route")[0]
+    from_header, to_header = fields(response, "From")[0], fields(response, "To")[0]
+    def in_dialog(method, seq):
+        return (f"{method} {exposed_target} SIP/2.0\r\nVia: SIP/2.0/UDP {HOST}:{PBX_PORT};branch=z9hG4bK-reconnect-{method}\r\n"
+                f"From: {from_header}\r\nTo: {to_header}\r\nCall-ID: {call_id}\r\nCSeq: {seq} {method}\r\n"
+                f"Max-Forwards: 70\r\nRoute: {route}\r\nContent-Length: 0\r\n\r\n")
+    pbx.sendto(in_dialog("ACK", 1).encode(), server)
+    ack = replacement.recv()
+    assert ack.startswith("ACK ") and fields(ack, "Call-ID") == [call_id]
+    pbx.sendto(in_dialog("BYE", 2).encode(), server)
+    bye = replacement.recv()
+    assert bye.startswith("BYE ") and fields(bye, "Call-ID") == [call_id]
+    replacement.send(pbx_reply(bye, 200).decode())
+    bye_ok, peer = pbx.recvfrom(65535)
+    assert peer == server and bye_ok.startswith(b"SIP/2.0 200 ")
+    check("stale live same-device flow excluded from PBX call")
+
 def main():
     if not Path("/.dockerenv").is_file() or set(os.listdir("/sys/class/net")) != {"lo"}:
         raise SystemExit("run this loopback fixture inside Docker with --network none")
@@ -797,6 +847,11 @@ trusted_isolated_network = true
                 # Some rejected requests are intentionally dropped; neither path may reach PBX.
                 no_pbx(pbx)
                 check("unknown target did not reach PBX")
+                replacement = Ws(ws_port)
+                clients.append(replacement)
+                stale_live_reconnect(client, replacement, pbx, (HOST, udp))
+                replacement.close()
+                clients.remove(replacement)
                 client.close()
                 clients.remove(client)
                 time.sleep(0.2)
