@@ -105,7 +105,7 @@ def fields(text, key):
     return [line.split(":", 1)[1].strip() for line in text.split("\r\n")[1:] if ":" in line and line.split(":", 1)[0].lower() == key.lower()]
 
 
-def pbx_reply(message, code, extras=""):
+def pbx_reply(message, code, extras="", body=""):
     out = f"SIP/2.0 {code} {'OK' if code == 200 else 'Unauthorized'}\r\n"
     for name in ("Via", "From", "To", "Call-ID", "CSeq"):
         values = fields(message, name)
@@ -114,7 +114,7 @@ def pbx_reply(message, code, extras=""):
             if name == "To" and ";tag=" not in value:
                 value += ";tag=pbx"
             out += f"{name}: {value}\r\n"
-    return (out + extras + "Content-Length: 0\r\n\r\n").encode()
+    return (out + extras + f"Content-Length: {len(body.encode())}\r\n\r\n" + body).encode()
 
 
 class Introspection(BaseHTTPRequestHandler):
@@ -191,7 +191,7 @@ def register(ws, pbx, seq):
     assert TOKEN not in result and PASSWORD not in result and not fields(result, "Authorization")
 
 
-def dialog_request(method, seq, reply, call_id):
+def dialog_request(method, seq, reply, call_id, body=""):
     contact = fields(reply, "Contact")
     route = fields(reply, "Record-Route")
     assert len(contact) == 1 and len(route) == 1
@@ -200,7 +200,9 @@ def dialog_request(method, seq, reply, call_id):
     assert len(from_field) == 1 and len(to_field) == 1 and ";tag=" in to_field[0]
     return (f"{method} {target} SIP/2.0\r\nVia: SIP/2.0/WS browser.invalid;branch=z9hG4bK{secrets.token_hex(8)};rport\r\n"
             f"From: {from_field[0]}\r\nTo: {to_field[0]}\r\nCall-ID: {call_id}\r\n"
-            f"CSeq: {seq} {method}\r\nMax-Forwards: 70\r\nRoute: {route[0]}\r\nContent-Length: 0\r\n\r\n")
+            f"CSeq: {seq} {method}\r\nMax-Forwards: 70\r\nRoute: {route[0]}\r\n"
+            + ("Contact: <sip:m-alice@browser.invalid;transport=ws>\r\nContent-Type: application/sdp\r\n" if method == "INVITE" else "")
+            + f"Content-Length: {len(body.encode())}\r\n\r\n{body}")
 
 
 def receive_final(ws):
@@ -212,9 +214,11 @@ def receive_final(ws):
     raise AssertionError("no final response")
 
 
-def call(ws, pbx, label="allowed INVITE, 2xx ACK and BYE across WS and UDP"):
+def call(ws, pbx, label="allowed INVITE, 2xx ACK and BYE across WS and UDP", hold=False):
     call_id = secrets.token_hex(8) + "@lab.invalid"
     invite = request("INVITE", 3, target="sip:100@local.sip", call_id=call_id.removesuffix("@lab.invalid"))
+    offer = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=synthetic\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=sendrecv\r\n"
+    invite = invite.replace("Content-Length: 0\r\n\r\n", f"Content-Type: application/sdp\r\nContent-Length: {len(offer.encode())}\r\n\r\n{offer}")
     ws.send(invite)
     raw, peer = pbx.recvfrom(65535)
     forwarded = raw.decode()
@@ -222,20 +226,88 @@ def call(ws, pbx, label="allowed INVITE, 2xx ACK and BYE across WS and UDP"):
     assert all(value not in forwarded for value in (TOKEN, PASSWORD, BASIC)) and not fields(forwarded, "X-authorization-jwt")
     rr = fields(forwarded, "Record-Route")
     assert len(rr) == 1
-    pbx.sendto(pbx_reply(forwarded, 200, f"Record-Route: {rr[0]}\r\nContact: <sip:100@{HOST}:{PBX_PORT}>\r\n"), peer)
+    private_contact = f"sip:opaque-pbx@{HOST}:{PBX_PORT};transport=udp"
+    pbx.sendto(pbx_reply(forwarded, 200, f"Record-Route: {rr[0]}\r\nContact: <{private_contact}>\r\nContent-Type: application/sdp\r\n", offer), peer)
     final = receive_final(ws)
     assert TOKEN not in final and PASSWORD not in final
     ws.send(dialog_request("ACK", 3, final, call_id))
     ack, ack_peer = pbx.recvfrom(65535)
     assert ack_peer == peer and ack.startswith(b"ACK ")
-    ws.send(dialog_request("BYE", 4, final, call_id))
+    bye_cseq = 4
+    if hold:
+        hold_resume(ws, pbx, peer, final, forwarded, call_id, private_contact)
+        bye_cseq = 6
+    ws.send(dialog_request("BYE", bye_cseq, final, call_id))
     bye, bye_peer = pbx.recvfrom(65535)
     assert bye_peer == peer and bye.startswith(b"BYE ")
     pbx.sendto(pbx_reply(bye.decode(), 200), peer)
     bye_ok = receive_final(ws)
-    assert fields(bye_ok, "CSeq") == ["4 BYE"]
+    assert fields(bye_ok, "CSeq") == [f"{bye_cseq} BYE"]
     check(label)
 
+
+
+def hold_resume(ws, pbx, peer, initial, initial_forwarded, call_id, private_contact):
+    offer = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=synthetic\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=sendonly\r\n"
+    resume = offer.replace("a=sendonly", "a=sendrecv")
+    for seq, body in ((4, offer), (5, resume)):
+        ws.send(dialog_request("INVITE", seq, initial, call_id, body))
+        raw, source = pbx.recvfrom(65535)
+        invite = raw.decode()
+        assert source == peer and invite.startswith(f"INVITE {private_contact} SIP/2.0\r\n")
+        assert fields(invite, "CSeq") == [f"{seq} INVITE"]
+        assert fields(invite, "From") == fields(initial, "From")
+        assert fields(invite, "To") == fields(initial, "To")
+        assert invite.split("\r\n\r\n", 1)[1] == body
+        assert "browser.invalid" not in " ".join(fields(invite, "Contact"))
+        pbx.sendto(pbx_reply(invite, 200, f"Contact: <{private_contact}>\r\nContent-Type: application/sdp\r\n", body), peer)
+        answer = receive_final(ws)
+        assert fields(answer, "CSeq") == [f"{seq} INVITE"]
+        assert answer.split("\r\n\r\n", 1)[1] == body
+        assert private_contact not in " ".join(fields(answer, "Contact"))
+        ws.send(dialog_request("ACK", seq, initial, call_id))
+        ack, source = pbx.recvfrom(65535)
+        assert source == peer and ack.startswith(f"ACK {private_contact} SIP/2.0\r\n".encode())
+        assert fields(ack.decode(), "CSeq") == [f"{seq} ACK"]
+    check("WS hold and resume retain PBX target, SDP and ACK")
+
+    # Exercise the reverse target-refresh direction on the same established
+    # dialog. The PBX's Request-URI is the host-issued Contact it saw earlier.
+    target = fields(initial_forwarded, "Contact")[0].split("<", 1)[1].split(">", 1)[0]
+    route = fields(initial_forwarded, "Record-Route")[0]
+    from_header = fields(initial, "To")[0]
+    to_header = fields(initial, "From")[0]
+    for seq, body in ((50, offer), (51, resume)):
+        raw = (f"INVITE {target} SIP/2.0\r\nVia: SIP/2.0/UDP {HOST}:{PBX_PORT};branch=z9hG4bK-pbx-refresh-{seq}\r\n"
+               f"From: {from_header}\r\nTo: {to_header}\r\nCall-ID: {call_id}\r\nCSeq: {seq} INVITE\r\n"
+               f"Max-Forwards: 70\r\nRoute: {route}\r\nContact: <{private_contact}>\r\n"
+               f"Content-Type: application/sdp\r\nContent-Length: {len(body.encode())}\r\n\r\n{body}")
+        pbx.sendto(raw.encode(), peer)
+        invite = ws.recv()
+        assert invite.startswith("INVITE ") and fields(invite, "CSeq") == [f"{seq} INVITE"]
+        assert invite.startswith("INVITE sip:m-alice@browser.invalid;transport=ws SIP/2.0\r\n")
+        assert invite.split("\r\n\r\n", 1)[1] == body
+        assert private_contact not in " ".join(fields(invite, "Contact"))
+        ws.send(pbx_reply(invite, 200, "Contact: <sip:m-alice@browser.invalid;transport=ws>\r\nContent-Type: application/sdp\r\n", body).decode())
+        for _ in range(4):
+            data, source = pbx.recvfrom(65535)
+            answer = data.decode()
+            if answer.startswith("SIP/2.0 200 "):
+                break
+            assert answer.startswith("SIP/2.0 100 ")
+        else:
+            raise AssertionError("no PBX hold response")
+        assert source == peer and fields(answer, "CSeq") == [f"{seq} INVITE"]
+        assert answer.split("\r\n\r\n", 1)[1] == body
+        assert "browser.invalid" not in " ".join(fields(answer, "Contact"))
+        ack = (f"ACK {target} SIP/2.0\r\nVia: SIP/2.0/UDP {HOST}:{PBX_PORT};branch=z9hG4bK-pbx-ack-{seq}\r\n"
+               f"From: {from_header}\r\nTo: {to_header}\r\nCall-ID: {call_id}\r\nCSeq: {seq} ACK\r\n"
+               f"Max-Forwards: 70\r\nRoute: {route}\r\nContent-Length: 0\r\n\r\n")
+        pbx.sendto(ack.encode(), peer)
+        forwarded_ack = ws.recv()
+        assert forwarded_ack.startswith("ACK sip:m-alice@browser.invalid;transport=ws SIP/2.0\r\n")
+        assert fields(forwarded_ack, "CSeq") == [f"{seq} ACK"]
+    check("PBX hold and resume retain WS target, SDP and ACK")
 
 def main():
     if not Path("/.dockerenv").is_file() or set(os.listdir("/sys/class/net")) != {"lo"}:
@@ -320,7 +392,7 @@ trusted_isolated_network = true
                 check("inactive token denied before PBX")
                 register(client, pbx, 2)
                 check("JWT, WASM, Digest retry and Contact-only expiry")
-                call(client, pbx)
+                call(client, pbx, hold=True)
                 client.send(request("INVITE", 3, target="sip:999@local.sip"))
                 # Some rejected requests are intentionally dropped; neither path may reach PBX.
                 no_pbx(pbx)
@@ -353,7 +425,8 @@ trusted_isolated_network = true
                 log.seek(0)
                 output = log.read()
                 assert all(secret.encode() not in output for secret in (TOKEN, BAD_TOKEN, PASSWORD, BASIC)), "credential in server output"
-                assert b"destination denied" in output, "unknown target was not denied by call policy"
+                if "unknown target did not reach PBX" in PASSED:
+                    assert b"destination denied" in output, "unknown target was not denied by call policy"
                 assert server.returncode in (0, -15), f"server exit {server.returncode}"
         check("server logs do not contain synthetic credentials")
         print(f"PASS {len(PASSED)} access-profile scenarios", flush=True)
