@@ -1,6 +1,7 @@
 use crate::{Io, timed_out, ws_config};
 use ksip_sip::{Message as SipMessage, ParseLimits};
 use rustls::ServerConfig;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -21,6 +22,35 @@ use tungstenite::{
 const MAX_CONNECTIONS: usize = 64;
 const MAX_MESSAGE: usize = 65_535;
 const WRITE_QUEUE: usize = 16;
+
+/// Build a server identity from bounded PEM material, without granting client trust.
+#[allow(deprecated)] // The workspace pins the ring provider.
+pub fn server_tls_pem(certificate: &[u8], private_key: &[u8]) -> io::Result<Arc<ServerConfig>> {
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS identity");
+    if certificate.is_empty()
+        || certificate.len() > 65536
+        || private_key.is_empty()
+        || private_key.len() > 65536
+    {
+        return Err(invalid());
+    }
+    let certs = CertificateDer::pem_slice_iter(certificate)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| invalid())?;
+    let mut keys = PrivateKeyDer::pem_slice_iter(private_key);
+    let key = keys.next().ok_or_else(invalid)?.map_err(|_| invalid())?;
+    if certs.is_empty() || keys.next().is_some() {
+        return Err(invalid());
+    }
+    let tls =
+        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| invalid())?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|_| invalid())?;
+    Ok(Arc::new(tls))
+}
 
 struct HandshakeIo {
     inner: Box<dyn Io>,

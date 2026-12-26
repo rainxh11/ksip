@@ -42,5 +42,11 @@ fn websocket_config_is_opt_in_and_bounded() {
     ] {
         assert!(load(bad).is_err(), "{bad}");
     }
+    fs::write(
+        dir.join("server.toml"),
+        format!("{BASE}[websocket]\nws_listen='127.0.0.1:8080'\n"),
+    )
+    .unwrap();
+    assert!(Config::load(&dir.join("server.toml")).is_err());
     fs::remove_dir_all(dir).unwrap();
 }
