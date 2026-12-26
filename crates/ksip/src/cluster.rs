@@ -1,5 +1,5 @@
 //! Bounded in-memory ownership and registration-event reconciliation primitives.
-//! No broker, durable fence, remote delivery, or socket migration is provided.
+//! Linux supports a local owner-mediated UDP hop. Epoch fencing is external.
 use ksip_sip::SipUri;
 use std::{collections::BTreeMap, num::NonZeroU64};
 #[cfg(target_os = "linux")]

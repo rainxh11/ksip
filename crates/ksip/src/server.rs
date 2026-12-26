@@ -1,4 +1,6 @@
+mod cluster_owner;
 mod maintenance;
+mod replica;
 
 use ksip::{
     Metrics, Outcome,
@@ -92,6 +94,14 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "dns-pin")]
     if dns_pin.is_some() && config.as_ref().is_some_and(|c| c.scoped_grants.is_some()) {
         return Err("scoped-v02 cannot be combined with --dns-pin".into());
+    }
+    if listen.is_some()
+        && config
+            .as_ref()
+            .and_then(|c| c.registrar.as_ref())
+            .is_some_and(|r| r.cluster.is_some())
+    {
+        return Err("cluster listener overrides are forbidden".into());
     }
     let address = listen
         .or_else(|| config.as_ref().map(|c| c.listen))
@@ -294,6 +304,24 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => (None, None),
     };
+    #[cfg(target_os = "linux")]
+    if let Some(settings) = config
+        .as_ref()
+        .and_then(|c| c.registrar.as_ref())
+        .and_then(|r| r.cluster.as_ref())
+    {
+        let engine = engine
+            .as_mut()
+            .ok_or("cluster transaction engine unavailable")?;
+        let enabled = if settings.role == "owner" {
+            engine.enable_cluster_owner(settings.peer_sip)
+        } else {
+            engine.enable_cluster_replica(settings.peer_sip)
+        };
+        if !enabled {
+            return Err("cluster transaction engine configuration failed".into());
+        }
+    }
     let media = config
         .as_ref()
         .and_then(|c| c.media)
@@ -472,6 +500,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Instant::now()
     };
+    #[cfg(target_os = "linux")]
+    let cluster = config
+        .as_ref()
+        .and_then(|c| c.registrar.as_ref())
+        .and_then(|r| r.cluster.as_ref())
+        .map(|c| {
+            ksip::cluster::session::Session::start(
+                c,
+                wall_seconds().map_err(|_| "cluster clock unavailable")?,
+            )
+            .map(RefCell::new)
+            .map_err(|_| "cluster startup failed")
+        })
+        .transpose()?;
     let cdr = if let Some(settings) = config.as_ref().and_then(|c| c.cdr.as_ref()) {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -523,6 +565,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let mut state = LoopState {
+        cluster_routes: replica::Routes::new(config.as_ref()),
         #[cfg(feature = "dns-pin")]
         dns_expiry,
         #[cfg(feature = "dns-pin")]
@@ -547,6 +590,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         media,
         media_failures: Cell::new(0),
         registrar,
+        #[cfg(target_os = "linux")]
+        cluster,
         durability,
         #[cfg(feature = "browser-edge")]
         web,
@@ -729,6 +774,7 @@ fn service_durability(state: &mut LoopState) {
 }
 
 struct LoopState {
+    cluster_routes: Option<replica::Routes>,
     #[cfg(feature = "dns-pin")]
     dns_expiry: Option<Instant>,
     #[cfg(feature = "dns-pin")]
@@ -753,6 +799,8 @@ struct LoopState {
     media: Option<RefCell<ksip::media::Coordinator>>,
     media_failures: Cell<u64>,
     registrar: Option<registration::Server>,
+    #[cfg(target_os = "linux")]
+    cluster: Option<RefCell<ksip::cluster::session::Session>>,
     durability: Option<DurableRegistrar>,
     #[cfg(feature = "browser-edge")]
     web: Option<WebListeners>,
@@ -995,6 +1043,7 @@ fn service_timers(state: &mut LoopState) {
             media.borrow().cancel_stale(engine);
         }
         let dispatch = Dispatch {
+            cluster_routes: replica::Relay::new(&state.cluster_routes, &state.cluster),
             workers,
             generations,
             reload: state.reload.as_ref(),
@@ -1055,6 +1104,7 @@ fn service_media(state: &mut LoopState) {
     };
     let now = elapsed_ms(state.clock_start);
     let dispatch = Dispatch {
+        cluster_routes: None,
         workers,
         generations,
         reload: state.reload.as_ref(),
@@ -1137,6 +1187,7 @@ fn service_broker(state: &mut LoopState) {
         return;
     };
     let dispatch = Dispatch {
+        cluster_routes: None,
         workers,
         generations,
         reload: reload.as_ref(),
@@ -1216,6 +1267,7 @@ fn service_broker(state: &mut LoopState) {
     }
 }
 fn service_worker_completions(state: &mut LoopState) {
+    let relay = replica::Relay::new(&state.cluster_routes, &state.cluster);
     let received_udp = state
         .config
         .as_ref()
@@ -1250,6 +1302,7 @@ fn service_worker_completions(state: &mut LoopState) {
         generations.as_ref(),
     ) {
         let dispatch = Dispatch {
+            cluster_routes: relay,
             workers,
             generations,
             reload: reload.as_ref(),
@@ -1372,6 +1425,12 @@ fn service_worker_completions(state: &mut LoopState) {
                             Vec::new()
                         }
                     }
+                } else if let Some(admission) = result.admission.as_ref()
+                    && let Some(relay) = dispatch.cluster_routes
+                    && relay.routes.owns(&admission.recipient_aor)
+                    && let Some(registrar) = registrar.as_mut()
+                {
+                    relay.complete(engine, registrar, &result, admission, now)
                 } else if let Some(admission) = result.admission.as_ref() {
                     let current = registrar.as_mut().and_then(|registrar| {
                         registrar.resolve_call(
@@ -1662,6 +1721,7 @@ fn service_outbound(state: &mut LoopState) {
                 let now = elapsed_ms(state.clock_start);
                 let outcome = engine.receive_endpoint(message, endpoint, now);
                 let dispatch = Dispatch {
+                    cluster_routes: None,
                     workers,
                     generations,
                     reload: state.reload.as_ref(),
@@ -1805,6 +1865,7 @@ fn service_streams(state: &mut LoopState) {
                 let now = elapsed_ms(state.clock_start);
                 let outcome = engine.receive_endpoint(message, endpoint, now);
                 let dispatch = Dispatch {
+                    cluster_routes: None,
                     workers,
                     generations,
                     reload: state.reload.as_ref(),
@@ -1879,6 +1940,8 @@ fn ingress_loop(state: &mut LoopState) {
     let mut buffer = [0_u8; 65535];
     let limits = ParseLimits::default();
     let mut revocation_logged = false;
+    #[cfg(target_os = "linux")]
+    let mut cluster_failure_logged = false;
     while !state.stopping.load(Ordering::Relaxed) {
         #[cfg(feature = "dns-pin")]
         if let (Some(dispatcher), Some(engine)) = (&state.dispatcher, &state.engine) {
@@ -1903,6 +1966,25 @@ fn ingress_loop(state: &mut LoopState) {
         service_worker_completions(state);
         service_cdr(state);
         service_durability(state);
+        #[cfg(target_os = "linux")]
+        if !cluster_failure_logged
+            && let (Some(cluster), Some(registrar)) = (&state.cluster, &mut state.registrar)
+            && cluster
+                .borrow_mut()
+                .tick(registrar, state.clock_start.elapsed().as_secs())
+                .is_err()
+        {
+            state.logger.emit(
+                Level::Error,
+                "SIP",
+                None,
+                "Cluster session failed, remote authority revoked",
+                &[],
+            );
+            cluster_failure_logged = true;
+        }
+        #[cfg(target_os = "linux")]
+        cluster_owner::deliver(state);
         if state.stopping.load(Ordering::Acquire) || service_maintenance(state) {
             break;
         }
@@ -1916,6 +1998,8 @@ fn ingress_loop(state: &mut LoopState) {
             break;
         }
         let LoopState {
+            cluster_routes,
+            cluster,
             config,
             stopping,
             socket,
@@ -1946,6 +2030,7 @@ fn ingress_loop(state: &mut LoopState) {
             metrics,
             ..
         } = &mut *state;
+        let relay = replica::Relay::new(cluster_routes, cluster);
         match received {
             Ok((size, peer)) => {
                 if stream_flows.borrow().contains_key(&peer) {
@@ -1974,6 +2059,17 @@ fn ingress_loop(state: &mut LoopState) {
                         .as_ref()
                         .is_some_and(|engine| engine.is_correlated(message, peer))
                 });
+                // The peer tuple is reserved. New cross-node work enters
+                // through authenticated IPC, never through REGISTER or an
+                // uncorrelated datagram from the configured peer address.
+                if config
+                    .as_ref()
+                    .and_then(|c| c.registrar.as_ref())
+                    .and_then(|r| r.cluster.as_ref())
+                    .is_some_and(|c| c.peer_sip == peer && (c.role == "owner" || !correlated))
+                {
+                    continue;
+                }
                 if !admission.allow(peer.ip(), elapsed_ms(*clock_start), correlated) {
                     let c = &admission.counters;
                     let dropped = c
@@ -2101,6 +2197,7 @@ fn ingress_loop(state: &mut LoopState) {
                         continue;
                     }
                     let dispatch = Dispatch {
+                        cluster_routes: relay,
                         workers,
                         generations,
                         reload: reload.as_ref(),
@@ -2243,10 +2340,23 @@ fn ingress_loop(state: &mut LoopState) {
                             }
                             continue;
                         }
-                        if registrar
-                            .resolve(&fields.recipient_aor, now_seconds)
-                            .is_none()
-                        {
+                        let remote = relay.filter(|r| r.routes.owns(&fields.recipient_aor));
+                        let candidate = remote.and_then(|r| {
+                            r.lookup(
+                                registrar,
+                                &fields.source_aor,
+                                &fields.recipient_aor,
+                                now_seconds,
+                            )
+                        });
+                        let unavailable = if remote.is_some() {
+                            candidate.is_none()
+                        } else {
+                            registrar
+                                .resolve(&fields.recipient_aor, now_seconds)
+                                .is_none()
+                        };
+                        if unavailable {
                             if let Ok(response) = message.local_response(404, "Not Found")
                                 && (!received_udp || response.len() <= size)
                                 && socket.send_to(&response, peer).is_err()
@@ -2261,7 +2371,7 @@ fn ingress_loop(state: &mut LoopState) {
                             recipient_aor: fields.recipient_aor,
                         };
                         let now = elapsed_ms(*clock_start);
-                        let outcome = if received_udp {
+                        let mut outcome = if received_udp {
                             let Some(proof) = registrar.received_udp_proof(
                                 &admission.source_aor,
                                 &admission.source_contact,
@@ -2276,6 +2386,29 @@ fn ingress_loop(state: &mut LoopState) {
                         } else {
                             engine.receive_registered(message.clone(), peer, admission, now)
                         };
+                        if let (Some(relay), Some(candidate)) = (remote, candidate)
+                            && let Some((id, revision)) =
+                                outcome.actions.iter().find_map(|action| match action {
+                                    ksip_transaction::Action::Route { id, revision, .. } => {
+                                        Some((*id, *revision))
+                                    }
+                                    _ => None,
+                                })
+                            && relay.routes.pin(engine, id, revision, candidate).is_none()
+                        {
+                            outcome.actions.retain(|action| {
+                                !matches!(action, ksip_transaction::Action::Route { .. })
+                            });
+                            outcome.actions.extend(engine.complete_route(
+                                id,
+                                revision,
+                                ksip_transaction::RouteDecision::Reply {
+                                    status: 503,
+                                    reason: "Service Unavailable".into(),
+                                },
+                                now,
+                            ));
+                        }
                         if outcome.handled {
                             *proxy_received = proxy_received.saturating_add(1);
                             if *proxy_received == 1 || proxy_received.is_multiple_of(1024) {
@@ -2614,6 +2747,7 @@ fn recover_or_fail(
 }
 #[derive(Clone, Copy)]
 struct Dispatch<'a> {
+    cluster_routes: Option<replica::Relay<'a>>,
     workers: &'a proxy::Workers,
     generations: &'a Manager,
     reload: Option<&'a crate::reload::Controller>,
@@ -2686,7 +2820,13 @@ fn drive_actions(
                 let flows = dispatch.stream_flows.borrow();
                 let failed = match engine.resolve_send(peer, bytes) {
                     ksip_transaction::flow::Send::Datagram { peer, bytes } => {
-                        socket.send_to(&bytes, peer).is_err()
+                        if let Some(relay) = dispatch.cluster_routes
+                            && relay.peer() == peer
+                        {
+                            relay.submit(engine, bytes).is_none()
+                        } else {
+                            socket.send_to(&bytes, peer).is_err()
+                        }
                     }
                     ksip_transaction::flow::Send::Reliable { endpoint, bytes } => flows
                         .get(&peer)
