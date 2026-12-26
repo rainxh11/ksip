@@ -17,11 +17,122 @@ P5 specialist services require a deployment-specific review before inclusion.
 | P1 media | 75% | 50% | Branch reservations, WebRTC and codecs, early and late negotiation, real fork teardown and media |
 | P2 access | 100% | 100% | WS and WSS flow transport, revisioned bindings, authenticated registration and NAT, persistent state and disconnect recovery |
 | P3 deferred calls | 100% | 100% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
-| P4 operations | 100% | 50% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
+| P4 operations | 100% | 75% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
 | Saylo | 100% | 100% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
-| **Total** | **93.75%** | **81.25%** | **30 source groups, 26 integrated groups** |
+| **Total** | **93.75%** | **84.38%** | **30 source groups, 27 integrated groups** |
 
 ## Evidence and boundaries
+
+- Orchestrator, `6895c92`. A private attended transfer inspired a new
+  WS-to-UDP regression. When the PBX initiated BYE, KSIP rejected the
+  phone's own BYE with 491 before it reached the PBX. The new wire test
+  timed out on `5a7ce84` (exit 1). The fix tracks one transaction ID
+  per direction. A rejection or timeout releases only that direction.
+  The first success ends the matching dialog once. Both transactions
+  retain independent replies, including on retransmission. Overlapping
+  BYEs from the same side still receive 491. Docker
+  `forge test --offline --locked -p ksip-transaction --all-features --quiet`
+  passed 149/149 and strict transaction Clippy exited 0.
+
+  Repeated the full command set below on the clean `6895c92` archive,
+  all exit 0. Formatting and strict Clippy passed. Forge passed 631
+  standard tests plus 8 component, 2 relay and 3 RTP tests, 644 total.
+  The non-root Alpine release passed 14 cluster, 22 access, 18 topology,
+  13 parking and 6 reload scenarios, 73 total. The six rolling upgrade
+  milestones passed from `db4dc57` to this release. The follow-up
+  `c22b3c1` harness reran access and topology with the same binary and
+  exact Call-ID, CSeq and Via assertions. Access passed 22/22 and
+  topology 19/19, adding one distinct scenario. This checks independent
+  transport of a WS 403 and PBX 200. It cannot guarantee that an actual
+  endpoint will accept either hangup.
+
+- Cluster, registrar, transaction and integration owners, `2358b2b` through
+  `db4dc57`. The [two-node lab](../lab/cluster-sip/README.md) passed
+  8 initial and 6 deferred scenarios on separate KSIP processes with
+  separate credentials and a supervisor on one Linux host. The replica
+  sends to a PID/UID-verified owner over Unix sockets. The owner rechecks
+  the registration revision and live endpoint before forwarding. Tests
+  cover both Via and Record-Route hops, ACK/BYE, CANCEL/487, withdrawal,
+  expiry, owner loss and fenced restart. Local registration remains usable
+  on peer loss. Old checkpoints cannot authorize delivery after restart.
+  This earns the cross-node reconciliation group for authenticated UDP.
+  It does not cover a network between hosts, election, autonomous failover,
+  multiple eligible contacts, WS, NAT or migration of live transactions.
+- Deferred owner and orchestrator, `6bcb3b3`, `fa51bc3`, `ea49b9b`,
+  `db4dc57`. An explicit durable empty record and a guest-approved
+  location can authorize a short wait. The caller revision, generation
+  and peer epoch remain pinned. The six extra cases check a single
+  late branch after retransmission, cancellation, expiry, caller replacement,
+  quota recovery and owner loss. This profile has no push integration.
+  Orchestrator `5a7ce84` fixed a redundant snapshot write that briefly
+  revoked valid offline proof on each unchanged heartbeat. The regression
+  failed with NeedsReconciliation (exit 101) before the fix. Docker
+  `forge test --offline --locked -p ksip --test cluster_host_process --all-features -- --test-threads=1`
+  passed 12/12 (exit 0), including restart and storage failures.
+- Orchestrator, clean `db4dc57` and `5a7ce84` archives. All commands below
+  exited 0 under Linux Docker with Forge 0.2.2. The standard tests used
+  the Docker bridge for the unreachable UDP fixture. An earlier incomplete
+  source copy lacked the WS test certificates. Network isolation also
+  prevented that UDP fixture from sending. The component gate used the
+  access-server policy with its expected target 127.0.0.1:5090 after a
+  mismatched fixture failed. The relay tests used the internal networks
+  of `lab/media/compose.yml` and `lab/media/rtp-flow.compose.yml`.
+
+  | Command | db4dc57 | 5a7ce84 |
+  |---|---:|---:|
+  | `forge fmt --all -- --check` and `forge clippy --locked --offline --workspace --all-targets --all-features -- -D warnings` | clean | clean |
+  | `forge test --offline --locked --workspace --all-features --quiet` | 628 passed | 629 passed |
+  | `forge test --offline --locked -p ksip -p ksip-ws-edge --all-features -- --ignored --test-threads=1` | 8 | 8 |
+  | `forge test --offline --locked -p ksip-media --lib -- --ignored --test-threads=1` | 2 | 2 |
+  | `forge test --offline --locked -p ksip-media --test rtp_flow -- --ignored --test-threads=1` | 3 | 3 |
+  | **Forge total including 13 separate checks** | **641** | **642** |
+  | `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:access-<revision> .` | Alpine | Alpine |
+  | `python3 -Bu lab/cluster-sip/live.py` | 14 | 14 |
+  | `python3 -Bu scripts/access_server_wire.py` | 21 | 21 |
+  | `python3 -Bu scripts/topology_wire.py` | 18 | 18 |
+  | `python3 -Bu scripts/parking_wire.py` and `python3 -Bu lab/parking/reload_wire.py` | 13 + 6 | 13 + 6 |
+  | **Separate process scenarios** | **72** | **72** |
+
+- Orchestrator `d2a1b4c`, [rolling upgrade](../lab/maintenance/README.md).
+  The documented Docker build with OLD=ksip:access-db4dc57 and
+  NEW=ksip:access-5a7ce84 and the isolated `python3 -Bu rolling.py` run
+  exited 0. All six milestones passed, including rejecting a malformed
+  guest, restoring the old binary and sequentially upgrading both
+  servers. The harness chooses the server for each new call. The full
+  fourth P4 group stays open for clustered recovery and version
+  compatibility beyond a shared ABI on independent UDP listeners.
+- Access owner `03aa72d`, [route privacy](../lab/topology/README.md).
+  Process-local aliases now protect the proxy Record-Route in addition
+  to the earlier Via handling. The wire gate covers forged and preloaded
+  routes in both directions. This mode excludes parking, restart recovery
+  and arbitrary downstream route sets. Identities and SDP remain visible.
+- Reference owner `13b6541`, [early CANCEL replay](../lab/reference/README.md).
+  The independent provisional gate passed the frozen KSIP capture and
+  rejected the missing 180 in the reference control. Docker fixture tests
+  passed 23/23. The unchanged strict comparator still exits 1 with 3/4
+  matches. The full wrapper has not been rerun.
+- Media owners `6c18e16` through `8138806`. Bounded reservations and
+  cleanup tickets now cover unstarted, unsent, tagged and retained
+  branches. Focused Docker Forge tests passed 11 fork, 53 engine and
+  17 host media cases (exit 0). The [fork lab](../lab/media-fork/README.md)
+  passed 4 fixture checks and failed closed against an older server.
+  These checks simulate admission. Forked media remains disabled pending
+  independent SDP answers and ACK routing for concurrent or extra To
+  tags, and real winner and loser teardown through RTPengine.
+- Saylo orchestrator, `db4dc57`. With zero active PBX calls, replaced
+  only the KSIP edge on the private VPS. The first startup rejected the
+  expired credential snapshot. Running the existing refresh helper
+  and starting the edge restored service without changing the TTL.
+  `Invoke-KsipCalls.ps1 -Scenario all` exited 0. Browser audio and all six
+  headless Android cases passed. Asterisk reported zero active calls and
+  channels. The attended trace contained a client 403 to an incoming
+  BYE and a 491 to its outgoing BYE. This deployment uses the access
+  and parking profile, separate from the cluster and topology tests.
+
+## Earlier evidence by revision
+
+The following entries describe the code at the time of each check.
+Later checks above supersede earlier limitations only where explicitly tested.
 
 - Orchestrator, clean archive `4c2cf9c`. The initial format gate at
   `0782f93` exited 1 on module order. Linux Docker `forge fmt --all`

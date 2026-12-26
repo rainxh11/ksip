@@ -8,33 +8,34 @@ earlier table below covers a narrower lab release. Its scores do not carry
 over to the replacement roadmap. The current checkout no longer includes the
 CI workflow used for the earlier release.
 
-The orchestrator credits 30 of 32 source groups (93.75%) and 26 integrated
-groups (81.25%). See the [ledger](docs/replacement-progress.md) for scope,
+The orchestrator credits 30 of 32 source groups (93.75%) and 27 integrated
+groups (84.38%). See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
-- Clean `4c2cf9c` passed Linux Docker formatting and strict Clippy with
-  Forge 0.2.2. All 603 standard tests passed. All 13 tests requiring
-  components or real relays passed in separate runs. The same revision
-  passed 54 process scenarios for access, Via privacy, parked calls and
-  signed reloads. These checks ran independently of the private VPS.
-- The private Saylo VPS runs the non-root Alpine build of `e9084ad`.
-  Browser audio and all six Android cases passed in one run. A second
-  attended transfer passed without restarting KSIP. Both runs ended
-  with zero active Asterisk calls and channels. Earlier runs showed
-  intermittent inbound audio loss. Client rejection of an early UPDATE
-  and errors on crossing BYEs still need investigation.
+- Clean `6895c92` passed Linux Docker formatting, strict Clippy and
+  631 standard tests with Forge 0.2.2. All 13 component and relay tests
+  passed separately. The Alpine binary passed 73 process scenarios
+  across access, topology, parking, signed reloads and two registrars.
+- Two KSIP processes on one host passed authenticated remote delivery,
+  late registration, cancellation, owner failure and fenced restart.
+  Identical peer heartbeats now preserve the committed view. Separate
+  UDP proxies passed a rolling upgrade and rollback with the same ABI.
+  Neither lab transfers live calls to a new owner after a crash.
+- The private Saylo VPS runs the non-root Alpine build of `6895c92`.
+  The preceding `db4dc57` release passed browser audio and six headless
+  Android cases. Its transfer trace exposed a 491 during simultaneous
+  hangup. The new release tracks each BYE separately. Earlier Android
+  runs also showed intermittent audio loss and a rejected early UPDATE.
 - Chromium and a synthetic PCMU peer exchanged audio via KSIP and
   RTPengine at `5a77aa2`. Media on forked SIP calls remains disabled.
   The two-Asterisk lab and the browser media lab exercise separate paths.
-- Signed generation recovery, maintenance drain, the CDR outbox and
-  received-tuple registration have scoped single-owner evidence.
-  Recovery relies on external fencing. The outbox requires reconciliation
-  after an uncertain write. Cluster snapshots have process tests only.
+- Signed generation recovery, the CDR outbox and received-tuple registration
+  have scoped single-owner evidence. Recovery relies on external fencing.
+  The outbox requires reconciliation after an uncertain write.
 
-Next gates include the strict post-CANCEL 180 replay difference, complete
-topology protection, multi-branch media and late successful responses,
-and remote registration delivery and failure recovery on two live servers.
-The VPS still needs a repeatability run on a release containing those changes.
+Open gates include the strict post-CANCEL 180 replay difference, broader
+topology protection, multi-branch media with late successful responses
+and rolling recovery of clustered state across versions.
 
 ## Initial lab release (historical)
 
