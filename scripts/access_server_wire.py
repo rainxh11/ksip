@@ -312,7 +312,7 @@ def receive_final(ws):
     raise AssertionError("no final response")
 
 
-def call(ws, pbx, label="allowed INVITE, 2xx ACK and BYE across WS and UDP", hold=False, registration_call_id=None):
+def call(ws, pbx, label="allowed INVITE, 2xx ACK and BYE across WS and UDP", hold=False, registration_call_id=None, crossed=False):
     call_id = secrets.token_hex(8) + "@lab.invalid"
     invite = request("INVITE", 3, target="sip:100@local.sip", call_id=call_id.removesuffix("@lab.invalid"))
     offer = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=synthetic\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=sendrecv\r\n"
@@ -351,9 +351,22 @@ def call(ws, pbx, label="allowed INVITE, 2xx ACK and BYE across WS and UDP", hol
     if hold:
         failed_refresh = hold_resume(ws, pbx, peer, final, forwarded, call_id, private_contact)
         bye_cseq = 7
+    if crossed:
+        target = fields(forwarded, "Contact")[0].split("<", 1)[1].split(">", 1)[0]
+        reverse = (f"BYE {target} SIP/2.0\r\nVia: SIP/2.0/UDP {HOST}:{PBX_PORT};branch=z9hG4bK{secrets.token_hex(8)}\r\n"
+                   f"From: {fields(final, 'To')[0]}\r\nTo: {fields(final, 'From')[0]}\r\nCall-ID: {call_id}\r\n"
+                   f"CSeq: 99 BYE\r\nMax-Forwards: 70\r\nRoute: {rr[0]}\r\nContent-Length: 0\r\n\r\n")
+        pbx.sendto(reverse.encode(), peer)
+        incoming = ws.recv()
+        assert incoming.startswith("BYE ") and fields(incoming, "CSeq") == ["99 BYE"]
     ws.send(dialog_request("BYE", bye_cseq, final, call_id))
     bye, bye_peer = pbx.recvfrom(65535)
     assert bye_peer == peer and bye.startswith(b"BYE ")
+    if crossed:
+        ws.send(pbx_reply(incoming, 403).decode())
+        rejected, source = pbx.recvfrom(65535)
+        assert source == peer and rejected.startswith(b"SIP/2.0 403 ")
+        assert fields(rejected.decode(), "CSeq") == ["99 BYE"]
     pbx.sendto(pbx_reply(bye.decode(), 200), peer)
     bye_ok = receive_final(ws)
     assert fields(bye_ok, "CSeq") == [f"{bye_cseq} BYE"]
@@ -863,6 +876,7 @@ trusted_isolated_network = true
                 register(other, pbx, 5)
                 check("registration after flow disconnect")
                 call(other, pbx, "replacement flow can call after registration")
+                call(other, pbx, "crossed BYEs preserve independent WS 403 and PBX 200", crossed=True)
             finally:
                 for client in clients:
                     client.close()

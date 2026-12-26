@@ -1198,6 +1198,65 @@ fn reinvite_cancel_failure_keeps_previous_targets_and_allows_ack() {
 }
 
 #[test]
+fn crossed_byes_keep_separate_transactions_and_release_only_their_own_side() {
+    let caller = addr("127.0.0.1:5061");
+    let callee = addr("127.0.0.1:5070");
+    for first_status in [200, 403] {
+        let (mut engine, tag) = refresh_dialog();
+        let forward = |seq| {
+            in_dialog(
+                "BYE",
+                "sip:100@asterisk-a.invalid",
+                &tag,
+                seq,
+                &format!("z9hG4bK-forward-{seq}"),
+                None,
+            )
+        };
+        let reverse = msg(&format!(
+            "BYE sip:a@client.invalid SIP/2.0\r\nVia: SIP/2.0/UDP asterisk-a.invalid:5070;branch=z9hG4bK-cross\r\nFrom: <sip:100@sip.lab.invalid>;tag={tag}\r\nTo: <sip:a@client.invalid>;tag=caller\r\nCall-ID: c1\r\nCSeq: 1 BYE\r\nRoute: <sip:127.0.0.1:5060;lr>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+        ));
+        let (dest, left) = sent(&engine.receive(forward(2), caller, 21).actions[0]);
+        assert_eq!(dest, callee);
+        let (dest, right) = sent(&engine.receive(reverse.clone(), callee, 22).actions[0]);
+        assert_eq!(dest, caller);
+        let check = |out: Vec<Action>, expected, status| {
+            assert_eq!(out.len(), 1);
+            let (peer, message) = sent(&out[0]);
+            assert_eq!(peer, expected);
+            assert!(
+                matches!(message.start_line(), ksip_sip::StartLine::Response { status: s, .. } if *s == status)
+            );
+        };
+        check(engine.receive(forward(3), caller, 23).actions, caller, 491);
+        check(
+            engine
+                .receive(refresh_response(&right, first_status, None), caller, 24)
+                .actions,
+            callee,
+            first_status,
+        );
+        if first_status == 403 {
+            check(engine.receive(forward(3), caller, 25).actions, caller, 491);
+        }
+        check(
+            engine
+                .receive(refresh_response(&left, 200, None), callee, 26)
+                .actions,
+            caller,
+            200,
+        );
+        check(
+            engine.receive(reverse, callee, 27).actions,
+            callee,
+            first_status,
+        );
+        check(engine.receive(forward(2), caller, 28).actions, caller, 200);
+        assert!(engine.receive(forward(4), caller, 29).actions.is_empty());
+    }
+}
+
+#[test]
 fn reverse_direction_refresh_keeps_both_peers_pinned() {
     let (mut e, tag) = refresh_dialog();
     let wire = format!(

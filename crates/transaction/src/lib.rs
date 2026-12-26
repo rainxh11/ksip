@@ -290,7 +290,8 @@ struct Dialog {
     caller_cseq_offset: u32,
     callee_cseq: u32,
     callee_request_cseq: u32,
-    terminating: bool,
+    caller_bye: Option<TransactionId>,
+    callee_bye: Option<TransactionId>,
     generation: u64,
     media: bool,
     media_ready: bool,
@@ -299,6 +300,21 @@ struct Dialog {
     media_id: TransactionId,
     media_revision: u64,
     media_branch: String,
+}
+impl Dialog {
+    fn terminating(&self) -> bool {
+        self.caller_bye.is_some() || self.callee_bye.is_some()
+    }
+    fn owns_bye(&self, id: TransactionId) -> bool {
+        self.caller_bye == Some(id) || self.callee_bye == Some(id)
+    }
+    fn release_bye(&mut self, id: TransactionId) {
+        if self.caller_bye == Some(id) {
+            self.caller_bye = None;
+        } else if self.callee_bye == Some(id) {
+            self.callee_bye = None;
+        }
+    }
 }
 #[derive(Clone)]
 struct Refresh {
@@ -2129,31 +2145,29 @@ impl Engine {
                         .collect(),
                 );
             }
-            if dialog.terminating && matches!(method, "REFER" | "NOTIFY") {
+            if dialog.terminating() && matches!(method, "REFER" | "NOTIFY") {
                 return handled(
                     local(&message, peer, 481, "Call/Transaction Does Not Exist")
                         .into_iter()
                         .collect(),
                 );
             }
-        }
-        if method == "BYE"
-            && self.dialogs.iter().any(|d| {
-                d.terminating
-                    && d.call_id == key.call_id
-                    && ((d.caller == peer
-                        && key.from_tag.as_deref() == Some(d.caller_tag.as_str())
-                        && tag == Some(d.callee_tag.as_str()))
-                        || (d.peer == peer
-                            && key.from_tag.as_deref() == Some(d.callee_tag.as_str())
-                            && tag == Some(d.caller_tag.as_str())))
-            })
-        {
-            return handled(
-                local(&message, peer, 491, "Request Pending")
-                    .into_iter()
-                    .collect(),
-            );
+            // The peers can hang up independently. Only an overlapping
+            // request from the same side conflicts with its pending BYE.
+            if method == "BYE"
+                && (if peer == dialog.caller {
+                    dialog.caller_bye
+                } else {
+                    dialog.callee_bye
+                })
+                .is_some()
+            {
+                return handled(
+                    local(&message, peer, 491, "Request Pending")
+                        .into_iter()
+                        .collect(),
+                );
+            }
         }
         let mut refresh = None;
         if in_dialog && method == "INVITE" {
@@ -2175,7 +2189,7 @@ impl Engine {
             }) else {
                 return handled(vec![]);
             };
-            if dialog.terminating {
+            if dialog.terminating() {
                 return handled(
                     local(&message, peer, 491, "Request Pending")
                         .into_iter()
@@ -2504,7 +2518,11 @@ impl Engine {
                                     && tag == Some(d.caller_tag.as_str())))
                     })
                 {
-                    dialog.terminating = true;
+                    if dialog.caller == peer {
+                        dialog.caller_bye = Some(tx.id);
+                    } else {
+                        dialog.callee_bye = Some(tx.id);
+                    }
                 }
                 tx.forwarded = Some(request.clone());
                 tx.retransmit = (!tx.egress_reliable()).then_some(now.saturating_add(T1));
@@ -2976,7 +2994,8 @@ impl Engine {
                     caller_cseq_offset: 0,
                     callee_cseq: 0,
                     callee_request_cseq: 0,
-                    terminating: false,
+                    caller_bye: None,
+                    callee_bye: None,
                     generation: tx.generation,
                     media: true,
                     media_ready: false,
@@ -3091,7 +3110,7 @@ impl Engine {
                 && let Some(dialog) = self
                     .dialogs
                     .iter_mut()
-                    .find(|d| refresh.matches(d) && !d.terminating)
+                    .find(|d| refresh.matches(d) && !d.terminating())
                 && let Some(contact) = contact_target(&message)
             {
                 if refresh.initiator_is_caller {
@@ -3194,7 +3213,8 @@ impl Engine {
                     } else {
                         0
                     },
-                    terminating: false,
+                    caller_bye: None,
+                    callee_bye: None,
                     generation: tx.generation,
                     media: tx.media_offered,
                     media_ready: true,
@@ -3217,53 +3237,26 @@ impl Engine {
                     );
                 }
             }
-            if previous_final.is_none() && tx.key.method == "BYE" && (200..300).contains(&status) {
-                let tags = tx
-                    .original
-                    .transaction_fields()
-                    .ok()
-                    .map(|f| (f.from_tag.map(str::to_owned), f.to_tag.map(str::to_owned)));
-                if let Some((Some(from), Some(to))) = tags {
-                    actions.extend(
-                        self.dialogs
-                            .iter()
-                            .filter(|d| {
-                                d.media
-                                    && d.call_id == tx.key.call_id
-                                    && ((d.caller_tag == from && d.callee_tag == to)
-                                        || (d.caller_tag == to && d.callee_tag == from))
-                            })
-                            .map(dialog_delete),
-                    );
-                    let stream = &mut self.dialog_events;
-                    self.dialogs.retain(|d| {
-                        let matches = d.call_id == tx.key.call_id
-                            && ((d.caller_tag == from && d.callee_tag == to)
-                                || (d.caller_tag == to && d.callee_tag == from));
-                        if matches && let (Some(stream), Some(event)) = (stream.as_mut(), d.event) {
-                            stream.record(
-                                event,
-                                dialog_events::Kind::Ended(dialog_events::EndReason::Bye),
-                                now,
-                            );
-                        }
-                        !matches
-                    });
-                }
-            }
-            if previous_final.is_none() && tx.key.method == "BYE" && status >= 300 {
-                let tags = tx
-                    .original
-                    .transaction_fields()
-                    .ok()
-                    .map(|f| (f.from_tag.map(str::to_owned), f.to_tag.map(str::to_owned)));
-                if let Some((Some(from), Some(to))) = tags {
-                    for d in self.dialogs.iter_mut().filter(|d| {
-                        d.call_id == tx.key.call_id
-                            && ((d.caller_tag == from && d.callee_tag == to)
-                                || (d.caller_tag == to && d.callee_tag == from))
-                    }) {
-                        d.terminating = false;
+            if previous_final.is_none()
+                && tx.key.method == "BYE"
+                && status >= 200
+                && let Some(index) = self.dialogs.iter().position(|d| d.owns_bye(tx.id))
+            {
+                if status >= 300 {
+                    self.dialogs[index].release_bye(tx.id);
+                } else {
+                    // The other BYE retains its own response path, but cannot
+                    // remove another dialog or complete the same event twice.
+                    let dialog = self.dialogs.remove(index);
+                    if dialog.media {
+                        actions.push(dialog_delete(&dialog));
+                    }
+                    if let (Some(stream), Some(event)) = (&mut self.dialog_events, dialog.event) {
+                        stream.record(
+                            event,
+                            dialog_events::Kind::Ended(dialog_events::EndReason::Bye),
+                            now,
+                        );
                     }
                 }
             }
@@ -3408,15 +3401,8 @@ impl Engine {
                         if let Some(refresh) = &mut tx.refresh {
                             refresh.awaiting_ack = true;
                         }
-                        if tx.key.method == "BYE"
-                            && let Ok(fields) = tx.original.transaction_fields()
-                            && let (Some(from), Some(to)) = (fields.from_tag, fields.to_tag)
-                        {
-                            failed_byes.push((
-                                tx.key.call_id.clone(),
-                                from.to_owned(),
-                                to.to_owned(),
-                            ));
+                        if tx.key.method == "BYE" {
+                            failed_byes.push(tx.id);
                         }
                         tx.timed_out = true;
                         tx.revision = tx.revision.saturating_add(1);
@@ -3486,13 +3472,9 @@ impl Engine {
                 actions.push(Action::Media(base));
             }
         }
-        for (call_id, from, to) in failed_byes {
-            for dialog in self.dialogs.iter_mut().filter(|d| {
-                d.call_id == call_id
-                    && ((d.caller_tag == from && d.callee_tag == to)
-                        || (d.caller_tag == to && d.callee_tag == from))
-            }) {
-                dialog.terminating = false;
+        for id in failed_byes {
+            if let Some(dialog) = self.dialogs.iter_mut().find(|d| d.owns_bye(id)) {
+                dialog.release_bye(id);
             }
         }
         for (id, source, bytes, status) in timeouts {

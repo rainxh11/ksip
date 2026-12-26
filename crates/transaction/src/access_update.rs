@@ -70,7 +70,7 @@ impl Engine {
         let confirmed = self.dialogs.iter().filter_map(|d| {
             if d.call_id != key.call_id
                 || now >= d.expires
-                || d.terminating
+                || d.terminating()
                 || d.media
                 || !d.access_update_eligible
             {

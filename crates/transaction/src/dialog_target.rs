@@ -23,7 +23,7 @@ impl Engine {
                 && d.caller_tag == from_tag
                 && d.callee_tag == to_tag
                 && d.initial_uri == target_uri
-                && !d.terminating
+                && !d.terminating()
                 && now < d.expires
                 && (!d.media || d.media_ready)
         });
