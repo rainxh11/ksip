@@ -284,12 +284,13 @@ impl Storage {
         let path = directory.join(SNAPSHOT);
         let mut records = BTreeMap::new();
         match safe_file(&path, meta.uid(), false) {
-            Ok(mut file) => {
+            Ok(file) => {
                 if file.metadata()?.len() > limits.bytes as u64 {
                     return Err(io::Error::other("outbox exceeds limit"));
                 }
                 let mut contents = Vec::new();
-                file.read_to_end(&mut contents)?;
+                file.take(limits.bytes as u64 + 1)
+                    .read_to_end(&mut contents)?;
                 if contents.len() > limits.bytes {
                     return Err(io::Error::other("outbox exceeds limit"));
                 }

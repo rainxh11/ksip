@@ -75,12 +75,12 @@ impl LedgerSink {
         clear_stage(directory, meta.uid())?;
         let mut records = BTreeMap::new();
         match safe_file(&directory.join(SNAPSHOT), meta.uid(), false) {
-            Ok(mut file) => {
+            Ok(file) => {
                 if file.metadata()?.len() > limits.bytes as u64 {
                     return Err(io::Error::other("ledger exceeds limit"));
                 }
                 let mut bytes = Vec::new();
-                file.read_to_end(&mut bytes)?;
+                file.take(limits.bytes as u64 + 1).read_to_end(&mut bytes)?;
                 if bytes.len() > limits.bytes {
                     return Err(io::Error::other("ledger exceeds limit"));
                 }
