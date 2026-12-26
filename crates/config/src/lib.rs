@@ -1,5 +1,7 @@
 //! Strict, bounded configuration for the local routing fixture.
+mod access;
 mod reload;
+pub use access::{AccessAccount, AccessConfig, IntrospectionConfig, PushConfig};
 pub use reload::{Candidate, ReloadConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,6 +19,8 @@ const COMPONENT_LIMIT: u64 = 8 * 1024 * 1024;
 
 /// A validated configuration and guest-only snapshot.
 pub struct Config {
+    /// Host-only upstream-confirmed access profile; not yet enabled at startup.
+    pub access: Option<AccessConfig>,
     pub listen: SocketAddr,
     pub workers: usize,
     pub queue_capacity: usize,
@@ -180,6 +184,7 @@ impl std::error::Error for ConfigError {}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
+    access: Option<AccessConfig>,
     server: Server,
     routing: Routing,
     application: Application,
@@ -738,6 +743,33 @@ impl Config {
             std::str::from_utf8(&bytes).map_err(|_| ConfigError("configuration is not UTF-8"))?;
         let raw: RawConfig = toml::from_str(text)
             .map_err(|_| ConfigError("invalid configuration format or fields"))?;
+        if let Some(access) = &raw.access {
+            if raw.registrar.is_none()
+                || raw.websocket.is_none()
+                || raw.proxy.is_some()
+                || raw.stream.is_some()
+                || raw.outbound.is_some()
+                || raw.reload.is_some()
+                || raw.services.is_some()
+                || raw.media.is_some()
+                || raw.dispatcher.is_some()
+                || raw.routing.allow_edits
+                || matches!(raw.routing.profile, Profile::CsharpClock)
+            {
+                return Err(ConfigError("incompatible access configuration"));
+            }
+            let websocket = raw
+                .websocket
+                .as_ref()
+                .ok_or(ConfigError("access requires websocket"))?;
+            access.validate(
+                raw.server.listen,
+                &raw.application.domain,
+                websocket.ws_listen,
+                websocket.wss_listen,
+            )?;
+            return Err(ConfigError("access profile is not yet enabled"));
+        }
         if raw.outbound.is_some() {
             return Err(ConfigError("outbound transport is not yet enabled"));
         }
@@ -914,6 +946,7 @@ impl Config {
                 .map_err(|_| ConfigError("cannot serialize application"))?;
             let config_digest = format!("{:x}", Sha256::digest(&config_json));
             Ok(Self {
+                access: raw.access,
                 listen: raw.server.listen,
                 workers: raw.server.workers,
                 queue_capacity: raw.server.queue_capacity,
