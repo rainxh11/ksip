@@ -12,6 +12,12 @@ It permits local replies and no external forwarding. See
 [current evidence](STATUS.md) before using the
 [architecture and roadmap](ksip-plan/README.md) as a feature list.
 
+See the [release runner](deploy/lab/README.md) for Asterisk, RTPengine,
+deferred calls, clustering, Kamailio comparison and packet faults.
+Run the REST/database and timing profiles separately. Review the
+[security boundaries](docs/security-boundaries.md) and
+[release inventory](docs/release-inventory.md) before deployment.
+
 ## Run the isolated SIPp lab
 
 Use Linux x86-64 containers with Docker Compose and BuildKit. Run from the
