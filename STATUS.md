@@ -13,7 +13,18 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
-- The local `ksip:routes-3b39a59` release uses learned routes for
+- The private Saylo test edge runs `ksip:ack-85625ff` as 10001:10001.
+  The previous image `ksip:close-5d7b86d` and its policy are available
+  for rollback. Preserve the 65,536-ID journal.
+- Sol 6.1 and the orchestrator fixed ACK routing and rejected UDP
+  media refreshes in `85625ff`. The orchestrator reproduced both
+  failures on the old release, then verified 804 Rust tests, all
+  eight Asterisk and RTPengine cases and nine React/SIP.js cases.
+  [Results and scope](docs/replacement-progress.md#ack-routing-and-rejected-media-refreshes)
+  include the unchanged strict comparison at 3/4. The media gate
+  covers a refused SDP change with the existing audio preserved.
+
+- The earlier `ksip:routes-3b39a59` release uses learned routes for
   mixed UDP, TCP and TLS dialogs. The orchestrator verified 769
   regular and 17 isolated Rust tests, 33 proxy checks, seven SIPp
   and Asterisk checks per PBX, and four real calls in the new
@@ -31,9 +42,8 @@ owners, commands, exit codes and previous failures.
   covers a fixed trusted peer and synthetic route. The strict early-CANCEL
   replay still differs on one of four traces.
 
-- The private Saylo edge runs `ksip:close-5d7b86d` as 10001:10001.
-  Keep `ksip:redirect-5eba49a` plus its matching policy for rollback.
-  Preserve the current 65,536-ID journal. The new release flushes
+- The previous Saylo release `ksip:close-5d7b86d` ran as 10001:10001.
+  It preserved the 65,536-ID journal. This release flushes
   WebSocket Close replies and reports bounded termination categories.
   The orchestrator verified 741 regular and 12 isolated Rust tests,
   19 WS/WSS process outcomes, nine React/SIP.js cases, Chromium media

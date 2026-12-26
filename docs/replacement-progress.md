@@ -23,6 +23,54 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### ACK routing and rejected media refreshes
+
+Sol 6.1 supplied the packet assertions in `d39eee7`, the ACK regressions
+in `15a29ee` and the transaction changes integrated by the orchestrator
+in `85625ff`. See [dialog rules](adr/transaction.md#dialog-acks-and-refused-media-changes).
+The pre-fix archive at `1405b07` failed six of the original nine new ACK
+tests, exit 101. With the same media probe, `ksip:routes-3b39a59`
+passed its NG smoke check but failed the suite, 5/8, exit 1. The target
+capture contained an ACK for re-INVITE 2 even though Asterisk had never
+received that request. The caller then timed out waiting for UPDATE 3.
+
+The first integration build required a test fixture to initialize the
+new sequence fields. Two older tests also used CSeq 2 to acknowledge an
+INVITE with CSeq 1. The workspace run exited 101. Sol corrected those
+fixtures in `a14884c`, explicitly testing that the incorrect ACK is
+dropped before the correct one succeeds. The orchestrator verified
+the following in Linux Docker. All commands in this table exited 0.
+
+| Check | Evidence |
+|---|---|
+| Forge v0.2.2 `fmt --all -- --check`, `clippy --locked --offline --workspace --all-features --all-targets -- -D warnings`, `test --offline --locked --workspace --all-features --quiet` and `build --offline --locked -p ksip --bin ksip --features browser-edge` | 787 passed and 17 isolated. Includes ten ACK cases, 13 edge cases and eight UPDATE cases. The focused reruns are counted once. |
+| `forge test --locked --offline -p ksip -p ksip-ws-edge --all-features -- --ignored --test-threads=1 --nocapture` with guest fixtures and the two live `ksip-media` profiles (`--lib` and `--test rtp_flow` with `--ignored --test-threads=1 --nocapture`) | 12 and five passed respectively. Total 804 Rust tests across the three profiles. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:ack-85625ff .` | Non-root Alpine 10001:10001, 40,532,557 bytes. Image ID `sha256:431ffb442f495f0d339daa600238da9bc4e0fd2ccf76bc3cf053f3828e37e86f`. |
+| SIP-01, SIP-05 · [two PBXs](../lab/asterisk/README.md), [mixed streams](../lab/stream-asterisk/README.md) and [re-INVITE](../lab/refresh/README.md) | Seven checks on each selected Asterisk target. Seven mixed TCP/mTLS checks included four calls and zero orphan channels. SIPp completed the positive re-INVITE, 200/ACK and BYE with distinct branches in the target capture. |
+| SIP-02, SIP-08 · [UDP](../lab/sipp/README.md) | 20 checks including five SIPp scenarios, malformed and oversized headers, 483, ACK silence, repeated Via and recovery. |
+| SIP-04, SIP-06, SIP-07 · [media fork](../lab/media-fork/README.md) using `KSIP_MEDIA_FORK_SCENARIO` | Seven independent Compose runs passed. Scenarios were `late-200`, `overlap`, `baseline`, `early`, `early-loser`, `caller-cancel` and `cancel-timeout`. Each successful dialog received its own ACK and BYE. Audio continued after sibling cleanup. After cancelling two silent branches, the caller received one 408 at 32.025 s and both relays disappeared. |
+| SIP-07 · `python3 -Bu scripts/cancel_window_wire.py KSIP_BINARY PROXY_WASM` | Three 183 responses did not extend the deadline. The caller received one 408 at 32.001 s. KSIP handled the ACK and late 487 without a second final. |
+| SIP-09, SIP-10 · [framing](../lab/stream/README.md) and [routed streams](../lab/stream-proxy/README.md) | Ten standalone and 33 proxy checks, including split and coalesced messages, certificate refusal, verified peers, learned routes and independent mTLS legs. |
+| MED-05 · [RTPengine and Asterisk](../lab/media/README.md) | NG smoke and 8/8 cases. Local 488 for both re-INVITE 2 and UPDATE 3. No rejected request or matching ACK reached Asterisk. Distinct PCMU payloads traversed all four legs before and after each failure on unchanged ports. BYE 4 received 200. One relay offer, one answer and one delete. |
+| `scripts/ws_close_wire.py`, `scripts/upstream_unavailable_wire.py`, `scripts/fork_challenge_wire.py`, `lab/parking/push_outcome_wire.py`, `lab/parking/journal_capacity_wire.py` with large journal and `scripts/redirect_wire.py` | 19 WS/WSS outcomes, 32 UDP and journal checks and 15 redirect cases. |
+| `KSIP_BROWSER_IMAGE=ksip:ack-85625ff sh lab/browser/run.sh all` with a freshly built Rust ws-lab component | 9/9 React/SIP.js scenarios. WS and WSS audio, mute and teardown, second leg after answer, forwarding off and on, DND, blind and attended REFER with audio and denial without an upstream INVITE. |
+
+The Compose runs used isolated project names and capture directories,
+the release image or its extracted executable, and the respective lab
+components. The media result covers refusal on a confirmed UDP dialog.
+Successful SDP renegotiation in that relay profile and early-dialog
+UPDATE are outside this evidence.
+
+For SIP-03, SIP-04 and SIP-07 the orchestrator also ran
+`sh lab/reference/run.sh` from a fresh archive of `85625ff` using
+the wrapper's default build. All 61 validator checks and both 5/5
+probes passed. Both CANCEL reconstructions and the after-ringing
+comparison passed. The original strict comparison and wrapper exited
+1, with 3/4 matches. KSIP forwarded the 180 in 0.199 ms after early
+CANCEL. Kamailio 6.0.1 suppressed it. Both sides returned 200 for
+CANCEL and 487 for INVITE. The isolated diagnosis exited 0. The
+comparison, inputs and acceptance threshold are unchanged.
+
 ### Learned routes across transports
 
 The [fixed proxy policy](adr/transaction.md#fixed-proxy-stream-route-sets)
