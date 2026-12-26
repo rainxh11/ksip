@@ -761,18 +761,26 @@ fn accepted_branch_keeps_group_until_stuck_sibling_finishes() {
             .iter()
             .any(|a| matches!(a,Action::Send{peer,..} if *peer==addr("127.0.0.1:5061")))
     );
-    for now in [33000, 250000, 282000] {
+    // B's CANCEL leaves at 20 ms. Its timeout completes the group at
+    // 32,020 ms, then the accepted response stays cached for another 64*T1.
+    for now in [32_019, 32_020, 64_019] {
         assert!(
             e.tick(now)
                 .iter()
                 .all(|a| !matches!(a,Action::Send{peer,..} if *peer==addr("127.0.0.1:5061")))
         );
+        let dup = e.receive(invite(), addr("127.0.0.1:5061"), now);
+        assert_eq!(dup.actions.len(), 1);
+        assert!(matches!(
+            sent(&dup.actions[0]).1.start_line(),
+            ksip_sip::StartLine::Response { status: 200, .. }
+        ));
     }
-    let dup = e.receive(invite(), addr("127.0.0.1:5061"), 282001);
-    assert!(matches!(
-        sent(&dup.actions[0]).1.start_line(),
-        ksip_sip::StartLine::Response { status: 200, .. }
-    ));
+    assert!(e.tick(64_020).is_empty());
+    let state = e.quiescence_snapshot();
+    assert_eq!(state.transactions, 0);
+    assert_eq!(state.fork_groups, 0);
+    assert_eq!(state.dialogs, 1);
 }
 
 #[test]
