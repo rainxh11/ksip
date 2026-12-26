@@ -92,6 +92,8 @@ pub struct ParkHost {
     resumes: BTreeMap<u64, PendingResume>,
     late: BTreeMap<u64, late::Watch>,
     late_jobs: BTreeMap<u64, late::Pending>,
+    #[cfg(test)]
+    held_late: Option<policy::Completion>,
     calls: BTreeMap<u64, Call>,
     cancel_effects: BTreeSet<String>,
     next: u64,
@@ -150,6 +152,8 @@ impl ParkHost {
             resumes: BTreeMap::new(),
             late: BTreeMap::new(),
             late_jobs: BTreeMap::new(),
+            #[cfg(test)]
+            held_late: None,
             calls: BTreeMap::new(),
             cancel_effects: BTreeSet::new(),
             next: 1,
@@ -797,6 +801,28 @@ impl ParkHost {
         #[cfg(test)]
         if super::hold_offline_results() {
             return None;
+        }
+        // Test-only rendezvous after Wasm has granted the additional branch.
+        // Keep receiving SIP and processing timers while the result is held.
+        #[cfg(test)]
+        if let Some(config) = std::env::var_os("KSIP_RACE_SERVER_CONFIG") {
+            let root = std::path::Path::new(&config);
+            if !root.with_file_name("hold-late").exists() {
+                if let Some(done) = self.held_late.take() {
+                    return Some((done, None));
+                }
+            } else {
+                if self.held_late.is_some() {
+                    return None;
+                }
+                let (done, saved) = self.policy.try_recv_parking()?;
+                if self.late_jobs.contains_key(&done.id) && done.allow && saved.is_none() {
+                    self.held_late = Some(done);
+                    std::fs::write(root.with_file_name("late-approved"), b"").unwrap();
+                    return None;
+                }
+                return Some((done, saved));
+            }
         }
         self.policy.try_recv_parking()
     }

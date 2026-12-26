@@ -5,9 +5,12 @@ Usage: late_fork_wire.py KSIP_BINARY typed-allow.wasm typed-fork-allow.wasm
 Each case uses a fresh server and the authenticated synthetic PBX harness.
 """
 import hashlib
+import os
 import re
 import secrets
+import signal
 import sys
+import time
 
 import reload_wire as shared
 
@@ -112,10 +115,27 @@ def scenario(mode):
         a.send(base.pbx_reply(first, 180).decode().replace(";tag=pbx", ";tag=device-a"))
         gate.recv_pbx(pbx, gate.status_for(180, "INVITE", call_id))
 
-        if mode == "after-success":
+        if mode == "pinned":
+            shared.sign(root, key, 1, 2, "typed-allow.wasm")
+            os.kill(process.pid, signal.SIGHUP)
+            shared.wait_log(logpath, "Routing generation rejected", 1, process)
+            shared.sign(root, key, 1, 2, "typed-fork-deny.wasm")
+            os.kill(process.pid, signal.SIGHUP)
+            shared.wait_log(logpath, "Routing generation activated", 2, process)
+        held = mode.startswith("held-")
+        if held:
+            hold = root / "hold-late"
+            hold.touch(exist_ok=False)
+            b = new_ws(ws_port, clients)
+            started = time.monotonic()
+            register_b(b, pbx, 3)
+            while not (root / "late-approved").exists():
+                assert process.poll() is None and time.monotonic() - started < 1.8, "no queued late grant"
+                time.sleep(.01)
+        if mode in ("after-success", "held-success"):
             ok = answer(a, first, "device-a", "m-alice@browser.invalid")
             ack_dialog(a, ok, pbx, udp, call_id)
-        elif mode == "after-cancel":
+        elif mode in ("after-cancel", "held-cancel"):
             pbx.sendto(gate.pbx_cancel(invite).encode(), target)
             gate.recv_pbx(pbx, gate.status_for(200, "CANCEL", call_id))
             cancel = a.recv()
@@ -127,10 +147,22 @@ def scenario(mode):
             final, peer = gate.recv_pbx(pbx, gate.status_for(487, "INVITE", call_id))
             pbx.sendto(gate.pbx_non2xx_ack(invite, final).encode(), peer)
 
-        b = new_ws(ws_port, clients)
+        if held:
+            if mode == "held-expiry":
+                time.sleep(2.1)
+            elif mode == "held-disconnect":
+                b.close()
+                clients.remove(b)
+                time.sleep(.15)
+                b = new_ws(ws_port, clients)
+            if mode != "held-expiry":
+                assert time.monotonic() - started < 2, "decision expired before competing event"
+            hold.unlink()
+        else:
+            b = new_ws(ws_port, clients)
+            register_b(b, pbx, 3)
         assert a.sock.getsockname() != b.sock.getsockname()
-        register_b(b, pbx, 3)
-        if mode in ("winner-a", "winner-b", "two-successes"):
+        if mode in ("winner-a", "winner-b", "two-successes", "pinned"):
             second = branch_on(b, call_id)
             assert base.fields(first, "Via")[0] != base.fields(second, "Via")[0]
             b.send(base.pbx_reply(second, 180).decode().replace(";tag=pbx", ";tag=device-b"))
@@ -163,14 +195,15 @@ def scenario(mode):
                 ack_and_bye(winner, winning, ok, pbx, udp, call_id)
         else:
             gate.ws_expect_no_invite(b)
-            if mode == "after-success":
+            if mode in ("after-success", "held-success"):
                 bye_dialog(a, first, ok, pbx, call_id)
-            elif mode != "after-cancel":
+            elif mode not in ("after-cancel", "held-cancel"):
                 ok = answer(a, first, "device-a", "m-alice@browser.invalid")
                 ack_and_bye(a, first, ok, pbx, udp, call_id)
         gate.ws_expect_no_invite(a)
         gate.ws_expect_no_invite(b)
         assert len(gate.events("invite", call_id)) == 1
+        assert len(gate.events("cancel", call_id)) == 1
         assert process.poll() is None
         print("PASS late fork " + mode, flush=True)
     return run
@@ -188,13 +221,14 @@ def main():
             (names[1], "winner-a"), (names[1], "winner-b"),
             (names[1], "two-successes"), (names[1], "after-success"),
             (names[1], "after-cancel"), (names[0], "legacy"),
-            (names[2], "deny"), (names[3], "trap"),
+            (names[2], "deny"), (names[3], "trap"), (names[1], "pinned"),
         ):
             with gate.Gateway.lock:
                 gate.Gateway.requests.clear()
                 gate.Gateway.error = None
-            sys.argv = [original[0], executable, artifacts[component]]
-            shared.main(scenario(mode), (component,))
+            components = (component, names[0], names[2]) if mode == "pinned" else (component,)
+            sys.argv = [original[0], executable, *(artifacts[name] for name in components)]
+            shared.main(scenario(mode), components)
     finally:
         sys.argv = original
 

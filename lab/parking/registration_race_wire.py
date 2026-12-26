@@ -224,3 +224,11 @@ exec "$KSIP_RACE_TEST_BINARY" --exact access_server::registration_admission_race
                 gate.Gateway.error = None
             sys.argv[2] = os.environ["KSIP_RACE_WAKE_COMPONENT"]
             shared.main(resume_races, ("wake.wasm",))
+        if "KSIP_RACE_FORK_COMPONENT" in os.environ:
+            import late_fork_wire
+            sys.argv[2] = os.environ["KSIP_RACE_FORK_COMPONENT"]
+            for action in ("success", "cancel", "expiry", "disconnect"):
+                with gate.Gateway.lock:
+                    gate.Gateway.requests.clear()
+                    gate.Gateway.error = None
+                shared.main(late_fork_wire.scenario("held-" + action), ("fork.wasm",))
