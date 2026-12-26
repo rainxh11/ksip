@@ -8,7 +8,7 @@ use super::{Owner, Scope};
 use std::num::NonZeroU64;
 use std::{
     io::{self, Read, Write},
-    os::unix::net::UnixStream,
+    os::{fd::AsRawFd, unix::net::UnixStream},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -185,6 +185,7 @@ pub struct Sender {
     rx: Receiver<bool>,
     owner: Owner,
     pending: bool,
+    shutdown: UnixStream,
 }
 impl Sender {
     pub fn start(verified: VerifiedStream, owner: Owner) -> io::Result<Self> {
@@ -192,6 +193,7 @@ impl Sender {
         if peer.owner != owner {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        let shutdown = stream.try_clone()?;
         let (tx, input) = mpsc::sync_channel::<Zeroizing<Vec<u8>>>(1);
         let (output, rx) = mpsc::sync_channel(1);
         thread::Builder::new()
@@ -217,6 +219,7 @@ impl Sender {
             rx,
             owner,
             pending: false,
+            shutdown,
         })
     }
     pub fn submit(&mut self, request: &Request) -> Result<(), Failure> {
@@ -247,6 +250,11 @@ impl Sender {
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => Err(Failure::Unavailable),
         }
+    }
+}
+impl Drop for Sender {
+    fn drop(&mut self) {
+        let _ = self.shutdown.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -332,10 +340,33 @@ impl ReceiverQueue {
                     if tx.try_send(work).is_err() {
                         break;
                     }
-                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                        break;
+                    let accepted = loop {
+                        match answer.try_recv() {
+                            Ok(value) => break Some(value),
+                            Err(TryRecvError::Disconnected) => break None,
+                            Err(TryRecvError::Empty) => (),
+                        }
+                        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                            break None;
+                        };
+                        if left.is_zero() {
+                            break None;
+                        }
+                        let mut event = libc::pollfd {
+                            fd: stream.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let millis = left.as_millis().clamp(1, 20) as i32;
+                        // SAFETY: event is initialized and points to one valid pollfd.
+                        let ready = unsafe { libc::poll(&mut event, 1, millis) };
+                        // A one-slot protocol disallows further peer input until its reply;
+                        // readability, EOF, or errors therefore terminate the channel.
+                        if ready < 0 || (ready > 0 && event.revents != 0) {
+                            break None;
+                        }
                     };
-                    let Ok(accepted) = answer.recv_timeout(left) else {
+                    let Some(accepted) = accepted else {
                         break;
                     };
                     if write_all_until(&mut stream, &[u8::from(accepted)], deadline).is_err() {
@@ -510,7 +541,20 @@ mod tests {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
+        sender.submit(&request()).unwrap();
+        let pending = loop {
+            if let Some(item) = queue.poll().unwrap() {
+                break item;
+            }
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        };
         drop(sender);
+        while queue.poll().is_ok() {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        assert!(!pending.admit(|_| panic!("disconnected peer must not be admitted")));
         drop(queue);
         drop(listener);
         fs::remove_file(path.join("delivery.sock")).unwrap();
