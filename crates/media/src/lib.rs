@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -96,6 +96,19 @@ pub struct Job {
     wire_call_id: Option<String>,
     policy: Option<Policy>,
     reconcile_delete: bool,
+    independent: bool,
+    recovery_queried: AtomicBool,
+}
+impl Job {
+    /// Inspect only a fixed, independent plain operation reserved by Sessions.
+    /// Branch identities and negotiation policy are deliberately excluded.
+    pub fn plain_request(&self) -> Option<&Request> {
+        (self.independent
+            && self.via_branch.is_none()
+            && self.wire_call_id.is_none()
+            && self.policy.is_none())
+        .then_some(self.request.as_ref())
+    }
 }
 pub enum Begin {
     Dispatch(Job),
@@ -430,6 +443,8 @@ impl Sessions {
                 wire_call_id: None,
                 policy,
                 reconcile_delete,
+                independent: self.independent && !self.fork_mode,
+                recovery_queried: AtomicBool::new(false),
             }))
         }
     }
@@ -483,6 +498,8 @@ impl Sessions {
                 wire_call_id: None,
                 policy,
                 reconcile_delete,
+                independent: self.independent && !self.fork_mode,
+                recovery_queried: AtomicBool::new(false),
             });
         }
         Some(Finished { completion, next })
@@ -834,7 +851,34 @@ impl Client {
             unsent: true,
         }
     }
+    /// Query absence once for a validated native plain offer before recovery.
+    /// This never executes the offer or deletes a session. Any uncertain,
+    /// positive or invalid response leaves recovery unapproved.
+    pub fn recovery_absent(&self, job: &Job) -> bool {
+        let Some(request) = job.plain_request() else {
+            return false;
+        };
+        if request.action != Action::Offer
+            || request.to_tag.is_some()
+            || request.id == 0
+            || request.revision == 0
+            || request.generation == 0
+            || job.token == 0
+            || !safe_id(&request.call_id)
+            || !safe_id(&request.from_tag)
+            || validate_sdp(&request.sdp, request.source_ip, None, None).is_err()
+            || self.packet(job).is_err()
+            || job.recovery_queried.swap(true, Ordering::Relaxed)
+        {
+            return false;
+        }
+        self.call_absent(job, 'r')
+    }
     fn prepare(&self, job: &Job) -> Result<(UdpSocket, Vec<u8>), Error> {
+        let packet = self.packet(job)?;
+        Ok((self.socket()?, packet))
+    }
+    fn packet(&self, job: &Job) -> Result<Vec<u8>, Error> {
         if self.config != job.config {
             return Err(Error::Invalid);
         }
@@ -895,7 +939,7 @@ impl Client {
         if packet.len() > MAX_PACKET {
             return Err(Error::Invalid);
         }
-        Ok((self.socket()?, packet))
+        Ok(packet)
     }
 
     fn socket(&self) -> Result<UdpSocket, Error> {
@@ -914,9 +958,12 @@ impl Client {
     }
 
     fn deleted_call_absent(&self, job: &Job) -> bool {
+        self.call_absent(job, 'q')
+    }
+    fn call_absent(&self, job: &Job, namespace: char) -> bool {
         // The reserved job cookie includes the unpredictable session nonce.
         // One query per one-shot job gives a fresh cookie in a disjoint namespace.
-        let cookie = format!("q{}", job.cookie);
+        let cookie = format!("{namespace}{}", job.cookie);
         let Ok(body) = serde_json::to_vec(&NgQuery {
             command: "query",
             call_id: &job.request.call_id,
@@ -2263,6 +2310,202 @@ mod tests {
                 format!("{prefix}{absent}").as_bytes(),
                 cookie
             ));
+        }
+    }
+
+    #[test]
+    fn recovery_plain_request_excludes_branch_and_negotiated_jobs() {
+        let (c, daemon) = config();
+        let source = "10.2.0.4".parse().unwrap();
+        let client = Client::new(c).unwrap();
+        let input = request(Action::Offer, 1, source);
+        let mut sessions = Sessions::new(c).unwrap();
+        let Begin::Dispatch(job) = sessions.begin(input.clone()).unwrap() else {
+            panic!()
+        };
+        assert!(job.plain_request() == Some(&input));
+        let policy = Policy {
+            input: Transport::PlainRtp,
+            output: Transport::PlainRtp,
+            codecs: vec![Codec::Pcmu],
+            trusted_input_addresses: vec![source],
+        };
+        let mut negotiated = Sessions::new(c).unwrap();
+        let Begin::Dispatch(job) = negotiated.begin_negotiation(input.clone(), policy).unwrap()
+        else {
+            panic!()
+        };
+        assert!(job.plain_request().is_none());
+        assert!(!client.recovery_absent(&job));
+        for fork in [false, true] {
+            let mut branches = if fork {
+                BranchSessions::new_fork(c)
+            } else {
+                BranchSessions::new(c)
+            }
+            .unwrap();
+            let Begin::Dispatch(mut job) = branches.begin("branch", input.clone()).unwrap() else {
+                panic!()
+            };
+            assert!(job.plain_request().is_none());
+            assert!(!client.recovery_absent(&job));
+            // Even missing wire metadata cannot turn a branch-owned job plain.
+            job.via_branch = None;
+            job.wire_call_id = None;
+            assert!(job.plain_request().is_none());
+            assert!(!client.recovery_absent(&job));
+        }
+        for branch_field in [true, false] {
+            let mut sessions = Sessions::new(c).unwrap();
+            let Begin::Dispatch(mut job) = sessions.begin(input.clone()).unwrap() else {
+                panic!()
+            };
+            if branch_field {
+                job.via_branch = Some("branch".into());
+            } else {
+                job.wire_call_id = Some("other-call".into());
+            }
+            assert!(job.plain_request().is_none());
+            assert!(!client.recovery_absent(&job));
+        }
+        let mut packet = [0; MAX_PACKET];
+        assert!(
+            daemon.recv_from(&mut packet).is_err(),
+            "excluded recovery sent traffic"
+        );
+    }
+
+    #[test]
+    fn recovery_rejects_non_offers_invalid_native_identity_sdp_and_config_before_send() {
+        let (c, daemon) = config();
+        let source = "10.2.0.4".parse().unwrap();
+        let client = Client::new(c).unwrap();
+        for case in 0..13 {
+            let mut sessions = Sessions::new(c).unwrap();
+            let Begin::Dispatch(mut job) =
+                sessions.begin(request(Action::Offer, 1, source)).unwrap()
+            else {
+                panic!()
+            };
+            match case {
+                0 => {
+                    job.request.action = Action::Answer;
+                    job.request.to_tag = Some("callee".into());
+                }
+                1 => {
+                    job.request.action = Action::Delete;
+                    job.request.sdp.clear();
+                }
+                2 => job.request.to_tag = Some("callee".into()),
+                3 => job.request.id = 0,
+                4 => job.request.revision = 0,
+                5 => job.request.generation = 0,
+                6 => job.token = 0,
+                7 => job.request.call_id = "invalid call".into(),
+                8 => job.request.from_tag = "invalid tag".into(),
+                9 => job.request.sdp = vec![0xff],
+                10 => job.request.sdp = vec![b'x'; MAX_SDP + 1],
+                11 => job.request.source_ip = "10.2.0.5".parse().unwrap(),
+                12 => job.config.timeout_ms += 1,
+                _ => unreachable!(),
+            }
+            assert!(
+                !client.recovery_absent(&job),
+                "accepted invalid case {case}"
+            );
+            assert!(!job.recovery_queried.load(Ordering::Relaxed));
+        }
+        let mut sessions = Sessions::new(c).unwrap();
+        let Begin::Dispatch(job) = sessions.begin(request(Action::Offer, 1, source)).unwrap()
+        else {
+            panic!()
+        };
+        let mismatched = Client::new(Config {
+            timeout_ms: c.timeout_ms + 1,
+            ..c
+        })
+        .unwrap();
+        assert!(!mismatched.recovery_absent(&job));
+        assert!(!job.recovery_queried.load(Ordering::Relaxed));
+        let mut packet = [0; MAX_PACKET];
+        assert!(
+            daemon.recv_from(&mut packet).is_err(),
+            "invalid recovery sent traffic"
+        );
+    }
+
+    fn recovery_query(reply: Option<(String, bool)>) -> bool {
+        let (c, daemon) = config();
+        let mut sessions = Sessions::new(c).unwrap();
+        let input = request(Action::Offer, 1, "10.2.0.4".parse().unwrap());
+        let Begin::Dispatch(job) = sessions.begin(input.clone()).unwrap() else {
+            panic!()
+        };
+        let expected_cookie = format!("r{}", job.cookie);
+        assert_ne!(expected_cookie, job.cookie);
+        assert_ne!(expected_cookie, format!("q{}", job.cookie));
+        let server = thread::spawn(move || {
+            let mut packet = [0; MAX_PACKET + 1];
+            let (length, peer) = daemon.recv_from(&mut packet).unwrap();
+            let (cookie, body) = std::str::from_utf8(&packet[..length])
+                .unwrap()
+                .split_once(' ')
+                .unwrap();
+            assert_eq!(cookie, expected_cookie);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(body).unwrap(),
+                serde_json::json!({"command":"query","call-id":"call-1"})
+            );
+            if let Some((body, matches)) = reply {
+                let cookie = if matches { cookie } else { "wrong" };
+                daemon
+                    .send_to(format!("{cookie} {body}").as_bytes(), peer)
+                    .unwrap();
+            }
+            assert!(
+                daemon.recv_from(&mut packet).is_err(),
+                "recovery repeated a query or effect"
+            );
+        });
+        let client = Client::new(c).unwrap();
+        let absent = client.recovery_absent(&job);
+        assert!(job.recovery_queried.load(Ordering::Relaxed));
+        assert!(!client.recovery_absent(&job));
+        assert!(matches!(sessions.begin(input), Ok(Begin::Pending)));
+        server.join().unwrap();
+        absent
+    }
+
+    #[test]
+    fn recovery_query_is_read_only_once_and_requires_exact_absence() {
+        assert!(recovery_query(Some((
+            r#"{"result":"error","error-reason":"Unknown call-id"}"#.into(),
+            true
+        ))));
+        for reply in [
+            Some((r#"{"result":"ok"}"#.into(), true)),
+            Some((
+                r#"{"result":"error","error-reason":"Unknown call-id"}"#.into(),
+                false,
+            )),
+            Some((
+                r#"{"result":"error","error-reason":"Other error"}"#.into(),
+                true,
+            )),
+            Some((r#"["error","Unknown call-id"]"#.into(), true)),
+            Some((
+                r#"{"result":"error","error-reason":"Unknown call-id","warning":null}"#.into(),
+                true,
+            )),
+            Some((
+                r#"{"result":"error","result":"error","error-reason":"Unknown call-id"}"#.into(),
+                true,
+            )),
+            Some(("malformed".into(), true)),
+            Some(("x".repeat(MAX_PACKET + 1), true)),
+            None,
+        ] {
+            assert!(!recovery_query(reply));
         }
     }
 
