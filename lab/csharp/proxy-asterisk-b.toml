@@ -1,0 +1,15 @@
+[server]
+listen = "0.0.0.0:5060"
+workers = 2
+queue_capacity = 8
+[routing]
+component = "router.wasm"
+profile = "csharp-proxy"
+allow_edits = false
+[application]
+domain = "sip.lab.invalid"
+[proxy]
+advertised = "172.29.83.10:5060"
+trusted_ingress = "172.29.83.20:5061"
+upstream = "172.29.83.12:5060"
+target_domain = "asterisk-a.invalid"

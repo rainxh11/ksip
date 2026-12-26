@@ -1,0 +1,20 @@
+services:
+  ksip:
+    image: ${KSIP_CSHARP_SERVER_IMAGE:?set KSIP_CSHARP_SERVER_IMAGE}
+    volumes:
+      - type: bind
+        source: ${KSIP_CSHARP_LAB_ROOT}/lab/csharp/proxy-fork.toml
+        target: /lab/server.toml
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${KSIP_CSHARP_PROXY_COMPONENT:?set KSIP_CSHARP_PROXY_COMPONENT}
+        target: /lab/router.wasm
+        read_only: true
+        bind: {create_host_path: false}
+  peer-a:
+    volumes: ["${KSIP_CSHARP_LAB_ROOT}/artifacts/csharp-proxy/fork:/artifacts"]
+  peer-b:
+    volumes: ["${KSIP_CSHARP_LAB_ROOT}/artifacts/csharp-proxy/fork:/artifacts"]
+  probe:
+    volumes: ["${KSIP_CSHARP_LAB_ROOT}/artifacts/csharp-proxy/fork:/artifacts"]
