@@ -88,6 +88,25 @@ struct EngineConfig {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TransactionId(pub u64);
+
+/// Native ownership counts overlap: media belongs to a transaction and fork
+/// groups retain their branch transactions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuiescenceSnapshot {
+    pub transactions: usize,
+    pub dialogs: usize,
+    pub fork_groups: usize,
+    pub pending_media: usize,
+}
+
+impl QuiescenceSnapshot {
+    pub fn is_quiescent(self) -> bool {
+        self.transactions == 0
+            && self.dialogs == 0
+            && self.fork_groups == 0
+            && self.pending_media == 0
+    }
+}
 impl std::fmt::Display for TransactionId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
@@ -965,6 +984,21 @@ impl Engine {
             || self.dialogs.iter().any(|dialog| {
                 dialog.media_id == id && dialog.generation == generation && now < dialog.expires
             })
+    }
+
+    /// Snapshot retained native ownership after the caller advances timers.
+    /// Worker queues and other engines must be checked separately by the host.
+    pub fn quiescence_snapshot(&self) -> QuiescenceSnapshot {
+        QuiescenceSnapshot {
+            transactions: self.transactions.len(),
+            dialogs: self.dialogs.len(),
+            fork_groups: self.forks.len(),
+            pending_media: self
+                .transactions
+                .iter()
+                .filter(|tx| tx.media_pending.is_some())
+                .count(),
+        }
     }
     /// Select an explicitly configured next hop for an unchanged pending initial
     /// transaction. The caller owns any reservation and must release it if the

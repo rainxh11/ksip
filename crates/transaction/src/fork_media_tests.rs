@@ -53,6 +53,8 @@ fn admitted_parallel_fork_reserves_group_before_staging_offers() {
     let staged =
         engine.fork_start_admitted(id, revision, "sip:111@asterisk-a.invalid".into(), true, 1);
     assert_eq!(engine.forks.len(), 1);
+    assert_eq!(engine.quiescence_snapshot().fork_groups, 1);
+    assert_eq!(engine.quiescence_snapshot().pending_media, 2);
     assert!(
         staged
             .iter()

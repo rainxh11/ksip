@@ -105,19 +105,24 @@ fn retransmission_is_suppressed_and_timeout_is_cached() {
 #[test]
 fn originating_generation_stays_live_until_its_dialog_expires() {
     let mut e = engine();
+    assert!(e.quiescence_snapshot().is_quiescent());
     e.set_active_generation(7);
     let (id, _, forwarded) = route(&mut e);
+    assert_eq!(e.quiescence_snapshot().transactions, 1);
     assert!(e.transaction_or_dialog_live(id, 7, 10));
     assert!(!e.transaction_or_dialog_live(id, 8, 10));
     e.receive(response(&forwarded, 200, "OK"), addr("127.0.0.1:5070"), 20);
     e.tick(32_021);
     assert!(e.transaction_generation(id).is_none());
+    assert_eq!(e.quiescence_snapshot().dialogs, 1);
+    assert!(!e.quiescence_snapshot().is_quiescent());
     assert!(e.transaction_or_dialog_live(id, 7, 32_021));
     assert!(!e.transaction_or_dialog_live(TransactionId(id.0 + 1), 7, 32_021));
     assert!(!e.transaction_or_dialog_live(id, 8, 32_021));
     assert!(!e.transaction_or_dialog_live(id, 7, 3_600_020));
     e.tick(3_600_020);
     assert!(!e.transaction_or_dialog_live(id, 7, 3_600_020));
+    assert!(e.quiescence_snapshot().is_quiescent());
 }
 #[test]
 fn cancel_pending_invalidates_revision() {
@@ -1911,6 +1916,7 @@ fn media_cancel_before_offer_send_invalidates_and_schedules_one_delete() {
     let mut e = engine();
     e.enable_media();
     let offer = begin_media_offer(&mut e);
+    assert_eq!(e.quiescence_snapshot().pending_media, 1);
     let out = e.receive(
         media_invite().derive_cancel().unwrap(),
         addr("127.0.0.1:5061"),
@@ -1927,6 +1933,8 @@ fn media_cancel_before_offer_send_invalidates_and_schedules_one_delete() {
         if w.phase==MediaPhase::Delete && w.relay_branch == offer.relay_branch)));
     assert!(out.actions.iter().any(|a| matches!(a,Action::Send{bytes,..} if Message::parse_datagram(bytes,&ParseLimits::default()).unwrap().start_line()==&ksip_sip::StartLine::Response{status:487,reason:"Request Terminated".into()})));
     assert!(!e.media_pending(offer.id, offer.revision, offer.generation, offer.phase));
+    assert_eq!(e.quiescence_snapshot().pending_media, 0);
+    assert!(!e.quiescence_snapshot().is_quiescent());
     assert!(!e.media_work_current(&offer, 2));
     assert!(
         e.complete_media(
