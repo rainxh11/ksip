@@ -18,10 +18,40 @@ P5 specialist services require a deployment-specific review before inclusion.
 | P2 access | 100% | 75% | WS and WSS flow transport, revisioned bindings, authenticated registration and NAT, persistent state and disconnect recovery |
 | P3 deferred calls | 75% | 50% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
 | P4 operations | 50% | 0% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
-| Saylo | 100% | 75% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
-| **Total** | **81.25%** | **53.125%** | **26 source groups, 17 integrated groups** |
+| Saylo | 100% | 100% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
+| **Total** | **81.25%** | **56.25%** | **26 source groups, 18 integrated groups** |
 
 ## Evidence and boundaries
+
+- Orchestrator, clean `596b1ab` release on the new VPS stack. The private
+  `Invoke-KsipCalls.ps1 -Scenario all` run passed browser audio and **6/6**
+  headless Android calls in one run, exit 0. Both transfers, push decline
+  and accept, and foreground decline and accept passed signaling checks.
+  The push accept leg received 96, zero and 95 audio packets across unmuted,
+  muted and restored windows. Remote power was 0.02321, zero and 0.02321.
+  FCM accepted two invitation and two cancellation pushes. Asterisk showed
+  zero active channels and calls afterward. The caller-identity adaptation
+  and full accessibility snapshot described below remain in the private
+  copy. Test-only diagnostics recorded SIP metadata and the runner refreshed
+  the short-lived credential snapshot during the suite.
+  This earns the app scenario group. It does not close the separate SIP
+  defects. The prior WebSocket failure did not recur (6 upgrades from 6
+  connections). Asterisk ACK stopped the 408 retransmission after BYE, but
+  browser re-INVITE 200 responses still failed to reach the PBX on the
+  original caller leg. The wire also showed a bodyless UPDATE with no reply.
+- Orchestrator, clean `596b1ab` archive. The same three Docker Forge gates
+  below exited 0, 478 passed and 11 ignored. Access owner `50c60e3`
+  passed 19 access tests and 13 process cases, including rapid NOTIFY
+  replay after a terminating NOTIFY. Ingress owner `9280be5` and `596b1ab`
+  passed 11 native tests and four host checks, including listener isolation,
+  fragmented upgrades, change suppression and final WSS counts.
+- Media owner, `19616a0` and `888b4cc`. One worker and a single shared
+  session limit now cover branch and ordinary media control. The branch
+  fence rejects further negotiation during uncertain cleanup. Eight host
+  tests and ten library tests passed, with two relay tests ignored. The
+  SIP engine still refuses media-enabled forks.
+
+## Earlier checks on the same scenarios
 
 - Orchestrator, clean `5788723` image on the isolated VPS. The private
   `Invoke-KsipCalls.ps1 -Scenario all` run passed browser audio and four of
