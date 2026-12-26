@@ -288,6 +288,42 @@ fn parallel_accepted_dialogs_pin_each_contact_and_leg() {
 }
 
 #[test]
+fn distinct_success_tags_on_one_fork_branch_keep_both_ack_targets() {
+    let mut e = engine();
+    let legs = begin(&mut e, "111", true);
+    let (peer, request) = &legs[0];
+    for (index, (tag, target)) in [
+        ("first", "sip:111@a.invalid"),
+        ("late", "sip:111@b.invalid"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let result = e.receive(
+            response(request, 200, "OK", tag, target),
+            *peer,
+            10 + index as u64,
+        );
+        assert_eq!(statuses(&result.actions), vec![(ingress(), 200)]);
+    }
+    for (index, (tag, target)) in [
+        ("first", "sip:111@a.invalid"),
+        ("late", "sip:111@b.invalid"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let result = e.receive(dialog_ack(tag, target), ingress(), 20 + index as u64);
+        let ack = requests(&result.actions, "ACK");
+        assert_eq!(ack.len(), 1);
+        assert_eq!(ack[0].0, *peer);
+        assert!(
+            matches!(ack[0].1.start_line(), StartLine::Request { uri, .. } if uri.as_str() == *target)
+        );
+    }
+}
+
+#[test]
 fn parallel_cancel_waits_for_each_branch_provisional() {
     let mut e = engine();
     let legs = begin(&mut e, "111", true);
