@@ -219,15 +219,24 @@ fn parallel_503_does_not_outrank_504_and_two_503s_yield_one_500() {
 fn non_invite_503_becomes_500_but_local_503_stays_503() {
     let mut e = engine(false);
     let invite = request("INVITE");
-    let forwarded_invite = requests(&begin(&mut e, &invite, relay()), "INVITE").remove(0).1;
+    let forwarded_invite = requests(&begin(&mut e, &invite, relay()), "INVITE")
+        .remove(0)
+        .1;
     let ok = String::from_utf8(forwarded_invite.local_response(200, "OK").unwrap())
         .unwrap()
-        .replace("Content-Length:", "Contact: <sip:100@asterisk-a.invalid>\r\nContent-Length:");
+        .replace(
+            "Content-Length:",
+            "Contact: <sip:100@asterisk-a.invalid>\r\nContent-Length:",
+        );
     let ok = msg(&ok);
     let tag = ok.transaction_fields().unwrap().to_tag.unwrap().to_owned();
     assert_eq!(responses(&e.receive(ok, primary(), 10).actions).len(), 1);
-    let bye = msg(&format!("BYE sip:100@asterisk-a.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-bye\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:100@sip.lab.invalid>;tag={tag}\r\nCall-ID: unavailable-1\r\nCSeq: 2 BYE\r\nRoute: <sip:127.0.0.1:5060;lr>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"));
-    let forwarded = requests(&e.receive(bye, caller(), 11).actions, "BYE").remove(0).1;
+    let bye = msg(&format!(
+        "BYE sip:100@asterisk-a.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-bye\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:100@sip.lab.invalid>;tag={tag}\r\nCall-ID: unavailable-1\r\nCSeq: 2 BYE\r\nRoute: <sip:127.0.0.1:5060;lr>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+    ));
+    let forwarded = requests(&e.receive(bye, caller(), 11).actions, "BYE")
+        .remove(0)
+        .1;
     let result = e.receive(reply(&forwarded, 503, &tag), primary(), 12);
     let finals = responses(&result.actions);
     assert_eq!(finals.len(), 1);
@@ -256,11 +265,17 @@ fn reliable_caller_does_not_receive_retransmitted_synthetic_500() {
         .unwrap()
         .replace("SIP/2.0/UDP client.invalid", "SIP/2.0/TCP client.invalid"));
     let initial = e.receive_stream(invite, caller(), 0, false);
-    let (id, revision) = initial.actions.iter().find_map(|action| match action {
-        Action::Route { id, revision, .. } => Some((*id, *revision)),
-        _ => None,
-    }).unwrap();
-    let forwarded = requests(&e.complete_route(id, revision, relay(), 1), "INVITE").remove(0).1;
+    let (id, revision) = initial
+        .actions
+        .iter()
+        .find_map(|action| match action {
+            Action::Route { id, revision, .. } => Some((*id, *revision)),
+            _ => None,
+        })
+        .unwrap();
+    let forwarded = requests(&e.complete_route(id, revision, relay(), 1), "INVITE")
+        .remove(0)
+        .1;
     let result = e.receive(reply(&forwarded, 503, "reliable-tag"), primary(), 10);
     let finals = responses(&result.actions);
     assert_eq!(finals.len(), 1);
