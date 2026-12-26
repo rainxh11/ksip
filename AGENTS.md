@@ -40,6 +40,11 @@ described by the plan. Never count scaffolding as an accepted feature.
   KSIP image names. Keep other projects' development images out of this
   workflow. Pin compilers, dependency locks and component tools. Use multistage
   Docker builds and a small non-root Alpine runtime. No Windows build path.
+- Every 30 minutes, use one GPT-6.1 Terra low agent within the twelve-agent
+  limit to clean unused local KSIP Docker images and disposable lab volumes.
+  Check references including stopped containers and skip active builds,
+  current and rollback releases, required toolchains, persistent data and
+  unrelated projects. Report space recovered. Do not overlap cleanup runs.
 - Run the plan's quality gates through Forge and the relevant SDK tools.
   Validate real components in Wasmtime. Exercise negative cases, quotas,
   concurrency and failure recovery. Keep labs isolated with synthetic data.
