@@ -1,6 +1,7 @@
 //! Host-side, bounded push gateway client. Run only on a service worker, after
 //! the transaction owner has committed the corresponding effect. This client
 //! provides process-local duplicate suppression, not durable exactly-once delivery.
+pub mod contact;
 pub mod worker;
 
 use serde_json::{Value, json};
