@@ -1,0 +1,110 @@
+services:
+  signer:
+    image: ${KSIP_MEDIA_RELOAD_SIGNER_IMAGE:-ksip-media-reload-signer:0.2.2}
+    build: {context: ../.., dockerfile: lab/lifecycle/Dockerfile}
+    entrypoint: ["sh", "/lab/signer-init.sh"]
+    network_mode: none
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./:/lab:ro
+      - deploy:/deploy
+      - private:/keys
+      - ${KSIP_MEDIA_RELOAD_ARTIFACTS:-../../artifacts/media-reload}:/artifacts
+      - type: bind
+        source: ../../artifacts/proxy.wasm
+        target: /input/proxy.wasm
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ../../artifacts/phase5-deny.wasm
+        target: /input/phase5-deny.wasm
+        read_only: true
+        bind: {create_host_path: false}
+    healthcheck:
+      test: ["CMD-SHELL", "test -s /deploy/candidate.toml.sig && test -s /deploy/signing.pub && test -s /artifacts/candidate-v2.json"]
+      interval: 1s
+      timeout: 1s
+      retries: 30
+  rtpengine:
+    image: ${KSIP_MEDIA_RELOAD_RTPENGINE_IMAGE:-ksip-rtpengine:mr26.1.1.9}
+    build: {context: ../.., dockerfile: lab/media/Dockerfile.rtpengine}
+    command:
+      - --foreground
+      - --log-stderr
+      - --table=-1
+      - --interface=172.29.92.12
+      - --listen-ng=172.29.92.12:2223
+      - --port-min=30000
+      - --port-max=30100
+      - --delete-delay=0
+      - --num-threads=2
+      - --media-num-threads=2
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: [/tmp]
+    networks: {lab: {ipv4_address: 172.29.92.12}}
+  asterisk:
+    image: ${KSIP_MEDIA_RELOAD_ASTERISK_IMAGE:-ksip-media-asterisk:20.22.0}
+    build: {context: ../.., dockerfile: lab/media/Dockerfile.asterisk}
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'core show uptime' | grep -q 'System uptime'"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks: {lab: {ipv4_address: 172.29.92.11}}
+  ksip:
+    image: ${KSIP_MEDIA_RELOAD_SERVER_IMAGE:-ksip:lab}
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    command: ["--config", "/lab/server.toml"]
+    environment: {NO_COLOR: "1"}
+    volumes: ["deploy:/lab:ro"]
+    depends_on:
+      signer: {condition: service_healthy}
+      asterisk: {condition: service_healthy}
+      rtpengine: {condition: service_started}
+    networks: {lab: {ipv4_address: 172.29.92.10}}
+  capture-relay:
+    image: ${KSIP_MEDIA_RELOAD_TOOL_IMAGE:-ksip-media-reload-tools:0.2.2}
+    entrypoint: ["tcpdump", "-Z", "root", "--immediate-mode", "-i", "any", "-U", "-s", "0", "-w", "/artifacts/relay.pcap", "udp"]
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    network_mode: service:rtpengine
+    volumes: ["${KSIP_MEDIA_RELOAD_ARTIFACTS:-../../artifacts/media-reload}:/artifacts"]
+    depends_on: [rtpengine]
+  capture-sip:
+    image: ${KSIP_MEDIA_RELOAD_TOOL_IMAGE:-ksip-media-reload-tools:0.2.2}
+    entrypoint: ["tcpdump", "-Z", "root", "--immediate-mode", "-i", "any", "-U", "-s", "0", "-w", "/artifacts/asterisk.pcap", "udp port 5060"]
+    cap_drop: [ALL]
+    cap_add: [NET_RAW]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    network_mode: service:asterisk
+    volumes: ["${KSIP_MEDIA_RELOAD_ARTIFACTS:-../../artifacts/media-reload}:/artifacts"]
+    depends_on: {asterisk: {condition: service_healthy}}
+  probe:
+    image: ${KSIP_MEDIA_RELOAD_TOOL_IMAGE:-ksip-media-reload-tools:0.2.2}
+    build: {context: ../.., dockerfile: lab/media/Dockerfile.probe}
+    entrypoint: ["python3", "/lab/probe.py"]
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./:/lab:ro
+      - ../media:/base-media:ro
+      - ${KSIP_MEDIA_RELOAD_ARTIFACTS:-../../artifacts/media-reload}:/artifacts
+    networks: {lab: {ipv4_address: 172.29.92.20}}
+volumes:
+  deploy:
+  private:
+networks:
+  lab:
+    internal: true
+    ipam: {config: [{subnet: 172.29.92.0/24}]}
