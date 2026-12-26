@@ -54,12 +54,23 @@ fn loads_guest_snapshot_and_defaults() {
 }
 
 #[test]
-fn explicit_outbound_fails_closed_until_native_server_wiring_exists() {
+fn outbound_requires_fixed_proxy_and_valid_transport() {
     let lab = Lab::new();
     for value in ["tcp", "tls", "udp"] {
         let text = format!("{VALID}\n[outbound]\ntransport = '{value}'\n");
         assert!(lab.load(&text).is_err());
     }
+    let proxy = "\n[proxy]\nadvertised = '127.0.0.1:5060'\ntrusted_ingress = '127.0.0.1:5061'\nupstream = '127.0.0.1:5070'\ntarget_domain = 'asterisk-a.invalid'\n";
+    assert!(matches!(
+        lab.load(&format!("{VALID}{proxy}\n[outbound]\ntransport = 'tcp'\n"))
+            .unwrap()
+            .outbound,
+        Some(ksip_config::OutboundConfig::Tcp)
+    ));
+    assert!(
+        lab.load(&format!("{VALID}{proxy}\n[outbound]\ntransport = 'udp'\n"))
+            .is_err()
+    );
 }
 #[test]
 fn rejects_bad_settings_and_domain() {

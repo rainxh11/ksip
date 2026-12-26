@@ -40,9 +40,114 @@ services:
     volumes: ["./:/lab:ro", "cert-client:/certs:ro"]
     networks:
       lab: {ipv4_address: 172.29.87.20}
+  outbound-credentials:
+    image: ksip-dev:0.2.2
+    depends_on:
+      certificates: {condition: service_completed_successfully}
+    command: ["sh", "-ec", "cp /client/client.crt /config/client.pem; cp /client/client.key /config/client.key; cp /client/ca.crt /config/ca.pem; cp /server/server.pem /config/server.pem; cp /server/server.key /config/server.key; chmod 600 /config/client.key /config/server.key"]
+    network_mode: none
+    volumes: ["cert-client:/client:ro", "cert-server:/server:ro", "outbound-certs:/config"]
+  tcp-upstream:
+    image: ksip-dev:0.2.2
+    command: ["python3", "/lab/reliable_upstream.py", "tcp"]
+    volumes: ["./:/lab:ro"]
+    networks:
+      lab: {ipv4_address: 172.29.87.13}
+  tls-upstream:
+    image: ksip-dev:0.2.2
+    command: ["python3", "/lab/reliable_upstream.py", "tls"]
+    depends_on:
+      certificates: {condition: service_completed_successfully}
+    volumes: ["./:/lab:ro", "cert-server:/certs:ro"]
+    networks:
+      lab: {ipv4_address: 172.29.87.14}
+  outbound-tcp:
+    image: ksip-dev:0.2.2
+    command: ["/cache/forge-target/debug/ksip", "--config", "/config/outbound-tcp.toml"]
+    depends_on: [tcp-upstream]
+    volumes:
+      - ksip-stream-target:/cache/forge-target:ro
+      - ../../artifacts/proxy.wasm:/config/router.wasm:ro
+      - ./outbound-tcp.toml:/config/outbound-tcp.toml:ro
+    networks:
+      lab: {ipv4_address: 172.29.87.15}
+  outbound-tls:
+    image: ksip-dev:0.2.2
+    command: ["/cache/forge-target/debug/ksip", "--config", "/config/outbound-tls.toml"]
+    depends_on:
+      outbound-credentials: {condition: service_completed_successfully}
+      tls-upstream: {condition: service_started}
+    volumes:
+      - ksip-stream-target:/cache/forge-target:ro
+      - outbound-certs:/config
+      - ../../artifacts/proxy.wasm:/config/router.wasm:ro
+      - ./outbound-tls.toml:/config/outbound-tls.toml:ro
+    networks:
+      lab: {ipv4_address: 172.29.87.16}
+  outbound-probe:
+    image: ksip-dev:0.2.2
+    command: ["python3", "/lab/outbound_probe.py"]
+    volumes: ["./:/lab:ro"]
+    networks:
+      lab: {ipv4_address: 172.29.87.20}
+  bad-tls-upstream:
+    image: ksip-dev:0.2.2
+    command: ["python3", "/lab/reliable_upstream.py", "bad"]
+    depends_on:
+      certificates: {condition: service_completed_successfully}
+    volumes: ["./:/lab:ro", "cert-server:/certs:ro"]
+    networks:
+      lab: {ipv4_address: 172.29.87.18}
+  outbound-bad-tls:
+    image: ksip-dev:0.2.2
+    command: ["/cache/forge-target/debug/ksip", "--config", "/config/outbound-bad-tls.toml"]
+    depends_on:
+      outbound-credentials: {condition: service_completed_successfully}
+      bad-tls-upstream: {condition: service_started}
+    volumes:
+      - ksip-stream-target:/cache/forge-target:ro
+      - outbound-certs:/config
+      - ../../artifacts/proxy.wasm:/config/router.wasm:ro
+      - ./outbound-bad-tls.toml:/config/outbound-bad-tls.toml:ro
+    networks:
+      lab: {ipv4_address: 172.29.87.17}
+  bad-probe:
+    image: ksip-dev:0.2.2
+    command: ["python3", "/lab/bad_probe.py"]
+    volumes: ["./:/lab:ro"]
+    networks:
+      lab: {ipv4_address: 172.29.87.20}
+  both-upstream:
+    image: ksip-dev:0.2.2
+    command: ["python3", "/lab/reliable_upstream.py", "both"]
+    depends_on:
+      certificates: {condition: service_completed_successfully}
+    volumes: ["./:/lab:ro", "cert-server:/certs:ro"]
+    networks:
+      lab: {ipv4_address: 172.29.87.21}
+  both-server:
+    image: ksip-dev:0.2.2
+    command: ["/cache/forge-target/debug/ksip", "--config", "/config/both.toml"]
+    depends_on:
+      outbound-credentials: {condition: service_completed_successfully}
+      both-upstream: {condition: service_started}
+    volumes:
+      - ksip-stream-target:/cache/forge-target:ro
+      - outbound-certs:/config
+      - ../../artifacts/proxy.wasm:/config/router.wasm:ro
+      - ./both.toml:/config/both.toml:ro
+    networks:
+      lab: {ipv4_address: 172.29.87.19, aliases: [ksip-both.lab.invalid]}
+  both-probe:
+    image: ksip-dev:0.2.2
+    command: ["python3", "/lab/both_probe.py"]
+    volumes: ["./:/lab:ro", "cert-client:/certs:ro"]
+    networks:
+      lab: {ipv4_address: 172.29.87.20}
 volumes:
   cert-server:
   cert-client:
+  outbound-certs:
   ksip-stream-target: {external: true}
 networks:
   lab:

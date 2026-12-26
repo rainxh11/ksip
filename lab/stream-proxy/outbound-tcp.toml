@@ -1,0 +1,15 @@
+[server]
+listen = "0.0.0.0:5060"
+workers = 2
+queue_capacity = 16
+[routing]
+component = "router.wasm"
+[application]
+domain = "sip.lab.invalid"
+[proxy]
+advertised = "172.29.87.15:5060"
+trusted_ingress = "172.29.87.20:5061"
+upstream = "172.29.87.13:5060"
+target_domain = "asterisk-a.invalid"
+[outbound]
+transport = "tcp"

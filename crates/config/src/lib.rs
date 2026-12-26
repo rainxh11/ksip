@@ -37,7 +37,7 @@ pub struct Config {
     pub registrar: Option<RegistrarConfig>,
     /// Optional stream listeners; TLS identity remains host-only.
     pub stream: Option<StreamConfig>,
-    /// Explicit reliable upstream settings; currently rejected pending server wiring.
+    /// Explicit fixed reliable upstream settings.
     pub outbound: Option<OutboundConfig>,
     /// Optional native SIP WebSocket listeners and explicit browser origins.
     pub websocket: Option<WebSocketConfig>,
@@ -770,9 +770,6 @@ impl Config {
             )?;
             return Err(ConfigError("access profile is not yet enabled"));
         }
-        if raw.outbound.is_some() {
-            return Err(ConfigError("outbound transport is not yet enabled"));
-        }
         if raw.server.listen.port() == 0 {
             return Err(ConfigError("listener port must be nonzero"));
         }
@@ -793,6 +790,19 @@ impl Config {
         }
         if raw.registrar.is_some() && (raw.proxy.is_some() || csharp_clock) {
             return Err(ConfigError("incompatible registrar configuration"));
+        }
+        if raw.outbound.is_some()
+            && (raw.proxy.as_ref().is_none_or(|proxy| proxy.group.is_some())
+                || raw.registrar.is_some()
+                || raw.websocket.is_some()
+                || raw.dispatcher.is_some()
+                || raw.reload.is_some()
+                || raw.services.is_some()
+                || raw.media.is_some()
+                || raw.routing.allow_edits
+                || csharp_clock)
+        {
+            return Err(ConfigError("incompatible outbound configuration"));
         }
         if raw.websocket.is_some()
             && (csharp_clock

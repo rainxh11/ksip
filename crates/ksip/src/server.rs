@@ -288,6 +288,18 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     // Allocate reliable flow IDs once per server, across all listener types.
     let flow_ids = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let outbound = config
+        .as_ref()
+        .and_then(|config| config.outbound.as_ref().map(|outbound| (config, outbound)))
+        .map(|(config, outbound)| {
+            OutboundState::start(
+                config,
+                outbound,
+                Arc::clone(&flow_ids),
+                Arc::clone(&stopping),
+            )
+        })
+        .transpose()?;
     let (stream_servers, stream_input) = match config.as_ref().and_then(|c| c.stream.as_ref()) {
         Some(stream) if engine.is_some() && config.as_ref().is_some_and(|c| c.proxy.is_some()) => {
             let (servers, input) = ksip::stream::StreamServers::start_proxy_with_ids(
@@ -310,7 +322,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let web = match config.as_ref().and_then(|c| c.websocket.as_ref()) {
         None => None,
         Some(settings) => {
-            match ksip::ws_access::WebSocketServers::start(settings, stopping.clone(), flow_ids) {
+            match ksip::ws_access::WebSocketServers::start(
+                settings,
+                stopping.clone(),
+                Arc::clone(&flow_ids),
+            ) {
                 Ok(listeners) => Some(WebListeners {
                     listeners,
                     flows: Default::default(),
@@ -363,6 +379,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         web,
         stream_servers,
         stream_input,
+        outbound,
         stream_flows: RefCell::new(HashMap::new()),
         logger,
         clock_start,
@@ -402,6 +419,7 @@ struct LoopState {
     web: Option<WebListeners>,
     stream_servers: Option<ksip::stream::StreamServers>,
     stream_input: Option<ksip::stream::ProxyInput>,
+    outbound: Option<OutboundState>,
     stream_flows: RefCell<HashMap<SocketAddr, StreamFlow>>,
     logger: Logger,
     clock_start: Instant,
@@ -416,10 +434,30 @@ struct LoopState {
 struct StreamFlow {
     id: u64,
     tls: bool,
-    output: std::sync::mpsc::SyncSender<Vec<u8>>,
-    alive: Arc<AtomicBool>,
+    output: StreamOutput,
+}
+enum StreamOutput {
+    Inbound {
+        output: std::sync::mpsc::SyncSender<Vec<u8>>,
+        alive: Arc<AtomicBool>,
+    },
+    Outbound(ksip_transport::outbound::OutboundFlow),
 }
 impl StreamFlow {
+    fn alive(&self) -> bool {
+        match &self.output {
+            StreamOutput::Inbound { alive, .. } => alive.load(Ordering::Acquire),
+            StreamOutput::Outbound(flow) => flow.is_alive(),
+        }
+    }
+    fn send(&self, bytes: Vec<u8>) -> bool {
+        match &self.output {
+            StreamOutput::Inbound { output, alive } => {
+                alive.load(Ordering::Acquire) && output.try_send(bytes).is_ok()
+            }
+            StreamOutput::Outbound(flow) => flow.try_send(bytes).is_ok(),
+        }
+    }
     fn endpoint(&self, peer: SocketAddr) -> ksip_transaction::flow::Endpoint {
         use ksip_transaction::flow::{Endpoint, FlowId, ReliableTransport};
         Endpoint::Reliable {
@@ -431,6 +469,104 @@ impl StreamFlow {
             },
             id: FlowId::new(self.id).expect("listener allocates nonzero flow IDs"),
         }
+    }
+}
+struct OutboundState {
+    peer: SocketAddr,
+    tls: bool,
+    pending: Option<ksip_transport::outbound::OutboundFlow>,
+    events: std::sync::mpsc::Receiver<ksip_transport::outbound::Event>,
+    sender: std::sync::mpsc::SyncSender<ksip_transport::outbound::Event>,
+    mode: ksip_transport::outbound::Mode,
+    admission: Arc<ksip_transport::connection::Admission>,
+    limits: ksip_transport::connection::Limits,
+    ids: Arc<std::sync::atomic::AtomicU64>,
+    stopping: Arc<AtomicBool>,
+    retry_at: Instant,
+}
+impl OutboundState {
+    fn start(
+        config: &ksip_config::Config,
+        outbound: &ksip_config::OutboundConfig,
+        ids: Arc<std::sync::atomic::AtomicU64>,
+        stopping: Arc<AtomicBool>,
+    ) -> std::io::Result<Self> {
+        use ksip_transport::{
+            connection::{Admission, Limits, client_config_pem},
+            outbound::{Mode, OutboundFlow},
+        };
+        let peer = config
+            .proxy
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("outbound requires proxy"))?
+            .upstream;
+        let (mode, tls) = match outbound {
+            ksip_config::OutboundConfig::Tcp => (Mode::Tcp, false),
+            ksip_config::OutboundConfig::Tls(settings) => (
+                Mode::Tls {
+                    server_name: settings.server_name.clone(),
+                    config: client_config_pem(
+                        &settings.certificate,
+                        &settings.private_key,
+                        &settings.server_ca,
+                    )?,
+                },
+                true,
+            ),
+        };
+        let (sender, events) = std::sync::mpsc::sync_channel(64);
+        let limits = Limits {
+            read_timeout: Duration::from_secs(300),
+            ..Limits::default()
+        };
+        let admission = Arc::new(Admission::new(1)?);
+        let flow = OutboundFlow::start(
+            peer,
+            mode.clone(),
+            Arc::clone(&admission),
+            limits,
+            Arc::clone(&ids),
+            sender.clone(),
+            Arc::clone(&stopping),
+        )?;
+        Ok(Self {
+            peer,
+            tls,
+            pending: Some(flow),
+            events,
+            sender,
+            mode,
+            admission,
+            limits,
+            ids,
+            stopping,
+            retry_at: Instant::now() + Duration::from_secs(1),
+        })
+    }
+    fn ready(&self, flows: &RefCell<HashMap<SocketAddr, StreamFlow>>) -> bool {
+        flows
+            .borrow()
+            .get(&self.peer)
+            .is_some_and(StreamFlow::alive)
+    }
+    fn retry_if_due(&mut self) {
+        if self.pending.is_some()
+            || Instant::now() < self.retry_at
+            || self.stopping.load(Ordering::Acquire)
+        {
+            return;
+        }
+        self.retry_at = Instant::now() + Duration::from_secs(1);
+        self.pending = ksip_transport::outbound::OutboundFlow::start(
+            self.peer,
+            self.mode.clone(),
+            Arc::clone(&self.admission),
+            self.limits,
+            Arc::clone(&self.ids),
+            self.sender.clone(),
+            Arc::clone(&self.stopping),
+        )
+        .ok();
     }
 }
 fn service_reload(state: &mut LoopState) {
@@ -1025,6 +1161,102 @@ fn service_web(state: &mut LoopState) {
     }
 }
 
+fn service_outbound(state: &mut LoopState) {
+    use ksip_transport::outbound::Event;
+    let (Some(outbound), Some(engine), Some(workers), Some(generations)) = (
+        state.outbound.as_mut(),
+        state.engine.as_mut(),
+        state.proxy_workers.as_ref(),
+        state.generations.as_ref(),
+    ) else {
+        return;
+    };
+    for _ in 0..32 {
+        let Ok(event) = outbound.events.try_recv() else {
+            break;
+        };
+        match event {
+            Event::Opened { id, peer } => {
+                let Some(flow) = outbound.pending.take() else {
+                    continue;
+                };
+                if id != flow.id() || peer != outbound.peer {
+                    continue;
+                }
+                let flow = StreamFlow {
+                    id,
+                    tls: outbound.tls,
+                    output: StreamOutput::Outbound(flow),
+                };
+                if engine.bind_reliable_endpoint(flow.endpoint(peer)) {
+                    state.stream_flows.borrow_mut().insert(peer, flow);
+                }
+            }
+            Event::Message { id, peer, message } => {
+                let endpoint = state.stream_flows.borrow().get(&peer).and_then(|flow| {
+                    (peer == outbound.peer && flow.id == id).then(|| flow.endpoint(peer))
+                });
+                let Some(endpoint) = endpoint else {
+                    continue;
+                };
+                let now = elapsed_ms(state.clock_start);
+                let outcome = engine.receive_endpoint(message, endpoint, now);
+                let dispatch = Dispatch {
+                    workers,
+                    generations,
+                    reload: state.reload.as_ref(),
+                    media: state.media.as_ref(),
+                    logger: &state.logger,
+                    media_failures: &state.media_failures,
+                    stream_flows: &state.stream_flows,
+                };
+                drive_actions(
+                    engine,
+                    dispatch,
+                    &state.socket,
+                    outcome.actions,
+                    now,
+                    &mut state.proxy_send_errors,
+                );
+            }
+            Event::Closed { .. } => {}
+        }
+    }
+    if outbound
+        .pending
+        .as_ref()
+        .is_some_and(|flow| !flow.is_alive())
+    {
+        if let Some(flow) = outbound.pending.take() {
+            flow.join();
+        }
+        outbound.retry_at = Instant::now() + Duration::from_secs(1);
+    }
+    let removable = state
+        .stream_flows
+        .borrow()
+        .get(&outbound.peer)
+        .is_some_and(|flow| {
+            !flow.alive() && !engine.references_endpoint(flow.endpoint(outbound.peer))
+        });
+    if removable {
+        let flow = state
+            .stream_flows
+            .borrow_mut()
+            .remove(&outbound.peer)
+            .expect("checked flow");
+        if engine.release_reliable_endpoint(flow.endpoint(outbound.peer))
+            && let StreamOutput::Outbound(flow) = flow.output
+        {
+            flow.join();
+        }
+        outbound.retry_at = Instant::now() + Duration::from_secs(1);
+    }
+    if !state.stream_flows.borrow().contains_key(&outbound.peer) {
+        outbound.retry_if_due();
+    }
+}
+
 fn service_streams(state: &mut LoopState) {
     let (Some(input), Some(engine), Some(workers), Some(generations)) = (
         state.stream_input.as_ref(),
@@ -1035,7 +1267,8 @@ fn service_streams(state: &mut LoopState) {
         return;
     };
     state.stream_flows.borrow_mut().retain(|peer, flow| {
-        flow.alive.load(Ordering::Acquire)
+        matches!(flow.output, StreamOutput::Outbound(_))
+            || flow.alive()
             || !engine.release_reliable_endpoint(flow.endpoint(*peer))
     });
     for _ in 0..32 {
@@ -1064,8 +1297,7 @@ fn service_streams(state: &mut LoopState) {
                 let flow = StreamFlow {
                     id,
                     tls,
-                    output,
-                    alive,
+                    output: StreamOutput::Inbound { output, alive },
                 };
                 if allowed
                     && flows.len() < 128
@@ -1082,19 +1314,35 @@ fn service_streams(state: &mut LoopState) {
                 tls,
                 message,
             } => {
-                let allowed = state.stream_flows.borrow().get(&peer).is_some_and(|flow| {
-                    flow.id == id && flow.tls == tls && flow.alive.load(Ordering::Acquire)
-                });
+                let allowed = state
+                    .stream_flows
+                    .borrow()
+                    .get(&peer)
+                    .is_some_and(|flow| flow.id == id && flow.tls == tls && flow.alive());
                 if !allowed {
                     continue;
                 }
-                let now = elapsed_ms(state.clock_start);
                 let endpoint = state
                     .stream_flows
                     .borrow()
                     .get(&peer)
                     .expect("flow checked")
                     .endpoint(peer);
+                if state
+                    .outbound
+                    .as_ref()
+                    .is_some_and(|outbound| !outbound.ready(&state.stream_flows))
+                    && !engine.is_correlated_endpoint(&message, endpoint)
+                {
+                    if matches!(message.start_line(), ksip_sip::StartLine::Request { method, .. } if method != "ACK")
+                        && let Ok(response) = message.local_response(503, "Service Unavailable")
+                        && let Some(flow) = state.stream_flows.borrow().get(&peer)
+                    {
+                        let _ = flow.send(response);
+                    }
+                    continue;
+                }
+                let now = elapsed_ms(state.clock_start);
                 let outcome = engine.receive_endpoint(message, endpoint, now);
                 let dispatch = Dispatch {
                     workers,
@@ -1144,6 +1392,7 @@ fn ingress_loop(state: &mut LoopState) {
         service_media(state);
         service_broker(state);
         service_worker_completions(state);
+        service_outbound(state);
         service_streams(state);
         #[cfg(feature = "browser-edge")]
         service_web(state);
@@ -1171,6 +1420,7 @@ fn ingress_loop(state: &mut LoopState) {
             proxy_input_burst,
             admission,
             stream_flows,
+            outbound,
             metrics,
             ..
         } = &mut *state;
@@ -1246,6 +1496,24 @@ fn ingress_loop(state: &mut LoopState) {
                     generations.as_ref(),
                     parsed.as_ref(),
                 ) {
+                    if outbound
+                        .as_ref()
+                        .is_some_and(|outbound| !outbound.ready(stream_flows))
+                        && !engine.is_correlated(message, peer)
+                        && !matches!(message.start_line(), ksip_sip::StartLine::Request { uri, .. } if uri == "sip:health@localhost")
+                    {
+                        if config
+                            .as_ref()
+                            .and_then(|c| c.proxy.as_ref())
+                            .is_some_and(|p| peer == p.trusted_ingress)
+                            && matches!(message.start_line(), ksip_sip::StartLine::Request { method, .. } if method != "ACK")
+                            && let Ok(response) = message.local_response(503, "Service Unavailable")
+                            && socket.send_to(&response, peer).is_err()
+                        {
+                            *proxy_send_errors = proxy_send_errors.saturating_add(1);
+                        }
+                        continue;
+                    }
                     let dispatch = Dispatch {
                         workers,
                         generations,
@@ -1798,13 +2066,9 @@ fn drive_actions(
                     ksip_transaction::flow::Send::Datagram { peer, bytes } => {
                         socket.send_to(&bytes, peer).is_err()
                     }
-                    ksip_transaction::flow::Send::Reliable { endpoint, bytes } => {
-                        flows.get(&peer).is_none_or(|flow| {
-                            flow.endpoint(peer) != endpoint
-                                || !flow.alive.load(Ordering::Acquire)
-                                || flow.output.try_send(bytes).is_err()
-                        })
-                    }
+                    ksip_transaction::flow::Send::Reliable { endpoint, bytes } => flows
+                        .get(&peer)
+                        .is_none_or(|flow| flow.endpoint(peer) != endpoint || !flow.send(bytes)),
                 };
                 if failed {
                     *send_errors = send_errors.saturating_add(1);
