@@ -28,8 +28,11 @@ def scenario(mode):
         a = fork.new_ws(ws_port, clients)
         gate.register(a, pbx, 2, full=True)
         b = fork.new_ws(ws_port, clients)
-        fork.register_other(b, pbx, 3, preferences=';methods="OPTIONS,MESSAGE"' if mode == "noninvite-b" else "")
-        if mode == "refresh-a":
+        restricted = mode in ("noninvite-b", "no-invite")
+        fork.register_other(b, pbx, 3, preferences=';methods="OPTIONS,MESSAGE"' if restricted else "")
+        if mode == "no-invite":
+            close(a, clients)
+        elif mode == "refresh-a":
             gate.register(a, pbx, 4)  # tokenless refresh makes A newest
             close(a, clients)
             close(b, clients)
@@ -42,21 +45,37 @@ def scenario(mode):
         invite = gate.pbx_invite(udp, call_id, "z9hG4bK-" + secrets.token_hex(8))
         target = (gate.HOST, udp)
         pbx.sendto(invite.encode(), target)
-        if mode in ("live-a", "noninvite-b"):
-            # A is still reachable even though B has a newer push binding.
-            branch = fork.branch_on(a, call_id)
-            contact = "m-alice@browser.invalid"
+        if mode == "no-invite":
+            # Every live binding excludes INVITE. A refresh must not turn
+            # a retransmission of the rejected transaction into a new call.
+            final, peer = gate.recv_pbx(pbx, gate.status_for(480, "INVITE", call_id))
+            pbx.sendto(gate.pbx_non2xx_ack(invite, final).encode(), peer)
+            gate.ws_expect_no_invite(b)
+            fork.register_other(b, pbx, 4, refresh=True, preferences=';methods="INVITE,BYE"')
+            pbx.sendto(invite.encode(), target)
+            replay, source = gate.recv_pbx(pbx, gate.status_for(480, "INVITE", call_id))
+            assert replay == final and source == peer
+            pbx.sendto(gate.pbx_non2xx_ack(invite, final).encode(), peer)
+            gate.ws_expect_no_invite(b)
+            assert not gate.events()
+            call_id = "eligible-" + secrets.token_hex(8) + "@parking.invalid"
+            invite = gate.pbx_invite(udp, call_id, "z9hG4bK-" + secrets.token_hex(8))
+            pbx.sendto(invite.encode(), target)
+        if mode in ("live-a", "noninvite-b", "no-invite"):
+            live = b if mode == "no-invite" else a
+            branch = fork.branch_on(live, call_id)
+            contact = fork.CONTACT_B if mode == "no-invite" else "m-alice@browser.invalid"
             # The standard inbound path canonicalizes the permanent PBX alias.
             assert branch.startswith("INVITE sip:m-alice@local.sip SIP/2.0\r\n")
             assert base.fields(branch, "To") == ["<sip:m-alice@local.sip>"]
-            accepted = fork.answer(a, branch, "device-a", contact)
+            accepted = fork.answer(live, branch, "device-a", contact)
             response, _ = gate.recv_pbx(pbx, gate.status_for(200, "INVITE", call_id))
             assert base.fields(response, "To") == [base.fields(invite, "To")[0] + ";tag=device-a"], base.fields(response, "To")
             pbx.sendto(gate.pbx_in_dialog("ACK", response, 1, pbx).encode(), target)
-            ack = a.recv()
+            ack = live.recv()
             assert ack.startswith("ACK ") and base.fields(ack, "Call-ID") == [call_id]
-            fork.bye_dialog(a, branch, accepted, pbx, call_id)
-            gate.ws_expect_no_invite(a)
+            fork.bye_dialog(live, branch, accepted, pbx, call_id)
+            gate.ws_expect_no_invite(live)
             assert not gate.events("invite", call_id) and not gate.events("cancel", call_id)
             assert process.poll() is None
             if mode == "noninvite-b":
@@ -127,7 +146,7 @@ def scenario(mode):
 
 if __name__ == "__main__":
     modes = ("live-a", "noninvite-b", "wake-b", "stale-a", "refresh-a", "stale-decline",
-             "decline-b", "method-refresh", "method-decline")
+             "decline-b", "method-refresh", "method-decline", "no-invite")
     if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] not in modes):
         raise SystemExit("usage: offline_devices_wire.py KSIP_BINARY typed-fork-allow.wasm [" + "|".join(modes) + "]")
     selected = (sys.argv.pop(),) if len(sys.argv) == 4 else modes

@@ -49,6 +49,7 @@ struct Account {
 enum Target {
     Offline(DeviceEvent),
     Live(Box<live::Pair>),
+    NoInvite,
 }
 struct Pending {
     engine: Engine,
@@ -447,6 +448,16 @@ impl ParkHost {
                 self.live_pair(ctx, &account.tenant, &aor, now_ms / 1000)
         {
             (Target::Live(Box::new(pair)), revision)
+        } else if let Ok(active) = ctx.registrar.snapshot(now_ms / 1000, &aor, None)
+            && !active.bindings.is_empty()
+            && ctx
+                .registrar
+                .recheck(now_ms / 1000, &aor, active.revision, Some("INVITE"))
+                .is_ok_and(|eligible| eligible.bindings.is_empty())
+        {
+            // Retain a native final even if a later refresh permits INVITE.
+            // An active, method-ineligible device is not an offline push target.
+            (Target::NoInvite, active.revision)
         } else {
             // Single live endpoints continue through the ordinary access owner.
             return Ok(false);
@@ -484,40 +495,48 @@ impl ParkHost {
         self.next += 1;
         let deadline_ms = now_ms.saturating_add(2_000);
         let caller = caller_uri(&message).ok_or("invalid caller")?;
+        let unavailable = |_| (503, "Service Unavailable");
         let submitted = match &target {
-            Target::Live(_) => self.policy.submit_live_fork(
-                id,
-                revision,
-                &canonical,
-                self.pbx,
-                true,
-                Some(&account.alias),
-                start + Duration::from_millis(deadline_ms),
-                generation.clone(),
-                registration_baseline,
-            ),
-            Target::Offline(_) => self.policy.submit_parking(
-                id,
-                revision,
-                &canonical,
-                self.pbx,
-                true,
-                Some(OfflineMobile {
-                    sip_user: &account.alias,
-                    tenant: &account.tenant,
-                }),
-                start + Duration::from_millis(deadline_ms),
-                generation.clone(),
-                Some(registration_baseline),
-            ),
+            Target::NoInvite => Err((480, "Temporarily Unavailable")),
+            Target::Live(_) => self
+                .policy
+                .submit_live_fork(
+                    id,
+                    revision,
+                    &canonical,
+                    self.pbx,
+                    true,
+                    Some(&account.alias),
+                    start + Duration::from_millis(deadline_ms),
+                    generation.clone(),
+                    registration_baseline,
+                )
+                .map_err(unavailable),
+            Target::Offline(_) => self
+                .policy
+                .submit_parking(
+                    id,
+                    revision,
+                    &canonical,
+                    self.pbx,
+                    true,
+                    Some(OfflineMobile {
+                        sip_user: &account.alias,
+                        tenant: &account.tenant,
+                    }),
+                    start + Duration::from_millis(deadline_ms),
+                    generation.clone(),
+                    Some(registration_baseline),
+                )
+                .map_err(unavailable),
         };
-        if submitted.is_err() {
+        if let Err((status, reason)) = submitted {
             let actions = engine.complete_route(
                 transaction,
                 revision,
                 RouteDecision::Reply {
-                    status: 503,
-                    reason: "Service Unavailable".into(),
+                    status,
+                    reason: reason.into(),
                 },
                 now_ms,
             );
@@ -951,6 +970,7 @@ impl ParkHost {
                     continue;
                 }
                 Target::Offline(event) => event.clone(),
+                Target::NoInvite => return Err("unexpected completion for local rejection"),
             };
             let inactive =
                 offline_candidate(&self.devices, ctx, &event.tenant, &event.aor, now_ms / 1000)
