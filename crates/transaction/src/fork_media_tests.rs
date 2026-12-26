@@ -1144,3 +1144,323 @@ fn late_success_after_cancel_waits_for_relay_answer() {
             .any(|a| matches!(a, Action::Send { peer, .. } if *peer == ingress))
     );
 }
+
+fn early_final(request: &Message, tag: &str, with_sdp: bool) -> Message {
+    if with_sdp {
+        return tagged_answer(request, tag, 200);
+    }
+    let wire = String::from_utf8(request.local_response(200, "OK").unwrap()).unwrap();
+    let old = parse(&wire)
+        .transaction_fields()
+        .unwrap()
+        .to_tag
+        .unwrap()
+        .to_owned();
+    parse(
+        &wire
+            .replace(&format!(";tag={old}"), &format!(";tag={tag}"))
+            .replace(
+                "Content-Length:",
+                &format!("Contact: <sip:111@{tag}.invalid>\r\nContent-Length:"),
+            ),
+    )
+}
+
+#[test]
+fn early_answer_is_reused_by_matching_and_empty_final_without_duplicate_effects() {
+    for final_has_sdp in [false, true] {
+        let (mut engine, _, ingress, peer, request) = same_branch_fixture();
+        let early = tagged_answer(&request, "early", 183);
+        let staged = engine.receive(early.clone(), peer, 3);
+        let [Action::Media(answer)] = &staged.actions[..] else {
+            panic!("183 with SDP must stage exactly one relay answer")
+        };
+        assert_eq!(answer.phase, MediaPhase::Answer);
+        assert_eq!(answer.to_tag.as_deref(), Some("early"));
+        let answer = answer.clone();
+        assert!(
+            engine
+                .dialogs
+                .iter()
+                .all(|d| !d.media_ready && d.event.is_none()),
+            "183 must not confirm a dialog"
+        );
+        assert!(engine.receive(early.clone(), peer, 4).actions.is_empty());
+        let sent = engine.complete_media(
+            answer.id,
+            answer.revision,
+            answer.generation,
+            answer.phase,
+            Ok(body("10.2.0.20")),
+            5,
+        );
+        assert!(sent.iter().any(|a| matches!(a, Action::Send { peer, bytes } if *peer == ingress && bytes.starts_with(b"SIP/2.0 183 ") && bytes.windows(body("10.2.0.20").len()).any(|w| w == body("10.2.0.20")))));
+        assert!(
+            engine
+                .dialogs
+                .iter()
+                .all(|d| !d.media_ready && d.event.is_none()),
+            "relayed 183 must not confirm a dialog"
+        );
+        assert!(
+            engine
+                .complete_media(
+                    answer.id,
+                    answer.revision,
+                    answer.generation,
+                    answer.phase,
+                    Ok(body("10.2.0.21")),
+                    6
+                )
+                .is_empty()
+        );
+        let final_response = early_final(&request, "early", final_has_sdp);
+        let final_actions = engine.receive(final_response.clone(), peer, 7).actions;
+        assert!(
+            !final_actions
+                .iter()
+                .any(|a| matches!(a, Action::Media(work) if work.phase == MediaPhase::Answer))
+        );
+        let bytes = final_actions
+            .iter()
+            .find_map(|a| match a {
+                Action::Send { peer, bytes }
+                    if *peer == ingress && bytes.starts_with(b"SIP/2.0 200 ") =>
+                {
+                    Some(bytes.clone())
+                }
+                _ => None,
+            })
+            .expect("final response forwarded");
+        assert_eq!(
+            bytes
+                .windows(body("10.2.0.20").len())
+                .any(|w| w == body("10.2.0.20")),
+            final_has_sdp
+        );
+        assert!(
+            !bytes
+                .windows(body("10.2.0.11").len())
+                .any(|w| w == body("10.2.0.11"))
+        );
+        assert_eq!(
+            engine
+                .dialogs
+                .iter()
+                .filter(|d| d.callee_tag == "early" && d.media_ready)
+                .count(),
+            1
+        );
+        let duplicate = engine.receive(final_response, peer, 8);
+        assert!(
+            !duplicate
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::Media(work) if work.phase == MediaPhase::Answer))
+        );
+        assert!(duplicate.actions.iter().any(|a| matches!(a, Action::Send { peer, bytes: cached } if *peer == ingress && *cached == bytes)));
+    }
+}
+
+#[test]
+fn final_crossing_inflight_early_answer_waits_and_preserves_response_order() {
+    for final_has_sdp in [false, true] {
+        let (mut engine, _, ingress, peer, request) = same_branch_fixture();
+        let early = tagged_answer(&request, "cross", 183);
+        let staged = engine.receive(early, peer, 3);
+        let [Action::Media(answer)] = &staged.actions[..] else {
+            panic!("early answer")
+        };
+        let answer = answer.clone();
+        let final_response = early_final(&request, "cross", final_has_sdp);
+        assert!(
+            engine
+                .receive(final_response.clone(), peer, 4)
+                .actions
+                .is_empty()
+        );
+        assert!(engine.receive(final_response, peer, 5).actions.is_empty());
+        assert!(
+            engine
+                .dialogs
+                .iter()
+                .all(|d| !d.media_ready && d.event.is_none())
+        );
+        let completed = engine.complete_media(
+            answer.id,
+            answer.revision,
+            answer.generation,
+            answer.phase,
+            Ok(body("10.2.0.20")),
+            6,
+        );
+        let responses: Vec<_> = completed
+            .iter()
+            .filter_map(|a| match a {
+                Action::Send { peer, bytes } if *peer == ingress => Some(bytes),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(responses.len(), 2);
+        assert!(responses[0].starts_with(b"SIP/2.0 183 "));
+        assert!(responses[1].starts_with(b"SIP/2.0 200 "));
+        assert_eq!(
+            responses[1]
+                .windows(body("10.2.0.20").len())
+                .any(|w| w == body("10.2.0.20")),
+            final_has_sdp
+        );
+        assert!(
+            !completed
+                .iter()
+                .any(|a| matches!(a, Action::Media(work) if work.phase == MediaPhase::Answer))
+        );
+        assert_eq!(
+            engine
+                .dialogs
+                .iter()
+                .filter(|d| d.callee_tag == "cross" && d.media_ready)
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn failed_early_answer_does_not_expose_unrewritten_sdp_or_confirm_dialog() {
+    let (mut engine, _, ingress, peer, request) = same_branch_fixture();
+    let staged = engine.receive(tagged_answer(&request, "failed", 183), peer, 3);
+    let [Action::Media(answer)] = &staged.actions[..] else {
+        panic!("early answer")
+    };
+    let answer = answer.clone();
+    assert!(
+        engine
+            .receive(early_final(&request, "failed", true), peer, 4)
+            .actions
+            .is_empty()
+    );
+    let failed = engine.complete_media(
+        answer.id,
+        answer.revision,
+        answer.generation,
+        answer.phase,
+        Err(()),
+        5,
+    );
+    assert!(failed.iter().any(|a| matches!(
+        a,
+        Action::MediaFailure {
+            phase: MediaPhase::Answer,
+            ..
+        }
+    )));
+    assert!(
+        !failed
+            .iter()
+            .any(|a| matches!(a, Action::Send { peer, .. } if *peer == ingress))
+    );
+    assert!(engine.dialogs.is_empty());
+    assert!(
+        engine
+            .complete_media(
+                answer.id,
+                answer.revision,
+                answer.generation,
+                answer.phase,
+                Ok(body("10.2.0.20")),
+                6
+            )
+            .is_empty()
+    );
+}
+
+#[test]
+fn changed_final_sdp_fails_closed_and_cleans_early_tag() {
+    let (mut engine, _, ingress, peer, request) = same_branch_fixture();
+    let staged = engine.receive(tagged_answer(&request, "changed", 183), peer, 3);
+    let [Action::Media(answer)] = &staged.actions[..] else {
+        panic!("early answer")
+    };
+    let answer = answer.clone();
+    engine.complete_media(
+        answer.id,
+        answer.revision,
+        answer.generation,
+        answer.phase,
+        Ok(body("10.2.0.20")),
+        4,
+    );
+    let different = with_body(early_final(&request, "changed", false), &body("10.2.0.99"));
+    let failed = engine.receive(different, peer, 5);
+    assert!(!failed.actions.iter().any(|a| matches!(a, Action::Send { peer, bytes } if *peer == ingress && bytes.starts_with(b"SIP/2.0 200 "))));
+    assert!(
+        !failed
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Media(work) if work.phase == MediaPhase::Answer))
+    );
+    assert!(failed.actions.iter().any(|a| matches!(
+        a,
+        Action::MediaFailure {
+            phase: MediaPhase::Answer,
+            ..
+        }
+    )));
+    assert!(failed.actions.iter().any(|a| matches!(a, Action::Media(work) if work.phase == MediaPhase::Delete && work.to_tag.as_deref() == Some("changed"))));
+    assert!(engine.dialogs.is_empty());
+}
+
+#[test]
+fn negative_final_cleans_early_tag_without_confirming_dialog() {
+    let (mut engine, _, _ingress, peer, request) = same_branch_fixture();
+    let staged = engine.receive(tagged_answer(&request, "loser", 183), peer, 3);
+    let [Action::Media(answer)] = &staged.actions[..] else {
+        panic!("early answer")
+    };
+    let answer = answer.clone();
+    engine.complete_media(
+        answer.id,
+        answer.revision,
+        answer.generation,
+        answer.phase,
+        Ok(body("10.2.0.20")),
+        4,
+    );
+    let negative = request.local_response(486, "Busy Here").unwrap();
+    let result = engine.receive(
+        Message::parse_datagram(&negative, &ksip_sip::ParseLimits::default()).unwrap(),
+        peer,
+        5,
+    );
+    assert!(result.actions.iter().any(|a| matches!(a, Action::Media(work) if work.phase == MediaPhase::Delete && work.to_tag.as_deref() == Some("loser"))));
+    assert!(engine.dialogs.is_empty());
+}
+
+#[test]
+fn cancel_then_terminated_early_branch_deletes_tagged_media() {
+    let (mut engine, invite, ingress, peer, request) = same_branch_fixture();
+    let staged = engine.receive(tagged_answer(&request, "cancelled", 183), peer, 3);
+    let [Action::Media(answer)] = &staged.actions[..] else {
+        panic!("early answer")
+    };
+    let answer = answer.clone();
+    engine.complete_media(
+        answer.id,
+        answer.revision,
+        answer.generation,
+        answer.phase,
+        Ok(body("10.2.0.20")),
+        4,
+    );
+    let cancel = engine.receive(invite.derive_cancel().unwrap(), ingress, 5);
+    assert!(cancel.actions.iter().any(|a| matches!(a, Action::Send { peer: target, bytes } if *target == peer && bytes.starts_with(b"CANCEL "))));
+    let terminated = request.local_response(487, "Request Terminated").unwrap();
+    let result = engine.receive(
+        Message::parse_datagram(&terminated, &ksip_sip::ParseLimits::default()).unwrap(),
+        peer,
+        6,
+    );
+    assert!(result.actions.iter().any(|a| matches!(a, Action::Media(work) if work.phase == MediaPhase::Delete && work.to_tag.as_deref() == Some("cancelled"))));
+    assert!(engine.dialogs.is_empty());
+}
