@@ -28,6 +28,32 @@ use std::{
 
 type Failure = Box<dyn std::error::Error>;
 
+#[cfg(test)]
+fn hold_offline_results() -> bool {
+    std::env::var_os("KSIP_RACE_SERVER_CONFIG")
+        .is_some_and(|path| Path::new(&path).with_file_name("hold-offline").exists())
+}
+
+// The fixture starts a second copy of this test executable. Only its
+// offline result queue can be paused. All normal timers keep running.
+#[cfg(test)]
+#[test]
+#[ignore = "isolated Docker loopback and a compiled parking policy required"]
+fn registration_admission_race() -> Result<(), Failure> {
+    if let Ok(path) = std::env::var("KSIP_RACE_SERVER_CONFIG") {
+        return crate::server::run_with_args(["--config".into(), path].into_iter());
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let result = std::process::Command::new("python3")
+        .current_dir(root)
+        .args(["-Bu", "lab/parking/registration_race_wire.py"])
+        .arg(std::env::current_exe()?)
+        .arg(std::env::var("KSIP_RACE_COMPONENT")?)
+        .status()?;
+    assert!(result.success(), "admission race fixture exited {result}");
+    Ok(())
+}
+
 const HANDSHAKE_LOG_INTERVAL: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
@@ -580,10 +606,7 @@ impl Owner {
             .map_err(|_| "access transaction processing failed")?
         {
             self.with_calls(logger, |calls, ctx| calls.observe(&event, ctx.flows));
-            if let Some(park) = &mut self.parking {
-                park.observe(&event);
-            }
-            if let Some(mobile) = &mut self.mobile {
+            let observation = if let Some(mobile) = &mut self.mobile {
                 match mobile.observe(
                     &mut event,
                     now,
@@ -592,14 +615,25 @@ impl Owner {
                     &mut self.devices,
                     |id| self.flows.is_live(id),
                 ) {
-                    Ok(Some(wake)) => {
-                        self.with_parking(logger, |park, ctx| {
-                            park.wake(ctx, wake, start, now).map(|_| true)
-                        });
+                    Ok(observation) => observation,
+                    Err(_) => {
+                        self.effect_failures = self.effect_failures.saturating_add(1);
+                        mobile::Observation::Ignored
                     }
-                    Ok(None) => {}
-                    Err(_) => self.effect_failures = self.effect_failures.saturating_add(1),
                 }
+            } else {
+                mobile::Observation::Ignored
+            };
+            if let Some(park) = &mut self.parking {
+                park.observe_registration(
+                    &event,
+                    matches!(observation, mobile::Observation::Ordinary),
+                );
+            }
+            if let mobile::Observation::Wake(wake) = observation {
+                self.with_parking(logger, |park, ctx| {
+                    park.wake(ctx, wake, start, now).map(|_| true)
+                });
             }
             self.apply(event, start);
         }

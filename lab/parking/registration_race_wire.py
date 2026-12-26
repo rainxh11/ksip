@@ -2,7 +2,11 @@
 
 Run only via the isolated Docker fixture with a cfg(test) server adapter.
 """
+import os
+from pathlib import Path
 import secrets
+import sys
+import tempfile
 import time
 
 import reload_wire as shared
@@ -28,11 +32,10 @@ def scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
         hold.unlink()
         assert elapsed < 2, f"offline hold exceeded admission deadline: {elapsed:.3f}s"
 
-    def reconnect(seq):
+    def reconnect(seq, wake=None):
         ws = base.Ws(ws_port)
         clients.append(ws)
-        # Same synthetic device, with no X-Saylo-Push-Wake marker.
-        gate.register(ws, pbx, seq)
+        gate.register(ws, pbx, seq, wake=wake)
         return ws
 
     def no_effects(call_id):
@@ -66,9 +69,22 @@ def scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
     time.sleep(.5)
     print("PASS cancellation during offline admission prevents delivery and push", flush=True)
 
+    # Even a live binding for the same authenticated handset is insufficient
+    # when this REGISTER was sent to answer an unrelated push.
+    other_id, other, started = start("foreign-marker")
+    ws = reconnect(3, wake=secrets.token_hex(32))
+    release(started)
+    final, peer = gate.recv_pbx(pbx, gate.status_for(403, "INVITE", other_id))
+    pbx.sendto(gate.pbx_non2xx_ack(other, final).encode(), peer)
+    gate.ws_expect_no_invite(ws)
+    no_effects(other_id)
+    ws.close(); clients.remove(ws)
+    time.sleep(.5)
+    print("PASS unrelated wake cannot satisfy a pending offline lookup", flush=True)
+
     # Registration commits after offline lookup and before the held decision.
     call_id, invite, started = start("registration-race")
-    ws = reconnect(3)
+    ws = reconnect(4)
     release(started)
     expect_ringing(call_id)
     branch = ws.recv()
@@ -90,10 +106,22 @@ def scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
     gate.ws_expect_no_invite(ws)
     no_effects(call_id)
     no_effects(cancelled_id)
+    no_effects(other_id)
     assert process.poll() is None
     print("PASS committed same-device registration routes held INVITE without push", flush=True)
-    print("PASS 2 instrumented offline-admission scenarios", flush=True)
+    print("PASS 3 instrumented offline-admission scenarios", flush=True)
 
 
 if __name__ == "__main__":
-    shared.main(scenario, ("allow.wasm",))
+    with tempfile.TemporaryDirectory(prefix="ksip-race-") as tmp:
+        adapter = Path(tmp) / "server"
+        adapter.write_text("""#!/bin/sh
+set -eu
+test "$1" = --config
+export KSIP_RACE_SERVER_CONFIG="$2"
+exec "$KSIP_RACE_TEST_BINARY" --exact access_server::registration_admission_race --ignored --nocapture
+""")
+        adapter.chmod(0o700)
+        os.environ["KSIP_RACE_TEST_BINARY"] = str(Path(sys.argv[1]).resolve())
+        sys.argv[1] = str(adapter)
+        shared.main(scenario, ("allow.wasm",))

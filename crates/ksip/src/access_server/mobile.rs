@@ -78,6 +78,13 @@ pub struct CommittedWake {
     pub device: DeviceEvent,
     pub flow: NonZeroU64,
 }
+/// Only a verified mobile registration with no wake marker may satisfy
+/// a lookup that is still waiting for its offline policy result.
+pub enum Observation {
+    Ignored,
+    Ordinary,
+    Wake(CommittedWake),
+}
 /// Call effect staged by the native parking owner after its transaction commit.
 pub enum CallIntent {
     Wake {
@@ -247,7 +254,7 @@ impl Mobile {
         registrar: &mut Registrar,
         devices: &mut Store,
         live: impl Fn(NonZeroU64) -> bool + Copy,
-    ) -> Result<Option<CommittedWake>, Error> {
+    ) -> Result<Observation, Error> {
         let Event::Committed {
             id,
             revision,
@@ -260,10 +267,10 @@ impl Mobile {
             publication,
         } = event
         else {
-            return Ok(None);
+            return Ok(Observation::Ignored);
         };
         let Some(pending) = self.pending.remove(id) else {
-            return Ok(None);
+            return Ok(Observation::Ignored);
         };
         if pending.flow != *flow
             || pending.sip_user != *sip_user
@@ -281,7 +288,7 @@ impl Mobile {
             if pending.wake.is_some() || publication.is_some() {
                 return Err(Error::Denied);
             }
-            return Ok(None);
+            return Ok(Observation::Ignored);
         };
         let expected_aor = format!("sip:{}.{}@{}", pending.sip_user, self.tenant, self.domain);
         if committed.aor != expected_aor {
@@ -328,14 +335,17 @@ impl Mobile {
             }
             None => None,
         };
-        let wake = match pending.wake {
-            Some(wake) => Some(CommittedWake {
+        let observation = match pending.wake {
+            Some(wake) => Observation::Wake(CommittedWake {
                 fingerprint: wake.fingerprint,
                 decline: wake.decline,
                 device: verified_device.clone().ok_or(Error::Denied)?,
                 flow: *flow,
             }),
-            None => None,
+            None if pending.mobile_device.is_some() && verified_device.is_some() => {
+                Observation::Ordinary
+            }
+            None => Observation::Ignored,
         };
         if let Some(p) = publication.as_mut()
             && p.active
@@ -376,7 +386,7 @@ impl Mobile {
                 },
             );
         }
-        Ok(wake)
+        Ok(observation)
     }
     fn gateway_aor(&self, native_aor: &str) -> Result<String, Error> {
         for (sip_user, identity) in &self.accounts {
@@ -807,7 +817,7 @@ mod tests {
                 active: true,
             }),
         };
-        let result = mobile
+        let Observation::Wake(result) = mobile
             .observe(
                 &mut event,
                 1100,
@@ -817,7 +827,9 @@ mod tests {
                 |id| id == flow,
             )
             .unwrap()
-            .unwrap();
+        else {
+            panic!("expected a committed wake");
+        };
         assert_eq!(result.fingerprint, wake);
         assert_eq!(result.flow, flow);
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -968,7 +980,7 @@ mod tests {
             device: Some(device),
             publication: None,
         };
-        assert!(
+        assert!(matches!(
             mobile
                 .observe(
                     &mut event,
@@ -978,9 +990,9 @@ mod tests {
                     &mut devices,
                     |id| id == flow
                 )
-                .unwrap()
-                .is_some()
-        );
+                .unwrap(),
+            Observation::Wake(_)
+        ));
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if mobile
@@ -1035,7 +1047,7 @@ mod tests {
                 active: true,
             }),
         };
-        mobile
+        let observation = mobile
             .observe(
                 &mut event,
                 1100,
@@ -1045,6 +1057,19 @@ mod tests {
                 |id| id == flow,
             )
             .unwrap();
+        assert!(matches!(observation, Observation::Ordinary));
+        // Once consumed, the same event no longer proves a fresh registration.
+        assert!(matches!(
+            mobile.observe(
+                &mut event,
+                1100,
+                1_700_000_000,
+                &mut registrar,
+                &mut devices,
+                |id| id == flow
+            ),
+            Ok(Observation::Ignored)
+        ));
         mobile.disconnect(flow);
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {

@@ -23,7 +23,12 @@ use std::{
 };
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args().skip(1);
+    run_with_args(std::env::args().skip(1))
+}
+
+pub(crate) fn run_with_args(
+    mut args: impl Iterator<Item = String>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let mut listen = None;
     let mut config_path = None;
     #[cfg(feature = "dns-pin")]
