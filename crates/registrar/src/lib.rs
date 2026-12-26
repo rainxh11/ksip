@@ -5,6 +5,8 @@
 pub mod auth;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::SocketAddr;
+use std::num::NonZeroU64;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -38,6 +40,8 @@ pub enum Error {
     StaleSequence,
     ClockRegression,
     TimeOverflow,
+    RevisionOverflow,
+    StaleRevision,
 }
 /// Distinguishes validation failure from a caller's response-preparation failure.
 #[derive(Debug, PartialEq, Eq)]
@@ -78,10 +82,40 @@ pub struct Binding {
     /// Absolute deadline in the caller's monotonic seconds.
     pub expires_at: u64,
 }
+/// Host-provided routing metadata; never derive trusted flow identity from SIP headers.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ContactMetadata {
+    pub flow_id: Option<NonZeroU64>,
+    pub received: Option<SocketAddr>,
+    /// Validated SIP route URIs in their original order.
+    pub path: Vec<String>,
+    pub outbound_instance: Option<String>,
+    pub outbound_reg_id: Option<u32>,
+    /// Empty means no method restriction; otherwise SIP method tokens.
+    pub methods: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutingBinding {
+    pub binding: Binding,
+    pub metadata: ContactMetadata,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistrationSnapshot {
+    pub revision: u64,
+    pub bindings: Vec<RoutingBinding>,
+}
+/// Emit outside the registrar lock only after the registration commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedRegistration {
+    pub aor: String,
+    pub revision: u64,
+}
 #[derive(Default, Clone)]
 struct Record {
     contacts: BTreeMap<String, Binding>,
     sequences: BTreeMap<String, Sequence>,
+    metadata: BTreeMap<String, ContactMetadata>,
+    revision: u64,
 }
 #[derive(Clone)]
 struct Sequence {
@@ -100,6 +134,29 @@ pub struct Registrar {
 
 fn valid_text(s: &str, limit: usize) -> bool {
     !s.is_empty() && s.len() <= limit && s.is_ascii() && s.bytes().all(|b| (33..=126).contains(&b))
+}
+fn valid_method(method: &str) -> bool {
+    !method.is_empty()
+        && method.len() <= 32
+        && method.is_ascii()
+        && method
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-.!%*_+`'~".contains(&b))
+}
+fn valid_metadata(meta: &ContactMetadata) -> bool {
+    meta.path.len() <= 8
+        && meta.path.iter().all(|uri| valid_uri(uri))
+        && meta.methods.len() <= 16
+        && meta.methods.iter().all(|m| valid_method(m))
+        && meta
+            .outbound_instance
+            .as_ref()
+            .is_none_or(|v| valid_text(v, 128))
+        && match (&meta.outbound_instance, meta.outbound_reg_id) {
+            (None, None) => true,
+            (Some(_), Some(id)) => id != 0 && meta.flow_id.is_some(),
+            _ => false,
+        }
 }
 // Conservative initial URI subset. This is not a complete RFC SIP URI parser.
 fn valid_uri(uri: &str) -> bool {
@@ -231,6 +288,162 @@ impl Registrar {
         self.last_now = now;
         Ok(result)
     }
+    /// Snapshot active bindings and their revision under the caller's registrar lock.
+    /// Time is rechecked on every call, even when the revision is unchanged.
+    pub fn snapshot(
+        &mut self,
+        now: u64,
+        aor: &str,
+        method: Option<&str>,
+    ) -> Result<RegistrationSnapshot, Error> {
+        if now < self.last_now {
+            return Err(Error::ClockRegression);
+        }
+        if method.is_some_and(|m| !valid_method(m)) {
+            return Err(Error::InvalidRequest);
+        }
+        let record = self.records.get(aor).ok_or(Error::InvalidIdentity)?;
+        let bindings = sorted_active(record, now)
+            .into_iter()
+            .filter_map(|binding| {
+                let metadata = record
+                    .metadata
+                    .get(&binding.uri)
+                    .cloned()
+                    .unwrap_or_default();
+                if method.is_some_and(|m| {
+                    !metadata.methods.is_empty()
+                        && !metadata.methods.iter().any(|allowed| allowed == m)
+                }) {
+                    return None;
+                }
+                Some(RoutingBinding { binding, metadata })
+            })
+            .collect();
+        let result = RegistrationSnapshot {
+            revision: record.revision,
+            bindings,
+        };
+        self.last_now = now;
+        Ok(result)
+    }
+    /// Recheck revision, expiration and method atomically under the same lock.
+    pub fn recheck(
+        &mut self,
+        now: u64,
+        aor: &str,
+        revision: u64,
+        method: Option<&str>,
+    ) -> Result<RegistrationSnapshot, Error> {
+        let snapshot = self.snapshot(now, aor, method)?;
+        if snapshot.revision != revision {
+            return Err(Error::StaleRevision);
+        }
+        Ok(snapshot)
+    }
+    /// Invalidate every binding belonging to a disconnected flow. Events must be delivered
+    /// after releasing the registrar lock. No network or guest code runs here.
+    pub fn invalidate_flow(
+        &mut self,
+        now: u64,
+        flow_id: NonZeroU64,
+    ) -> Result<Vec<CommittedRegistration>, Error> {
+        if now < self.last_now {
+            return Err(Error::ClockRegression);
+        }
+        let affected: Vec<_> = self
+            .records
+            .iter()
+            .filter(|(_, record)| record.metadata.values().any(|m| m.flow_id == Some(flow_id)))
+            .map(|(aor, _)| aor.clone())
+            .collect();
+        if affected
+            .iter()
+            .any(|aor| self.records[aor].revision == u64::MAX)
+        {
+            return Err(Error::RevisionOverflow);
+        }
+        let mut events = Vec::new();
+        for aor in affected {
+            let record = self.records.get_mut(&aor).expect("known AoR");
+            let uris: Vec<_> = record
+                .metadata
+                .iter()
+                .filter(|(_, m)| m.flow_id == Some(flow_id))
+                .map(|(uri, _)| uri.clone())
+                .collect();
+            for uri in uris {
+                record.contacts.remove(&uri);
+                record.metadata.remove(&uri);
+            }
+            record.revision += 1;
+            events.push(CommittedRegistration {
+                aor,
+                revision: record.revision,
+            });
+        }
+        self.last_now = now;
+        Ok(events)
+    }
+    /// Stage and validate metadata and response, then publish both as one commit.
+    /// Empty contact queries have no committed event.
+    pub fn register_with_metadata<T, E>(
+        &mut self,
+        now: u64,
+        principal: &str,
+        req: Registration,
+        metadata: BTreeMap<String, ContactMetadata>,
+        prepare: impl FnOnce(&[Binding]) -> Result<T, E>,
+    ) -> Result<(T, Option<CommittedRegistration>), RegisterError<E>> {
+        if metadata.len() > self.limits.max_updates
+            || matches!(&req.updates, Changes::Contacts(items) if items.len() > self.limits.max_updates)
+        {
+            return Err(RegisterError::Registrar(Error::LimitExceeded));
+        }
+        let aor = req.aor.clone();
+        let updated: BTreeMap<_, _> = match &req.updates {
+            Changes::Contacts(items) => items
+                .iter()
+                .filter(|item| item.expires > 0)
+                .map(|item| (item.uri.clone(), item.flow.clone()))
+                .collect(),
+            Changes::Wildcard => BTreeMap::new(),
+        };
+        for (uri, meta) in &metadata {
+            let Some(flow) = updated.get(uri) else {
+                return Err(RegisterError::Registrar(Error::InvalidRequest));
+            };
+            if !valid_metadata(meta)
+                || meta
+                    .flow_id
+                    .is_some_and(|id| flow.as_deref() != Some(id.get().to_string().as_str()))
+            {
+                return Err(RegisterError::Registrar(Error::InvalidRequest));
+            }
+        }
+        let (next, bindings) = self
+            .stage(now, principal, req)
+            .map_err(RegisterError::Registrar)?;
+        let mut next = next;
+        if let Some(record) = &mut next {
+            for (uri, meta) in metadata {
+                record.metadata.insert(uri, meta);
+            }
+        }
+        let response = prepare(&bindings).map_err(RegisterError::Prepare)?;
+        let event = if let Some(record) = next {
+            let event = CommittedRegistration {
+                aor: aor.clone(),
+                revision: record.revision,
+            };
+            self.records.insert(aor, record);
+            Some(event)
+        } else {
+            None
+        };
+        self.last_now = now;
+        Ok((response, event))
+    }
     /// Atomically validate and apply a registration from an already authenticated identity.
     pub fn register(
         &mut self,
@@ -286,7 +499,13 @@ impl Registrar {
             return Ok((None, result));
         }
         let mut next = record.clone();
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or(Error::RevisionOverflow)?;
         next.contacts.retain(|_, b| b.expires_at > now);
+        next.metadata
+            .retain(|uri, _| next.contacts.contains_key(uri));
         next.sequences
             .retain(|_, sequence| sequence.retain_until > now);
         if next
@@ -302,7 +521,10 @@ impl Registrar {
             return Err(Error::LimitExceeded);
         }
         match req.updates {
-            Changes::Wildcard => next.contacts.clear(),
+            Changes::Wildcard => {
+                next.contacts.clear();
+                next.metadata.clear();
+            }
             Changes::Contacts(items) => {
                 if items.len() > self.limits.max_updates {
                     return Err(Error::LimitExceeded);
@@ -320,6 +542,7 @@ impl Registrar {
                     {
                         return Err(Error::InvalidRequest);
                     }
+                    next.metadata.remove(&item.uri);
                     if item.expires == 0 {
                         next.contacts.remove(&item.uri);
                         continue;

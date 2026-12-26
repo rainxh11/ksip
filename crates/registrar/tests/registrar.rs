@@ -232,3 +232,140 @@ fn failed_response_preparation_does_not_commit_or_advance_time() {
     assert_eq!(result, Ok(1));
     assert_eq!(r.lookup(100, ALICE).unwrap().len(), 1);
 }
+
+#[test]
+fn committed_snapshot_filters_and_invalidates_flow() {
+    use ksip_registrar::ContactMetadata;
+    use std::{collections::BTreeMap, num::NonZeroU64};
+    let mut r = registry();
+    let id = NonZeroU64::new(42).unwrap();
+    let mut a = contact("sip:a@host", 10, 500);
+    a.flow = Some("42".into());
+    let b = contact("sip:b@host", 20, 900);
+    let metadata = BTreeMap::from([(
+        a.uri.clone(),
+        ContactMetadata {
+            flow_id: Some(id),
+            received: Some("192.0.2.1:5060".parse().unwrap()),
+            path: vec!["sip:edge@host;transport=tcp".into()],
+            outbound_instance: Some("device-1".into()),
+            outbound_reg_id: Some(1),
+            methods: vec!["INVITE".into()],
+        },
+    )]);
+    let (_, event) = r
+        .register_with_metadata(
+            1,
+            ALICE,
+            request(ALICE, "call", 1, Changes::Contacts(vec![a, b])),
+            metadata,
+            |v| Ok::<_, ()>(v.len()),
+        )
+        .unwrap();
+    let event = event.unwrap();
+    let invite = r.recheck(1, ALICE, event.revision, Some("INVITE")).unwrap();
+    assert_eq!(invite.bindings.len(), 2);
+    assert_eq!(invite.bindings[0].binding.q, 900);
+    assert_eq!(
+        r.snapshot(1, ALICE, Some("MESSAGE"))
+            .unwrap()
+            .bindings
+            .len(),
+        1
+    );
+    assert_eq!(
+        r.recheck(11, ALICE, event.revision, Some("INVITE"))
+            .unwrap()
+            .bindings
+            .len(),
+        1
+    );
+    let events = r.invalidate_flow(11, id).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        r.recheck(11, ALICE, event.revision, None),
+        Err(Error::StaleRevision)
+    );
+    assert!(r.invalidate_flow(11, id).unwrap().is_empty());
+}
+
+#[test]
+fn metadata_and_response_failures_are_atomic() {
+    use ksip_registrar::ContactMetadata;
+    use std::{collections::BTreeMap, num::NonZeroU64};
+    let mut r = registry();
+    let mut a = contact("sip:a@host", 10, 500);
+    a.flow = Some("42".into());
+    let req = request(ALICE, "call", 1, Changes::Contacts(vec![a.clone()]));
+    let invalid = ContactMetadata {
+        flow_id: NonZeroU64::new(43),
+        path: vec!["sip:evil@host\r\nX:y".into()],
+        ..Default::default()
+    };
+    assert!(matches!(
+        r.register_with_metadata(
+            1,
+            ALICE,
+            req.clone(),
+            BTreeMap::from([(a.uri.clone(), invalid)]),
+            |_| Ok::<_, ()>(())
+        ),
+        Err(RegisterError::Registrar(Error::InvalidRequest))
+    ));
+    assert!(matches!(
+        r.register_with_metadata(1, ALICE, req.clone(), BTreeMap::new(), |_| Err::<(), _>(
+            "no response"
+        )),
+        Err(RegisterError::Prepare("no response"))
+    ));
+    assert_eq!(r.snapshot(1, ALICE, None).unwrap().revision, 0);
+    assert!(
+        r.register_with_metadata(1, ALICE, req, BTreeMap::new(), |_| Ok::<_, ()>(()))
+            .is_ok()
+    );
+}
+
+#[test]
+fn refreshed_contact_replaces_metadata_and_legacy_updates_advance_revision() {
+    use ksip_registrar::ContactMetadata;
+    use std::{collections::BTreeMap, num::NonZeroU64};
+    let mut r = registry();
+    let id = NonZeroU64::new(42).unwrap();
+    let mut a = contact("sip:a@host", 10, 500);
+    a.flow = Some("42".into());
+    let meta = ContactMetadata {
+        flow_id: Some(id),
+        methods: vec!["INVITE".into()],
+        ..Default::default()
+    };
+    let (_, event) = r
+        .register_with_metadata(
+            1,
+            ALICE,
+            request(ALICE, "call", 1, Changes::Contacts(vec![a.clone()])),
+            BTreeMap::from([(a.uri.clone(), meta)]),
+            |_| Ok::<_, ()>(()),
+        )
+        .unwrap();
+    let revision = event.unwrap().revision;
+    assert!(
+        r.snapshot(1, ALICE, Some("invite"))
+            .unwrap()
+            .bindings
+            .is_empty()
+    );
+    a.flow = None;
+    apply(&mut r, 2, "call", 2, vec![a]).unwrap();
+    assert_eq!(
+        r.recheck(2, ALICE, revision, None),
+        Err(Error::StaleRevision)
+    );
+    assert_eq!(
+        r.snapshot(2, ALICE, Some("MESSAGE"))
+            .unwrap()
+            .bindings
+            .len(),
+        1
+    );
+    assert!(r.invalidate_flow(2, id).unwrap().is_empty());
+}
