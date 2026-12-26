@@ -31,6 +31,23 @@ pub(super) fn inspect(
         }
     }
     if found {
+        // For nested interfaces the generated indices check names at staging
+        // but defer signature checks until load. A bad replacement must never
+        // displace a working router, even when no mobile calls are pending.
+        let index = component
+            .get_export_index(None, EXPORT)
+            .ok_or_else(|| wasmtime::format_err!("missing deferred policy"))?;
+        let callback = |name: &str| {
+            let Some((wasmtime::component::types::ComponentItem::ComponentFunc(func), _)) =
+                component.get_export(Some(&index), name)
+            else {
+                bail!("missing deferred policy callback");
+            };
+            Ok(func)
+        };
+        let ty = pre.instance_type();
+        callback("admit")?.typecheck::<(&Admission,), (Option<Continuation>,)>(&ty)?;
+        callback("resume")?.typecheck::<(&RegistrationEvent,), (Resolution,)>(&ty)?;
         Ok(Some(bindings::DeferredPolicyIndices::new(pre)?))
     } else {
         Ok(None)
@@ -159,6 +176,25 @@ mod tests {
                 state: vec![1; 257]
             }
         ));
+    }
+    #[test]
+    fn named_callbacks_with_wrong_signatures_are_rejected_before_publication() {
+        let engine = Engine::default();
+        let wat = format!(
+            r#"(component
+                (core module $m (func (export "wrong")))
+                (core instance $i (instantiate $m))
+                (func $wrong (canon lift (core func $i "wrong")))
+                (instance $policy
+                    (export "admit" (func $wrong))
+                    (export "resume" (func $wrong)))
+                (export "{EXPORT}" (instance $policy)))"#
+        );
+        let component = Component::new(&engine, wat::parse_str(wat).unwrap()).unwrap();
+        let pre = Linker::<State>::new(&engine)
+            .instantiate_pre(&component)
+            .unwrap();
+        assert!(inspect(&component, &engine, &pre, Profile::Strict).is_err());
     }
     #[test]
     fn unsupported_and_malformed_deferred_exports_are_rejected() {
