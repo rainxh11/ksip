@@ -13,8 +13,15 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
-- The Saylo lab runs `ksip:challenge-98ca22e`. Keep `ksip:challenge-98ca22e`
-  and `ksip:slots-d508e2b` with the matching policy for rollback. Parallel
+- The Saylo lab runs `ksip:history-6e86f04` with a 65,536-ID push journal.
+  Keep this release and `ksip:challenge-98ca22e` with its configuration and
+  policy for rollback. Preserve the current journal. The orchestrator
+  verified 715 Rust test executions, 17 push wire cases, ten offline checks
+  and recovery of 1,048,574 IDs. Browser audio, six headless Android calls
+  and five audio and mute checks passed. Asterisk ended idle. Automatic
+  reservation retirement is still open. See the
+  [release evidence](docs/replacement-progress.md#bounded-push-journal-recovery).
+- On `ksip:challenge-98ca22e`, parallel
   forks now return the full authentication challenge set or a cached
   502 when the set exceeds native limits. The prior image dropped a
   challenge in the new SIPp test. The orchestrator verified 709 Rust

@@ -23,6 +23,46 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Bounded push journal recovery
+
+The previous image rejected the new setting at startup (exit 1).
+The configuration owner added the bounded opt-in limit in `78284b9`,
+the journal owner added streaming recovery and the ordered index in
+`b735d63` and `9cd1863`, the wire owner added the capacity fixture in
+`725022e` and the audit owner added configurable checks in `0b3311d`.
+The orchestrator integrated the owner, byte accounting and pressure
+reports in `6e86f04`, then completed the auditor and wire gates in
+`1bd0466` and `454d46b`. The [runbook](push-journal.md) covers upgrades,
+downgrades and the unresolved need for safe ID retirement.
+
+| Linux Docker check run by the orchestrator | Evidence |
+|---|---|
+| Forge 0.2.2 in `ksip-dev:0.2.2` with the locked dependency cache | `forge fmt --all -- --check`, `forge clippy --locked --offline --workspace --all-features --all-targets -- -D warnings`, `forge test --offline --locked --workspace --all-features --quiet` and `forge build --offline --locked -p ksip --bin ksip --features browser-edge` exited 0. 699 regular tests passed. |
+| `forge test --locked --offline -p ksip -p ksip-ws-edge --all-features -- --ignored --test-threads=1 --nocapture` with the existing isolated component fixtures | Exit 0, 11 passed, including process races and recovery after churn. All nine resource counters drained. |
+| `forge test --offline --locked -p ksip-media` with `--lib` and `--test rtp_flow`, each with `-- --ignored --test-threads=1 --nocapture` on its RTPengine network | Exit 0, two relay and three flow tests passed. 715 Rust test executions in total. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:history-6e86f04 .` | Exit 0. Alpine, 40,472,195 bytes reported by Docker, user and group 10001. The following wire checks used the binary extracted from this image. |
+| [Parking gates](../lab/parking/README.md) with the access component in network-disabled Docker | Exit 0, nine default push cases and eight extended cases with `KSIP_TEST_LARGE_JOURNAL=1`. Two earlier test assertions failed because the console groups thousands and the fresh-call helper also registers the returning device. The corrected checks verify both details. |
+| Maximum capacity and offline audit | The process recovered 1,048,574 IDs, admitted a registration and reached 73,068 KiB peak RSS in this fixture. Audit exit 2 confirmed one slot left. Reopening at 4,096 failed without a byte change. A smaller file with 4,097 IDs also refused downgrade. `python3 -B lab/parking/test_journal_audit.py -v` passed 10/10. |
+| Other wire checks | `late_fork_wire.py`, `typed_wire.py` and `fork_challenge_wire.py` exited 0, including ten late forks, four pinned resumes, six reload scenarios and seven challenge cases. |
+
+The orchestrator verified the transferred image digest and zero active
+channels before recreating only the lab edge. The same Wasm policy and
+all 338 reservations (23,546 bytes) reopened at a limit of 65,536. The
+old configuration, matching policy and `ksip:challenge-98ca22e` were kept.
+The larger limit postpones exhaustion. It provides no evidence of actual
+provider delivery and does not migrate live connections or parked calls.
+
+The unchanged private `Invoke-KsipCalls.ps1 -Scenario all` exited 0.
+Browser audio and 6/6 headless Android cases passed, including both
+transfers, foreground and push acceptance and rejection, and 5/5
+bidirectional audio and mute checks. Both REFERs got 202. During
+attended transfer the phone rejected an early UPDATE and a crossed BYE
+with 403. Both outgoing BYEs received 200. There were 69 client log
+lines matching SignalR errors. All 19 lab containers were running, the
+edge reported zero restarts and no logged panic, and Asterisk finished
+with zero active calls and channels. The journal grew to 350 records.
+The previous strict comparison is still 3/4. No group score changed.
+
 ### Forked authentication challenges
 
 The [transaction decision](adr/transaction.md#forked-authentication-challenges)
