@@ -33,6 +33,7 @@ pub struct Coordinator {
     pending: HashMap<Identity, Arc<AtomicBool>>,
     fenced: HashSet<Branch>,
     max_sessions: usize,
+    fork_mode: bool,
     webrtc: Option<webrtc_bridge::Bridge>,
 }
 
@@ -68,6 +69,7 @@ impl Coordinator {
             pending: HashMap::new(),
             fenced: HashSet::new(),
             max_sessions: config.max_sessions,
+            fork_mode,
             webrtc: None,
         })
     }
@@ -101,6 +103,50 @@ impl Coordinator {
         match policy {
             Some(policy) => self.begin_negotiation(request, policy),
             None => self.begin_plain(request, None),
+        }
+    }
+
+    /// The ingress owner supplies the native work item while holding serialized
+    /// access to the engine. Default mode preserves the configured bridge.
+    pub fn begin_native(
+        &mut self,
+        engine: &ksip_transaction::Engine,
+        work: &ksip_transaction::MediaWork,
+        now: u64,
+    ) -> Result<Vec<Completion>, Error> {
+        let action = match work.phase {
+            ksip_transaction::MediaPhase::Offer => Action::Offer,
+            ksip_transaction::MediaPhase::Answer => Action::Answer,
+            ksip_transaction::MediaPhase::Delete => Action::Delete,
+        };
+        let request = Request {
+            id: work.id.0,
+            revision: work.revision,
+            generation: work.generation,
+            call_id: work.call_id.clone(),
+            from_tag: work.from_tag.clone(),
+            to_tag: work.to_tag.clone(),
+            action,
+            sdp: work.sdp.clone(),
+            source_ip: work.source_ip,
+        };
+        if !self.fork_mode {
+            if work.seal_branch {
+                return Err(Error::Conflict);
+            }
+            return self.begin(request);
+        }
+        match work.phase {
+            ksip_transaction::MediaPhase::Offer if engine.media_work_current(work, now) => {
+                self.begin_branch(&work.relay_branch, request)
+            }
+            ksip_transaction::MediaPhase::Answer => {
+                self.begin_fenced_answer(engine, work, request, now)
+            }
+            ksip_transaction::MediaPhase::Delete if work.seal_branch => {
+                self.begin_sealed_cleanup(engine, work, request)
+            }
+            _ => Err(Error::Conflict),
         }
     }
 

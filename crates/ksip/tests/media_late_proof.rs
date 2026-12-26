@@ -130,12 +130,7 @@ fn late_answer_crosses_fence_only_with_current_native_work() {
         port_max: 30100,
     })
     .unwrap();
-    assert!(
-        owner
-            .begin_branch(&offer.relay_branch, request(&offer))
-            .unwrap()
-            .is_empty()
-    );
+    assert!(owner.begin_native(&engine, &offer, 1).unwrap().is_empty());
     let offer_result = wait_result(&mut owner).result.unwrap().unwrap();
     let forwarded = engine.complete_media(
         offer.id,
@@ -177,17 +172,8 @@ fn late_answer_crosses_fence_only_with_current_native_work() {
     );
     let mut spoofed = answer.clone();
     spoofed.relay_branch.push('x');
-    assert!(
-        owner
-            .begin_fenced_answer(&engine, &spoofed, request(&answer), 4)
-            .is_err()
-    );
-    assert!(
-        owner
-            .begin_fenced_answer(&engine, &answer, request(&answer), 4)
-            .unwrap()
-            .is_empty()
-    );
+    assert!(owner.begin_native(&engine, &spoofed, 4).is_err());
+    assert!(owner.begin_native(&engine, &answer, 4).unwrap().is_empty());
     let result = wait_result(&mut owner).result.unwrap().unwrap();
     let response = engine.complete_media(
         answer.id,
@@ -206,10 +192,6 @@ fn late_answer_crosses_fence_only_with_current_native_work() {
             .start_line(),
         StartLine::Response { status: 200, .. }
     ));
-    assert!(
-        owner
-            .begin_fenced_answer(&engine, &answer, request(&answer), 5)
-            .is_err()
-    );
+    assert!(owner.begin_native(&engine, &answer, 5).is_err());
     mock.join().unwrap();
 }
