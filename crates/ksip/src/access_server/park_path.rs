@@ -74,6 +74,12 @@ fn valid_fingerprint(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+fn active_wait<G>(entry: &Entry<G>, now_ms: u64) -> bool {
+    entry.fingerprint.is_some()
+        && entry
+            .engine
+            .parked_invite_pending(entry.transaction, entry.revision, now_ms)
+}
 impl<G> Path<G> {
     pub fn new(capacity: usize) -> Result<Self, Error> {
         if capacity == 0 || capacity > 4096 {
@@ -106,12 +112,12 @@ impl<G> Path<G> {
         let tenant_count = self
             .entries
             .values()
-            .filter(|e| e.identity.tenant == identity.tenant)
+            .filter(|e| e.identity.tenant == identity.tenant && active_wait(e, now_ms))
             .count();
         let aor_count = self
             .entries
             .values()
-            .filter(|e| e.identity == identity)
+            .filter(|e| e.identity == identity && active_wait(e, now_ms))
             .count();
         if self.entries.len() >= self.capacity
             || tenant_count >= 64
@@ -449,12 +455,9 @@ impl<G> Path<G> {
     }
     /// Check a journal reservation immediately before submitting its wake.
     pub fn is_waiting(&self, id: u64, now_ms: u64) -> bool {
-        self.entries.get(&id).is_some_and(|entry| {
-            entry.fingerprint.is_some()
-                && entry
-                    .engine
-                    .parked_invite_pending(entry.transaction, entry.revision, now_ms)
-        })
+        self.entries
+            .get(&id)
+            .is_some_and(|entry| active_wait(entry, now_ms))
     }
 
     /// Abort a wait when a local durable-intent reservation was not accepted.
@@ -592,6 +595,130 @@ mod tests {
             Ok(x) => x,
             Err(_) => panic!("stage failed"),
         }
+    }
+    fn stage_named(
+        path: &mut Path<()>,
+        event: &DeviceEvent,
+        name: &str,
+        now_ms: u64,
+    ) -> (Result<Staged, StageFailure>, Message) {
+        let wire = String::from_utf8(invite().serialize())
+            .unwrap()
+            .replace("park-test", name)
+            .replace("z9hG4bK-client", &format!("z9hG4bK-{name}"));
+        let request = Message::parse_datagram(wire.as_bytes(), &ParseLimits::default()).unwrap();
+        let mut engine = Engine::new(Config {
+            advertised: addr("127.0.0.1:5060"),
+            trusted_ingress: addr("127.0.0.1:5061"),
+            upstream: addr("127.0.0.1:5070"),
+            alternate: None,
+            domain: "sip.lab.invalid".into(),
+            target_domain: "asterisk-a.invalid".into(),
+            max_transactions: 8,
+        });
+        let admission = engine.receive(request.clone(), addr("127.0.0.1:5061"), now_ms);
+        let (id, revision) = admission
+            .actions
+            .iter()
+            .find_map(|a| {
+                if let Action::Route { id, revision, .. } = a {
+                    Some((*id, *revision))
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let result = path.stage(
+            engine,
+            id,
+            revision,
+            Identity {
+                tenant: "tenant-a".into(),
+                aor: AOR.into(),
+            },
+            event.device.get(),
+            event.registration_revision,
+            now_ms,
+            Arc::new(()),
+        );
+        (result, request)
+    }
+    #[test]
+    fn cancelled_waits_release_aor_quota_while_native_state_remains() {
+        let (_, _, event) = register();
+        let mut path = Path::new(16).unwrap();
+        for n in 0..6 {
+            let (staged, invite) =
+                stage_named(&mut path, &event, &format!("cancel-{n}"), 1_001 + n);
+            let staged = staged.ok().expect("sequential wait admitted");
+            let (_, result) = path
+                .receive(
+                    invite.derive_cancel().unwrap(),
+                    Endpoint::Udp(addr("127.0.0.1:5061")),
+                    1_002 + n,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.actions.len(), 2);
+            assert!(!path.is_waiting(staged.id, 1_002 + n));
+        }
+        assert_eq!(path.entries.len(), 6); // SIP transaction retention is separate.
+    }
+    #[test]
+    fn concurrent_waits_are_bounded_and_expiry_releases_wait_quota() {
+        let (_, _, event) = register();
+        let mut path = Path::new(16).unwrap();
+        for n in 0..4 {
+            let (result, _) = stage_named(&mut path, &event, &format!("pending-{n}"), 1_001);
+            assert!(result.is_ok());
+        }
+        let (result, _) = stage_named(&mut path, &event, "fifth", 1_002);
+        assert!(matches!(
+            result,
+            Err(StageFailure {
+                error: Error::Capacity,
+                ..
+            })
+        ));
+        assert_eq!(path.tick(31_001).len(), 4);
+        assert_eq!(path.entries.len(), 4); // Native final responses remain replayable.
+        let (result, _) = stage_named(&mut path, &event, "after-expiry", 31_002);
+        assert!(result.is_ok());
+    }
+    #[test]
+    fn claimed_branch_releases_wait_quota_but_total_capacity_still_applies() {
+        let (mut registrar, mut devices, event) = register();
+        let mut path = Path::new(5).unwrap();
+        let (first, _) = stage_named(&mut path, &event, "claimed", 1_001);
+        let first = first.ok().unwrap();
+        let wake = Wake {
+            fingerprint: fingerprint(&first.call_id),
+            decline: false,
+        };
+        assert!(
+            path.registered(
+                &wake,
+                &event,
+                endpoint(),
+                1_002,
+                &mut devices,
+                &mut registrar,
+                |_| true
+            )
+            .is_ok()
+        );
+        for n in 0..4 {
+            let (result, _) = stage_named(&mut path, &event, &format!("live-{n}"), 1_003);
+            assert!(result.is_ok());
+        }
+        let (result, _) = stage_named(&mut path, &event, "over-total", 1_004);
+        assert!(matches!(
+            result,
+            Err(StageFailure {
+                error: Error::Capacity,
+                ..
+            })
+        ));
     }
     #[test]
     fn lookup_claim_and_route_retains_the_native_engine() {
