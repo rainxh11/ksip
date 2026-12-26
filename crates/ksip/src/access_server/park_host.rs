@@ -72,6 +72,7 @@ pub struct ParkHost {
     next: u64,
     max: usize,
     domain: String,
+    parking_host: String,
     advertised: SocketAddr,
     pbx: SocketAddr,
     push_timeout: Duration,
@@ -119,6 +120,7 @@ impl ParkHost {
             next: 1,
             max: access.pending_capacity,
             domain: config.domain.clone(),
+            parking_host: push.parking_host.clone(),
             advertised: access.advertised,
             pbx: access.upstream,
             push_timeout: Duration::from_millis(push.timeout_ms),
@@ -147,11 +149,13 @@ impl ParkHost {
                 }
             }
             Event::Disconnected { devices, .. } => {
-                for event in devices {
-                    if self.devices.contains_key(&event.device.get().get()) {
-                        self.devices.insert(event.device.get().get(), event.clone());
-                    }
-                }
+                record_disconnected(
+                    &mut self.devices,
+                    &self.accounts,
+                    &self.domain,
+                    self.max,
+                    devices,
+                );
             }
             _ => {}
         }
@@ -165,7 +169,7 @@ impl ParkHost {
         }
         let target = SipUri::parse(uri).ok()?;
         if target.scheme != "sip"
-            || target.host != "ksip"
+            || !target.host.eq_ignore_ascii_case(&self.parking_host)
             || target.port != Some(self.advertised.port())
             || target.query.is_some()
             || target.parameters().next().is_some()
@@ -183,7 +187,7 @@ impl ParkHost {
         let to = SipUri::parse(to).ok()?;
         if to.scheme != "sip"
             || to.user != Some(user)
-            || (to.host != "ksip"
+            || (!to.host.eq_ignore_ascii_case(&self.parking_host)
                 && to.host != self.domain
                 && to.host != self.advertised.ip().to_string())
             || to.port.is_some_and(|port| port != self.advertised.port())
@@ -640,6 +644,24 @@ impl ParkHost {
         Ok(())
     }
 }
+fn record_disconnected(
+    retained: &mut BTreeMap<u64, DeviceEvent>,
+    accounts: &[Account],
+    domain: &str,
+    capacity: usize,
+    events: &[DeviceEvent],
+) {
+    for event in events {
+        // The active event may have been pruned before disconnect was drained.
+        if (retained.contains_key(&event.device.get().get()) || retained.len() < capacity)
+            && accounts.iter().any(|a| {
+                a.tenant == event.tenant && event.aor == format!("sip:{}@{}", a.alias, domain)
+            })
+        {
+            retained.insert(event.device.get().get(), event.clone());
+        }
+    }
+}
 fn caller_uri(message: &Message) -> Option<String> {
     let value = message.header_values("from").next()?;
     let (_, tail) = value.split_once('<')?;
@@ -655,4 +677,71 @@ fn digest(value: &str) -> String {
         write!(&mut out, "{b:02x}").expect("string write");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ksip::access::device::Claim;
+    use ksip_registrar::{Changes, ContactMetadata, ContactUpdate, Registration};
+    use std::num::NonZeroU64;
+    #[test]
+    fn disconnect_restores_an_already_pruned_exact_mobile_scope() {
+        let aor = "sip:m-e2e.mobile.2251399624@example.test";
+        let contact = "sip:e2e@client.invalid;transport=ws";
+        let flow = NonZeroU64::new(7).unwrap();
+        let mut registrar = Registrar::new(ksip_registrar::Limits::default(), &[aor]).unwrap();
+        let mut devices = Store::new(4).unwrap();
+        let registration = Registration {
+            aor: aor.into(),
+            call_id: "reg".into(),
+            cseq: 1,
+            updates: Changes::Contacts(vec![ContactUpdate {
+                uri: contact.into(),
+                expires: 60,
+                q: 1000,
+                flow: Some(flow.to_string()),
+            }]),
+        };
+        let metadata = BTreeMap::from([(
+            contact.into(),
+            ContactMetadata {
+                flow_id: Some(flow),
+                ..Default::default()
+            },
+        )]);
+        let (_, event) = registrar
+            .register_with_metadata(1, aor, registration, metadata, |_| Ok::<_, ()>(()))
+            .unwrap();
+        let active = devices
+            .confirm(
+                1,
+                Claim {
+                    tenant: "2251399624",
+                    aor,
+                    device_key: "synthetic-device",
+                    contact,
+                    flow,
+                },
+                event.unwrap().revision,
+                &mut registrar,
+            )
+            .unwrap();
+        let offline = devices.invalidate_flow(2, flow, &mut registrar).unwrap();
+        let accounts = vec![Account {
+            sip_user: "m-e2e.mobile".into(),
+            tenant: "2251399624".into(),
+            alias: "m-e2e.mobile.2251399624".into(),
+        }];
+        let mut retained = BTreeMap::new(); // Simulates active pruning before disconnect delivery.
+        record_disconnected(&mut retained, &accounts, "example.test", 1, &offline);
+        let found = retained.get(&active.device.get().get()).unwrap();
+        assert!(!found.active);
+        assert!(devices.recheck_inactive(2, found));
+        let mut mismatched = offline[0].clone();
+        mismatched.tenant = "other".into();
+        let mut rejected = BTreeMap::new();
+        record_disconnected(&mut rejected, &accounts, "example.test", 1, &[mismatched]);
+        assert!(rejected.is_empty());
+    }
 }
