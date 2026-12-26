@@ -44,14 +44,21 @@ docker run --rm --network none \
       dir=/cache/guest/parking-generations
       forge run --offline --locked -p ksip-runtime --bin failure_conformance -- --deferred "$dir"
       forge run --offline --locked -p ksip-runtime --bin failure_conformance -- --late-fork "$dir"
+      forge run --offline --locked -p ksip-runtime --bin failure_conformance -- --live-fork "$dir"
       export KSIP_RACE_COMPONENT="$dir/typed-registration-only.wasm"
       export KSIP_RACE_WAKE_COMPONENT="$dir/typed-allow.wasm"
       export KSIP_RACE_FORK_COMPONENT="$dir/typed-fork-allow.wasm"
+      export KSIP_RACE_LIVE_COMPONENT="$dir/typed-live-allow.wasm"
+      export KSIP_PARKING_GENERATION_OUTPUT="$dir"
+      forge test --offline --locked -p ksip --lib --all-features -- \
+        --exact access::policy::tests::live_fork_requires_both_grants_and_preserves_exports --ignored
       forge test --offline --locked -p ksip --bin ksip --all-features -- \
         --exact access_server::registration_admission_race --ignored --nocapture
       timeout 210 python3 -Bu lab/parking/late_fork_wire.py /cache/forge-target/debug/ksip \
         "$dir/typed-allow.wasm" "$dir/typed-fork-allow.wasm" \
         "$dir/typed-fork-deny.wasm" "$dir/typed-fork-trap.wasm"
+      timeout 170 python3 -Bu lab/parking/live_fork_wire.py /cache/forge-target/debug/ksip \
+        "$dir/typed-live-allow.wasm" "$dir/typed-live-deny.wasm" "$dir/typed-live-trap.wasm" "$dir/typed-fork-allow.wasm"
       timeout 90 python3 -Bu lab/parking/offline_devices_wire.py /cache/forge-target/debug/ksip \
         "$dir/typed-fork-allow.wasm"
       timeout 210 python3 -Bu lab/parking/deferred_churn_wire.py /cache/forge-target/debug/ksip \

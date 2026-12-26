@@ -299,6 +299,44 @@ fn late_fork(directory: &std::ffi::OsStr) -> Result<()> {
     Ok(())
 }
 
+fn live_fork(directory: &std::ffi::OsStr) -> Result<()> {
+    let root = std::path::Path::new(directory);
+    let config = init(1);
+    let admission = Admission {
+        generation: 1,
+        request_uri: "sip:m-alice.blue@local.sip".into(),
+        revision: 1,
+        registration_revision: 7,
+    };
+    for mode in ["allow", "deny", "trap", "base"] {
+        let name = if mode == "base" {
+            "typed-fork-allow.wasm".to_string()
+        } else {
+            format!("typed-live-{mode}.wasm")
+        };
+        let runtime = load(root.join(name).as_os_str())?;
+        if runtime.has_live_fork_policy() != (mode != "base") {
+            bail!("unexpected live fork capability for {mode}");
+        }
+        match (mode, runtime.authorize_live_fork(&config, &admission)) {
+            ("allow", Ok(Resolution::Append))
+            | ("deny", Ok(Resolution::Deny))
+            | ("base", Err(_)) => {}
+            ("trap", Err(e))
+                if matches!(
+                    e.downcast_ref::<wasmtime::Trap>(),
+                    Some(wasmtime::Trap::UnreachableCodeReached)
+                ) => {}
+            _ => bail!("wrong live fork decision for {mode}"),
+        }
+        if runtime.admit_deferred(&config, &admission)?.is_none() {
+            bail!("ordinary admission unavailable after live fork {mode}");
+        }
+    }
+    println!("PASS live fork allow, deny, trap, recovery and absent export");
+    Ok(())
+}
+
 /// Validate the actual access component, including the private-target build,
 /// without opening a socket or printing any configured addresses.
 fn access_deferred(path: &std::ffi::OsStr) -> Result<()> {
@@ -310,6 +348,14 @@ fn access_deferred(path: &std::ffi::OsStr) -> Result<()> {
         revision: 3,
         registration_revision: 7,
     };
+    if runtime.has_live_fork_policy()
+        && !matches!(
+            runtime.authorize_live_fork(&config, &admission)?,
+            Resolution::Append
+        )
+    {
+        bail!("live mobile pair refused by access guest");
+    }
     let saved = runtime
         .admit_deferred(&config, &admission)?
         .ok_or_else(|| anyhow::anyhow!("access guest refused ordinary admission"))?;
@@ -371,6 +417,14 @@ fn access_deferred(path: &std::ffi::OsStr) -> Result<()> {
         "sip:m-alice.blue@other.invalid",
     ] {
         admission.request_uri = uri.into();
+        if runtime.has_live_fork_policy()
+            && !matches!(
+                runtime.authorize_live_fork(&config, &admission)?,
+                Resolution::Deny
+            )
+        {
+            bail!("live pair allowed outside the qualified mobile namespace");
+        }
         if runtime.admit_deferred(&config, &admission)?.is_some() {
             bail!("unexpected access admission outside the qualified mobile namespace");
         }
@@ -382,7 +436,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() != 2 {
         bail!(
-            "usage: failure_conformance FAILURE_COMPONENT TEST_COMPONENT | --parking DIRECTORY | --deferred DIRECTORY | --late-fork DIRECTORY | --access-deferred COMPONENT"
+            "usage: failure_conformance FAILURE_COMPONENT TEST_COMPONENT | --parking DIRECTORY | --deferred DIRECTORY | --late-fork DIRECTORY | --live-fork DIRECTORY | --access-deferred COMPONENT"
         );
     }
     if args[0] == "--parking" {
@@ -393,6 +447,9 @@ fn main() -> Result<()> {
     }
     if args[0] == "--late-fork" {
         return late_fork(&args[1]);
+    }
+    if args[0] == "--live-fork" {
+        return live_fork(&args[1]);
     }
     if args[0] == "--access-deferred" {
         return access_deferred(&args[1]);
