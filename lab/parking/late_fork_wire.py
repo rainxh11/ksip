@@ -14,11 +14,13 @@ import reload_wire as shared
 gate = shared.gate
 base = shared.base
 DEVICE_B = "synthetic-device-2"
-CONTACT_B = "m-alice-b@browser-b.invalid"
+CONTACT_B = "m-alice@browser-b.invalid"
 
 
 def register_b(ws, pbx, seq):
-    request = gate.mobile_register(seq, device=DEVICE_B).replace("m-alice@browser.invalid", CONTACT_B)
+    # A tokenless refresh must never bootstrap an unknown device.
+    request = gate.mobile_register(seq, full=seq == 3, device=DEVICE_B).replace("m-alice@browser.invalid", CONTACT_B)
+    request = request.replace(gate.PUSH_TOKEN, gate.PUSH_TOKEN + "-second")
     assert CONTACT_B in base.fields(request, "Contact")[0]
     assert DEVICE_B in base.fields(request, "Contact")[0]
     ws.send(request)
@@ -69,10 +71,16 @@ def answer(ws, branch, tag, contact):
     return reply
 
 
+def pbx_to(ws_ok, udp):
+    (mobile_to,) = base.fields(ws_ok, "To")
+    assert mobile_to.startswith(f"<sip:m-alice@park.invalid:{udp}>;tag=device-")
+    return [mobile_to.replace("sip:m-alice@", "sip:m-alice.blue@", 1)]
+
+
 def ack_dialog(ws, ws_ok, pbx, udp, call_id, accepted=None):
     if accepted is None:
         accepted, _ = gate.recv_pbx(pbx, gate.status_for(200, "INVITE", call_id))
-    assert base.fields(accepted, "To") == base.fields(ws_ok, "To")
+    assert base.fields(accepted, "To") == pbx_to(ws_ok, udp)
     pbx.sendto(gate.pbx_in_dialog("ACK", accepted, 1, pbx).encode(), (gate.HOST, udp))
     ack = ws.recv()
     assert ack.startswith("ACK ") and base.fields(ack, "Call-ID") == [call_id]
@@ -142,7 +150,7 @@ def scenario(mode):
             if mode == "two-successes":
                 winner_response, _ = gate.recv_pbx(pbx, gate.status_for(200, "INVITE", call_id))
                 late_ok = answer(loser, losing, "device-b", CONTACT_B)
-                late_response, _ = gate.recv_pbx(pbx, lambda msg: gate.status_for(200, "INVITE", call_id)(msg) and base.fields(msg, "To") == base.fields(late_ok, "To"))
+                late_response, _ = gate.recv_pbx(pbx, lambda msg: gate.status_for(200, "INVITE", call_id)(msg) and base.fields(msg, "To") == pbx_to(late_ok, udp))
                 ack_dialog(winner, ok, pbx, udp, call_id, winner_response)
                 ack_dialog(loser, late_ok, pbx, udp, call_id, late_response)
                 bye_dialog(winner, winning, ok, pbx, call_id)
