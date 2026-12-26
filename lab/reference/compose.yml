@@ -1,6 +1,7 @@
 services:
   ksip:
-    image: ksip:reference-lab
+    image: ${REFERENCE_SERVER_IMAGE:-ksip:reference-lab}
+    pull_policy: never
     command: ["--config", "/lab/server.toml"]
     volumes:
       - ../faults/server.toml:/lab/server.toml:ro
@@ -8,25 +9,30 @@ services:
     networks:
       lab: {ipv4_address: 172.29.84.10}
   upstream:
-    build: {context: ../.., dockerfile: lab/reference/probe.Dockerfile}
+    image: ${REFERENCE_PROBE_IMAGE:-ksip:reference-probe}
+    pull_policy: never
     command: ["python3", "/lab/upstream.py"]
     volumes: ["${REFERENCE_OUTPUT}:/artifacts"]
     networks:
       lab: {ipv4_address: 172.29.84.11}
   alternate:
-    build: {context: ../.., dockerfile: lab/reference/probe.Dockerfile}
+    image: ${REFERENCE_PROBE_IMAGE:-ksip:reference-probe}
+    pull_policy: never
     command: ["python3", "/lab/alternate.py"]
     volumes: ["${REFERENCE_OUTPUT}:/artifacts"]
     networks:
       lab: {ipv4_address: 172.29.84.12}
   capture:
-    build: {context: ../.., dockerfile: lab/reference/probe.Dockerfile}
+    image: ${REFERENCE_PROBE_IMAGE:-ksip:reference-probe}
+    pull_policy: never
     entrypoint: ["tcpdump", "--immediate-mode", "-i", "any", "-U", "-s", "0", "-w", "/artifacts/upstream.pcap", "udp port 5060"]
     cap_add: [NET_RAW]
     network_mode: service:upstream
     volumes: ["${REFERENCE_OUTPUT}:/artifacts"]
     depends_on: [upstream]
   probe:
+    image: ${REFERENCE_PROBE_IMAGE:-ksip:reference-probe}
+    pull_policy: never
     build: {context: ../.., dockerfile: lab/reference/probe.Dockerfile}
     command: ["sh", "/lab/reference-probe.sh"]
     cap_add: [NET_RAW]

@@ -1,5 +1,60 @@
 # Reference signaling lab
 
+## Reusing a local release and component
+
+The default `sh lab/reference/run.sh` still builds the KSIP release, Rust
+SDK toolchain and proxy component from the checkout. To repeat the strict
+comparison against an existing local release and component, set both inputs:
+
+```sh
+KSIP_REFERENCE_SERVER_IMAGE=ksip:routes-3b39a59 \
+KSIP_REFERENCE_COMPONENT="$(pwd)/artifacts/proxy.wasm" \
+sh lab/reference/run.sh
+```
+
+The image must already exist locally under `ksip:<tag>` and contain the
+non-root Alpine release with `/usr/local/bin/ksip`. The runner resolves its
+image ID once and checks its Alpine version, executable and effective UID
+without starting the SIP server. The component path must be absolute and
+readable. The runner copies it once into the unique output directory,
+validates that copy once with the existing local `ksip-rust-sdk:0.1.0`, and
+mounts it read-only. Supplying only one input retains the default build for
+the other input. Supplying both skips all KSIP and SDK builds; the minimal
+source tree needs only `lab/reference`, `lab/faults` and the supplied component.
+
+The original package-pinned Kamailio Dockerfile, configuration and SIPp
+fixtures remain unchanged. The runner builds that reference and builds the
+original pinned probe once. Both wire suites use the same probe image ID
+for the upstream, alternate, capture and caller roles. The validator tests
+and every comparison gate also use that exact probe image ID and one
+snapshot of the validator sources. Both builds and Compose use the frozen
+`lab/reference` and `lab/faults` copies retained in the output directory.
+Compose starts with `--no-build --pull
+never`; direct container runs also use `--pull=never`, and image builds use
+`--pull=false`. Reused release and SDK images must be present locally;
+the reference/probe builds still require their existing pinned base and
+package build inputs. No candidate or SDK pull is used as a fallback.
+
+This path also supports a Linux `docker:29-cli` container using the daemon
+socket. Keep the existing bind-mount convention: the source and artifact
+paths must be visible to the daemon under the same absolute paths used by
+the runner, for example Docker Desktop's `/run/desktop/mnt/host/d/...` paths.
+No Rust source tree or root Dockerfile is needed when both reuse inputs are
+provided.
+
+Each output directory retains `inputs.txt` with the actual candidate,
+reference, probe and SDK image IDs and component SHA-256; `source-sha256.txt`
+with validator and reference build-input hashes; the copied component and
+lab sources; both sides' Compose/container logs and original wire
+artifacts; individual validator/gate logs; and `outcome.txt` with each exact
+exit code and the overall result. Code 125 in `outcome.txt` means that step
+was not reached. The bounded diagnosis remains separate and cannot turn a
+strict mismatch into success. The cleanup trap runs on failures and signals,
+removes the unique project's containers/network and per-run image tags, and
+preserves supplied releases, shared toolchains and evidence. Cleanup failure
+also prevents success. This runner update has no new execution evidence
+until the parent runs its Linux Docker checks.
+
 ## Reproducing the early cancellation difference
 
 The complete `sh lab/reference/run.sh` ran in Linux Docker from a clean
