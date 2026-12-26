@@ -40,6 +40,71 @@ pub enum Incoming {
     },
 }
 
+/// Opt-in access events; admission does not authorize routing or correlate responses.
+pub enum AccessIncoming {
+    Registration(Incoming),
+    Call {
+        id: NonZeroU64,
+        peer: SocketAddr,
+        secure: bool,
+        alive: Arc<AtomicBool>,
+        message: ksip_sip::Message,
+    },
+}
+
+fn bounded_message(message: &ksip_sip::Message) -> bool {
+    let limits = ksip_sip::ParseLimits::default();
+    if message.body().len() > limits.max_body_bytes {
+        return false;
+    }
+    let start_len = match message.start_line() {
+        ksip_sip::StartLine::Request { method, uri } => {
+            if uri.len() > limits.max_uri_bytes {
+                return false;
+            }
+            method.len().saturating_add(uri.len()).saturating_add(11)
+        }
+        ksip_sip::StartLine::Response { reason, .. } => reason.len().saturating_add(15),
+    };
+    let mut headers_len = 0usize;
+    let mut count = 0usize;
+    for (name, value) in message.headers() {
+        count = count.saturating_add(1);
+        headers_len = headers_len
+            .saturating_add(name.len())
+            .saturating_add(value.len())
+            .saturating_add(4);
+        if count > limits.max_headers || headers_len > limits.max_header_bytes {
+            return false;
+        }
+    }
+    if start_len
+        .saturating_add(headers_len)
+        .saturating_add(message.body().len())
+        .saturating_add(2)
+        > limits.max_message_bytes
+    {
+        return false;
+    }
+    ksip_sip::Message::parse_datagram(&message.serialize(), &limits).is_ok()
+}
+
+fn call_method(method: &str) -> bool {
+    matches!(
+        method,
+        "INVITE"
+            | "UPDATE"
+            | "PRACK"
+            | "ACK"
+            | "CANCEL"
+            | "BYE"
+            | "INFO"
+            | "REFER"
+            | "NOTIFY"
+            | "OPTIONS"
+    )
+}
+
 /// One owner stores flows by opaque identity, not by a browser's transient source port.
 #[derive(Default)]
 pub struct Registry {
@@ -116,6 +181,62 @@ impl Registry {
                     .map(|_| Incoming::Disconnected { id })
             }
         }
+    }
+
+    /// Opt in to bounded call traffic. The caller must still authorize requests
+    /// and match responses to a live native transaction before acting on either.
+    pub fn ingest_access(&mut self, event: Event) -> Option<AccessIncoming> {
+        let Event::Message {
+            id,
+            peer,
+            secure,
+            message,
+        } = event
+        else {
+            return self.ingest(event).map(AccessIncoming::Registration);
+        };
+        let is_local = matches!(message.start_line(), ksip_sip::StartLine::Request { method, uri }
+            if method == "REGISTER" || (method == "OPTIONS" && uri == "sip:health@localhost"));
+        if is_local {
+            return self
+                .ingest(Event::Message {
+                    id,
+                    peer,
+                    secure,
+                    message,
+                })
+                .map(AccessIncoming::Registration);
+        }
+        let id = NonZeroU64::new(id)?;
+        let flow = self.flows.get(&id)?;
+        if flow.peer != peer || flow.secure != secure || !flow.alive.load(Ordering::Acquire) {
+            return None;
+        }
+        if !bounded_message(&message) {
+            return None;
+        }
+        let fields = message.transaction_fields().ok()?;
+        let transport = if secure { "WSS" } else { "WS" };
+        if !fields.via.transport.eq_ignore_ascii_case(transport)
+            || fields.from_tag.is_none()
+            || !call_method(fields.cseq_method)
+        {
+            return None;
+        }
+        Some(AccessIncoming::Call {
+            id,
+            peer,
+            secure,
+            alive: flow.alive.clone(),
+            message,
+        })
+    }
+
+    /// Check current liveness, including a close whose event has not yet arrived.
+    pub fn is_live(&self, id: NonZeroU64) -> bool {
+        self.flows
+            .get(&id)
+            .is_some_and(|flow| flow.alive.load(Ordering::Acquire))
     }
 
     /// Returns every newly dead flow even when a bounded close notification was dropped.
@@ -292,16 +413,125 @@ mod tests {
             .replace("OPTIONS", "INVITE");
         send(&mut socket, invite.as_bytes());
         assert!(registry.ingest(next(&servers)).is_none());
+        assert!(registry.is_live(id));
+        let peer = registry.flows.get(&id).unwrap().peer;
+        for method in [
+            "INVITE", "UPDATE", "PRACK", "ACK", "CANCEL", "BYE", "INFO", "REFER", "NOTIFY",
+            "OPTIONS",
+        ] {
+            let call = String::from_utf8(options.to_vec())
+                .unwrap()
+                .replace("OPTIONS", method)
+                .replace("sip:health@localhost", "sip:other@localhost");
+            send(&mut socket, call.as_bytes());
+            assert!(
+                matches!(registry.ingest_access(next(&servers)), Some(AccessIncoming::Call { id: received, peer: received_peer, secure: false, .. }) if received == id && received_peer == peer)
+            );
+        }
+        send(&mut socket, options);
+        assert!(
+            matches!(registry.ingest_access(next(&servers)), Some(AccessIncoming::Registration(Incoming::LocalOptions { id: received, .. })) if received == id)
+        );
+        send(&mut socket, register.as_bytes());
+        assert!(
+            matches!(registry.ingest_access(next(&servers)), Some(AccessIncoming::Registration(Incoming::Register { id: received, .. })) if received == id)
+        );
+        let response = b"SIP/2.0 200 OK\r\nv:SIP/2.0/WS x;branch=z9hG4bK1\r\nf:<sip:a@x>;tag=a\r\nt:<sip:b@x>;tag=b\r\ni:x\r\nCSeq:1 INVITE\r\nl:0\r\n\r\n";
+        send(&mut socket, response);
+        assert!(
+            matches!(registry.ingest_access(next(&servers)), Some(AccessIncoming::Call { id: received, .. }) if received == id)
+        );
+        let bad_cseq = invite.replace("CSeq:1 INVITE", "CSeq:1 BYE");
+        send(&mut socket, bad_cseq.as_bytes());
+        assert!(registry.ingest_access(next(&servers)).is_none());
+        let no_from_tag = invite.replace(";tag=a", "");
+        send(&mut socket, no_from_tag.as_bytes());
+        assert!(registry.ingest_access(next(&servers)).is_none());
+        let unsupported = invite.replace("INVITE", "MESSAGE");
+        send(&mut socket, unsupported.as_bytes());
+        assert!(registry.ingest_access(next(&servers)).is_none());
+        let message =
+            ksip_sip::Message::parse_datagram(response, &ksip_sip::ParseLimits::default()).unwrap();
+        assert!(
+            registry
+                .ingest_access(Event::Message {
+                    id: id.get(),
+                    peer: "127.0.0.1:1".parse().unwrap(),
+                    secure: false,
+                    message: message.clone()
+                })
+                .is_none()
+        );
+        assert!(
+            registry
+                .ingest_access(Event::Message {
+                    id: id.get(),
+                    peer,
+                    secure: true,
+                    message
+                })
+                .is_none()
+        );
+        let body = "x".repeat(49_153);
+        let oversized = format!(
+            "INVITE sip:b@x SIP/2.0\r\nv:SIP/2.0/WS x;branch=z9hG4bK1\r\nf:<sip:a@x>;tag=a\r\nt:<sip:b@x>\r\ni:x\r\nCSeq:1 INVITE\r\nl:{}\r\n\r\n{body}",
+            body.len()
+        );
+        let permissive = ksip_sip::ParseLimits {
+            max_body_bytes: 50_000,
+            ..ksip_sip::ParseLimits::default()
+        };
+        let message = ksip_sip::Message::parse_datagram(oversized.as_bytes(), &permissive).unwrap();
+        assert!(
+            registry
+                .ingest_access(Event::Message {
+                    id: id.get(),
+                    peer,
+                    secure: false,
+                    message
+                })
+                .is_none()
+        );
+        // Exercise secure-flow matching without claiming a TLS handshake.
+        registry.flows.get_mut(&id).unwrap().secure = true;
+        let secure_response = String::from_utf8(response.to_vec())
+            .unwrap()
+            .replace("SIP/2.0/WS ", "SIP/2.0/WSS ");
+        let message = ksip_sip::Message::parse_datagram(
+            secure_response.as_bytes(),
+            &ksip_sip::ParseLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            registry.ingest_access(Event::Message {
+                id: id.get(),
+                peer,
+                secure: true,
+                message
+            }),
+            Some(AccessIncoming::Call { secure: true, .. })
+        ));
+        let message =
+            ksip_sip::Message::parse_datagram(response, &ksip_sip::ParseLimits::default()).unwrap();
+        assert!(
+            registry
+                .ingest_access(Event::Message {
+                    id: id.get(),
+                    peer,
+                    secure: true,
+                    message
+                })
+                .is_none()
+        );
+        registry.flows.get_mut(&id).unwrap().secure = false;
         drop(socket);
         let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let closed = registry.reap().contains(&id);
-            if closed {
-                break;
-            }
+        while registry.is_live(id) {
             assert!(Instant::now() < deadline);
             std::thread::yield_now();
         }
+        assert!(registry.reap().contains(&id));
+        assert!(!registry.is_live(id));
         assert_eq!(
             registry.send(id, options.to_vec()),
             Err(native::WriteError::Closed)
