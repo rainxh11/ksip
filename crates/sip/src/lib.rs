@@ -382,6 +382,15 @@ impl Message {
     }
     /// Builds a header-only local response. This does not implement transactions.
     pub fn local_response(&self, code: u16, reason: &str) -> Result<Vec<u8>, ParseError> {
+        self.local_response_with_tag(code, reason, None)
+    }
+
+    fn local_response_with_tag(
+        &self,
+        code: u16,
+        reason: &str,
+        response_tag: Option<&str>,
+    ) -> Result<Vec<u8>, ParseError> {
         let StartLine::Request { method, .. } = &self.start else {
             return Err(ParseError::InvalidResponse);
         };
@@ -419,7 +428,16 @@ impl Message {
         }
         address_tag(from)?;
         let tag = address_tag(to)?;
-        let to_value = if tag.is_none() && code != 100 {
+        let to_value = if let Some(selected) = response_tag {
+            if !token(selected) || tag.is_some_and(|existing| existing != selected) {
+                return Err(ParseError::InvalidResponse);
+            }
+            if tag.is_none() {
+                format!("{to};tag={selected}")
+            } else {
+                to.to_owned()
+            }
+        } else if tag.is_none() && code != 100 {
             use std::hash::{BuildHasher, Hash, Hasher};
             use std::sync::OnceLock;
             static TAG_KEY: OnceLock<std::collections::hash_map::RandomState> = OnceLock::new();

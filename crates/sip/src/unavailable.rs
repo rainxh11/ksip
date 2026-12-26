@@ -1,4 +1,4 @@
-use crate::{Message, ParseError, ParseLimits, StartLine, canonical};
+use crate::{Message, ParseError, ParseLimits, StartLine};
 
 impl Message {
     /// Build a local 500 for a correlated downstream 503, retaining only its To tag.
@@ -28,45 +28,18 @@ impl Message {
             || request.cseq_method != remote.cseq_method
             || request.call_id != remote.call_id
             || request.from_tag != remote.from_tag
-            || remote.to_tag.is_none()
-            || request.to_tag.is_some_and(|tag| Some(tag) != remote.to_tag)
         {
             return Err(ParseError::InvalidResponse);
         }
         let tag = remote.to_tag.ok_or(ParseError::InvalidResponse)?;
-        let mut headers = Vec::new();
-        let mut bytes = 0usize;
-        for header in &self.headers {
-            let name = canonical(&header.name);
-            if ["via", "from", "to", "call-id", "cseq"]
-                .iter()
-                .any(|expected| name.eq_ignore_ascii_case(expected))
-            {
-                bytes = bytes
-                    .checked_add(header.name.len() + header.value.len() + 4)
-                    .ok_or(ParseError::LimitExceeded)?;
-                if bytes > ParseLimits::default().max_header_bytes {
-                    return Err(ParseError::LimitExceeded);
-                }
-                let mut header = header.clone();
-                if name.eq_ignore_ascii_case("to") && request.to_tag.is_none() {
-                    if bytes.saturating_add(tag.len() + 5) > ParseLimits::default().max_header_bytes
-                    {
-                        return Err(ParseError::LimitExceeded);
-                    }
-                    header.value.push_str(";tag=");
-                    header.value.push_str(tag);
-                }
-                headers.push(header);
-            }
+        let limits = ParseLimits::default();
+        if tag.len() > limits.max_header_bytes {
+            return Err(ParseError::LimitExceeded);
         }
-        let trusted = Message {
-            start: self.start.clone(),
-            headers,
-            body: Vec::new(),
-        };
-        let wire = trusted.local_response(500, "Server Internal Error")?;
-        Message::parse_datagram(&wire, &ParseLimits::default())?;
+        let wire = self.local_response_with_tag(500, "Server Internal Error", Some(tag))?;
+        if wire.len() > limits.max_header_bytes || wire.len() > limits.max_message_bytes {
+            return Err(ParseError::LimitExceeded);
+        }
         Ok(wire)
     }
 }
