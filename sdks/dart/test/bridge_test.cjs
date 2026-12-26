@@ -1,0 +1,20 @@
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const context = vm.createContext({});
+vm.runInContext(fs.readFileSync('/out/policy.js', 'utf8'), context, {timeout: 5000});
+assert.equal(typeof context.ksipRoute, 'function');
+const base = {method:'OPTIONS', uri:'sip:100@sip.lab.invalid', source:'127.0.0.1:5060', listener:'lab', transport:'udp', revision:'18446744073709551615', transactionId:null, generation:'1', stateSchema:1};
+const route = fields => { context.inputJson = JSON.stringify({...base, ...fields}); return JSON.parse(JSON.stringify(vm.runInContext('ksipRoute(JSON.parse(inputJson))', context))); };
+assert.deepStrictEqual(route({}), {kind:'respond', status:200, reason:'OK'});
+assert.deepStrictEqual(route({method:'INVITE'}), {kind:'relay', uri:'sip:100@asterisk-a.invalid'});
+assert.deepStrictEqual(route({method:'ACK'}), {kind:'drop'});
+assert.deepStrictEqual(route({method:'CANCEL'}), {kind:'drop'});
+assert.deepStrictEqual(route({method:'BYE'}), {kind:'respond', status:405, reason:'Method Not Allowed'});
+for (const fields of [{revision:1}, {revision:'18446744073709551616'}, {transactionId:3}, {stateSchema:1.5}, {transport:'UDP'}, {method:'OPTIONS\r\n'}]) assert.throws(() => route(fields));
+console.log('Standalone JS bridge tests passed');
+
+const missingTx = {...base};
+delete missingTx.transactionId;
+context.inputJson = JSON.stringify(missingTx);
+assert.throws(() => vm.runInContext('ksipRoute(JSON.parse(inputJson))', context));
