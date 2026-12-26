@@ -27,5 +27,33 @@ group-capable `ksip:lab` and `artifacts/proxy.wasm`, then run
 responses on demand. The suite checks serial 403 without retry, serial 503
 failover, distinct parallel branches and sibling CANCEL, crossed 2xx responses
 with ACK and BYE for both dialogs, and aggregation after both negative finals.
-Client traces, peer message histories, results and JUnit files are saved under
-`artifacts/faults-fork/`. These are controlled peers, not Asterisk or SIPp.
+A SIPp UAC also sends an INVITE for user 111. Peer B returns 407 first,
+then peer A returns 401. Both peers require independent branch ACKs.
+SIPp checks the selected To tag and both challenges in the 401. The probe
+checks exact header values and occurrence counts in SIPp's message trace.
+Client traces, peer message histories, results and JUnit files are saved
+under `artifacts/faults-fork/`. These controlled UDP destinations do not
+exercise PBX credential validation.
+
+### Forked challenge wire checks
+
+Use the same guest and an extracted Alpine server binary. Run from the
+repository root on a Linux Docker host with `ksip-dev:0.2.2` available.
+
+```sh
+set -eu
+work=$(mktemp -d)
+container=$(docker create "${KSIP_IMAGE:-ksip:lab}")
+trap 'docker rm "$container" >/dev/null; rm -f "$work/ksip"; rmdir "$work"' EXIT
+docker cp "$container:/usr/local/bin/ksip" "$work/ksip"
+docker run --rm --network none --read-only --tmpfs /tmp \
+  -v "$work:/binary:ro" -v "$PWD/scripts:/workspace/scripts:ro" \
+  -v "$PWD/artifacts/proxy.wasm:/workspace/artifacts/proxy.wasm:ro" -w /workspace \
+  ksip-dev:0.2.2 timeout 65 python3 -Bu scripts/fork_challenge_wire.py \
+    /binary/ksip /workspace/artifacts/proxy.wasm
+```
+
+The seven cases check both response orders, 407 versus 404, redirect
+and 6xx priority, repeated fields on two 407s and a combined header
+overflow. The caller verifies duplicate and timed final replay and
+stops retransmission with ACK. Both downstream ACKs are checked.

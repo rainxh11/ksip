@@ -20,8 +20,7 @@ finals after branches finish, prefers a 6xx, forwards 2xx responses and cancels
 pending siblings. It preserves each accepted dialog's peer and Contact. Dormant
 and completed branches are bounded; groups expire if their peers never finish.
 
-The aggregation selection is a limited lab policy, not a complete implementation
-of all RFC response selection and header-merging rules. Forks have at most two
+The native selection and challenge rules are described below. Forks have at most two
 configured peers; no dynamic discovery or alternate after ambiguous delivery.
 TCP/TLS, general route-set grammar, durable transactions and arbitrary topology
 remain out of scope. Timer C starts on the first provisional, resets on 101–199,
@@ -29,6 +28,36 @@ and is 181 seconds; its expiry sends CANCEL and allows a final-response grace
 period. Matched late 2xx is forwarded while the transaction remains retained.
 Dialogs expire after an hour in this lab. Exhaustive RFC 6026 accepted-state
 behavior still requires independent interoperability evidence.
+
+## Forked authentication challenges
+
+The native transaction owner implements response selection and challenge
+aggregation for the [tm behavior](../../ksip-plan/KSIP_Module_Replacement_Plan/02-module-catalog.md)
+under [RFC 3261 §16.7, steps 6 and 7](https://www.rfc-editor.org/rfc/rfc3261.html#section-16.7).
+A 6xx has priority among negative finals. Otherwise KSIP prefers the lowest
+class. Within 4xx, 401, 407, 415, 420 and 484 take precedence over other
+errors because they give the caller information for a retry. Lower numeric
+codes break ties, with the first received response winning equal codes.
+The existing serial 503 retry policy is unchanged.
+
+When the selected response is 401 or 407, the server keeps its tag, body,
+Via chain and other fields. It appends each WWW-Authenticate and
+Proxy-Authenticate field from the other challenge response, in order.
+Repeated values and quoted commas are preserved. A sibling's unrelated
+headers and body never join the result. A redirect or global refusal
+does not inherit authentication challenges. No guest, retry or credential
+provider participates in this merge.
+
+Header count, serialized header bytes, body and total size are checked
+before copying. If the combined response cannot be represented within
+native limits, KSIP sends a local 502 with no partial challenge set.
+The group caches the resulting final for retransmission and matching ACK.
+Both original branch caches remain intact for downstream retransmission
+matching. No configuration or ABI change is required.
+
+The [fork lab](../../lab/faults/README.md) covers these cases. General
+redirect Contact aggregation and all policies for translating upstream
+503 responses are outside this change.
 
 ## Downstream cancellation lifetime
 
