@@ -70,7 +70,7 @@ impl Engine {
         parallel: bool,
         now: u64,
     ) -> Vec<Action> {
-        if self.media_enabled {
+        if self.media_enabled && !self.fork_media_enabled {
             return self.complete_route(
                 id,
                 revision,
@@ -84,8 +84,7 @@ impl Engine {
         self.fork_start_admitted(id, revision, uri, parallel, now)
     }
 
-    // Production admission currently excludes media. This implementation can
-    // stage branch offers without exposing a partially reserved fork group.
+    // Stage branch offers without exposing a partially reserved fork group.
     pub(super) fn fork_start_admitted(
         &mut self,
         id: TransactionId,
@@ -300,6 +299,7 @@ impl Engine {
             media_cleanup_at: None,
             media_deleted: false,
             media_to_tag: None,
+            fork_answers: Vec::new(),
         };
         let alternate_offer = if parallel && self.media_enabled {
             media_work(

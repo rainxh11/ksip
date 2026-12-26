@@ -15,9 +15,6 @@ pub(super) struct Branch {
     pub source_ip: std::net::IpAddr,
 }
 
-// Ticket transitions remain unreachable until the guarded fork/media path is
-// wired end to end; production admission continues to reject that profile.
-#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Pending,
@@ -25,7 +22,6 @@ enum State {
     Uncertain,
 }
 
-#[allow(dead_code)]
 struct Cleanup {
     work: MediaWork,
     state: State,
@@ -49,8 +45,7 @@ pub(super) struct Book {
     slots: Vec<Slot>,
 }
 
-#[allow(dead_code)]
-fn same_work(a: &MediaWork, b: &MediaWork) -> bool {
+pub(super) fn same_work(a: &MediaWork, b: &MediaWork) -> bool {
     a.id == b.id
         && a.revision == b.revision
         && a.generation == b.generation
@@ -64,8 +59,15 @@ fn same_work(a: &MediaWork, b: &MediaWork) -> bool {
         && a.source_ip == b.source_ip
 }
 
-#[allow(dead_code)]
 impl Book {
+    pub fn owns_operation(&self, id: TransactionId, generation: u64) -> bool {
+        self.slots.iter().any(|slot| {
+            slot.branch.generation == generation
+                && (slot.branch.parent == id
+                    || (slot.operation_start..slot.operation_start + IDS_PER_BRANCH)
+                        .contains(&id.0))
+        })
+    }
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,

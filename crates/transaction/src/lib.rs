@@ -13,6 +13,7 @@ pub mod edited_relay;
 mod emission;
 pub mod flow;
 mod fork;
+mod fork_answers;
 mod fork_media_ownership;
 #[cfg(test)]
 mod fork_media_tests;
@@ -373,6 +374,7 @@ struct Transaction {
     media_cleanup_at: Option<u64>,
     media_deleted: bool,
     media_to_tag: Option<String>,
+    fork_answers: Vec<fork_answers::Answer>,
 }
 impl Transaction {
     fn egress_reliable(&self) -> bool {
@@ -396,6 +398,7 @@ pub struct Engine {
     fork_media_ownership: fork_media_ownership::Book,
     active_generation: u64,
     media_enabled: bool,
+    fork_media_enabled: bool,
     transfer_enabled: bool,
     access_update_pbx: Option<SocketAddr>,
     dialog_events: Option<dialog_events::Stream>,
@@ -649,6 +652,7 @@ impl Engine {
             fork_media_ownership,
             active_generation: 1,
             media_enabled: false,
+            fork_media_enabled: false,
             transfer_enabled: false,
             access_update_pbx: None,
             dialog_events: None,
@@ -987,6 +991,59 @@ impl Engine {
         self.media_enabled = true;
         true
     }
+    /// Only for an operator-approved pair of direct UDP endpoints. Ordinary
+    /// media admission cannot authorize a fork or a downstream proxy.
+    pub fn enable_fork_media(&mut self) -> bool {
+        if self.media_enabled
+            || !self.transactions.is_empty()
+            || !self.dialogs.is_empty()
+            || !self.forks.is_empty()
+            || self.config.max_transactions < 2
+            || self.config.trusted_ingress.is_none()
+            || self.config.upstream.is_none()
+            || self.config.alternate.is_none()
+            || self.cluster_hop.is_some()
+            || !self.reliable_endpoints.is_empty()
+        {
+            return false;
+        }
+        self.media_enabled = true;
+        self.fork_media_enabled = true;
+        true
+    }
+
+    /// Classify work by native ownership, independently of whether the
+    /// specific effect is still current. The host must check both.
+    pub fn fork_media_work(&self, work: &MediaWork) -> bool {
+        self.fork_media_ownership
+            .owns_operation(work.id, work.generation)
+    }
+
+    /// The branch transaction that owns this work. A reused SIP identifier
+    /// alone cannot authorize any action on a previous transaction.
+    pub fn fork_media_parent(&self, work: &MediaWork) -> Option<TransactionId> {
+        if work.phase == MediaPhase::Delete {
+            return self.fork_media_cleanup_parent(work);
+        }
+        let tx = self.transactions.iter().find(|tx| {
+            tx.generation == work.generation
+                && tx.branch == work.relay_branch
+                && tx.key.call_id == work.call_id
+                && tx.key.from_tag.as_ref() == Some(&work.from_tag)
+                && self.fork_media_ownership.contains(tx.id, tx.generation)
+        })?;
+        match work.phase {
+            MediaPhase::Offer if work.id == tx.id && work.to_tag.is_none() => Some(tx.id),
+            MediaPhase::Answer
+                if tx.fork_answers.iter().any(|answer| {
+                    answer.id == work.id && Some(&answer.tag) == work.to_tag.as_ref()
+                }) =>
+            {
+                Some(tx.id)
+            }
+            _ => None,
+        }
+    }
     /// Return the distinct generations still referenced by transactions or dialogs.
     pub fn live_generations(&self) -> Vec<u64> {
         let mut generations: Vec<_> = self
@@ -1029,8 +1086,14 @@ impl Engine {
             pending_media: self
                 .transactions
                 .iter()
-                .filter(|tx| tx.media_pending.is_some())
-                .count(),
+                .map(|tx| {
+                    usize::from(tx.media_pending.is_some())
+                        + tx.fork_answers
+                            .iter()
+                            .filter(|a| a.deadline().is_some())
+                            .count()
+                })
+                .sum(),
         }
     }
     /// Select an explicitly configured next hop for an unchanged pending initial
@@ -1132,6 +1195,9 @@ impl Engine {
                 return vec![Action::Media(base)];
             }
             return Vec::new();
+        }
+        if phase == MediaPhase::Answer && self.fork_media_ownership.owns_operation(id, generation) {
+            return self.finish_fork_answer(id, revision, generation, result, now, false);
         }
         let fork_offer =
             phase == MediaPhase::Offer && self.forks.iter().any(|group| group.contains(id));
@@ -1252,10 +1318,17 @@ impl Engine {
         phase: MediaPhase,
     ) -> bool {
         self.transactions.iter().any(|tx| {
-            tx.id == id
-                && tx.revision == revision
+            (phase == MediaPhase::Answer
                 && tx.generation == generation
-                && tx.media_pending.as_ref().is_some_and(|p| p.phase == phase)
+                && revision == 1
+                && tx
+                    .fork_answers
+                    .iter()
+                    .any(|a| a.id == id && a.deadline().is_some()))
+                || tx.id == id
+                    && tx.revision == revision
+                    && tx.generation == generation
+                    && tx.media_pending.as_ref().is_some_and(|p| p.phase == phase)
         })
     }
 
@@ -1263,6 +1336,12 @@ impl Engine {
     /// Call `tick` before this check; the deadline is checked again here.
     pub fn media_work_current(&self, work: &MediaWork, now: u64) -> bool {
         self.transactions.iter().any(|tx| {
+            if work.phase == MediaPhase::Answer
+                && tx.generation == work.generation
+                && tx.fork_answers.iter().any(|a| a.current(tx, work, now))
+            {
+                return true;
+            }
             if tx.id != work.id || tx.revision != work.revision || tx.generation != work.generation
             {
                 return false;
@@ -2427,6 +2506,7 @@ impl Engine {
             media_cleanup_at: None,
             media_deleted: false,
             media_to_tag: None,
+            fork_answers: Vec::new(),
         };
         let actions = if is_initial {
             let mut out = Vec::new();
@@ -2922,26 +3002,20 @@ impl Engine {
                 return handled(vec![]);
             };
             let fork_owned = self.fork_media_ownership.contains(tx.id, tx.generation);
-            if fork_owned
-                && !self
-                    .fork_media_ownership
-                    .register_tag(tx.id, tx.generation, to_tag)
-            {
-                return handled(vec![Action::MediaFailure {
-                    id: tx.id,
-                    revision: tx.revision,
-                    phase: MediaPhase::Answer,
-                }]);
+            if fork_owned {
+                if let Some(answer) = tx.fork_answers.iter().find(|a| a.tag == to_tag) {
+                    return answer.replay(tx.source);
+                }
+                if self.dialogs.iter().any(|dialog| {
+                    dialog.call_id == tx.key.call_id
+                        && Some(&dialog.caller_tag) == tx.key.from_tag.as_ref()
+                        && dialog.callee_tag == to_tag
+                }) {
+                    return handled(vec![fork_answers::failure(tx.id, tx.revision)]);
+                }
             }
-            if let Some(known) = &tx.media_to_tag {
+            if !fork_owned && let Some(known) = &tx.media_to_tag {
                 if known != to_tag || tx.media_pending.is_some() || tx.media_failed {
-                    if fork_owned && known != to_tag {
-                        return handled(vec![Action::MediaFailure {
-                            id: tx.id,
-                            revision: tx.revision,
-                            phase: MediaPhase::Answer,
-                        }]);
-                    }
                     return handled(vec![]);
                 }
                 return handled(
@@ -2955,14 +3029,6 @@ impl Engine {
                         .collect(),
                 );
             }
-            tx.media_to_tag = Some(to_tag.to_owned());
-            tx.media_cleanup_at = None;
-            tx.server_retransmit = None;
-            tx.retransmit = None;
-            tx.revision = tx.revision.saturating_add(1);
-            tx.last_status = Some(status);
-            tx.cached = None;
-            tx.deadline = now.saturating_add(LIFETIME);
             if let (Some(from), Some(caller_target), Some(callee_target)) = (
                 fields.from_tag,
                 contact_target(&tx.original),
@@ -2973,6 +3039,21 @@ impl Engine {
                     .destination_endpoint
                     .is_none_or(|endpoint| !self.disconnected_endpoints.contains(&endpoint))
             {
+                if fork_owned
+                    && !self
+                        .fork_media_ownership
+                        .register_tag(tx.id, tx.generation, to_tag)
+                {
+                    return handled(vec![fork_answers::failure(tx.id, tx.revision)]);
+                }
+                tx.media_to_tag = Some(to_tag.to_owned());
+                tx.media_cleanup_at = None;
+                tx.server_retransmit = None;
+                tx.retransmit = None;
+                tx.revision = tx.revision.saturating_add(1);
+                tx.last_status = Some(status);
+                tx.cached = None;
+                tx.deadline = now.saturating_add(LIFETIME);
                 self.dialogs.push(Dialog {
                     received_udp: false,
                     call_id: fields.call_id.into(),
@@ -3006,6 +3087,15 @@ impl Engine {
                     media_branch: tx.branch.clone(),
                 });
             } else {
+                if fork_owned {
+                    return handled(vec![fork_answers::failure(tx.id, tx.revision)]);
+                }
+                tx.media_to_tag = Some(to_tag.to_owned());
+                tx.retransmit = None;
+                tx.server_retransmit = None;
+                tx.last_status = Some(status);
+                tx.cached = None;
+                tx.revision = tx.revision.saturating_add(1);
                 tx.media_failed = true;
                 tx.media_cleanup_at = Some(now.saturating_add(DIALOG_LIFETIME));
                 tx.deadline = now.saturating_add(DIALOG_LIFETIME);
@@ -3014,6 +3104,13 @@ impl Engine {
                     revision: tx.revision,
                     phase: MediaPhase::Answer,
                 }]);
+            }
+            if fork_owned {
+                let id = self
+                    .fork_media_ownership
+                    .answer_id(tx.id, tx.generation, to_tag)
+                    .expect("tag reserved on serialized branch");
+                return fork_answers::stage(tx, id, to_tag, forwarded_response, peer, now);
             }
             tx.media_pending = Some(PendingMedia {
                 phase: MediaPhase::Answer,
@@ -3271,6 +3368,20 @@ impl Engine {
             return Vec::new();
         }
         let mut actions = self.expire_dialogs(now);
+        let expired_answers: Vec<_> = self
+            .transactions
+            .iter()
+            .flat_map(|tx| {
+                tx.fork_answers.iter().filter_map(move |a| {
+                    a.deadline()
+                        .is_some_and(|deadline| now >= deadline)
+                        .then_some((a.id, tx.generation))
+                })
+            })
+            .collect();
+        for (id, generation) in expired_answers {
+            actions.extend(self.finish_fork_answer(id, 1, generation, Err(()), now, true));
+        }
         let mut timeouts = Vec::new();
         let mut failed_byes = Vec::new();
         let mut expired_fork_media = Vec::new();
@@ -3511,6 +3622,7 @@ impl Engine {
                     t.server_retransmit,
                     t.operation_deadline,
                     t.media_pending.as_ref().map(|p| p.deadline),
+                    t.fork_answers.iter().filter_map(|a| a.deadline()).min(),
                     t.media_cleanup_at,
                 ]
             })

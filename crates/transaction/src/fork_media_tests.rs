@@ -1021,6 +1021,72 @@ fn same_branch_tags_have_independent_pending_answers_caches_and_dialog_cleanup()
 }
 
 #[test]
+fn failed_or_expired_tag_cannot_retire_a_live_sibling_or_replay_its_effect() {
+    for timeout in [false, true] {
+        let (mut engine, _, ingress, peer, request) = same_branch_fixture();
+        let first = tagged_answer(&request, "slow", 200);
+        let other = tagged_answer(&request, "ok", 200);
+        let stage = |engine: &mut Engine, message, now| {
+            let outcome = engine.receive(message, peer, now);
+            let [Action::Media(work)] = &outcome.actions[..] else {
+                panic!("expected staged answer")
+            };
+            assert!(engine.fork_media_parent(work).is_some());
+            work.clone()
+        };
+        let slow = stage(&mut engine, first.clone(), 3);
+        let good = stage(&mut engine, other.clone(), 15);
+        let now = if timeout { 2003 } else { 16 };
+        let actions = if timeout {
+            engine.tick(now)
+        } else {
+            engine.complete_media(
+                slow.id,
+                slow.revision,
+                slow.generation,
+                slow.phase,
+                Err(()),
+                now,
+            )
+        };
+        assert!(actions.iter().any(|a| matches!(a, Action::MediaFailure {id, phase: MediaPhase::Answer, ..} if *id == slow.id)));
+        assert!(actions.iter().any(|a| matches!(a, Action::Media(work) if work.phase == MediaPhase::Delete && work.to_tag.as_deref() == Some("slow") && engine.fork_media_cleanup_current(work))));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::Send {peer, ..} if *peer == ingress))
+        );
+        assert!(!engine.media_work_current(&slow, now));
+        assert!(engine.media_work_current(&good, now));
+        assert!(engine.receive(first, peer, now).actions.is_empty());
+        assert!(
+            engine
+                .complete_media(
+                    slow.id,
+                    slow.revision,
+                    slow.generation,
+                    slow.phase,
+                    Ok(body("10.2.0.15")),
+                    now
+                )
+                .is_empty()
+        );
+        let done = engine.complete_media(
+            good.id,
+            good.revision,
+            good.generation,
+            good.phase,
+            Ok(body("10.2.0.16")),
+            now + 1,
+        );
+        assert!(done.iter().any(|a| matches!(a, Action::Send {peer, bytes} if *peer == ingress && bytes.starts_with(b"SIP/2.0 200 "))));
+        assert_eq!(engine.dialogs.len(), 1);
+        assert!(engine.dialogs[0].media_ready);
+        assert_eq!(engine.dialogs[0].callee_tag, "ok");
+    }
+}
+
+#[test]
 fn same_branch_denies_ninth_tag_without_exposing_its_sdp() {
     let (mut engine, _, ingress, peer, request) = same_branch_fixture();
     let mut ids = Vec::new();
