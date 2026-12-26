@@ -259,6 +259,8 @@ pub struct Connection {
     failed: bool,
     plain_used: bool,
     poll_deadline: Option<Instant>,
+    idle_timeout: Option<Duration>,
+    frame_deadline: Option<Instant>,
 }
 impl Connection {
     fn new(io: Io, permit: Permit, limits: Limits) -> io::Result<Self> {
@@ -274,6 +276,8 @@ impl Connection {
             failed: false,
             plain_used: false,
             poll_deadline: None,
+            idle_timeout: None,
+            frame_deadline: None,
         })
     }
     pub fn connect(addr: SocketAddr, admission: &Admission, limits: Limits) -> io::Result<Self> {
@@ -304,6 +308,8 @@ impl Connection {
             failed,
             plain_used,
             poll_deadline,
+            idle_timeout,
+            frame_deadline,
         } = self;
         if failed {
             return Err(io::Error::new(
@@ -341,6 +347,8 @@ impl Connection {
             failed: false,
             plain_used: false,
             poll_deadline,
+            idle_timeout,
+            frame_deadline,
         })
     }
     /// Upgrade an accepted connection; the server config requires verified client certificates.
@@ -354,6 +362,8 @@ impl Connection {
             failed,
             plain_used,
             poll_deadline,
+            idle_timeout,
+            frame_deadline,
         } = self;
         if failed {
             return Err(io::Error::new(
@@ -390,6 +400,8 @@ impl Connection {
             failed: false,
             plain_used: false,
             poll_deadline,
+            idle_timeout,
+            frame_deadline,
         })
     }
     pub fn read_event(&mut self) -> io::Result<Option<StreamEvent>> {
@@ -411,8 +423,38 @@ impl Connection {
         }
         result
     }
+    /// Opt polling into a separate idle budget at clean SIP frame boundaries.
+    /// The caller must first admit the peer; keepalives alone are not admission.
+    /// Partial frames retain the short absolute read budget, including bytes
+    /// buffered behind complete events. Writes and draining events do not renew
+    /// the idle deadline. This policy can be enabled only once.
+    pub fn enable_idle_timeout(&mut self, timeout: Duration) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection closed",
+            ));
+        }
+        if timeout.is_zero() || self.idle_timeout.is_some() {
+            return Err(invalid("invalid idle timeout"));
+        }
+        let now = Instant::now();
+        let deadline = now
+            .checked_add(timeout)
+            .ok_or_else(|| invalid("deadline overflow"))?;
+        if self.decoder.buffered_bytes() != 0 && self.frame_deadline.is_none() {
+            self.frame_deadline = Some(
+                now.checked_add(self.limits.read_timeout)
+                    .ok_or_else(|| invalid("deadline overflow"))?,
+            );
+        }
+        self.idle_timeout = Some(timeout);
+        self.poll_deadline = Some(deadline);
+        Ok(())
+    }
     /// Poll for a frame while allowing the connection owner to service writes.
-    /// Repeated polls share one absolute read deadline, including partial frames.
+    /// Repeated polls share one absolute read deadline. An admitted idle policy
+    /// separates clean-boundary silence from the short partial-frame deadline.
     pub fn poll_event(&mut self, quantum: Duration) -> io::Result<PollEvent> {
         if self.failed {
             return Err(io::Error::new(
@@ -436,20 +478,40 @@ impl Connection {
                 deadline
             }
         };
+        let deadline = if self.idle_timeout.is_some() {
+            self.frame_deadline.unwrap_or(deadline)
+        } else {
+            deadline
+        };
         let result = self.poll_event_inner(deadline, quantum);
         match &result {
-            Ok(PollEvent::Event(_)) => self.poll_deadline = None,
+            Ok(PollEvent::Event(_)) if self.idle_timeout.is_none() => self.poll_deadline = None,
+            Ok(PollEvent::Event(_)) => {}
             Ok(PollEvent::Pending) => {}
             Ok(PollEvent::Closed) | Err(_) => self.fail(),
         }
         result
     }
     fn poll_event_inner(&mut self, deadline: Instant, quantum: Duration) -> io::Result<PollEvent> {
+        // Decoder backlog can contain already-complete frames. Drain those
+        // within the idle budget, retaining any trailing partial-frame budget
+        // until another socket read is needed.
+        if self.idle_timeout.is_some()
+            && self
+                .poll_deadline
+                .is_some_and(|idle| Instant::now() >= idle)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "read deadline exceeded",
+            ));
+        }
         if let Some(event) = self.events.pop_front() {
             return Ok(PollEvent::Event(event));
         }
         self.events
             .extend(self.decoder.feed(&[]).map_err(frame_error)?);
+        self.track_frame_deadline(deadline);
         if let Some(event) = self.events.pop_front() {
             return Ok(PollEvent::Event(event));
         }
@@ -470,8 +532,34 @@ impl Connection {
                 "incomplete SIP frame",
             )),
             Ok(n) => {
-                self.events
-                    .extend(self.decoder.feed(&buf[..n]).map_err(frame_error)?);
+                let received = Instant::now();
+                if self.idle_timeout.is_some() && received >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "read deadline exceeded",
+                    ));
+                }
+                let decoded = self.decoder.feed(&buf[..n]).map_err(frame_error)?;
+                // A socket read occurs only after decoder/event backlog is
+                // drained. Emitting an event therefore completes the prior
+                // partial frame; any remaining bytes begin a new frame.
+                if self.idle_timeout.is_some() && !decoded.is_empty() {
+                    self.frame_deadline = None;
+                }
+                self.events.extend(decoded);
+                let frame_deadline = if let Some(timeout) = self.idle_timeout {
+                    self.poll_deadline = Some(
+                        received
+                            .checked_add(timeout)
+                            .ok_or_else(|| invalid("deadline overflow"))?,
+                    );
+                    received
+                        .checked_add(self.limits.read_timeout)
+                        .ok_or_else(|| invalid("deadline overflow"))?
+                } else {
+                    deadline
+                };
+                self.track_frame_deadline(frame_deadline);
                 Ok(self
                     .events
                     .pop_front()
@@ -486,6 +574,13 @@ impl Connection {
                 Ok(PollEvent::Pending)
             }
             Err(e) => Err(e),
+        }
+    }
+    fn track_frame_deadline(&mut self, deadline: Instant) {
+        if self.decoder.buffered_bytes() == 0 {
+            self.frame_deadline = None;
+        } else {
+            self.frame_deadline.get_or_insert(deadline);
         }
     }
     fn read_event_inner(&mut self) -> io::Result<Option<StreamEvent>> {

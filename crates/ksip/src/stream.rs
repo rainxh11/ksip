@@ -13,10 +13,11 @@ use std::sync::{
     mpsc::{self, Receiver, SyncSender, TryRecvError},
 };
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_CONNECTIONS_PER_LISTENER: usize = 64;
 const MAX_MESSAGES_PER_CONNECTION: usize = 256;
+const PROXY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Events are serialized on the native transaction owner, not on peer workers.
 pub enum ProxyEvent {
@@ -277,7 +278,13 @@ fn serve_proxy(
         return;
     }
     let mut messages = 0;
+    let admission_deadline = Instant::now() + Limits::default().read_timeout;
+    let mut admitted = false;
     while !stopping.load(Ordering::Acquire) && messages < MAX_MESSAGES_PER_CONNECTION {
+        // CRLF keepalives must not renew the initial SIP admission budget.
+        if !admitted && Instant::now() >= admission_deadline {
+            break;
+        }
         match writes.try_recv() {
             Ok(bytes) => {
                 if connection.write_frame(&bytes).is_err() {
@@ -290,6 +297,9 @@ fn serve_proxy(
         match connection.poll_event(Duration::from_millis(20)) {
             Ok(PollEvent::Event(StreamEvent::KeepAlive)) | Ok(PollEvent::Pending) => {}
             Ok(PollEvent::Event(StreamEvent::Message(message))) => {
+                if !admitted && Instant::now() >= admission_deadline {
+                    break;
+                }
                 messages += 1;
                 let Ok(fields) = message.transaction_fields() else {
                     break;
@@ -298,12 +308,14 @@ fn serve_proxy(
                     break;
                 }
                 let decision = crate::process_message(&message);
-                if let Some(response) = decision.response {
+                let accepted = if let Some(response) = decision.response {
                     if connection.write_frame(&response).is_err() {
                         break;
                     }
+                    true
                 } else if !matches!(message.start_line(), StartLine::Request { uri, .. } if uri == "sip:health@localhost")
-                    && proxy
+                {
+                    if proxy
                         .sender
                         .try_send(ProxyEvent::Message {
                             id,
@@ -312,8 +324,20 @@ fn serve_proxy(
                             message,
                         })
                         .is_err()
-                {
-                    break;
+                    {
+                        break;
+                    }
+                    true
+                } else {
+                    false
+                };
+                if !admitted && accepted {
+                    if Instant::now() >= admission_deadline
+                        || connection.enable_idle_timeout(PROXY_IDLE_TIMEOUT).is_err()
+                    {
+                        break;
+                    }
+                    admitted = true;
                 }
             }
             Ok(PollEvent::Closed) | Err(_) => break,
