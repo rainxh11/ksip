@@ -1,4 +1,5 @@
 //! Bounded, native REGISTER processing. No guest execution or relay occurs here.
+mod web_proof;
 use ksip_registrar::{
     Changes, CommittedRegistration, ContactMetadata, ContactUpdate, Error as RegistrarError,
     Limits, RegisterError as CommitError, Registrar, Registration,
@@ -15,6 +16,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+pub use web_proof::WebProof;
 
 const CACHE_LIMIT: usize = 1024;
 const CACHE_SECONDS: u64 = 32;
@@ -68,6 +70,7 @@ struct FlowState {
     cache: Vec<CachedFlow>,
 }
 struct CachedFlow {
+    revision: Option<(String, u64)>,
     request_digest: [u8; 32],
     response: Vec<u8>,
     expires_at: u64,
@@ -383,17 +386,31 @@ impl Server {
             return None;
         }
         let request_digest: [u8; 32] = Sha256::digest(raw).into();
-        let state = self.flows.get_mut(&flow.id)?;
-        if let Some(cached) = state
+        let cached = self
+            .flows
+            .get(&flow.id)?
             .cache
             .iter()
             .find(|c| c.request_digest == request_digest)
-        {
-            return flow.alive.load(Ordering::Acquire).then(|| FlowReply {
-                response: cached.response.clone(),
-                event: None,
+            .map(|c| (c.response.clone(), c.revision.clone()));
+        if let Some((response, revision)) = cached {
+            let valid = revision.as_ref().is_none_or(|(aor, revision)| {
+                self.registrar
+                    .snapshot(now, aor, None)
+                    .is_ok_and(|snapshot| snapshot.revision == *revision)
             });
+            if valid {
+                return flow.alive.load(Ordering::Acquire).then_some(FlowReply {
+                    response,
+                    event: None,
+                });
+            }
+            self.flows
+                .get_mut(&flow.id)?
+                .cache
+                .retain(|c| c.request_digest != request_digest);
         }
+        let state = self.flows.get_mut(&flow.id)?;
         if cached_count >= CACHE_LIMIT || state.cache.try_reserve(1).is_err() {
             return reply(local(message, 503, "Service Unavailable")?);
         }
@@ -409,6 +426,7 @@ impl Server {
                 return None;
             }
             state.cache.push(CachedFlow {
+                revision: None,
                 request_digest,
                 response: response.clone(),
                 expires_at: now
@@ -432,40 +450,61 @@ impl Server {
                 Err(_) => return reply(local(message, 403, "Forbidden")?),
             };
         let snapshot = self.registrar.snapshot(now, &principal, None).ok()?;
-        let owned: Vec<String> = snapshot
-            .bindings
-            .iter()
-            .filter(|b| b.metadata.flow_id == Some(flow.id))
-            .map(|b| b.binding.uri.clone())
-            .collect();
+        let outbound = fields
+            .outbound
+            .map(|value| (value.instance.to_ascii_lowercase(), value.reg_id));
         let mut metadata = BTreeMap::new();
         let changes = match fields.contact {
             RegisterContact::Query => Changes::Contacts(Vec::new()),
             RegisterContact::Wildcard => return None,
             RegisterContact::Binding { uri, expires } => {
-                if snapshot
-                    .bindings
-                    .iter()
-                    .any(|b| b.binding.uri == uri && b.metadata.flow_id != Some(flow.id))
-                {
-                    return reply(local(message, 403, "Forbidden")?);
+                for existing in &snapshot.bindings {
+                    let same_tuple = outbound.as_ref().is_some_and(|(instance, reg_id)| {
+                        existing.metadata.outbound_instance.as_ref() == Some(instance)
+                            && existing.metadata.outbound_reg_id == Some(*reg_id)
+                    });
+                    let existing_outbound = existing.metadata.outbound_instance.is_some()
+                        && existing.metadata.outbound_reg_id.is_some();
+                    if same_tuple && existing.metadata.flow_id != Some(flow.id) {
+                        // Removal must originate on the currently owning connection. A
+                        // secure registration cannot be rebound to an insecure flow.
+                        if expires == 0
+                            || (!flow.secure
+                                && existing
+                                    .metadata
+                                    .flow_id
+                                    .and_then(|id| self.flows.get(&id))
+                                    .is_some_and(|state| state.flow.secure))
+                        {
+                            return reply(local(message, 403, "Forbidden")?);
+                        }
+                    }
+                    if existing.binding.uri == uri {
+                        if outbound.is_none() {
+                            if existing_outbound || existing.metadata.flow_id != Some(flow.id) {
+                                return reply(local(message, 403, "Forbidden")?);
+                            }
+                        } else if !existing_outbound {
+                            return reply(local(message, 403, "Forbidden")?);
+                        }
+                    }
                 }
-                if expires > 0 {
-                    metadata.insert(
-                        uri.to_owned(),
-                        ContactMetadata {
-                            flow_id: Some(flow.id),
-                            received: Some(flow.peer),
-                            methods: fields
-                                .methods
-                                .into_iter()
-                                .flat_map(|list| list.split(','))
-                                .map(|m| m.trim().to_owned())
-                                .collect(),
-                            ..ContactMetadata::default()
-                        },
-                    );
-                }
+                metadata.insert(
+                    uri.to_owned(),
+                    ContactMetadata {
+                        flow_id: Some(flow.id),
+                        received: Some(flow.peer),
+                        outbound_instance: outbound.as_ref().map(|(instance, _)| instance.clone()),
+                        outbound_reg_id: outbound.as_ref().map(|(_, reg_id)| *reg_id),
+                        methods: fields
+                            .methods
+                            .into_iter()
+                            .flat_map(|list| list.split(','))
+                            .map(|m| m.trim().to_owned())
+                            .collect(),
+                        ..ContactMetadata::default()
+                    },
+                );
                 Changes::Contacts(vec![ContactUpdate {
                     uri: uri.to_owned(),
                     expires,
@@ -474,17 +513,13 @@ impl Server {
                 }])
             }
         };
-        let changed_uri = match fields.contact {
-            RegisterContact::Binding { uri, expires } if expires > 0 => Some(uri),
-            _ => None,
-        };
         let registration = Registration {
             aor: principal.clone(),
             call_id: fields.call_id.to_owned(),
             cseq: fields.cseq,
             updates: changes,
         };
-        let prepared = self.registrar.register_with_metadata(
+        let prepared = self.registrar.register_flow_with_metadata(
             now,
             &principal,
             registration,
@@ -495,16 +530,29 @@ impl Server {
                 }
                 let contacts: Vec<_> = bindings
                     .iter()
-                    .filter(|b| owned.contains(&b.uri) || changed_uri == Some(b.uri.as_str()))
+                    .filter(|b| b.metadata.flow_id == Some(flow.id))
                     .map(|b| {
+                        let tuple = b
+                            .metadata
+                            .outbound_instance
+                            .as_deref()
+                            .zip(b.metadata.outbound_reg_id)
+                            .map(|(instance, reg_id)| ksip_sip::Outbound { instance, reg_id });
                         (
-                            b.uri.as_str(),
-                            b.expires_at.saturating_sub(now).min(u64::from(u32::MAX)) as u32,
+                            b.binding.uri.as_str(),
+                            b.binding
+                                .expires_at
+                                .saturating_sub(now)
+                                .min(u64::from(u32::MAX)) as u32,
+                            tuple,
                         )
                     })
                     .collect();
                 let response = message
-                    .register_ok(&contacts)
+                    .register_flow_ok(
+                        &contacts,
+                        fields.outbound.is_some() && fields.supports_outbound,
+                    )
                     .map_err(|_| PrepareError::InvalidResponse)?;
                 let mut saved = Vec::new();
                 saved
@@ -534,10 +582,20 @@ impl Server {
             }
             _ => CACHE_SECONDS,
         };
+        let committed = self.registrar.snapshot(now, &principal, None).ok()?;
+        let cache_until = committed
+            .bindings
+            .iter()
+            .filter(|binding| binding.metadata.flow_id == Some(flow.id))
+            .map(|binding| binding.binding.expires_at)
+            .min()
+            .unwrap_or(u64::MAX)
+            .min(now.saturating_add(retention));
         self.flows.get_mut(&flow.id)?.cache.push(CachedFlow {
+            revision: Some((principal, committed.revision)),
             request_digest,
             response: saved,
-            expires_at: now.saturating_add(retention),
+            expires_at: cache_until,
         });
         Some(FlowReply { response, event })
     }
@@ -1116,6 +1174,13 @@ mod tests {
     }
     #[test]
     fn secure_contact_forms_and_cross_flow_binding_protection() {
+        secure_contact(false);
+    }
+    #[test]
+    fn secure_outbound_replacement_on_authenticated_flow() {
+        secure_contact(true);
+    }
+    fn secure_contact(outbound: bool) {
         let credentials = Credentials::parse(
             format!(
                 "alice:sip.lab.invalid:{}\n",
@@ -1128,7 +1193,11 @@ mod tests {
         let mut server = Server::new("sip.lab.invalid".into(), credentials, 30).unwrap();
         let a = flow(3, true);
         let b = flow(4, true);
-        let contact = "Contact: <sips:random@client.invalid;transport=wss>;+sip.instance=\"<urn:uuid:test>\";reg-id=1;expires=60\r\n";
+        let contact = if outbound {
+            "Contact: <sips:random@client.invalid;transport=wss>;+sip.instance=\"<urn:uuid:01234567-89ab-cdef-0123-456789abcdef>\";reg-id=1;expires=60\r\n"
+        } else {
+            "Contact: <sips:random@client.invalid;transport=wss>;+sip.instance=\"<urn:uuid:test>\";reg-id=1;expires=60\r\n"
+        };
         for (index, current) in [&a, &b].into_iter().enumerate() {
             let n = send_flow(
                 &mut server,
@@ -1147,7 +1216,7 @@ mod tests {
             let response = send_flow(
                 &mut server,
                 &ws_request(
-                    2,
+                    if index == 0 || !outbound { 2 } else { 3 },
                     if index == 0 { "a-r" } else { "b-r" },
                     contact,
                     Some(&authorization(&nonce(&n.response), None)),
@@ -1157,7 +1226,7 @@ mod tests {
                 index as u64,
             )
             .unwrap();
-            assert!(response.response.starts_with(if index == 0 {
+            assert!(response.response.starts_with(if index == 0 || outbound {
                 b"SIP/2.0 200 "
             } else {
                 b"SIP/2.0 403 "
@@ -1168,7 +1237,7 @@ mod tests {
                 .resolve_flow("sip:alice@sip.lab.invalid", 1)
                 .unwrap()
                 .id,
-            a.id
+            if outbound { b.id } else { a.id }
         );
         let insecure = flow(5, false);
         assert!(
@@ -1195,6 +1264,80 @@ mod tests {
             )
             .is_none()
         );
+    }
+    #[test]
+    fn outbound_rebind_scopes_responses_and_rejects_stale_owner() {
+        let credentials = Credentials::parse(
+            format!(
+                "alice:sip.lab.invalid:{}\n",
+                hash("alice:sip.lab.invalid:synthetic-password")
+            )
+            .as_bytes(),
+            "sip.lab.invalid",
+        )
+        .unwrap();
+        let mut server = Server::new("sip.lab.invalid".into(), credentials, 30).unwrap();
+        let a = flow(20, true);
+        let b = flow(21, true);
+        let c = flow(22, true);
+        let instance = "urn:uuid:01234567-89ab-cdef-0123-456789abcdef";
+        let contact = |uri: &str, id: u32, expires: u32| {
+            format!(
+                "Contact: <{uri}>;+sip.instance=\"<{instance}>\";reg-id={id};expires={expires}\r\nSupported: outbound\r\n"
+            )
+        };
+        let register =
+            |server: &mut Server, flow: &Flow, seq: u32, branch: &str, contact: &str, now: u64| {
+                let challenge = send_flow(
+                    server,
+                    &ws_request(seq, &format!("{branch}-c"), contact, None, true),
+                    flow,
+                    now,
+                )
+                .unwrap();
+                assert!(challenge.response.starts_with(b"SIP/2.0 401 "));
+                let packet = ws_request(
+                    seq + 1,
+                    branch,
+                    contact,
+                    Some(&authorization(&nonce(&challenge.response), None)),
+                    true,
+                );
+                let response = send_flow(server, &packet, flow, now).unwrap();
+                (packet, response)
+            };
+        let uri = "sip:client@same.invalid;transport=wss";
+        let other = "sip:client@rebound.invalid;transport=wss";
+        let (old, first) = register(&mut server, &a, 1, "out-a", &contact(uri, 1, 60), 0);
+        assert!(first.response.starts_with(b"SIP/2.0 200 "));
+        assert!(first.event.is_some());
+        let (_, second) = register(&mut server, &b, 3, "out-b", &contact(uri, 2, 60), 1);
+        assert!(second.response.starts_with(b"SIP/2.0 200 "));
+        let snapshot = server
+            .registrar
+            .snapshot(1, "sip:alice@sip.lab.invalid", None)
+            .unwrap();
+        assert_eq!(snapshot.bindings.len(), 2);
+        assert!(String::from_utf8_lossy(&second.response).contains("reg-id=2"));
+        assert!(!String::from_utf8_lossy(&second.response).contains("reg-id=1"));
+        let (_, rebound) = register(&mut server, &c, 5, "out-c", &contact(other, 1, 60), 2);
+        assert!(rebound.response.starts_with(b"SIP/2.0 200 "));
+        assert!(rebound.event.is_some());
+        assert!(!server.source_active_flow("sip:alice@sip.lab.invalid", uri, &a, 2));
+        assert!(server.source_active_flow("sip:alice@sip.lab.invalid", uri, &b, 2));
+        assert!(server.source_active_flow("sip:alice@sip.lab.invalid", other, &c, 2));
+        assert!(
+            send_flow(&mut server, &old, &a, 2)
+                .unwrap()
+                .response
+                .starts_with(b"SIP/2.0 403 ")
+        );
+        let (_, stale_remove) =
+            register(&mut server, &a, 7, "out-remove", &contact(other, 1, 0), 3);
+        assert!(stale_remove.response.starts_with(b"SIP/2.0 403 "));
+        assert!(stale_remove.event.is_none());
+        assert!(server.disconnect_flow(a.id, 3).unwrap().is_empty());
+        assert!(server.source_active_flow("sip:alice@sip.lab.invalid", other, &c, 3));
     }
     fn hash(s: &str) -> String {
         Sha256::digest(s.as_bytes())
