@@ -167,6 +167,27 @@ fn timed_out(error: &tungstenite::Error) -> bool {
     matches!(error, tungstenite::Error::Io(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut))
 }
 
+fn read_bridge_frame<R: Read + Write, O: Read + Write>(
+    receiving: &mut tungstenite::WebSocket<R>,
+    other: &mut tungstenite::WebSocket<O>,
+) -> tungstenite::Result<Option<Message>> {
+    match receiving.read()? {
+        Message::Close(_) => {
+            // Reading Close queues its reply. Flush once within the socket's write
+            // timeout, then close the other leg without relaying the peer's reason.
+            let _ = receiving.flush();
+            let _ = other.close(None);
+            Err(tungstenite::Error::ConnectionClosed)
+        }
+        Message::Ping(_) => {
+            receiving.flush()?;
+            Ok(None)
+        }
+        Message::Pong(_) => Ok(None),
+        frame => Ok(Some(frame)),
+    }
+}
+
 fn flow(
     stream: TcpStream,
     tls: Option<Arc<rustls::ServerConfig>>,
@@ -238,21 +259,16 @@ fn flow(
         }
         for client_side in [true, false] {
             let incoming = if client_side {
-                downstream.read()
+                read_bridge_frame(&mut downstream, &mut upstream)
             } else {
-                upstream.read()
+                read_bridge_frame(&mut upstream, &mut downstream)
             };
             let frame = match incoming {
-                Ok(frame) => frame,
+                Ok(Some(frame)) => frame,
+                Ok(None) => continue,
                 Err(ref e) if timed_out(e) => continue,
                 Err(_) => return,
             };
-            if matches!(frame, Message::Close(_)) {
-                return;
-            }
-            if matches!(frame, Message::Ping(_) | Message::Pong(_)) {
-                continue;
-            }
             let bytes = match &frame {
                 Message::Text(v) => v.as_bytes(),
                 Message::Binary(v) => v.as_ref(),
@@ -422,6 +438,91 @@ pub fn run(config_path: &Path, log: Logger) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn loopback_websockets() -> (
+        tungstenite::WebSocket<TcpStream>,
+        tungstenite::WebSocket<TcpStream>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = TcpStream::connect_timeout(&address, Duration::from_secs(1)).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        for stream in [&client, &server] {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+        }
+        let accept = thread::spawn(move || {
+            tungstenite::accept_with_config(server, Some(ws_config())).unwrap()
+        });
+        let (client, _) =
+            client_with_config(format!("ws://{address}/ws"), client, Some(ws_config())).unwrap();
+        (client, accept.join().unwrap())
+    }
+
+    #[test]
+    fn bridge_replies_to_close_and_closes_other_leg_without_relaying_reason() {
+        for client_closes in [true, false] {
+            let (mut client, mut downstream) = loopback_websockets();
+            let (mut upstream, mut server) = loopback_websockets();
+            let (initiator, receiving, other, opposite) = if client_closes {
+                (&mut client, &mut downstream, &mut upstream, &mut server)
+            } else {
+                (&mut server, &mut upstream, &mut downstream, &mut client)
+            };
+            let close = tungstenite::protocol::CloseFrame {
+                code: tungstenite::protocol::frame::coding::CloseCode::Normal,
+                reason: "private peer reason".into(),
+            };
+            initiator.close(Some(close.clone())).unwrap();
+            // A misbehaving peer pipelines SIP after Close. The bridge must
+            // terminate on the control frame without returning this text.
+            let sip = b"OPTIONS sip:sip.lab.invalid SIP/2.0\r\nContent-Length: 0\r\n\r\n";
+            let mut late_frame = vec![0x81, sip.len() as u8];
+            if client_closes {
+                let mask = [1, 2, 3, 4];
+                late_frame[1] |= 0x80;
+                late_frame.extend_from_slice(&mask);
+                late_frame.extend(sip.iter().enumerate().map(|(i, byte)| byte ^ mask[i % 4]));
+            } else {
+                late_frame.extend_from_slice(sip);
+            }
+            initiator.get_mut().write_all(&late_frame).unwrap();
+            assert!(matches!(
+                read_bridge_frame(receiving, other),
+                Err(tungstenite::Error::ConnectionClosed)
+            ));
+            assert_eq!(initiator.read().unwrap(), Message::Close(Some(close)));
+            assert_eq!(opposite.read().unwrap(), Message::Close(None));
+            assert!(!receiving.can_read());
+            assert!(!receiving.can_write());
+            assert!(!other.can_write());
+        }
+    }
+
+    #[test]
+    fn bridge_flushes_ping_reply_without_reading_or_forwarding_sip() {
+        for client_pings in [true, false] {
+            let (mut client, mut downstream) = loopback_websockets();
+            let (mut upstream, mut server) = loopback_websockets();
+            let (initiator, receiving, other, opposite) = if client_pings {
+                (&mut client, &mut downstream, &mut upstream, &mut server)
+            } else {
+                (&mut server, &mut upstream, &mut downstream, &mut client)
+            };
+            let payload = b"ping".to_vec().into();
+            initiator.send(Message::Ping(payload)).unwrap();
+            assert!(read_bridge_frame(receiving, other).unwrap().is_none());
+            assert_eq!(
+                initiator.read().unwrap(),
+                Message::Pong(b"ping".to_vec().into())
+            );
+            assert!(matches!(opposite.read(), Err(ref error) if timed_out(error)));
+        }
+    }
 
     #[test]
     fn handshake_requires_exact_path_origin_and_sip_protocol() {
