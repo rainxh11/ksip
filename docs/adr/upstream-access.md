@@ -125,9 +125,44 @@ For process replacement, verify the image and component together. An
 older host can ignore an extra component export. The access deployment
 must retain a matching host and guest for rollback.
 
-The interface covers a local mobile registration event. It does not
-provide durable wait recovery, guest-selected deadlines, rearming,
-multi-device selection or terminal callbacks.
+## A second registered mobile device
+
+A strict component may additionally export
+[`ksip:deferred/late-fork@0.1.0`](../../wit/deferred/policy.wit).
+The default and the base typed policy keep their single-device behavior.
+Enable the extension in the access fixture by building with both
+`KSIP_WS_DEFERRED=1` and `KSIP_WS_LATE_FORK=1`. The host validates
+the base and additional signatures at staging and rejects a live downgrade.
+To roll back to an earlier host, drain and replace the host and guest as
+a pair. Refresh the authorized credential snapshot before either startup.
+
+After a first WS or WSS branch commits, the same native owner retains
+its wait quota, original deadline, policy state and generation. It closes
+the push intent once. The owner immediately checks for an ordinary mobile
+registration that arrived during the first authorization. A different
+device advancing the AoR revision does not revoke an otherwise unchanged
+first binding. A replaced device revision, stale flow or expired Contact
+cannot use the old grant.
+
+For a newer, distinct mobile binding on the same tenant and AoR the
+owner selects the highest-ranked eligible INVITE Contact in the current
+registrar snapshot. The worker requires normal inbound authorization,
+typed registration resume and the explicit `authorize` callback. The
+guest sees a registration event without the Contact or socket. Each
+decision expires within two seconds and no later than the original wait.
+Immediately before commit the owner repeats selection and checks the
+same event, revision, flow and native transaction. A changed candidate
+needs new authorization. Denial, trap or timeout closes only the second
+opportunity. A native final or CANCEL invalidates pending work.
+
+The engine stages the second INVITE with its own Via and listener,
+then creates a parallel fork under the existing transaction. Either
+branch may answer. If both return 2xx the two dialogs retain their
+own tags and endpoint affinity through ACK and BYE. No third branch
+can be added. This profile relies on PBX-owned media. It does not expand
+an existing dispatcher or relay-managed fork, broadcast an initial wake
+to several offline devices, provide durable wait recovery or implement
+guest-selected deadlines, rearming or terminal callbacks.
 
 ## In-dialog requests
 
