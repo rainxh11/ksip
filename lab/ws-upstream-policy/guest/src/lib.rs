@@ -7,8 +7,18 @@ impl Guest for Fixture {
     }
     fn on_request(ctx: &Context) -> Result<Decision, HostError> {
         let m = ctx.request_metadata()?;
-        if m.method != "REGISTER"
-            || m.request_uri != "sip:local.sip"
+        let allowed_request = (m.method == "REGISTER" && m.request_uri == "sip:local.sip")
+            || (m.method == "INVITE"
+                && m.request_uri
+                    .strip_prefix("sip:")
+                    .and_then(|uri| uri.strip_suffix("@local.sip"))
+                    .is_some_and(|user| {
+                        !user.is_empty()
+                            && user
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+                    }));
+        if !allowed_request
             || !m.source_address.is_empty()
             || !m.listener.is_empty()
             || m.transaction_id.is_some()

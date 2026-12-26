@@ -1,7 +1,7 @@
-//! Bounded, fail-closed prior-ABI policy evaluation for WS registrations.
+//! Bounded, fail-closed prior-ABI policy evaluation for authenticated WS traffic.
 //! No SIP, network, or registrar effect is performed by this worker.
 use ksip_runtime::{Decision, Initialization, Metadata, Request, Runtime, Transport};
-use ksip_sip::{Message, StartLine};
+use ksip_sip::{Message, SipUri, StartLine};
 use std::{
     collections::HashSet,
     net::{IpAddr, SocketAddr},
@@ -22,7 +22,7 @@ pub struct Config {
     pub capacity: usize,
     pub domain: String,
     pub upstream: SocketAddr,
-    /// Explicit host grant for this one registration route.
+    /// Explicit host grant for the fixed upstream route.
     pub grant: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +43,8 @@ struct Job {
     id: u64,
     revision: u64,
     deadline: Instant,
+    method: &'static str,
+    uri: String,
 }
 struct ResultItem {
     completion: Completion,
@@ -51,7 +53,6 @@ struct ResultItem {
 struct Policy {
     runtime: Arc<Runtime>,
     initialization: Arc<Initialization>,
-    domain: String,
     target: String,
     grant: bool,
 }
@@ -104,7 +105,6 @@ impl PolicyWorker {
         let policy = Arc::new(Policy {
             runtime: config.runtime,
             initialization: config.initialization,
-            domain: domain.clone(),
             target: format!("sip:{}", config.upstream),
             grant: config.grant,
         });
@@ -121,7 +121,7 @@ impl PolicyWorker {
                 Arc::clone(&policy),
             );
             let handle = thread::Builder::new()
-                .name("ksip-register-policy".into())
+                .name("ksip-ws-policy".into())
                 .spawn(move || {
                     loop {
                         let job = match jobs.lock() {
@@ -134,7 +134,7 @@ impl PolicyWorker {
                         }
                         let allow = Instant::now() < job.deadline
                             && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                evaluate(&policy, job.revision)
+                                evaluate(&policy, &job)
                             }))
                             .unwrap_or(false)
                             && Instant::now() < job.deadline;
@@ -175,7 +175,8 @@ impl PolicyWorker {
             threads,
         })
     }
-    /// Submit an authenticated coordinator event. A failure must be denied by its owner.
+    /// Submit an authenticated registration or initial INVITE event. A failure must be denied by its owner.
+    /// INVITE routing identity is limited to a plain user at the configured domain.
     /// The deadline is monotonic and may be stricter than the coordinator deadline.
     pub fn submit(
         &self,
@@ -197,9 +198,30 @@ impl PolicyWorker {
         let StartLine::Request { method, uri } = request.start_line() else {
             return Err(SubmitError::Invalid);
         };
-        if method != "REGISTER" || !uri.eq_ignore_ascii_case(&format!("sip:{}", self.domain)) {
-            return Err(SubmitError::Invalid);
-        }
+        let (method, uri) = match method.as_str() {
+            "REGISTER" if uri.eq_ignore_ascii_case(&format!("sip:{}", self.domain)) => {
+                ("REGISTER", format!("sip:{}", self.domain))
+            }
+            "INVITE" => {
+                let parsed = SipUri::parse(uri).map_err(|_| SubmitError::Invalid)?;
+                let user = parsed.user.ok_or(SubmitError::Invalid)?;
+                if parsed.scheme != "sip"
+                    || !parsed.host.eq_ignore_ascii_case(&self.domain)
+                    || parsed.port.is_some()
+                    || parsed.query.is_some()
+                    || parsed.parameters().next().is_some()
+                    || user.is_empty()
+                    || user.len() > 128
+                    || !user
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.+".contains(&b))
+                {
+                    return Err(SubmitError::Invalid);
+                }
+                ("INVITE", format!("sip:{user}@{}", self.domain))
+            }
+            _ => return Err(SubmitError::Invalid),
+        };
         let mut pending = self.pending.try_lock().map_err(|_| SubmitError::Busy)?;
         if pending.contains(&id) {
             return Err(SubmitError::Duplicate);
@@ -212,6 +234,8 @@ impl PolicyWorker {
             id,
             revision,
             deadline,
+            method,
+            uri,
         };
         match self
             .sender
@@ -246,19 +270,19 @@ impl Drop for PolicyWorker {
         }
     }
 }
-fn evaluate(policy: &Policy, revision: u64) -> bool {
+fn evaluate(policy: &Policy, job: &Job) -> bool {
     if !policy.grant {
         return false;
     }
     let request = Request {
         metadata: Metadata {
-            method: "REGISTER".into(),
-            request_uri: format!("sip:{}", policy.domain),
+            method: job.method.into(),
+            request_uri: job.uri.clone(),
             source_address: String::new(),
             listener: String::new(),
             protocol: Transport::Ws,
             transaction_id: None,
-            revision,
+            revision: job.revision,
         },
         headers: vec![],
         body: vec![],
@@ -285,7 +309,7 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "requires the test component built by lab/ws-upstream-policy/run.sh"]
+    #[ignore = "requires the test component built by lab/ws-upstream-policy/build.sh"]
     fn real_component_policy_is_scoped_and_bounded() {
         let path = std::env::var_os("KSIP_WS_POLICY_COMPONENT").expect("component path required");
         let bytes = std::fs::read(path).unwrap();
@@ -358,13 +382,43 @@ mod tests {
             .unwrap();
         std::thread::sleep(Duration::from_millis(30));
         assert!(!output(&worker).allow);
+        let invite = message("INVITE", "sip:1002@local.sip");
+        worker.submit(6, 11, &invite, deadline()).unwrap();
+        assert_eq!(
+            output(&worker),
+            Completion {
+                id: 6,
+                revision: 11,
+                allow: true
+            }
+        );
+        for uri in [
+            "sip:1002@other.invalid",
+            "sip:1002@local.sip:5060",
+            "sip:1002@local.sip;transport=udp",
+            "sip:1002@local.sip?x=y",
+            "sip:local.sip",
+        ] {
+            assert_eq!(
+                worker.submit(7, 12, &message("INVITE", uri), deadline()),
+                Err(SubmitError::Invalid)
+            );
+        }
+        assert_eq!(
+            worker.submit(7, 12, &message("BYE", "sip:1002@local.sip"), deadline()),
+            Err(SubmitError::Invalid)
+        );
         let wrong_target =
             SocketAddr::new(target.ip(), if target.port() == 5091 { 5092 } else { 5091 });
         let denied = make(wrong_target, true);
         denied.submit(4, 9, &input, deadline()).unwrap();
         assert!(!output(&denied).allow);
+        denied.submit(8, 13, &invite, deadline()).unwrap();
+        assert!(!output(&denied).allow);
         let denied = make(target, false);
         denied.submit(5, 10, &input, deadline()).unwrap();
+        assert!(!output(&denied).allow);
+        denied.submit(9, 14, &invite, deadline()).unwrap();
         assert!(!output(&denied).allow);
     }
 }

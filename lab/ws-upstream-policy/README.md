@@ -1,7 +1,7 @@
-# WS upstream REGISTER policy fixture
+# WS upstream REGISTER and INVITE policy fixture
 
-This test-only 0.1 router accepts only sanitized `REGISTER sip:local.sip` metadata
-and proposes one fixed UDP PBX socket. It is not an SDK and does not send traffic.
+This test-only 0.1 router accepts sanitized `REGISTER sip:local.sip` and
+`INVITE sip:<user>@local.sip` metadata and proposes one fixed UDP PBX socket. It is not an SDK and does not send traffic.
 The builder validates that `KSIP_WS_POLICY_TARGET` is a private or loopback IP
 socket with a nonzero port; the default is `127.0.0.1:5090`. Set it explicitly
 to the isolated lab's PBX address. The policy worker must be configured with the
@@ -15,7 +15,8 @@ docker run --rm -v "$PWD:/work" -v ksip-registry:/cache/cargo -v ksip-admit-targ
 ```
 
 Use the same address for both variables. The fixture contains no credentials;
-the test supplies synthetic private headers and confirms they are not exposed.
+the test supplies synthetic private headers and a body, and confirms they are not exposed.
+INVITEs must already be authenticated by the native caller; the guest never sees SDP.
 This unit-level conformance test does not establish a live registration, a SIP
 send, durable recovery, or end-to-end WebSocket acceptance. The native
 coordinator must recheck revision, liveness and deadline before applying the
