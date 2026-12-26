@@ -2337,6 +2337,41 @@ fn media_profile_rejects_early_media_ack_sdp_and_renegotiation() {
     ));
 }
 
+#[test]
+fn rejected_late_answer_preserves_unavailable_ack_and_cached_failure() {
+    let mut e = engine();
+    assert!(e.enable_delayed_media());
+    let (_, _, fwd) = route(&mut e);
+    let upstream = addr("127.0.0.1:5070");
+    let unavailable = response(&fwd, 503, "Service Unavailable");
+    let initial = e.receive(unavailable.clone(), upstream, 11);
+    let failure = sent(&initial.actions[0]);
+    let ack = sent(&initial.actions[1]);
+    assert!(matches!(
+        failure.1.start_line(),
+        ksip_sip::StartLine::Response { status: 500, .. }
+    ));
+    assert!(
+        matches!(ack.1.start_line(), ksip_sip::StartLine::Request {method,..} if method=="ACK")
+    );
+    // A delayed-offer 2xx without SDP cannot establish the dialog.
+    assert!(
+        e.receive(response(&fwd, 200, "OK"), upstream, 12)
+            .actions
+            .is_empty()
+    );
+    let repeated = e.receive(unavailable, upstream, 13);
+    assert_eq!(repeated.actions.len(), 1);
+    assert_eq!(sent(&repeated.actions[0]), ack);
+    let replay = e.receive(invite(), addr("127.0.0.1:5061"), 14);
+    assert_eq!(sent(&replay.actions[0]), failure);
+    let valid = sdp_message(response(&fwd, 200, "OK"), &sdp_body("10.2.0.11", 14000));
+    let accepted = e.receive(valid, upstream, 15);
+    assert!(
+        matches!(accepted.actions.as_slice(), [Action::Media(work)] if work.phase == ksip_transaction::MediaPhase::Offer)
+    );
+}
+
 fn delayed_offer(e: &mut Engine) -> (Message, String, ksip_transaction::MediaWork) {
     assert!(e.enable_delayed_media());
     let (_, _, forwarded) = route(e);

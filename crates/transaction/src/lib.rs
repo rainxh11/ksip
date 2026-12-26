@@ -3069,9 +3069,6 @@ impl Engine {
             };
             message
         };
-        if previous_final == Some(503) && (200..300).contains(&status) {
-            tx.downstream_503 = None;
-        }
         if self.media_enabled
             && (tx.media_offered || tx.delayed.is_some())
             && tx.key.method == "INVITE"
@@ -3212,6 +3209,9 @@ impl Engine {
                 tx.server_retransmit = None;
                 tx.retransmit = None;
                 tx.revision = tx.revision.saturating_add(1);
+                // Preserve the previous failure until this answer has passed
+                // validation. A rejected late 2xx must not suppress another ACK.
+                tx.downstream_503 = None;
                 tx.last_status = Some(status);
                 tx.cached = None;
                 tx.deadline = now.saturating_add(if status < 200 { TIMER_C } else { LIFETIME });
@@ -3255,6 +3255,7 @@ impl Engine {
                 tx.media_to_tag = Some(to_tag.to_owned());
                 tx.retransmit = None;
                 tx.server_retransmit = None;
+                tx.downstream_503 = None;
                 tx.last_status = Some(status);
                 tx.cached = None;
                 tx.revision = tx.revision.saturating_add(1);
