@@ -4,11 +4,13 @@ compose="docker compose -p ksip-dispatch-health -f lab/dispatch-health/compose.y
 cleanup() { $compose down --volumes --remove-orphans || true; }
 trap cleanup EXIT INT TERM
 $compose build dns a b probe
-$compose up -d dns a b
+$compose up -d dns a
 $compose up -d ksip
 $compose run --rm --no-deps probe a
+$compose up -d b
 $compose stop a
 $compose run --rm --no-deps probe b
+$compose stop b
 $compose start a
 $compose run --rm --no-deps probe a
 $compose stop a b
