@@ -8,6 +8,7 @@ pub mod digest_retry;
 pub mod flow;
 mod fork;
 pub mod parking;
+pub mod parked_native;
 use fork::ForkGroup;
 
 const T1: u64 = 500;
