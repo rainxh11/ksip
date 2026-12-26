@@ -23,6 +23,43 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+- Orchestrator, clean `6330d2b` archive. Linux Docker Forge 0.2.2 formatting,
+  strict all-target Clippy and all-feature workspace tests exited 0, 500
+  passed and 11 ignored. The [access process lab](../lab/access-server/README.md)
+  passed 15/15 on the same archive with networking disabled. Native UPDATE
+  in `30f8a48` passed 110 transaction tests, including nine focused tests.
+  The host adapter in `165d8ed` passed 19 access and nine call-path tests.
+  Exact UPDATE duplicates returned the cached response, including on a
+  tagged early dialog. Altered requests did not receive a second delivery.
+  An initial WebSocket Contact with `ob` timed out on `596b1ab`. The
+  regression in `6330d2b` checks that the browser can omit that flag in a
+  subsequent reply after the narrowly scoped fix in `69aa5ec`.
+- Orchestrator, private VPS release `6330d2b`, `Invoke-KsipCalls.ps1 -Scenario all`.
+  Browser audio and all six Android scenarios passed again, exit 0. The
+  three PBX-origin re-INVITEs each received 100, 200 and ACK, with no 408.
+  The phone received the early UPDATE between 180 and 200 and returned 403.
+  Its SIP library requires a confirmed session. KSIP relayed that response
+  and Asterisk stopped retrying. The trace also contains 403 and 491 during
+  simultaneous BYEs. Asterisk reported zero active calls and channels after
+  the run. The app test pass does not establish successful UPDATE negotiation.
+- WebSocket interoperability. In that run, the listener saw 16 connections,
+  seven upgrades and nine invalid requests. The private Dart library's
+  custom transport lowercases an already encoded WebSocket key. A separate
+  Docker probe through the same tunnel upgraded 48/48 correctly encoded
+  requests. In a controlled set of lowercased keys, all 16 with valid
+  encoding upgraded and all 16 with invalid padding bits were closed.
+  The upstream Saylo checkout is unchanged. Subsequent Android runs use
+  the original case of the key in the ignored copy. Server validation
+  remains strict.
+- Accounting owner, `2980fa6` and `22d9335`. Docker Forge
+  `test -p ksip --lib outbox::` passed 17/17 with strict library Clippy.
+  A child exited after durable ledger commit but before producer
+  acknowledgment. Reopening and retrying the same event gave one record.
+  The [local consumer](adr/cdr-delivery.md) has a fixed capacity and
+  requires external reconciliation. Host wiring is a separate gate.
+
+## Earlier component and device checks
+
 - Host owner, [typed deployment lab](../lab/typed-conformance/README.md),
   `c15c48e` and `7adea67`. The clean `596b1ab` archive with the owned
   changes passed real Wasmtime and process tests, exit 0. Explicit grants

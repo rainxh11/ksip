@@ -12,15 +12,15 @@ The orchestrator's latest [replacement ledger](docs/replacement-progress.md)
 credits 26 of 32 source groups (81.25%) and 19 integrated groups (59.375%).
 The optional typed 0.2 profile passed its real-component and process gates
 for a single trusted UDP proxy. The existing 0.1 profile remains the default.
-The orchestrator's clean Docker Forge gate at `596b1ab` passed formatting,
-strict Clippy and 478 tests with 11 ignored, exit 0. Direct UDP registration
+The orchestrator's clean Docker Forge gate at `6330d2b` passed formatting,
+strict Clippy and 500 tests with 11 ignored, exit 0. Direct UDP registration
 recovery requires a trusted external generation. Staged relay edits,
 two-Asterisk drain and native RTPengine branch cleanup have separate live
 lab evidence. The private Saylo browser peers decoded audio in both
-directions. The Android suite at `596b1ab` passed all six scenarios in one
-run with zero active Asterisk calls afterward. The ledger records the
-private fixture changes, earlier intermittent reconnection failure, and
-open in-dialog signaling issues detected independently of the app tests.
+directions. Both `596b1ab` and `6330d2b` passed all six Android scenarios
+with zero active Asterisk calls afterward. The newer release completed
+all three observed PBX re-INVITEs. The ledger records the private fixture
+changes, invalid WebSocket key handling and client-side early UPDATE denial.
 
 ## Initial lab release (historical)
 
