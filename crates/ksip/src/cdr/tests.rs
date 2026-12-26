@@ -68,6 +68,93 @@ fn settings() -> Settings {
         batch: 8,
     }
 }
+
+fn open_result(dirs: &Dirs) -> io::Result<Accounting> {
+    Accounting::open(
+        &dirs.producer,
+        &dirs.consumer,
+        limits(8),
+        limits(8),
+        settings(),
+        1_000_000,
+    )
+}
+
+#[test]
+fn clean_shutdown_allows_restart_but_dirty_and_gap_require_reconciliation() {
+    let dirs = Dirs::new();
+    let mut accounting = dirs.open(8);
+    pump_until(&mut accounting, |a| {
+        a.health() == Health::Ready && a.driver.is_idle()
+    });
+    accounting.finish_clean().unwrap();
+    let mut accounting = open_result(&dirs).unwrap();
+    pump_until(&mut accounting, |a| a.health() == Health::Ready);
+    accounting.mark_gap();
+    assert!(accounting.finish_clean().is_err());
+    assert!(open_result(&dirs).is_err());
+}
+
+#[test]
+fn active_or_unresolved_calls_cannot_be_marked_clean() {
+    let dirs = Dirs::new();
+    let mut accounting = dirs.open(8);
+    pump_until(&mut accounting, |a| a.health() == Health::Ready);
+    accounting.reserve_transaction(7).unwrap();
+    assert!(accounting.finish_clean().is_err());
+    assert!(open_result(&dirs).is_err());
+}
+
+#[test]
+fn abrupt_process_exit_leaves_durable_run_fence() {
+    const CHILD: &str = "KSIP_CDR_CRASH_CHILD_DIR";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        let limit = limits(8);
+        let _accounting = Accounting::open(
+            &root.join("producer"),
+            &root.join("consumer"),
+            limit,
+            limit,
+            settings(),
+            1_000_000,
+        )
+        .unwrap();
+        std::process::exit(23);
+    }
+    let dirs = Dirs::new();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "cdr::tests::abrupt_process_exit_leaves_durable_run_fence",
+        ])
+        .env(CHILD, &dirs.root)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(23));
+    assert!(open_result(&dirs).is_err());
+}
+
+#[test]
+fn legacy_or_unsafe_run_marker_fails_closed() {
+    use std::os::unix::fs::symlink;
+    let legacy = Dirs::new();
+    fs::write(legacy.producer.join("cdr-outbox.lock"), b"").unwrap();
+    fs::set_permissions(
+        legacy.producer.join("cdr-outbox.lock"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert!(open_result(&legacy).is_err());
+    let legacy_without_lock = Dirs::new();
+    let snapshot = legacy_without_lock.producer.join("cdr-outbox.json");
+    fs::write(&snapshot, b"{\"version\":1,\"entries\":[]}").unwrap();
+    fs::set_permissions(&snapshot, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(open_result(&legacy_without_lock).is_err());
+    let unsafe_marker = Dirs::new();
+    symlink("missing", unsafe_marker.producer.join("cdr-run-state")).unwrap();
+    assert!(open_result(&unsafe_marker).is_err());
+}
 fn pump_until(a: &mut Accounting, predicate: impl Fn(&Accounting) -> bool) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {

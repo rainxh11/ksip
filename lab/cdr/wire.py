@@ -138,7 +138,25 @@ def probe():
     print("PASS duplicate INVITE/ACK/BYE, capacity 503, active BYE 200, two unique durable lifecycle records", flush=True)
 
 
+def probe_crash():
+    token = uuid.uuid4().hex
+    callid, branch = f"crash-{token}@lab.invalid", f"z9hG4bK-crash-{token}"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(SOURCE)
+        time.sleep(.5)
+        sock.sendto(request("INVITE", callid, branch), KSIP)
+        response = receive(sock, callid, 200, "INVITE")
+        to = field(response, "To")
+        contact = re.search(r"<(sip:[^>]+)>", field(response, "Contact")).group(1)
+        routes = "".join(f"Route: {v.strip()}\r\n" for v in reversed(fields(response, "Record-Route")))
+        sock.sendto(request("ACK", callid, branch + "-ack", to=to, uri=contact, routes=routes), KSIP)
+        assert ledger(1)[0]["kind"] == "dialog_confirmed"
+    print("PASS active dialog confirmed before simulated crash", flush=True)
+
+
 if sys.argv[1] == "upstream":
     upstream()
+elif sys.argv[1] == "crash":
+    probe_crash()
 else:
     probe()

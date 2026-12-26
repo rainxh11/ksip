@@ -11,6 +11,7 @@ docker run --rm --network none -v "$PWD:/workspace" -v ksip-registry:/cache/carg
 export CDR_COMPONENT="$PWD/artifacts/cdr-proxy.wasm"
 sha256sum "$CDR_COMPONENT"
 sh lab/cdr/run.sh
+sh lab/cdr/restart.sh
 ```
 
-The fixture uses two record credits, sends duplicate INVITE and ACK packets, checks that a new INVITE gets 503 while the first dialog is established, and then sends and duplicates BYE. It verifies two distinct durable event IDs, one shared opaque dialog ID, the synthetic tenant, duration, and a visible capacity health log. The upstream rejects a second call. This does not establish that a crash cannot lose an event or that any external billing operation is idempotent.
+The fixture uses two record credits, sends duplicate INVITE and ACK packets, checks that a new INVITE gets 503 while the first dialog is established, and then sends and duplicates BYE. It verifies two distinct durable event IDs, one shared opaque dialog ID, the synthetic tenant, duration, and a visible capacity health log. The upstream rejects a second call. The restart fixture verifies clean shutdown and restart, establishes a dialog, kills the process, and verifies that restart fails with a reconciliation message. This does not establish that a crash cannot lose an event or that any external billing operation is idempotent.

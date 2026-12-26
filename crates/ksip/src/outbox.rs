@@ -197,7 +197,7 @@ struct Storage {
 }
 
 // Linux process status is bounded and avoids spawning a subprocess or using unsafe code.
-fn effective_uid() -> io::Result<u32> {
+pub(crate) fn effective_uid() -> io::Result<u32> {
     let mut status = String::new();
     File::open("/proc/self/status")?
         .take(8193)
@@ -215,7 +215,7 @@ fn effective_uid() -> io::Result<u32> {
         .ok_or_else(|| io::Error::other("cannot inspect process identity"))
 }
 
-fn safe_file(path: &Path, directory_uid: u32, create: bool) -> io::Result<File> {
+pub(crate) fn safe_file(path: &Path, directory_uid: u32, create: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options
         .read(true)

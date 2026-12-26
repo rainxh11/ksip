@@ -1,4 +1,5 @@
 //! Host-only accounting coordinator for one native UDP proxy engine.
+mod run_state;
 use crate::outbox::{
     Cdr, Completion, Enqueue, Id, Kind, Limits,
     driver::{Driver, Error as DriverError, Recovery, Settings},
@@ -76,6 +77,7 @@ struct Active {
 /// Open and drop off the SIP loop. The owner serializes methods with its engine.
 pub struct Accounting {
     driver: Driver,
+    run_state: Option<run_state::RunState>,
     nonce: [u8; 16],
     origin_utc_us: u64,
     producer_slots: usize,
@@ -127,6 +129,23 @@ impl Accounting {
         if nonce == [0; 16] {
             return Err(io::Error::other("invalid CDR random source"));
         }
+        // Any pre-existing store artifact without a marker belongs to a legacy
+        // run, even if an operator previously removed its lock file.
+        let mut previously_initialized = false;
+        for path in [
+            producer.join("cdr-outbox.lock"),
+            producer.join("cdr-outbox.json"),
+            producer.join("cdr-outbox.tmp"),
+            consumer.join("cdr-ledger.lock"),
+            consumer.join("cdr-ledger.json"),
+            consumer.join("cdr-ledger.tmp"),
+        ] {
+            match std::fs::symlink_metadata(path) {
+                Ok(_) => previously_initialized = true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
         let (driver, recovered) = Driver::open_local_with_recovery(
             producer,
             consumer,
@@ -134,7 +153,8 @@ impl Accounting {
             consumer_limits,
             settings,
         )?;
-        Self::new(
+        let run_state = run_state::RunState::begin(producer, previously_initialized)?;
+        let mut accounting = Self::new(
             driver,
             recovered,
             producer_limits,
@@ -142,7 +162,9 @@ impl Accounting {
             origin_utc_us,
             nonce,
         )
-        .map_err(|_| io::Error::other("invalid CDR accounting limits"))
+        .map_err(|_| io::Error::other("invalid CDR accounting limits"))?;
+        accounting.run_state = Some(run_state);
+        Ok(accounting)
     }
     fn new(
         driver: Driver,
@@ -168,6 +190,7 @@ impl Accounting {
         }
         Ok(Self {
             driver,
+            run_state: None,
             nonce,
             origin_utc_us,
             producer_slots,
@@ -367,6 +390,22 @@ impl Accounting {
     }
     /// Bounded, no disk I/O. Call on each native loop turn even when unhealthy.
     pub fn service(&mut self, now_ms: u64) {
+        self.poll_completions();
+        let Some(now_us) = now_ms
+            .checked_mul(1000)
+            .and_then(|v| self.origin_utc_us.checked_add(v))
+            .filter(|v| *v <= MAX_UTC_MICROS)
+        else {
+            self.gap = true;
+            return;
+        };
+        match self.driver.tick(now_us) {
+            Ok(()) => {}
+            Err(DriverError::Busy) => self.delivery_fault = true,
+            Err(_) => self.gap = true,
+        }
+    }
+    fn poll_completions(&mut self) {
         for _ in 0..16 {
             let Some(completion) = self.driver.poll() else {
                 break;
@@ -416,19 +455,28 @@ impl Accounting {
                 }
             }
         }
-        let Some(now_us) = now_ms
-            .checked_mul(1000)
-            .and_then(|v| self.origin_utc_us.checked_add(v))
-            .filter(|v| *v <= MAX_UTC_MICROS)
-        else {
-            self.gap = true;
-            return;
-        };
-        match self.driver.tick(now_us) {
-            Ok(()) => {}
-            Err(DriverError::Busy) => self.delivery_fault = true,
-            Err(_) => self.gap = true,
+    }
+    /// Called after native processing stops, never on the SIP loop. A failure
+    /// leaves the durable dirty fence in place for offline reconciliation.
+    pub fn finish_clean(mut self) -> io::Result<()> {
+        self.poll_completions();
+        if self.gap
+            || self.starting
+            || self.delivery_fault
+            || !self.driver.is_idle()
+            || !self.outstanding.is_empty()
+            || !self.transactions.is_empty()
+            || !self.dialogs.is_empty()
+            || self.reserved != 0
+        {
+            return Err(io::Error::other("CDR run requires reconciliation"));
         }
+        self.run_state
+            .as_ref()
+            .ok_or_else(|| io::Error::other("CDR run marker unavailable"))?
+            .finish()?;
+        self.run_state = None;
+        Ok(())
     }
     pub fn health(&self) -> Health {
         if self.gap || self.driver.is_halted() {

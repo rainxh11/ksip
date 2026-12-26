@@ -259,4 +259,8 @@ impl Driver {
     pub fn is_halted(&self) -> bool {
         self.halted
     }
+    /// Whether no background command remains in flight; this performs no I/O.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.background.is_none() && !self.halted
+    }
 }

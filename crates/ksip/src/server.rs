@@ -446,7 +446,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             policy,
             origin,
         )
-        .map_err(|_| "CDR storage initialization failed")?;
+        .map_err(|error| format!("CDR storage initialization failed: {error}"))?;
         if !engine
             .as_mut()
             .is_some_and(|engine| engine.enable_dialog_events(2048))
@@ -2273,6 +2273,7 @@ fn ingress_loop(state: &mut LoopState) {
 fn shutdown(state: LoopState) {
     let LoopState {
         stopping,
+        cdr,
         #[cfg(feature = "browser-edge")]
         web,
         stream_servers,
@@ -2290,6 +2291,18 @@ fn shutdown(state: LoopState) {
         ..
     } = state;
     stopping.store(true, Ordering::Release);
+    if let Some(accounting) = cdr {
+        match accounting.finish_clean() {
+            Ok(()) => logger.emit(Level::Info, "SIP", None, "CDR run closed cleanly", &[]),
+            Err(_) => logger.emit(
+                Level::Error,
+                "SIP",
+                None,
+                "CDR reconciliation required before restart",
+                &[],
+            ),
+        }
+    }
     let c = admission.counters;
     logger.emit(
         Level::Info,
