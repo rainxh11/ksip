@@ -69,6 +69,85 @@ fn response(request: &Message, status: u16, reason: &str) -> Message {
         msg(&wire)
     }
 }
+
+#[test]
+fn early_cancel_wait_is_bounded_despite_provisionals_and_cancel_ok() {
+    let mut e = engine();
+    let (_, _, fwd) = route(&mut e);
+    let caller = addr("127.0.0.1:5061");
+    let upstream = addr("127.0.0.1:5070");
+    let early = e.receive(invite().derive_cancel().unwrap(), caller, 20);
+    assert_eq!(early.actions.len(), 1);
+    assert!(matches!(
+        sent(&early.actions[0]).1.start_line(),
+        ksip_sip::StartLine::Response { status: 200, .. }
+    ));
+    let provisional = e.receive(response(&fwd, 180, "Ringing"), upstream, 30);
+    assert_eq!(provisional.actions.len(), 2);
+    assert!(matches!(
+        sent(&provisional.actions[0]).1.start_line(),
+        ksip_sip::StartLine::Response { status: 180, .. }
+    ));
+    let cancel = sent(&provisional.actions[1]).1;
+    assert!(
+        matches!(cancel.start_line(), ksip_sip::StartLine::Request { method, .. } if method == "CANCEL")
+    );
+    e.receive(response(&cancel, 200, "OK"), upstream, 100);
+    e.receive(response(&fwd, 183, "Session Progress"), upstream, 20_000);
+    e.receive(response(&fwd, 180, "Ringing"), upstream, 32_029);
+    assert!(e.tick(32_029).iter().all(|a| !matches!(
+        sent(a).1.start_line(),
+        ksip_sip::StartLine::Response { status: 408, .. }
+    )));
+    assert!(e.tick(32_030).iter().any(|a| matches!(
+        sent(a).1.start_line(),
+        ksip_sip::StartLine::Response { status: 408, .. }
+    )));
+}
+
+#[test]
+fn timer_c_cancel_wait_is_not_extended_by_provisionals_or_cancel_ok() {
+    let mut e = engine();
+    let (_, _, fwd) = route(&mut e);
+    let upstream = addr("127.0.0.1:5070");
+    e.receive(response(&fwd, 180, "Ringing"), upstream, 20);
+    let actions = e.tick(181_020);
+    assert_eq!(actions.len(), 1);
+    let cancel = sent(&actions[0]).1;
+    assert!(
+        matches!(cancel.start_line(), ksip_sip::StartLine::Request { method, .. } if method == "CANCEL")
+    );
+    e.receive(response(&cancel, 200, "OK"), upstream, 181_021);
+    e.receive(response(&fwd, 183, "Session Progress"), upstream, 200_000);
+    e.receive(response(&fwd, 180, "Ringing"), upstream, 213_019);
+    assert!(e.tick(213_019).iter().all(|a| !matches!(
+        sent(a).1.start_line(),
+        ksip_sip::StartLine::Response { status: 408, .. }
+    )));
+    assert!(e.tick(213_020).iter().any(|a| matches!(
+        sent(a).1.start_line(),
+        ksip_sip::StartLine::Response { status: 408, .. }
+    )));
+}
+
+#[test]
+fn cancel_retransmission_expires_even_after_invite_finishes() {
+    let mut e = engine();
+    let (_, _, fwd) = route(&mut e);
+    let upstream = addr("127.0.0.1:5070");
+    e.receive(response(&fwd, 180, "Ringing"), upstream, 20);
+    let cancelled = e.receive(
+        invite().derive_cancel().unwrap(),
+        addr("127.0.0.1:5061"),
+        30,
+    );
+    assert!(cancelled.actions.iter().any(|a| matches!(sent(a).1.start_line(), ksip_sip::StartLine::Request { method, .. } if method == "CANCEL")));
+    let final_invite = e.receive(response(&fwd, 487, "Request Terminated"), upstream, 40);
+    assert!(final_invite.actions.iter().any(|a| matches!(sent(a).1.start_line(), ksip_sip::StartLine::Request { method, .. } if method == "ACK")));
+    assert!(e.tick(530).iter().any(|a| matches!(sent(a).1.start_line(), ksip_sip::StartLine::Request { method, .. } if method == "CANCEL")));
+    assert!(e.tick(32_030).iter().all(|a| !matches!(sent(a).1.start_line(), ksip_sip::StartLine::Request { method, .. } if method == "CANCEL")));
+    assert!(e.tick(40_000).iter().all(|a| !matches!(sent(a).1.start_line(), ksip_sip::StartLine::Request { method, .. } if method == "CANCEL")));
+}
 #[test]
 fn retransmission_is_suppressed_and_timeout_is_cached() {
     let mut e = engine();

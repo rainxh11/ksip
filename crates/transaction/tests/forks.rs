@@ -390,6 +390,70 @@ fn parallel_cancel_waits_for_each_branch_provisional() {
 }
 
 #[test]
+fn parallel_cancel_deadlines_start_independently_when_each_branch_is_cancelled() {
+    let mut e = engine();
+    let legs = begin(&mut e, "111", true);
+    let early = e.receive(invite("111").derive_cancel().unwrap(), ingress(), 2);
+    assert_eq!(statuses(&early.actions), vec![(ingress(), 200)]);
+    assert!(requests(&early.actions, "CANCEL").is_empty());
+
+    let first_provisional = e.receive(
+        response(&legs[0].1, 180, "Ringing", "a", "sip:111@a.invalid"),
+        legs[0].0,
+        10,
+    );
+    assert_eq!(statuses(&first_provisional.actions), vec![(ingress(), 180)]);
+    let first_cancel = requests(&first_provisional.actions, "CANCEL");
+    assert_eq!(first_cancel.len(), 1);
+    assert_eq!(first_cancel[0].0, legs[0].0);
+
+    let second_provisional = e.receive(
+        response(
+            &legs[1].1,
+            183,
+            "Session Progress",
+            "b",
+            "sip:111@b.invalid",
+        ),
+        legs[1].0,
+        10_010,
+    );
+    let second_cancel = requests(&second_provisional.actions, "CANCEL");
+    assert_eq!(second_cancel.len(), 1);
+    assert_eq!(second_cancel[0].0, legs[1].0);
+    e.receive(
+        response(&first_cancel[0].1, 200, "OK", "a", "sip:111@a.invalid"),
+        legs[0].0,
+        10_011,
+    );
+    e.receive(
+        response(&second_cancel[0].1, 200, "OK", "b", "sip:111@b.invalid"),
+        legs[1].0,
+        10_012,
+    );
+    e.receive(
+        response(
+            &legs[0].1,
+            183,
+            "Session Progress",
+            "a",
+            "sip:111@a.invalid",
+        ),
+        legs[0].0,
+        30_000,
+    );
+    e.receive(
+        response(&legs[1].1, 180, "Ringing", "b", "sip:111@b.invalid"),
+        legs[1].0,
+        32_009,
+    );
+    assert!(statuses(&e.tick(32_009)).is_empty());
+    assert!(statuses(&e.tick(32_010)).is_empty());
+    assert!(statuses(&e.tick(42_009)).is_empty());
+    assert_eq!(statuses(&e.tick(42_010)), vec![(ingress(), 408)]);
+}
+
+#[test]
 fn parallel_global_6xx_final_cancels_provisional_sibling() {
     let mut e = engine();
     let legs = begin(&mut e, "111", true);
