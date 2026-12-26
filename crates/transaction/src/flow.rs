@@ -52,6 +52,25 @@ impl Endpoint {
         }
     }
 
+    /// WSS peers may legitimately use the SIP WS Via token; the secure
+    /// connection identity remains the pinned WSS endpoint, never the header.
+    pub fn accepts_via(self, transport: &str) -> bool {
+        let expected = match self.via_transport() {
+            ksip_sip::ViaTransport::Udp => "UDP",
+            ksip_sip::ViaTransport::Tcp => "TCP",
+            ksip_sip::ViaTransport::Tls => "TLS",
+            ksip_sip::ViaTransport::Ws => "WS",
+            ksip_sip::ViaTransport::Wss => "WSS",
+        };
+        transport.eq_ignore_ascii_case(expected)
+            || matches!(
+                self,
+                Self::Reliable {
+                    transport: ReliableTransport::Wss,
+                    ..
+                }
+            ) && transport.eq_ignore_ascii_case("WS")
+    }
     pub fn via_transport(self) -> ksip_sip::ViaTransport {
         match self {
             Self::Udp(_) => ksip_sip::ViaTransport::Udp,

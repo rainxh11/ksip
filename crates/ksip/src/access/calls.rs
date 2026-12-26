@@ -75,6 +75,15 @@ pub struct PbxIngress<'a> {
     pub message: Message,
     pub target: Option<(Flow, &'a DeviceEvent)>,
 }
+/// The exposed alias must come from a correlated, host-issued 2xx Contact.
+pub struct DialogTarget<'a> {
+    pub now_ms: u64,
+    pub flow: NonZeroU64,
+    pub direction: Direction,
+    pub source: Endpoint,
+    pub message: &'a Message,
+    pub exposed_uri: &'a str,
+}
 pub struct RouteCompletion {
     pub times: Times,
     pub flow: NonZeroU64,
@@ -735,6 +744,27 @@ impl Owner {
                 || leg.engine.references_endpoint(endpoint(&leg.flow))
         });
         Ok(out)
+    }
+    /// Return only the native pinned target after exact, caller-validated alias
+    /// comparison and full endpoint/dialog/CSeq verification. No state is changed.
+    pub fn dialog_target(&self, request: DialogTarget<'_>) -> Option<String> {
+        if request.now_ms < self.last_ms || request.exposed_uri.len() > 2048 {
+            return None;
+        }
+        let leg = self.legs.get(&(request.flow, request.direction))?;
+        if !leg.flow.alive.load(Ordering::Acquire) {
+            return None;
+        }
+        if request.source != endpoint(&leg.flow) && request.source != Endpoint::Udp(self.config.pbx)
+        {
+            return None;
+        }
+        if !matches!(request.message.start_line(), StartLine::Request { uri, .. } if uri == request.exposed_uri)
+        {
+            return None;
+        }
+        leg.engine
+            .pinned_dialog_target(request.message, request.source, request.now_ms)
     }
     /// Stop dispatch to a dead flow. Existing native state is discarded; callers
     /// must treat remote dialog outcome as unknown, not fabricate a BYE.
@@ -1444,5 +1474,233 @@ mod tests {
         flow.alive.store(false, Ordering::Release);
         assert!(owner.tick(1000).unwrap().is_empty());
         assert!(owner.legs.is_empty());
+    }
+    #[test]
+    fn exposed_alias_resolves_only_exact_live_dialog_endpoint_and_sequence() {
+        let (mut owner, flow, event, mut devices, mut registrar) = setup();
+        let peer = "127.0.0.1:5060".parse().unwrap();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            Some(&event),
+            ws_invite(),
+            &mut devices,
+            &mut registrar,
+            1,
+        )
+        .unwrap();
+        let (tx, revision) = route(&actions);
+        let forwarded = send_pbx(
+            &complete(
+                &mut owner,
+                &flow,
+                tx,
+                revision,
+                &mut devices,
+                &mut registrar,
+                2,
+            )
+            .unwrap(),
+        );
+        let raw = String::from_utf8(forwarded.local_response(200, "OK").unwrap())
+            .unwrap()
+            .replace(
+                "Content-Length:",
+                "Contact: <sip:bob@pbx.invalid>\r\nContent-Length:",
+            );
+        let response = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        let tag = response
+            .transaction_fields()
+            .unwrap()
+            .to_tag
+            .unwrap()
+            .to_owned();
+        owner
+            .receive_pbx(
+                PbxIngress {
+                    times: times(3),
+                    peer,
+                    message: response,
+                    target: None,
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        let alias = "sip:bob@127.0.0.1:5062";
+        let ack = format!(
+            "ACK {alias} SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK-ack\r\nFrom: <sip:alice.blue@lab.invalid>;tag=from\r\nTo: <sip:bob@ws.invalid>;tag={tag}\r\nCall-ID: call-1\r\nCSeq: 1 ACK\r\nRoute: <sip:127.0.0.1:5062;lr>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+        );
+        let request = Message::parse_datagram(ack.as_bytes(), &ParseLimits::default()).unwrap();
+        fn lookup<'a>(
+            flow: NonZeroU64,
+            source: Endpoint,
+            request: &'a Message,
+            exposed_uri: &'a str,
+        ) -> DialogTarget<'a> {
+            DialogTarget {
+                now_ms: 4,
+                flow,
+                direction: Direction::WsToPbx,
+                source,
+                message: request,
+                exposed_uri,
+            }
+        }
+        assert_eq!(
+            owner
+                .dialog_target(lookup(flow.id, endpoint(&flow), &request, alias))
+                .as_deref(),
+            Some("sip:bob@pbx.invalid")
+        );
+        assert!(
+            owner
+                .dialog_target(lookup(
+                    flow.id,
+                    endpoint(&flow),
+                    &request,
+                    "sip:other@127.0.0.1:5062"
+                ))
+                .is_none()
+        );
+        let wrong = Endpoint::Reliable {
+            peer: flow.peer,
+            transport: ReliableTransport::Ws,
+            id: FlowId::new(78).unwrap(),
+        };
+        assert!(
+            owner
+                .dialog_target(lookup(flow.id, wrong, &request, alias))
+                .is_none()
+        );
+        let bad = Message::parse_datagram(
+            ack.replace("CSeq: 1 ACK", "CSeq: 2 ACK").as_bytes(),
+            &ParseLimits::default(),
+        )
+        .unwrap();
+        assert!(
+            owner
+                .dialog_target(lookup(flow.id, endpoint(&flow), &bad, alias))
+                .is_none()
+        );
+        let bad = Message::parse_datagram(
+            ack.replace("tag=from", "tag=wrong").as_bytes(),
+            &ParseLimits::default(),
+        )
+        .unwrap();
+        assert!(
+            owner
+                .dialog_target(lookup(flow.id, endpoint(&flow), &bad, alias))
+                .is_none()
+        );
+        let rewritten = Message::parse_datagram(
+            ack.replacen(alias, "sip:bob@pbx.invalid", 1).as_bytes(),
+            &ParseLimits::default(),
+        )
+        .unwrap();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            None,
+            rewritten,
+            &mut devices,
+            &mut registrar,
+            4,
+        )
+        .unwrap();
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a,Event::SendPbx{bytes,..} if bytes.starts_with(b"ACK ")))
+        );
+        let reverse_alias = "sip:alice@127.0.0.1:5062";
+        let bye = format!(
+            "BYE {reverse_alias} SIP/2.0\r\nVia: SIP/2.0/UDP 127.0.0.1:5060;branch=z9hG4bK-bye\r\nFrom: <sip:bob@ws.invalid>;tag={tag}\r\nTo: <sip:alice.blue@lab.invalid>;tag=from\r\nCall-ID: call-1\r\nCSeq: 2 BYE\r\nRoute: <sip:127.0.0.1:5062;lr>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+        );
+        let reverse = Message::parse_datagram(bye.as_bytes(), &ParseLimits::default()).unwrap();
+        let target = owner
+            .dialog_target(lookup(
+                flow.id,
+                Endpoint::Udp(peer),
+                &reverse,
+                reverse_alias,
+            ))
+            .unwrap();
+        assert_eq!(target, "sip:alice@client.invalid;transport=ws");
+        let reverse = Message::parse_datagram(
+            bye.replacen(reverse_alias, &target, 1).as_bytes(),
+            &ParseLimits::default(),
+        )
+        .unwrap();
+        let actions = owner
+            .receive_pbx(
+                PbxIngress {
+                    times: times(5),
+                    peer,
+                    message: reverse,
+                    target: None,
+                },
+                &mut Bindings {
+                    devices: &mut devices,
+                    registrar: &mut registrar,
+                },
+            )
+            .unwrap();
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a,Event::SendWs{bytes,..} if bytes.starts_with(b"BYE ")))
+        );
+    }
+    #[test]
+    fn secure_flow_accepts_ws_via_without_weakening_flow_identity() {
+        let (mut owner, mut flow, event, mut devices, mut registrar) = setup();
+        flow.secure = true;
+        let invite = ws_invite();
+        let actions = receive_ws(
+            &mut owner,
+            &flow,
+            Some(&event),
+            invite.clone(),
+            &mut devices,
+            &mut registrar,
+            1,
+        )
+        .unwrap();
+        assert!(actions.iter().any(|a| matches!(a, Event::Authorize { .. })));
+        let duplicate = receive_ws(
+            &mut owner,
+            &flow,
+            None,
+            invite,
+            &mut devices,
+            &mut registrar,
+            2,
+        )
+        .unwrap();
+        assert!(
+            !duplicate
+                .iter()
+                .any(|a| matches!(a, Event::Authorize { .. }))
+        );
+        let (mut other, plain, event, mut devices, mut registrar) = setup();
+        let raw = String::from_utf8(ws_invite().serialize())
+            .unwrap()
+            .replace("SIP/2.0/WS client.invalid", "SIP/2.0/WSS client.invalid");
+        let message = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
+        assert!(
+            receive_ws(
+                &mut other,
+                &plain,
+                Some(&event),
+                message,
+                &mut devices,
+                &mut registrar,
+                1
+            )
+            .is_err()
+        );
     }
 }

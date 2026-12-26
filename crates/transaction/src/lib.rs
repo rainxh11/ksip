@@ -4,6 +4,7 @@ use ksip_sip::{Message, ParseLimits, StartLine};
 use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
 pub mod deferred;
+mod dialog_target;
 pub mod digest_retry;
 pub mod flow;
 mod fork;
@@ -996,14 +997,7 @@ impl Engine {
         let Some(key) = Key::from(message) else {
             return false;
         };
-        let expected = match endpoint.via_transport() {
-            ksip_sip::ViaTransport::Udp => "UDP",
-            ksip_sip::ViaTransport::Tcp => "TCP",
-            ksip_sip::ViaTransport::Tls => "TLS",
-            ksip_sip::ViaTransport::Ws => "WS",
-            ksip_sip::ViaTransport::Wss => "WSS",
-        };
-        if key.transport != expected {
+        if !endpoint.accepts_via(&key.transport) {
             return false;
         }
         match message.start_line() {
@@ -1138,16 +1132,9 @@ impl Engine {
         if self.endpoint_for_peer(peer) != endpoint {
             return unhandled();
         }
-        let expected = match endpoint.via_transport() {
-            ksip_sip::ViaTransport::Udp => "UDP",
-            ksip_sip::ViaTransport::Tcp => "TCP",
-            ksip_sip::ViaTransport::Tls => "TLS",
-            ksip_sip::ViaTransport::Ws => "WS",
-            ksip_sip::ViaTransport::Wss => "WSS",
-        };
         if !message
             .transaction_fields()
-            .is_ok_and(|fields| fields.via.transport.eq_ignore_ascii_case(expected))
+            .is_ok_and(|fields| endpoint.accepts_via(fields.via.transport))
         {
             return unhandled();
         }
