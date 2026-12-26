@@ -17,7 +17,13 @@ world combined {
     export policy;
 }
 WIT
-for mode in allow deny deny-inbound trap-inbound typed-allow typed-deny typed-trap typed-oversize typed-schema typed-reject typed-registration-only; do
+for mode in allow deny deny-inbound trap-inbound typed-allow typed-deny typed-trap typed-oversize typed-schema typed-reject typed-registration-only typed-mismatch; do
+  # This last, deliberately incompatible guest exports the expected names
+  # but gives resume an extra result variant. Change only the temporary WIT.
+  if [ "$mode" = typed-mismatch ]; then
+    sed -i 's/enum resolution { append, deny }/enum resolution { append, deny, unknown }/' "$stage/wit/deferred/policy.wit"
+    grep -q 'deny, unknown' "$stage/wit/deferred/policy.wit"
+  fi
   case "$mode" in
     typed-*) manifest="$stage/lab/parking/generation-guest/Cargo.toml" ;;
     *) manifest=lab/parking/generation-guest/Cargo.toml ;;

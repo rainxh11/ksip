@@ -49,7 +49,7 @@ docker run --rm --network none \
       exec timeout 180 python3 -Bu lab/parking/typed_wire.py /cache/forge-target/debug/ksip \
         "$dir/typed-allow.wasm" "$dir/typed-deny.wasm" "$dir/typed-trap.wasm" \
         "$dir/typed-oversize.wasm" "$dir/typed-schema.wasm" "$dir/typed-reject.wasm" \
-        "$dir/allow.wasm" "$dir/typed-registration-only.wasm"
+        "$dir/allow.wasm" "$dir/typed-registration-only.wasm" "$dir/typed-mismatch.wasm"
     fi
     if [ "$KSIP_PARK_SUITE" = resume ]; then
       forge run --offline --locked -p ksip-runtime --bin failure_conformance -- \

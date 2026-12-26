@@ -1,7 +1,7 @@
 """Isolated real-process typed parking policy gate; run in Docker --network none.
 
 Arguments are the KSIP executable followed by typed allow, deny, trap,
-oversize, schema-mismatch, reject, legacy allow and registration-only components,
+oversize, schema-mismatch, reject, legacy allow, registration-only and bad-signature components,
 in that order. The allow fixture must validate its saved state on resume.
 Deny and trap must grant
 the initial request and fail only when the parked call is resumed.
@@ -33,6 +33,10 @@ def pinned_scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
     os.kill(process.pid, signal.SIGHUP)
     shared.wait_log(logpath, "Routing generation rejected", 1, process)
     print("PASS signed legacy downgrade rejected before typed resume", flush=True)
+    shared.sign(root, key, 1, 2, "typed-mismatch.wasm")
+    os.kill(process.pid, signal.SIGHUP)
+    shared.wait_log(logpath, "Routing generation rejected", 2, process)
+    print("PASS signed guest with an incompatible resume result rejected", flush=True)
     resume_wire.scenario(root, key, process, logpath, udp, ws_port, pbx, clients)
 
 
@@ -92,7 +96,7 @@ def wake_scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
 def main():
     names = ("typed-allow.wasm", "typed-deny.wasm", "typed-trap.wasm",
              "typed-oversize.wasm", "typed-schema.wasm", "typed-reject.wasm",
-             "legacy-allow.wasm", "typed-registration-only.wasm")
+             "legacy-allow.wasm", "typed-registration-only.wasm", "typed-mismatch.wasm")
     if len(sys.argv) != len(names) + 2:
         raise SystemExit("usage: typed_wire.py KSIP_BINARY " + " ".join(names))
     executable = sys.argv[1]
