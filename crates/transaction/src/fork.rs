@@ -6,6 +6,8 @@ pub(crate) struct ForkGroup {
     pub alternate: TransactionId,
     pub parallel: bool,
     pub alternate_started: bool,
+    pub redirect_user: Option<String>,
+    consumed_primary: bool,
     pub cancelled: bool,
     pub accepted: bool,
     pub complete: bool,
@@ -20,7 +22,8 @@ impl ForkGroup {
         self.primary == id || self.alternate == id
     }
     pub fn terminal(&self, id: TransactionId) -> bool {
-        self.candidates.iter().any(|(branch, _, _)| *branch == id)
+        (id == self.primary && self.consumed_primary)
+            || self.candidates.iter().any(|(branch, _, _)| *branch == id)
     }
     // RFC 3261 §16.7 steps 6 and 7. Prefer a global refusal, then the
     // lowest class. Within 4xx prefer responses that guide resubmission;
@@ -476,6 +479,8 @@ impl Engine {
             alternate: sibling_id,
             parallel: true,
             alternate_started: true,
+            redirect_user: None,
+            consumed_primary: false,
             cancelled: false,
             accepted: false,
             complete: false,
@@ -486,6 +491,36 @@ impl Engine {
             expires: now.saturating_add(2 * TIMER_C + 3 * LIFETIME),
         };
         (sibling, group)
+    }
+
+    pub(super) fn redirect_start(
+        &mut self,
+        id: TransactionId,
+        revision: u64,
+        uri: String,
+        now: u64,
+    ) -> Vec<Action> {
+        if self.forks.iter().any(|group| group.contains(id)) {
+            return vec![];
+        }
+        let user = self.transactions.iter().find(|tx| tx.id == id && tx.key.method == "INVITE").and_then(|tx| {
+            match tx.original.start_line() {
+                StartLine::Request { uri, .. } => user_for(uri, &self.config.domain, &[]),
+                _ => None,
+            }
+        }).map(str::to_owned);
+        let Some(user) = user else {
+            return self.complete_route(id, revision, RouteDecision::Reply {
+                status: 403, reason: "Forbidden".into(),
+            }, now);
+        };
+        let alternate = self.config.alternate;
+        let actions = self.fork_start(id, revision, uri, false, now);
+        if let (Some(group), Some(alternate)) = (self.forks.iter_mut().find(|g| g.primary == id), alternate) {
+            group.uri = format!("sip:{user}@{alternate}");
+            group.redirect_user = Some(user);
+        }
+        actions
     }
 
     pub(super) fn fork_start(
@@ -754,6 +789,8 @@ impl Engine {
             alternate: sibling_id,
             parallel,
             alternate_started: parallel,
+            redirect_user: None,
+            consumed_primary: false,
             cancelled: false,
             accepted: false,
             complete: false,
@@ -850,7 +887,7 @@ impl Engine {
             }) {
                 let response = actions.remove(position);
                 actions.extend(
-                    self.fork_response(id, 487, handled(vec![response]), now)
+                    self.fork_response(id, 487, handled(vec![response]), now, false)
                         .actions,
                 );
             }
@@ -877,7 +914,7 @@ impl Engine {
         }
         if let Some(response) = sibling_final {
             actions.extend(
-                self.fork_response(sibling, 487, handled(vec![response]), now)
+                self.fork_response(sibling, 487, handled(vec![response]), now, false)
                     .actions,
             );
         }
@@ -918,7 +955,7 @@ impl Engine {
         }
         if let Some(response) = other_final {
             actions.extend(
-                self.fork_response(other, 487, handled(vec![response]), now)
+                self.fork_response(other, 487, handled(vec![response]), now, false)
                     .actions,
             );
         }
@@ -929,6 +966,7 @@ impl Engine {
         status: u16,
         mut outcome: Outcome,
         now: u64,
+        redirect_authorized: bool,
     ) -> Outcome {
         let Some(index) = self.forks.iter().position(|g| g.contains(id)) else {
             return outcome;
@@ -994,7 +1032,27 @@ impl Engine {
         if self.forks[index].terminal(id) {
             return outcome;
         }
-        self.forks[index].candidates.push((id, status, bytes));
+        let redirect_mode = self.forks[index].redirect_user.is_some();
+        let consume_redirect = redirect_mode && id == self.forks[index].primary
+            && status == 302 && redirect_authorized
+            && !self.forks[index].cancelled && !self.forks[index].accepted
+            && !self.forks[index].complete && !self.forks[index].alternate_started;
+        if consume_redirect {
+            self.forks[index].consumed_primary = true;
+        } else if redirect_mode && (300..400).contains(&status) {
+            let (code, reason) = if self.forks[index].cancelled && id == self.forks[index].primary {
+                (487, "Request Terminated")
+            } else {
+                (502, "Bad Gateway")
+            };
+            let Some(local) = self.transactions.iter().find(|tx| tx.id == id)
+                .and_then(|tx| tx.original.local_response(code, reason).ok()) else {
+                return outcome;
+            };
+            self.forks[index].candidates.push((id, code, local));
+        } else {
+            self.forks[index].candidates.push((id, status, bytes));
+        }
         if let Some(tx) = self.transactions.iter_mut().find(|t| t.id == id) {
             tx.server_retransmit = None;
             tx.deadline = self.forks[index].expires;
@@ -1002,11 +1060,11 @@ impl Engine {
         if status >= 600 {
             self.cancel_other(index, id, now, &mut outcome.actions);
         }
-        if !self.forks[index].parallel
+        if consume_redirect || (!redirect_mode && !self.forks[index].parallel
             && id == self.forks[index].primary
             && status == 503
             && !self.forks[index].cancelled
-            && !self.forks[index].accepted
+            && !self.forks[index].accepted)
         {
             self.fork_launch_alternate(index, now, &mut outcome.actions);
         }

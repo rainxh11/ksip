@@ -225,6 +225,10 @@ pub enum RouteDecision {
         uri: String,
         parallel: bool,
     },
+    /// Follow only an authorized 302 to the configured alternate.
+    Redirect {
+        uri: String,
+    },
     Reply {
         status: u16,
         reason: String,
@@ -1290,7 +1294,7 @@ impl Engine {
                 && self.forks.iter().any(|group| group.contains(id))
             {
                 let mut actions = self
-                    .fork_response(id, status, handled(actions), now)
+                    .fork_response(id, status, handled(actions), now, false)
                     .actions;
                 self.ticket_fork_cleanups(&mut actions);
                 return actions;
@@ -1336,7 +1340,7 @@ impl Engine {
         {
             let response = actions.remove(position);
             actions.extend(
-                self.fork_response(id, 500, handled(vec![response]), now)
+                self.fork_response(id, 500, handled(vec![response]), now, false)
                     .actions,
             );
         }
@@ -1903,11 +1907,21 @@ impl Engine {
                     })
                     .map(|t| t.id);
                 let is_cancel = key.method == "CANCEL";
+                let redirect_authorized = branch_id.is_some_and(|id| {
+                    self.forks.iter().find(|group| group.primary == id).is_some_and(|group| {
+                        group.redirect_user.as_ref().is_some_and(|user| {
+                            status == 302 && self.transactions.iter()
+                                .find(|tx| tx.id == group.alternate)
+                                .and_then(|tx| tx.destination)
+                                .is_some_and(|alternate| message.authorizes_redirect(user, alternate))
+                        })
+                    })
+                });
                 let outcome = self.response(message, key, peer, now);
                 if is_cancel {
                     outcome
                 } else if let Some(id) = branch_id {
-                    self.fork_response(id, status, outcome, now)
+                    self.fork_response(id, status, outcome, now, redirect_authorized)
                 } else {
                     outcome
                 }
@@ -2699,6 +2713,9 @@ impl Engine {
             RouteDecision::Fork { uri, parallel } => {
                 return self.fork_start(id, revision, uri, parallel, now);
             }
+            RouteDecision::Redirect { uri } => {
+                return self.redirect_start(id, revision, uri, now);
+            }
             other => other,
         };
         let Some(tx) = self.transactions.iter_mut().find(|t| {
@@ -2846,9 +2863,15 @@ impl Engine {
             StartLine::Response { status, .. } => *status,
             _ => return unhandled(),
         };
+        let redirect_response = (300..400).contains(&status) && self.forks.iter().any(|group| {
+            group.redirect_user.is_some() && self.transactions.iter().any(|tx| {
+                group.contains(tx.id) && tx.destination == Some(peer) && tx.branch == key.branch
+            })
+        });
         if self.media_enabled
             && !message.body().is_empty()
             && status != 503
+            && !redirect_response
             && !(key.method == "INVITE"
                 && ((180..190).contains(&status) || (200..300).contains(&status)))
         {
@@ -3850,6 +3873,7 @@ impl Engine {
                         bytes,
                     }]),
                     now,
+                    false,
                 )
                 .actions,
             );
