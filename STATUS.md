@@ -13,8 +13,18 @@ integrated groups (96.875%). This counts the named lab profiles only.
 See the [ledger](docs/replacement-progress.md) for scope,
 owners, commands, exit codes and previous failures.
 
-- The Saylo lab runs `ksip:slots-d508e2b`. Keep `ksip:slots-d508e2b` and
-  `ksip:wake-4e05a8b` with the matching policy for rollback. A new wake
+- The Saylo lab runs `ksip:challenge-98ca22e`. Keep `ksip:challenge-98ca22e`
+  and `ksip:slots-d508e2b` with the matching policy for rollback. Parallel
+  forks now return the full authentication challenge set or a cached
+  502 when the set exceeds native limits. The prior image dropped a
+  challenge in the new SIPp test. The orchestrator verified 709 Rust
+  test executions, seven loopback fork cases and seven Compose checks
+  in Linux Docker. Browser audio, six Android cases and five media and
+  mute checks passed. Asterisk ended idle. An early UPDATE received
+  403 and the client logged SignalR errors. The strict Kamailio
+  comparison still matches 3/4.
+  See [release evidence](docs/replacement-progress.md#forked-authentication-challenges).
+- On `ksip:slots-d508e2b`, a new wake
   now requires space for the corresponding cancellation. The orchestrator
   verified 703 Rust test executions, nine push scenarios per guest, six
   offline audit cases, 60 access, topology and parking cases and twelve

@@ -23,6 +23,40 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+### Forked authentication challenges
+
+The [transaction decision](adr/transaction.md#forked-authentication-challenges)
+covers native response selection and challenge aggregation under P0.
+The parser owner added `0b5e648`. The engine test owner added `f9d0f5b`.
+The wire owner added `bfc02f7` and `d6cd135`. The orchestrator reviewed
+sizes, integrated the group cache and added real peer and SIPp checks in
+`ef18d56`, `98ca22e`, `6491b2b` and `c26b73d`. No WIT or policy changes.
+
+| Orchestrator verification in Linux Docker, 0xtlt Forge v0.2.2 | Result |
+|---|---|
+| `forge test --locked --offline -p ksip-transaction --lib fork_challenge_tests` against an archive of `a6cd2c2` with the new engine tests | Exit 101, all three regressions failed. Both the wire test and the new SIPp caller exited 1 on the old Alpine release with the proxy challenge missing. |
+| `forge test --offline --locked -p ksip-transaction -p ksip-sip --lib challenge` | An initial build after the archive test picked up a stale parser artifact and exited 101. Recompiling both crate roots passed all six focused tests. They overlap the ordinary test count. |
+| `forge fmt --all -- --check`, `forge clippy --locked --offline --workspace --all-features --all-targets -- -D warnings`, `forge test --offline --locked --workspace --all-features --quiet`, `forge build --offline --locked -p ksip --bin ksip --features browser-edge` | Exit 0, 693 ordinary tests. The ignored WS and access suite and the two RTPengine commands below passed 11, 2 and 3 tests respectively. Total 709 executions. |
+| `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:challenge-98ca22e .` | Exit 0. Non-root user 10001:10001, 40,467,802 bytes. Image `sha256:68b86ae8cd09bf0e50c9cad50b08b29d7731f0b65454bc3e0d142c841d826369`. |
+| [Two-peer wire check](../lab/faults/README.md#forked-challenge-wire-checks) with the extracted Alpine binary and Rust proxy guest | Exit 0, 7/7, including a read-only Docker run. Checked both response orders, 407 over 404, redirect and global refusal priority, repeated fields, byte overflow, ACKs and exact replay. |
+| [Fork Compose suite](../lab/faults/fork-compose.yml) with the new image and pinned probe | Exit 0, 7/7. SIPp received 401 with both exact challenges, sent ACK and reported one successful call. Both peers received their own matching ACK. The first scenario draft exited 1 because SIPp interpreted a numeric XML entity literally. Header-specific checks plus exact message-trace assertions passed. |
+| Existing wire suites with this binary and the access policy | Exit 0, 10 live forks, 10 late forks and 9 push cases. The UDP cancellation deadline script observed one 408 at 32.009 s, then ACK and late 487. |
+| [SIPp differential](../lab/reference/README.md) | Validator fixtures 23/23, Kamailio 6.0.1 and KSIP probes 5/5 each. CANCEL reconstruction and the provisional check passed with a 0.224 ms maximum relay delay. The strict comparison exited 1. Only KSIP relayed the 180 between CANCEL 200 and INVITE 487, leaving 3/4 matches. |
+
+The orchestrator verified idle Asterisk, switched only the Saylo edge and
+preserved `ksip:slots-d508e2b` and the identical policy for rollback.
+The unchanged private `Invoke-KsipCalls.ps1 -Scenario all` exited 0.
+Browser audio, all six headless Android cases and five bidirectional
+audio and mute checks passed. Both REFERs got 202. During attended
+transfer the client answered an early UPDATE with 403. Incoming and
+outgoing BYEs both received 200. There were 75 log lines matching
+SignalR errors. All 19 lab containers were running. The edge had zero
+restarts and no panic logged. Asterisk ended with zero calls and channels.
+
+This change does not attempt full redirect aggregation, automatic
+credential retries across destinations or a change to early CANCEL.
+The existing named lab group scores are unchanged.
+
 ### Cancellation capacity and offline audit
 
 At one free journal entry the previous image accepted a wake but had no
