@@ -121,6 +121,22 @@ impl Engine {
                 now,
             );
         }
+        let id_count = if self.media_enabled {
+            1 + fork_media_ownership::FORK_OPERATION_IDS
+        } else {
+            1
+        };
+        let Some(next_id) = self.next_id.checked_add(id_count) else {
+            return self.complete_route(
+                id,
+                revision,
+                RouteDecision::Reply {
+                    status: 503,
+                    reason: "Service Unavailable".into(),
+                },
+                now,
+            );
+        };
         let Some(primary) = self.transactions.iter().find(|t| {
             t.id == id
                 && t.revision == revision
@@ -193,7 +209,10 @@ impl Engine {
                 from_tag,
                 relay_branch: branch.clone(),
             };
-            if !self.fork_media_ownership.reserve_pair(first, second) {
+            if !self
+                .fork_media_ownership
+                .reserve_pair(first, second, sibling_id.0 + 1)
+            {
                 return self.complete_route(
                     id,
                     revision,
@@ -217,7 +236,7 @@ impl Engine {
             }
             return actions;
         }
-        self.next_id += 1;
+        self.next_id = next_id;
         let sibling = Transaction {
             id: sibling_id,
             generation,

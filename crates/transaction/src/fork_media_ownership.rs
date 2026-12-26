@@ -2,6 +2,8 @@
 use super::{MediaPhase, MediaWork, TransactionId};
 
 const MAX_TAGS: usize = 8;
+const IDS_PER_BRANCH: u64 = (MAX_TAGS as u64) * 2 + 1;
+pub(super) const FORK_OPERATION_IDS: u64 = IDS_PER_BRANCH * 2;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Branch {
@@ -30,6 +32,7 @@ struct Cleanup {
 
 struct Slot {
     branch: Branch,
+    operation_start: u64,
     sealed: bool,
     tags: Vec<String>,
     cleanups: Vec<Cleanup>,
@@ -69,7 +72,10 @@ impl Book {
     }
 
     /// Both branch credits are reserved atomically before either offer starts.
-    pub fn reserve_pair(&mut self, first: Branch, second: Branch) -> bool {
+    pub fn reserve_pair(&mut self, first: Branch, second: Branch, operation_start: u64) -> bool {
+        let Some(operation_end) = operation_start.checked_add(FORK_OPERATION_IDS) else {
+            return false;
+        };
         if self.slots.len().saturating_add(2) > self.capacity
             || first.parent == second.parent
             || first.relay_branch == second.relay_branch
@@ -82,11 +88,21 @@ impl Book {
             || !valid_atom(&first.from_tag)
             || !valid_atom(&first.relay_branch)
             || !valid_atom(&second.relay_branch)
+            || operation_start == 0
+            || (operation_start..operation_end).contains(&first.parent.0)
+            || (operation_start..operation_end).contains(&second.parent.0)
             || self.slots.iter().any(|slot| {
                 slot.branch.parent == first.parent
                     || slot.branch.parent == second.parent
                     || slot.branch.relay_branch == first.relay_branch
                     || slot.branch.relay_branch == second.relay_branch
+                    || (operation_start..operation_end).contains(&slot.branch.parent.0)
+                    || (slot.operation_start < operation_end
+                        && operation_start < slot.operation_start + IDS_PER_BRANCH)
+                    || (slot.operation_start..slot.operation_start + IDS_PER_BRANCH)
+                        .contains(&first.parent.0)
+                    || (slot.operation_start..slot.operation_start + IDS_PER_BRANCH)
+                        .contains(&second.parent.0)
             })
             || self
                 .slots
@@ -98,12 +114,14 @@ impl Book {
         }
         self.slots.push(Slot {
             branch: first,
+            operation_start,
             sealed: false,
             tags: Vec::new(),
             cleanups: Vec::new(),
         });
         self.slots.push(Slot {
             branch: second,
+            operation_start: operation_start + IDS_PER_BRANCH,
             sealed: false,
             tags: Vec::new(),
             cleanups: Vec::new(),
@@ -157,6 +175,40 @@ impl Book {
         true
     }
 
+    /// IDs are reserved from the Engine allocator before either offer starts.
+    pub fn answer_id(
+        &self,
+        parent: TransactionId,
+        generation: u64,
+        tag: &str,
+    ) -> Option<TransactionId> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| slot.branch.parent == parent && slot.branch.generation == generation)?;
+        let index = slot.tags.iter().position(|existing| existing == tag)?;
+        Some(TransactionId(slot.operation_start + index as u64))
+    }
+
+    pub fn cleanup_id(
+        &self,
+        parent: TransactionId,
+        generation: u64,
+        tag: Option<&str>,
+    ) -> Option<TransactionId> {
+        let slot = self
+            .slots
+            .iter()
+            .find(|slot| slot.branch.parent == parent && slot.branch.generation == generation)?;
+        let index = match tag {
+            Some(tag) => slot.tags.iter().position(|existing| existing == tag)?,
+            None => MAX_TAGS,
+        };
+        Some(TransactionId(
+            slot.operation_start + MAX_TAGS as u64 + index as u64,
+        ))
+    }
+
     /// Close the native late-response window; tags remain owned until deleted.
     pub fn seal(&mut self, parent: TransactionId, generation: u64) -> bool {
         let Some(slot) = self
@@ -195,6 +247,16 @@ impl Book {
         }) else {
             return false;
         };
+        let index = match &work.to_tag {
+            Some(tag) => match slot.tags.iter().position(|existing| existing == tag) {
+                Some(index) => index,
+                None => return false,
+            },
+            None => MAX_TAGS,
+        };
+        if work.id.0 != slot.operation_start + MAX_TAGS as u64 + index as u64 {
+            return false;
+        }
         if slot
             .cleanups
             .iter()
@@ -309,11 +371,12 @@ mod tests {
     #[test]
     fn reservations_are_atomic_bounded_and_scoped() {
         let mut book = Book::new(3);
-        assert!(!book.reserve_pair(branch(1, "a"), branch(1, "b")));
+        assert!(!book.reserve_pair(branch(1, "a"), branch(2, "b"), u64::MAX - 1));
+        assert!(!book.reserve_pair(branch(1, "a"), branch(1, "b"), 100));
         assert_eq!(book.len(), 0);
-        assert!(book.reserve_pair(branch(1, "a"), branch(2, "b")));
+        assert!(book.reserve_pair(branch(1, "a"), branch(2, "b"), 100));
         assert!(!book.rollback_pair(TransactionId(1), TransactionId(1), 1));
-        assert!(!book.reserve_pair(branch(3, "c"), branch(4, "d")));
+        assert!(!book.reserve_pair(branch(3, "c"), branch(4, "d"), 200));
         assert_eq!(book.len(), 2);
         assert!(!book.register_tag(TransactionId(2), 2, "x"));
         assert!(!book.register_tag(TransactionId(1), 1, "bad tag"));
@@ -321,18 +384,30 @@ mod tests {
             assert!(book.register_tag(TransactionId(1), 1, &format!("t{i}")));
         }
         assert!(!book.register_tag(TransactionId(1), 1, "overflow"));
-        assert!(!book.issue(TransactionId(2), work(10, "a", Some("t0"))));
+        assert!(!book.issue(TransactionId(2), work(108, "a", Some("t0"))));
         assert!(!book.issue(TransactionId(1), work(2, "a", Some("t0"))));
+        assert_eq!(
+            book.answer_id(TransactionId(1), 1, "t0"),
+            Some(TransactionId(100))
+        );
+        assert_eq!(
+            book.cleanup_id(TransactionId(1), 1, Some("t0")),
+            Some(TransactionId(108))
+        );
+        assert_eq!(
+            book.cleanup_id(TransactionId(1), 1, None),
+            Some(TransactionId(116))
+        );
     }
 
     #[test]
     fn rollback_only_removes_unexposed_pair() {
         let mut book = Book::new(4);
-        assert!(book.reserve_pair(branch(1, "a"), branch(2, "b")));
+        assert!(book.reserve_pair(branch(1, "a"), branch(2, "b"), 100));
         assert!(!book.rollback_pair(TransactionId(1), TransactionId(2), 2));
         assert!(book.rollback_pair(TransactionId(1), TransactionId(2), 1));
         assert_eq!(book.len(), 0);
-        assert!(book.reserve_pair(branch(3, "c"), branch(4, "d")));
+        assert!(book.reserve_pair(branch(3, "c"), branch(4, "d"), 100));
         assert!(book.register_tag(TransactionId(3), 1, "tag"));
         assert!(!book.rollback_pair(TransactionId(3), TransactionId(4), 1));
         assert_eq!(book.len(), 2);
@@ -340,12 +415,12 @@ mod tests {
     #[test]
     fn cleanup_requires_exact_work_and_pins_uncertain_effects() {
         let mut book = Book::new(4);
-        assert!(book.reserve_pair(branch(1, "a"), branch(2, "b")));
+        assert!(book.reserve_pair(branch(1, "a"), branch(2, "b"), 100));
         assert!(book.register_tag(TransactionId(1), 1, "one"));
-        assert!(!book.issue(TransactionId(1), work(10, "a", None)));
-        let ticket = work(11, "a", Some("one"));
+        assert!(!book.issue(TransactionId(1), work(116, "a", None)));
+        let ticket = work(108, "a", Some("one"));
         assert!(book.issue(TransactionId(1), ticket.clone()));
-        assert!(!book.reserve_pair(branch(11, "c"), branch(3, "d")));
+        assert!(!book.reserve_pair(branch(108, "c"), branch(3, "d"), 200));
         assert!(book.current(&ticket));
         let mut forged = ticket.clone();
         forged.relay_branch = "b".into();
@@ -353,24 +428,24 @@ mod tests {
         assert!(!book.finish(ticket.id, 2, 1, true));
         assert!(book.finish(ticket.id, 1, 1, false));
         assert!(!book.current(&ticket));
-        assert!(!book.issue(TransactionId(1), work(12, "a", Some("one"))));
+        assert!(!book.issue(TransactionId(1), work(109, "a", Some("one"))));
         assert!(book.seal(TransactionId(1), 1));
-        assert!(!book.issue(TransactionId(1), work(13, "a", None)));
+        assert!(!book.issue(TransactionId(1), work(116, "a", None)));
         assert!(!book.release(TransactionId(1), 1));
         assert_eq!(book.len(), 2);
     }
     #[test]
     fn branch_releases_only_after_tag_and_base_cleanup() {
         let mut book = Book::new(2);
-        assert!(book.reserve_pair(branch(1, "a"), branch(2, "b")));
+        assert!(book.reserve_pair(branch(1, "a"), branch(2, "b"), 100));
         assert!(book.register_tag(TransactionId(1), 1, "one"));
-        let tagged = work(10, "a", Some("one"));
+        let tagged = work(108, "a", Some("one"));
         assert!(book.issue(TransactionId(1), tagged.clone()));
         assert!(book.seal(TransactionId(1), 1));
         assert!(!book.register_tag(TransactionId(1), 1, "late"));
-        assert!(!book.issue(TransactionId(1), work(11, "a", None)));
+        assert!(!book.issue(TransactionId(1), work(116, "a", None)));
         assert!(book.finish(tagged.id, tagged.revision, tagged.generation, true));
-        let base = work(11, "a", None);
+        let base = work(116, "a", None);
         assert!(book.issue(TransactionId(1), base.clone()));
         assert!(book.finish(base.id, base.revision, base.generation, true));
         assert!(book.release(TransactionId(1), 1));

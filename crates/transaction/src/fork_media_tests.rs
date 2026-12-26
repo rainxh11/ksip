@@ -71,6 +71,40 @@ fn admitted_parallel_fork_reserves_group_before_staging_offers() {
     assert_eq!(offers.len(), 2);
     assert_ne!(offers[0].id, offers[1].id);
     assert_ne!(offers[0].relay_branch, offers[1].relay_branch);
+    assert!(
+        engine
+            .fork_media_ownership
+            .register_tag(offers[0].id, offers[0].generation, "tag")
+    );
+    assert!(
+        engine
+            .fork_media_ownership
+            .register_tag(offers[1].id, offers[1].generation, "tag")
+    );
+    let first_answer = engine
+        .fork_media_ownership
+        .answer_id(offers[0].id, offers[0].generation, "tag")
+        .unwrap();
+    let second_answer = engine
+        .fork_media_ownership
+        .answer_id(offers[1].id, offers[1].generation, "tag")
+        .unwrap();
+    let first_cleanup = engine
+        .fork_media_ownership
+        .cleanup_id(offers[0].id, offers[0].generation, None)
+        .unwrap();
+    let second_cleanup = engine
+        .fork_media_ownership
+        .cleanup_id(offers[1].id, offers[1].generation, None)
+        .unwrap();
+    assert_ne!(first_answer, second_answer);
+    assert_ne!(first_cleanup, second_cleanup);
+    assert!(
+        engine.next_id > first_answer.0
+            && engine.next_id > second_answer.0
+            && engine.next_id > first_cleanup.0
+            && engine.next_id > second_cleanup.0
+    );
     for offer in offers {
         assert!(engine.media_work_current(&offer, 1));
         let actions = engine.complete_media(
