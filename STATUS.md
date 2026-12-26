@@ -7,6 +7,46 @@ selected groups of laboratory checks across multiple releases. It did
 not measure the complete module catalog, every Saylo route or a single
 deployable release. There is no defensible whole-project percentage yet.
 
+### Routing SDK starters and local npm package, 2026-12-27
+
+Terra implemented the language SDKs and templates. The KSIP orchestrator
+integrated the component adapter, reviewed the generator and ran the
+[Docker checks](docs/routing-starters.md). Percentages cover only the
+synchronous starter tasks and their named local checks. Each row has equal
+weight. Production migration and full SDK feature parity are separate.
+
+| Area | Reviewed source | Local acceptance |
+|---|---:|---:|
+| TypeScript SDK and strict guest | 100% | 100% |
+| Dart SDK and strict guest | 100% | 100% |
+| Rust CLI, WASI launcher and npm package | 100% | 100% |
+| Standalone C#, Rust, Go, TypeScript and Dart starters | 100% | 100% |
+| **Total for these four tasks** | **100%** | **100%** |
+
+- Docker package build exited 0. Forge v0.2.2 formatting, four CLI unit
+  tests, Clippy with warnings denied and the locked WASI release build
+  passed. Offline npm checks covered the tarball, installed command, SDK
+  aliases, duplicate options, invalid SDKs, traversal, symlinks and overwrite
+  refusal. Use `npx --package=./path/to/package.tgz ksip-routing` with SDK
+  arguments. Passing the raw tarball as an executable failed.
+- Five generated Docker builds exited 0. C# passed 11 cases after a
+  transient NuGet download retry. Rust passed its policy test and Go passed
+  `go test ./policy`. TypeScript passed six Node tests. Dart analysis, policy
+  tests and the isolated JS bridge check passed. The final Go and C# builds
+  reused previously successful Docker layers.
+- In Linux Docker, `forge fmt --all -- --check`,
+  `forge clippy --locked -p ksip-runtime --bin starter_conformance -- -D warnings`
+  and `forge test --locked -p ksip-runtime` exited 0 with 24 runtime tests
+  passed. The locked checker build and all five generated Wasmtime checks
+  exited 0. C# uses the C# proxy profile. The other four use strict linking.
+  Dart originally exhausted fuel during initialization. The offline build
+  now snapshots guest startup, preserving the existing host limits.
+- No registry publication, SIP traffic, production changes or deployment
+  acceptance in this task. The package uses Node's experimental WASI API.
+  The TypeScript and Dart SDKs support request metadata and synchronous
+  decisions. Next gates for broader use include real network scenarios,
+  deferred operations and sustained latency and memory measurements.
+
 ### C# browser access profile, 2026-12-26
 
 The KSIP orchestrator reviewed the configuration and runtime changes and

@@ -18,6 +18,28 @@ Run the REST/database and timing profiles separately. Review the
 [security boundaries](docs/security-boundaries.md) and
 [release inventory](docs/release-inventory.md) before deployment.
 
+## Generate a routing project
+
+Build the local npm package from the repository root with Linux/amd64
+Docker and BuildKit. Use Node.js 20+ to run the bundled Rust generator.
+
+```sh
+docker build --target dev -t ksip-dev:0.2.2 .
+docker build -f tools/ksip-routing/Dockerfile --output type=local,dest=artifacts/ksip-routing .
+npx --yes --package=./artifacts/ksip-routing/ksip-routing-0.1.0.tgz ksip-routing --sdk csharp my-router
+cd my-router
+docker build --output type=local,dest=out .
+```
+
+Choose `csharp`, `rust`, `go`, `typescript` or `dart`. Each project contains
+the SDK source, WIT, tests and an editable policy. Its build exports
+`out/policy.wasm`. The starter only proposes a relay for one synthetic
+INVITE. Configure trusted ingress and an authorized destination in KSIP
+before forwarding real traffic. C# needs the restricted C# proxy profile.
+TypeScript and Dart embed QuickJS inside the guest and support synchronous
+request decisions. See the [CLI guide](tools/ksip-routing/README.md) and
+[component checks](docs/routing-starters.md).
+
 ## Run the isolated SIPp lab
 
 Use Linux x86-64 containers with Docker Compose and BuildKit. Run from the
@@ -67,8 +89,9 @@ docker run --rm -v "$PWD:/workspace" -v ksip-cache:/cache ksip-dev:0.2.2 \
 The runner rejects duplicate binaries and checks OPTIONS, an unknown method,
 an actual runtime trap, a successful new invocation after the trap, and a
 typed initialization error for each guest. The linker grants no WASI access.
-See the [Rust](sdks/rust/README.md), [Go](sdks/go/README.md) and
-[C#](sdks/csharp/README.md) SDK guides for their Docker checks and limitations.
+See the [Rust](sdks/rust/README.md), [Go](sdks/go/README.md),
+[C#](sdks/csharp/README.md), [TypeScript](sdks/typescript/README.md) and
+[Dart](sdks/dart/README.md) SDK guides for their Docker checks and limitations.
 
 For integrated scenarios, see the [two-registrar lab](lab/cluster-sip/README.md),
 [forked calls with RTPengine](lab/media-fork/README.md),
