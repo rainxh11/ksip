@@ -1,0 +1,26 @@
+services:
+  rtpengine:
+    build: {context: ../.., dockerfile: lab/media/Dockerfile.rtpengine}
+    image: ksip-rtp-flow:mr26.1.1.9
+    command:
+      - --foreground
+      - --log-stderr
+      - --table=-1
+      - --interface=172.30.94.12
+      - --listen-ng=172.30.94.12:2223
+      - --port-min=30000
+      - --port-max=30100
+      - --delete-delay=0
+      - --num-threads=2
+      - --media-num-threads=2
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    networks:
+      lab: {ipv4_address: 172.30.94.12}
+networks:
+  lab:
+    internal: true
+    ipam:
+      config: [{subnet: 172.30.94.0/24}]
