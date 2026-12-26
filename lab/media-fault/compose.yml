@@ -8,7 +8,7 @@ services:
     tmpfs: [/tmp]
     networks: {lab: {ipv4_address: 172.29.105.13}}
   ksip:
-    image: ${KSIP_MEDIA_FAULT_SERVER_IMAGE:-ksip:ack-85625ff}
+    image: ${KSIP_MEDIA_FAULT_SERVER_IMAGE:-ksip:ng-06141a5}
     command: ["--config", "/lab/server.toml"]
     environment: {NO_COLOR: "1"}
     read_only: true

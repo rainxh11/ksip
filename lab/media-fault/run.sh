@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
-KSIP_MEDIA_FAULT_SERVER_IMAGE=${KSIP_MEDIA_FAULT_SERVER_IMAGE:-ksip:ack-85625ff}
+KSIP_MEDIA_FAULT_SERVER_IMAGE=${KSIP_MEDIA_FAULT_SERVER_IMAGE:-ksip:ng-06141a5}
 KSIP_MEDIA_FAULT_COMPONENT=${KSIP_MEDIA_FAULT_COMPONENT:-$root/artifacts/proxy.wasm}
 export KSIP_MEDIA_FAULT_SERVER_IMAGE KSIP_MEDIA_FAULT_COMPONENT
 [ -f "$KSIP_MEDIA_FAULT_COMPONENT" ] || { echo 'validated proxy component missing' >&2; exit 2; }

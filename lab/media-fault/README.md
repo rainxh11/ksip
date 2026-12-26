@@ -21,8 +21,8 @@ KSIP_MEDIA_FAULT_COMPONENT="$PWD/artifacts/proxy.wasm" \
 sh lab/media-fault/run.sh
 ```
 
-The image override defaults to the earlier `ksip:ack-85625ff` candidate; set it
-explicitly to the packaged image under review. The component defaults to
+The default image is `ksip:ng-06141a5`. To test another build, set
+`KSIP_MEDIA_FAULT_SERVER_IMAGE` to its tag. The component defaults to
 `artifacts/proxy.wasm`. The runner also requires `ksip-dev:0.2.2` and
 `ksip-rtpengine:mr26.1.1.9`, using the existing pinned KSIP Dockerfiles. It does
 not build or pull images. The runner creates a random Compose project and a
