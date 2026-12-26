@@ -69,6 +69,8 @@ docker run --rm --network none \
         "$dir/typed-fork-allow.wasm"
       timeout 110 python3 -Bu lab/parking/push_outcome_wire.py /cache/forge-target/debug/ksip \
         "$dir/typed-live-allow.wasm"
+      timeout 110 python3 -Bu lab/parking/journal_capacity_wire.py /cache/forge-target/debug/ksip \
+        "$dir/typed-live-allow.wasm"
       timeout 210 python3 -Bu lab/parking/deferred_churn_wire.py /cache/forge-target/debug/ksip \
         "$dir/typed-fork-allow.wasm"
       exec timeout 180 python3 -Bu lab/parking/typed_wire.py /cache/forge-target/debug/ksip \

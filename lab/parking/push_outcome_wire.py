@@ -141,7 +141,7 @@ def scenario(mode, *, announce=True):
     return run
 
 
-def capacity_scenario(slots):
+def capacity_scenario(slots, *, limit=4096):
     def run(root, key, process, logpath, udp, ws_port, pbx, clients):
         journal = root / "push.journal"
         # Prove the offline operator tool honors the Rust owner's live lock.
@@ -151,7 +151,7 @@ def capacity_scenario(slots):
         assert result.returncode == 1 and not result.stdout
         assert result.stderr.strip() == b"Journal unavailable or invalid"
         before = journal.read_text().splitlines()
-        assert len(before) == len(set(before)) == 4096 - slots
+        assert len(before) == len(set(before)) == limit - slots
         assert before[-1].startswith("reg-")
         call_id = "capacity-" + secrets.token_hex(8) + "@parking.invalid"
         fingerprint = hashlib.sha256(call_id.encode()).hexdigest()
@@ -160,7 +160,7 @@ def capacity_scenario(slots):
         gate.Gateway.call_reply = staticmethod(lambda payload: ZERO)
         try:
             pbx.sendto(invite.encode(), address)
-            if slots == 2:
+            if slots >= 2:
                 ringing, _ = receive(pbx, gate.status_for(180, "INVITE", call_id), call_id, 480)
                 final, peer = receive(pbx, gate.status_for(480, "INVITE", call_id), call_id, 480)
                 assert base.fields(ringing, "To") == base.fields(final, "To")
@@ -169,13 +169,13 @@ def capacity_scenario(slots):
             else:
                 final, peer = receive(pbx, gate.status_for(503, "INVITE", call_id), call_id, 503)
             pbx.sendto(invite.encode(), address)
-            expected = 480 if slots == 2 else 503
+            expected = 480 if slots >= 2 else 503
             replay, source = receive(pbx, gate.status_for(expected, "INVITE", call_id), call_id, expected)
             assert replay == final and source == peer
             pbx.sendto(gate.pbx_non2xx_ack(invite, final).encode(), peer)
             time.sleep(.5)
             after = journal.read_text().splitlines()
-            if slots == 2:
+            if slots >= 2:
                 assert after == before + ["wake:" + fingerprint, "cancel:" + fingerprint]
                 assert len(gate.events("invite", call_id)) == 1
                 assert len(gate.events("cancel", call_id)) == 1
@@ -184,18 +184,23 @@ def capacity_scenario(slots):
                 assert not gate.events(), "dispatch despite insufficient journal capacity"
             assert len(after) == len(set(after))
             assert process.poll() is None
+            report = logpath.read_text()
+            for warning in ("Push journal at 95 percent", "Push journal cannot reserve another wake"):
+                lines = [line for line in report.splitlines() if warning in line]
+                assert len(lines) == 1 and f"limit={limit:,}" in lines[0].split(), warning
+                assert fingerprint not in lines[0]
             print(f"PASS journal capacity with {slots} slot(s) remaining", flush=True)
         finally:
             gate.Gateway.call_reply = None
     return run
 
 
-def competing_wake(root, key, process, logpath, udp, ws_port, pbx, clients):
+def competing_wake(root, key, process, logpath, udp, ws_port, pbx, clients, *, limit=4096):
     # A lost reply leaves one wake ID and one protected cancellation slot.
     # Two physical entries remain, but a second wake cannot have both.
     journal = root / "push.journal"
     before = journal.read_text().splitlines()
-    assert len(before) == 4093
+    assert len(before) == limit - 3
     address = (gate.HOST, udp)
     first, second = (secrets.token_hex(12) + "@parking.invalid" for _ in range(2))
     fingerprint = hashlib.sha256(first.encode()).hexdigest()
@@ -251,10 +256,12 @@ def journal_failure(root, key, process, logpath, udp, ws_port, pbx, clients):
         pbx.sendto(gate.pbx_non2xx_ack(invite, final).encode(), peer)
     assert not gate.events() and journal.read_bytes() == original
     assert process.poll() is None
+    shared.wait_log(logpath, "Push journal write failed", 1, process)
+    assert logpath.read_text().count("Push journal write failed") == 1
     print("PASS journal write failure and subsequent admission fail closed without dispatch", flush=True)
 
 
-def run_crash_recovery():
+def run_crash_recovery(*, initial_records=0, journal_max_ids=None):
     call_id = "restart-" + secrets.token_hex(8) + "@parking.invalid"
     branch = "z9hG4bK-" + secrets.token_hex(8)
     reservation = "wake:" + hashlib.sha256(call_id.encode()).hexdigest()
@@ -286,7 +293,8 @@ def run_crash_recovery():
     with gate.Gateway.lock:
         gate.Gateway.requests.clear()
         gate.Gateway.error = None
-    shared.main(before, ("allow.wasm",), after_crash=after)
+    shared.main(before, ("allow.wasm",), after_crash=after, initial_records=initial_records,
+                journal_max_ids=journal_max_ids)
 
 
 def run_failed_writer():

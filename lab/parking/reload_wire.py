@@ -121,18 +121,20 @@ def legacy_scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
 
 
 def main(scenario=legacy_scenario, components=("allow.wasm", "deny.wasm"), *,
-         after_crash=None, initial_records=0):
+         after_crash=None, initial_records=0, initial_ids=(), journal_max_ids=None):
     if not Path("/.dockerenv").is_file() or set(os.listdir("/sys/class/net")) != {"lo"}:
         raise SystemExit("run only inside Docker --network none")
     if len(sys.argv) != len(components) + 2:
         raise SystemExit("usage: " + sys.argv[0] + " KSIP_BINARY " + " ".join(components))
     with tempfile.TemporaryDirectory(prefix="ksip-park-reload-") as temporary:
         root = Path(temporary); root.chmod(0o700)
-        if initial_records:
-            assert 0 < initial_records <= 4096
+        if initial_records or initial_ids:
+            assert 0 <= initial_records and initial_records + len(initial_ids) <= 1048576
             journal = root / "push.journal"
             with journal.open("xb") as stream:
                 journal.chmod(0o600)
+                for reservation in initial_ids:
+                    stream.write(reservation.encode("ascii") + b"\n")
                 for i in range(initial_records):
                     stream.write(f"seed-{i:04d}\n".encode())
         (root / "router.wasm").write_bytes(Path(sys.argv[2]).read_bytes())
@@ -154,6 +156,7 @@ def main(scenario=legacy_scenario, components=("allow.wasm", "deny.wasm"), *,
         for thread in threads: thread.start()
         udp, ws_port = base.free_port(socket.SOCK_DGRAM), base.free_port()
         cfg = root / "server.toml"
+        journal_limit = "" if journal_max_ids is None else f"journal_max_ids={journal_max_ids}"
         cfg.write_text(f'''[server]
 listen='{gate.HOST}:{udp}'
 workers=1
@@ -193,6 +196,7 @@ trusted_isolated_network=true
 [access.push]
 parking_host='park.invalid'
 journal_path='{root / 'push.journal'}'
+{journal_limit}
 endpoint='{gate.HOST}:{gateway.server_port}'
 hmac_secret_ref='env:KSIP_TEST_PUSH'
 timeout_ms=2000
