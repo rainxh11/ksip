@@ -16,6 +16,7 @@ pub struct Job {
     message: Message,
     peer: SocketAddr,
     queued_at: Instant,
+    pending: Option<Pending>,
 }
 
 pub enum Ingress {
@@ -68,6 +69,7 @@ pub fn classify_message(message: Message, route_uri: &str, peer: SocketAddr) -> 
         message,
         peer,
         queued_at: Instant::now(),
+        pending: None,
     })
 }
 
@@ -80,6 +82,19 @@ pub struct Stats {
     pub expired: AtomicU64,
     pub completed: AtomicU64,
     pub send_errors: AtomicU64,
+    pending: AtomicU64,
+}
+struct Pending(Arc<Stats>);
+impl Pending {
+    fn new(stats: Arc<Stats>) -> Self {
+        stats.pending.fetch_add(1, Ordering::AcqRel);
+        Self(stats)
+    }
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.pending.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 fn send(socket: &UdpSocket, peer: SocketAddr, response: Option<Vec<u8>>, stats: &Stats) {
     if let Some(response) = response
@@ -149,7 +164,8 @@ impl WorkerPool {
         })
     }
     /// On overload, return a safe local 500 without executing the guest.
-    pub fn submit(&self, job: Job, socket: &UdpSocket) {
+    pub fn submit(&self, mut job: Job, socket: &UdpSocket) {
+        job.pending = Some(Pending::new(Arc::clone(&self.stats)));
         match self
             .sender
             .as_ref()
@@ -164,6 +180,9 @@ impl WorkerPool {
                 send(socket, job.peer, fallback(&job.message), &self.stats);
             }
         }
+    }
+    pub fn has_pending(&self) -> bool {
+        self.stats.pending.load(Ordering::Acquire) != 0
     }
 }
 impl Drop for WorkerPool {
@@ -343,6 +362,33 @@ mod tests {
         let (len, _) = client.recv_from(&mut data).unwrap();
         assert!(data[..len].starts_with(b"SIP/2.0 500 "));
         assert_eq!(stats.overloaded.load(Ordering::Relaxed), 1);
+        assert!(!pool.has_pending());
+    }
+    #[test]
+    fn pending_covers_queued_jobs_disconnect_and_unwind() {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let stats = Arc::new(Stats::default());
+        let pool = WorkerPool {
+            sender: Some(sender),
+            workers: vec![],
+            stats: Arc::clone(&stats),
+        };
+        pool.submit(routed("OPTIONS"), &socket);
+        assert!(pool.has_pending());
+        let job = receiver.recv().unwrap();
+        assert!(pool.has_pending());
+        drop(job);
+        assert!(!pool.has_pending());
+        drop(receiver);
+        pool.submit(routed("OPTIONS"), &socket);
+        assert!(!pool.has_pending());
+        let result = std::panic::catch_unwind(|| {
+            let _guard = Pending::new(Arc::clone(&stats));
+            panic!("synthetic worker failure");
+        });
+        assert!(result.is_err());
+        assert!(!pool.has_pending());
     }
     #[test]
     fn unsafe_guest_reply_and_action_are_rejected() {

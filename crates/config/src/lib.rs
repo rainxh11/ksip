@@ -57,6 +57,14 @@ pub struct Config {
     pub dispatcher: Option<DispatcherConfig>,
     /// Optional single-tenant synthetic CDR profile for the standalone UDP proxy.
     pub cdr: Option<CdrConfig>,
+    /// Opt-in standalone UDP maintenance drain.
+    pub maintenance: Option<MaintenanceConfig>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenanceConfig {
+    pub timeout_ms: u64,
 }
 
 #[derive(Clone, Deserialize)]
@@ -280,6 +288,7 @@ struct RawConfig {
     media_webrtc: Option<MediaWebRtc>,
     dispatcher: Option<DispatcherConfig>,
     cdr: Option<CdrConfig>,
+    maintenance: Option<MaintenanceConfig>,
 }
 
 fn valid_cdr_path(path: &Path) -> bool {
@@ -995,6 +1004,28 @@ impl Config {
         {
             return Err(ConfigError("invalid or incompatible CDR configuration"));
         }
+        if let Some(maintenance) = &raw.maintenance
+            && (raw.proxy.as_ref().is_none_or(|p| p.group.is_some())
+                || raw.access.is_some()
+                || raw.registrar.is_some()
+                || raw.stream.is_some()
+                || raw.outbound.is_some()
+                || raw.websocket.is_some()
+                || raw.reload.is_some()
+                || raw.services.is_some()
+                || raw.media.is_some()
+                || raw.media_webrtc.is_some()
+                || raw.dispatcher.is_some()
+                || raw.cdr.is_some()
+                || raw.routing.allow_edits
+                || csharp_clock
+                || scoped_grants.is_some()
+                || !(100..=300_000).contains(&maintenance.timeout_ms))
+        {
+            return Err(ConfigError(
+                "invalid or incompatible maintenance configuration",
+            ));
+        }
         if raw.registrar.is_some() && (raw.proxy.is_some() || csharp_clock) {
             return Err(ConfigError("incompatible registrar configuration"));
         }
@@ -1255,6 +1286,7 @@ impl Config {
                 media_webrtc,
                 dispatcher: raw.dispatcher,
                 cdr: raw.cdr,
+                maintenance: raw.maintenance,
             })
         }
     }

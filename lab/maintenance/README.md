@@ -1,0 +1,5 @@
+# Synthetic UDP maintenance drain
+
+Build the server and proxy-lab component from the same source revision using the Forge and pinned SDK commands in `lab/cdr/README.md`, then set `MAINTENANCE_COMPONENT` to the absolute path of the validated component and run `sh lab/maintenance/run.sh` from the repository root. It reuses the existing `ksip-admit-target` volume and requires `ksip-dev:0.2.2`; the temporary lab volume and internal 172.29.97.0/24 network are removed on exit. The subnet must be free. No host port or external service is used.
+
+The fixture first sends SIGTERM to an idle proxy and checks for clean exit. It then tests a confirmed dialog and a held INVITE during drain: readiness is 503, an existing INVITE retransmission succeeds, a new trusted INVITE gets 503, an untrusted sender gets no response, CANCEL/487/ACK and established BYE complete, and the short deadline produces a nonzero exit with an uncertainty log. Finally it repeats the active scenario with a longer deadline and waits through the native SIP retention period for a clean exit. The final case takes at least 32 seconds. It is synthetic protocol coverage, not Asterisk or production acceptance.

@@ -1,0 +1,44 @@
+services:
+  init:
+    image: ksip-dev:0.2.2
+    entrypoint: ["sh", "-c", "mkdir -p /lab-bin && cp /cache/forge-target/p1-admin/debug/ksip /lab-bin/ksip && chmod 755 /lab-bin /lab-bin/ksip"]
+    volumes: ["bin:/lab-bin", "ksip-admit-target:/cache/forge-target:ro"]
+  ksip:
+    image: ksip-dev:0.2.2
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    entrypoint: ["/lab-bin/ksip"]
+    command: ["--config", "/lab/server.toml"]
+    environment: {NO_COLOR: "1"}
+    volumes:
+      - "bin:/lab-bin:ro"
+      - "${MAINTENANCE_CONFIG:-./server.toml}:/lab/server.toml:ro"
+      - "${MAINTENANCE_COMPONENT:-../../artifacts/proxy.wasm}:/lab/router.wasm:ro"
+    networks: {lab: {ipv4_address: 172.29.97.10}}
+    depends_on: {init: {condition: service_completed_successfully}}
+  upstream:
+    image: ksip-dev:0.2.2
+    user: "10001:10001"
+    entrypoint: ["python3", "/lab/wire.py", "upstream"]
+    volumes: ["./wire.py:/lab/wire.py:ro"]
+    networks: {lab: {ipv4_address: 172.29.97.11}}
+  probe:
+    image: ksip-dev:0.2.2
+    user: "10001:10001"
+    entrypoint: ["python3", "/lab/wire.py", "probe"]
+    volumes: ["./wire.py:/lab/wire.py:ro"]
+    networks: {lab: {ipv4_address: 172.29.97.20}}
+  intruder:
+    image: ksip-dev:0.2.2
+    user: "10001:10001"
+    entrypoint: ["python3", "/lab/wire.py", "intruder"]
+    volumes: ["./wire.py:/lab/wire.py:ro"]
+    networks: {lab: {ipv4_address: 172.29.97.21}}
+volumes:
+  ksip-admit-target: {external: true}
+  bin: {}
+networks:
+  lab:
+    internal: true
+    ipam: {config: [{subnet: 172.29.97.0/24}]}

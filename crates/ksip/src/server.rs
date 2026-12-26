@@ -1,3 +1,5 @@
+mod maintenance;
+
 use ksip::{
     Metrics, Outcome,
     app::{self, Ingress, WorkerPool},
@@ -60,6 +62,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if listen.is_some() && config.as_ref().is_some_and(|c| c.cdr.is_some()) {
         return Err("CDR profile forbids listener overrides".into());
     }
+    if listen.is_some() && config.as_ref().is_some_and(|c| c.maintenance.is_some()) {
+        return Err("maintenance profile forbids listener overrides".into());
+    }
     #[cfg(not(feature = "browser-edge"))]
     if config.as_ref().is_some_and(|c| c.websocket.is_some()) {
         return Err("native websocket listeners require browser-edge".into());
@@ -79,6 +84,10 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "dns-pin")]
     if dns_pin.is_some() && config.as_ref().is_some_and(|c| c.cdr.is_some()) {
         return Err("CDR profile cannot be combined with --dns-pin".into());
+    }
+    #[cfg(feature = "dns-pin")]
+    if dns_pin.is_some() && config.as_ref().is_some_and(|c| c.maintenance.is_some()) {
+        return Err("maintenance profile cannot be combined with --dns-pin".into());
     }
     #[cfg(feature = "dns-pin")]
     if dns_pin.is_some() && config.as_ref().is_some_and(|c| c.scoped_grants.is_some()) {
@@ -149,7 +158,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .map(|(address, target)| resolve_upstream(config.as_ref(), address, target, &logger))
         .transpose()?;
     let stopping = Arc::new(AtomicBool::new(false));
-    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stopping))?;
+    let drain_requested = Arc::new(AtomicBool::new(false));
+    let maintenance = config
+        .as_ref()
+        .and_then(|c| c.maintenance)
+        .map(|c| maintenance::Maintenance::new(Duration::from_millis(c.timeout_ms)));
+    let term = if maintenance.is_some() {
+        &drain_requested
+    } else {
+        &stopping
+    };
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(term))?;
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stopping))?;
     #[cfg(feature = "browser-edge")]
     if let (Some(config), Some(path), Some((runtime, initialization))) = (
@@ -512,6 +531,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         dispatch_reservations: HashMap::new(),
         cdr,
         last_cdr_health: None,
+        maintenance,
+        drain_requested,
+        drain_timed_out: false,
         config,
         stopping,
         socket,
@@ -544,9 +566,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     ingress_loop(&mut state);
     let storage_failed = state.durability.as_ref().is_some_and(|d| d.failed);
+    let drain_timed_out = state.drain_timed_out;
     shutdown(state);
     if storage_failed {
         Err("registrar storage failed".into())
+    } else if drain_timed_out {
+        Err("maintenance drain timed out with uncertain work".into())
     } else {
         Ok(())
     }
@@ -712,6 +737,9 @@ struct LoopState {
     dispatch_reservations: HashMap<ksip_transaction::TransactionId, u64>,
     cdr: Option<ksip::cdr::Accounting>,
     last_cdr_health: Option<ksip::cdr::Health>,
+    maintenance: Option<maintenance::Maintenance>,
+    drain_requested: Arc<AtomicBool>,
+    drain_timed_out: bool,
     config: Option<ksip_config::Config>,
     stopping: Arc<AtomicBool>,
     socket: UdpSocket,
@@ -1798,6 +1826,55 @@ fn service_streams(state: &mut LoopState) {
     }
 }
 
+fn service_maintenance(state: &mut LoopState) -> bool {
+    let Some(maintenance) = state.maintenance.as_mut() else {
+        return false;
+    };
+    let now = Instant::now();
+    if state.drain_requested.load(Ordering::Acquire) && !maintenance.draining() {
+        maintenance.begin(now);
+        state.logger.emit(
+            Level::Info,
+            "SIP",
+            None,
+            "Maintenance draining; readiness unavailable",
+            &[],
+        );
+    }
+    if !maintenance.draining() {
+        return false;
+    }
+    let native_idle = state
+        .engine
+        .as_ref()
+        .is_some_and(|engine| engine.quiescence_snapshot().is_quiescent());
+    let proxy_idle = state
+        .proxy_workers
+        .as_ref()
+        .is_some_and(|workers| !workers.has_pending());
+    let app_idle = state.pool.as_ref().is_none_or(|pool| !pool.has_pending());
+    match maintenance.poll(now, native_idle && proxy_idle && app_idle) {
+        maintenance::Decision::Serving | maintenance::Decision::Draining => false,
+        maintenance::Decision::Complete => {
+            state
+                .logger
+                .emit(Level::Info, "SIP", None, "Maintenance drain completed", &[]);
+            true
+        }
+        maintenance::Decision::TimedOut => {
+            state.drain_timed_out = true;
+            state.logger.emit(
+                Level::Warn,
+                "SIP",
+                None,
+                "Maintenance drain timed out; remaining work uncertain",
+                &[],
+            );
+            true
+        }
+    }
+}
+
 fn ingress_loop(state: &mut LoopState) {
     let mut buffer = [0_u8; 65535];
     let limits = ParseLimits::default();
@@ -1826,7 +1903,7 @@ fn ingress_loop(state: &mut LoopState) {
         service_worker_completions(state);
         service_cdr(state);
         service_durability(state);
-        if state.stopping.load(Ordering::Acquire) {
+        if state.stopping.load(Ordering::Acquire) || service_maintenance(state) {
             break;
         }
         service_outbound(state);
@@ -1835,6 +1912,9 @@ fn ingress_loop(state: &mut LoopState) {
         service_web(state);
         let received = state.socket.recv_from(&mut buffer);
         service_reload(state);
+        if service_maintenance(state) {
+            break;
+        }
         let LoopState {
             config,
             stopping,
@@ -1851,6 +1931,8 @@ fn ingress_loop(state: &mut LoopState) {
             registrar,
             durability,
             cdr,
+            maintenance,
+            drain_requested,
             logger,
             clock_start,
             registrar_received,
@@ -1912,6 +1994,24 @@ fn ingress_loop(state: &mut LoopState) {
                                 ("correlated_limited", c.correlated_limited.into()),
                             ],
                         );
+                    }
+                    continue;
+                }
+                if maintenance
+                    .as_ref()
+                    .is_some_and(|m| m.draining() || drain_requested.load(Ordering::Acquire))
+                    && !correlated
+                {
+                    if let Ok(message) = parsed.as_ref()
+                        && config
+                            .as_ref()
+                            .and_then(|c| c.proxy.as_ref())
+                            .is_some_and(|p| peer == p.trusted_ingress)
+                        && matches!(message.start_line(), ksip_sip::StartLine::Request { method, .. } if method != "ACK")
+                        && let Ok(response) = message.local_response(503, "Service Unavailable")
+                        && socket.send_to(&response, peer).is_err()
+                    {
+                        *proxy_send_errors = proxy_send_errors.saturating_add(1);
                     }
                     continue;
                 }
