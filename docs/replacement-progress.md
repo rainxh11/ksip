@@ -23,6 +23,29 @@ P5 specialist services require a deployment-specific review before inclusion.
 
 ## Evidence and boundaries
 
+- Saylo orchestrator, `6895c92`. Local and VPS image IDs matched
+  `sha256:672aeccc5442cc8de1e3e20c91daac7914ea6698a977ccf241e1fa49395b120e`
+  (UID/GID 10001). With zero active PBX channels or calls, refreshed
+  the short-lived credential snapshot and recreated only the edge,
+  retaining the previous image for rollback. The ignored Saylo copy ran
+  `Invoke-KsipCalls.ps1 -Scenario all` against the VPS with a headless
+  Android emulator, exit 0. Browser audio passed. All six Android cases
+  passed, covering attended and unattended transfer, wake and foreground
+  accept and decline. Bidirectional audio and mute passed on both
+  attended legs. The phone initiated two BYEs during transfer and
+  received two 200s. It also returned 403 to a concurrent incoming BYE.
+  The copied Dart client's BYE handler rejects requests in unsupported
+  session states. The trace does not identify the exact internal state.
+  No client behavior was changed to hide this result. The run ended
+  with zero active Asterisk channels and calls, zero edge restarts and
+  no panic in the edge log. Client logs still showed intermittent
+  SignalR and avatar request failures. The scope is call acceptance.
+- Orchestrator `6a278a9`. Extended the crossed-BYE test to assert one
+  confirmation and one matching end event for two successful hangups,
+  one rejected hangup or one timed-out hangup. The surviving transaction
+  can still finish after the other expires. All 149 transaction tests and
+  strict all-target transaction Clippy passed again in Docker, exit 0.
+
 - Orchestrator, `6895c92`. A private attended transfer inspired a new
   WS-to-UDP regression. When the PBX initiated BYE, KSIP rejected the
   phone's own BYE with 491 before it reached the PBX. The new wire test

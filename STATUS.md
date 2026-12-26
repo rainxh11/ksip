@@ -16,16 +16,20 @@ owners, commands, exit codes and previous failures.
   631 standard tests with Forge 0.2.2. All 13 component and relay tests
   passed separately. The Alpine binary passed 73 process scenarios
   across access, topology, parking, signed reloads and two registrars.
+  A follow-up run added a 74th case for crossed BYEs with private Via
+  restoration. The rolling upgrade lab passed all six milestones.
 - Two KSIP processes on one host passed authenticated remote delivery,
   late registration, cancellation, owner failure and fenced restart.
   Identical peer heartbeats now preserve the committed view. Separate
   UDP proxies passed a rolling upgrade and rollback with the same ABI.
   Neither lab transfers live calls to a new owner after a crash.
 - The private Saylo VPS runs the non-root Alpine build of `6895c92`.
-  The preceding `db4dc57` release passed browser audio and six headless
-  Android cases. Its transfer trace exposed a 491 during simultaneous
-  hangup. The new release tracks each BYE separately. Earlier Android
-  runs also showed intermittent audio loss and a rejected early UPDATE.
+  Browser audio and all six headless Android cases passed. Asterisk
+  finished with zero calls and channels. During attended transfer,
+  both BYEs sent by the phone received 200. The 491 seen on `db4dc57`
+  did not recur. The phone still rejected the incoming BYE with 403.
+  Earlier runs also showed intermittent audio loss and a rejected early
+  UPDATE.
 - Chromium and a synthetic PCMU peer exchanged audio via KSIP and
   RTPengine at `5a77aa2`. Media on forked SIP calls remains disabled.
   The two-Asterisk lab and the browser media lab exercise separate paths.
