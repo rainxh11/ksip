@@ -80,8 +80,9 @@ fn response(fwd: &Message, status: u16, reason: &str) -> Message {
     }
 }
 fn dialog_request(method: &str, to_tag: &str, route: &str) -> Message {
+    let cseq = if method == "ACK" { 1 } else { 2 };
     msg(&format!(
-        "{method} sip:100@asterisk-a.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-{method}\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:100@sip.lab.invalid>;tag={to_tag}\r\nCall-ID: edge1\r\nCSeq: 2 {method}\r\nRoute: <{route}>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
+        "{method} sip:100@asterisk-a.invalid SIP/2.0\r\nVia: SIP/2.0/UDP client.invalid:5061;branch=z9hG4bK-{method}\r\nFrom: <sip:a@client.invalid>;tag=caller\r\nTo: <sip:100@sip.lab.invalid>;tag={to_tag}\r\nCall-ID: edge1\r\nCSeq: {cseq} {method}\r\nRoute: <{route}>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
     ))
 }
 
@@ -187,7 +188,9 @@ fn timeout_late_success_forwards_and_preserves_distinct_accepted_dialogs() {
     assert_eq!(e.receive(second, upstream(), 32_002).actions.len(), 1);
     for tag_value in [tag.as_str(), "alternate"] {
         let ack = dialog_request("ACK", tag_value, "sip:127.0.0.1:5060;lr");
-        assert_eq!(e.receive(ack, ingress(), 32_003).actions.len(), 1);
+        let wrong_cseq = msg(&text(&ack).replace("CSeq: 1 ACK", "CSeq: 2 ACK"));
+        assert!(e.receive(wrong_cseq, ingress(), 32_003).actions.is_empty());
+        assert_eq!(e.receive(ack, ingress(), 32_004).actions.len(), 1);
     }
 }
 
