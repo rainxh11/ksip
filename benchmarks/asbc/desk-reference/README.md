@@ -25,7 +25,7 @@ that it is in Docker and that `lo` is its only network interface.
 
 ## Evidence
 
-On 2026-12-27, `./benchmarks/asbc/desk-reference/run.ps1` exited 0 using
+On 2026-12-27, after the lifecycle changes, `./benchmarks/asbc/desk-reference/run.ps1` exited 0 using
 `ksip:bench-access-kamailio` image ID
 `sha256:486c03d1f551665565dfd43ed8abebaa49e4f95de6d7908d9b623367e3a78c60`.
 The image reported Kamailio 6.0.1. The real UDP checks passed:
@@ -35,9 +35,12 @@ The image reported Kamailio 6.0.1. The real UDP checks passed:
   disabled feature event, and forged trust-header rejection.
 - Initial `dialog` and `presence` subscriptions, cached retransmission,
   provider/phone tag, source-port and Call-ID denials, NOTIFY/200, refresh,
-  unsubscribe and final terminated NOTIFY for each package.
+  unsubscribe, final terminated NOTIFY and rejection of subsequent active
+  NOTIFY for each package.
 - Early NOTIFY before the SUBSCRIBE response; unregister and subsequent
-  re-register blocking an old NOTIFY; and an unanswered peer producing 408.
+  re-register blocking an old NOTIFY and cached SUBSCRIBE; subscription
+  expiry blocking NOTIFY and cached SUBSCRIBE; and an unanswered peer
+  producing 408.
 
 No wire payloads or generated secrets are printed. Intermediate runs also
 exposed a Digest challenge flag error and a stale pseudo-variable check; both
@@ -47,18 +50,22 @@ were corrected before the passing run.
 
 This is not a complete match for `lab/desk-phones/probe.py`. The test binds a
 single fixed source port for one account and pins one event-peer port. It does
-not register Bob or Carol, provide a general registrar, validate concurrency,
-enforce independent subscription expiration, or clean up completed dialog
-state based on NOTIFY termination. Subscription state instead has a fixed
-90-second table expiry, registration expires after at most 60 seconds, and
-the test transaction timeout is 3 seconds. It does not check the original
-probe's full 32-second retry schedule or byte-identical original Via: Kamailio
-may add received/rport parameters. REGISTER ordering and replay protection are
-not equivalent to the native registrar. In particular, transaction lookup is
-performed before subscription revision validation: an old cached SUBSCRIBE
-retransmission after unregister/re-register may still receive a cached reply;
-this case must not be counted as passing the probe's no-resurrection gate.
-The fixture is single-worker and does not establish atomicity under concurrent
-requests. Spoofed replies, CSeq ordering, expiry races, quota exhaustion,
-restarts, and production interop are not covered. Do not deploy this profile
-or treat its htable script as a security design.
+not register Bob or Carol or provide a general registrar. It fences cached
+SUBSCRIBEs with the stored registration revision and subscription deadline,
+retains terminated records as tombstones, and uses a five-second window for
+the final NOTIFY after successful unsubscribe. The lifetime is based on the
+requested expiry rather than negotiation of the provider response; initial
+and refresh failure cleanup and expiry race behavior are not established.
+The subscription table also expires entries after 90 seconds of inactivity.
+A fixed 64-admission lifetime budget bounds unique subscription entries;
+a restart is required after exhausting it. This is deliberately unsuitable
+for capacity benchmarking or production.
+
+Registration expires after at most 60 seconds and the test transaction
+timeout is 3 seconds. The probe does not check the original 32-second retry
+schedule or byte-identical original Via: Kamailio may add received/rport
+parameters. REGISTER ordering and replay protection are not equivalent to
+the native registrar. The fixture is single-worker and does not establish
+atomicity under concurrent requests. Spoofed replies, CSeq ordering, quota
+exhaustion, restarts, and production interop are not covered. Do not deploy
+this profile or treat its htable script as a security design.
