@@ -160,6 +160,9 @@ class MockHttp(sip.Introspection):
         body = parse_qs(self.rfile.read(size).decode())
         call = body.get("call_id", [""])[0]
         token = secrets.token_hex(16)
+        if self.server.journal:
+            assert body.get("device") == ["alice-blue-browser"]
+            token = self.server.journal.record("invite", call, token)
         self.server.tokens[call] = token
         self.server.wakes.append((body.get("device", [""])[0], call))
         self.send_response(200)
@@ -197,6 +200,7 @@ class Router:
         self.http = ThreadingHTTPServer((HOST, 0), MockHttp)
         self.http.credentials = self.credentials
         self.http.second = self.second
+        self.http.journal = None
         self.http.wakes = []
         self.http.tokens = {}
         self.http.selected = threading.Event()
@@ -715,6 +719,8 @@ class WireCases(unittest.TestCase):
                 recv_ws(replacement, "SIP/2.0 200 ")
             else:
                 r.confirm(pbx, reg, peer, ws=replacement)
+            # Wait past the five-second registration recheck.
+            replacement.sock.settimeout(8)
             forwarded = recv_ws(replacement, "INVITE ")
             self.assertEqual(sip.fields(forwarded, "Call-ID"), [call_id])
             if topology:

@@ -172,6 +172,15 @@ The following checks apply to the [registered WebSocket profile](../README.md).
   14 and new event and dialog checks. The [shared report](../README.md)
   covers SIPp performance.
 
+## Two tenants with the same trunk
+
+The [integrated fixture](../directory/README.md#two-tenants-and-offline-wake)
+adds a second identity and a separate registration revision. The upstream
+checks a fresh nonce for each challenge. The two clients have distinct
+Contact aliases and one Record-Route each. Only the first client can
+receive the synthetic management command and wake. This test also checks
+that a cancelled wait consumes its negative final ACK and cannot resume.
+
 ## Opt-in offline parking experiment
 
 `Router(parking=True)` enables a separate, synthetic-only profile. An inbound
