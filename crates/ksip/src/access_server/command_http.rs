@@ -12,7 +12,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const HEADER_LIMIT: usize = 4096;
 const BODY_LIMIT: usize = 1024;
@@ -143,14 +143,27 @@ struct Command {
 
 // Buffer the complete first message before HTTP decoding so duplicate framing and
 // coalesced pipelined bytes cannot be hidden by the HTTP parser.
-struct StrictRequest;
+#[derive(Default)]
+struct StrictRequest(std::cell::RefCell<Zeroizing<Vec<u8>>>);
 
 impl ntex::codec::Decoder for StrictRequest {
     type Item = Zeroizing<Vec<u8>>;
     type Error = io::Error;
 
-    fn decode(&self, bytes: &mut ntex::util::BytesMut) -> io::Result<Option<Self::Item>> {
-        if bytes.len() > HEADER_LIMIT + BODY_LIMIT {
+    fn decode(&self, src: &mut ntex::util::BytesMut) -> io::Result<Option<Self::Item>> {
+        // Never leave a bearer token in the reusable receive buffer. Retain
+        // partial input in a single bounded allocation until success or drop.
+        let mut bytes = self.0.borrow_mut();
+        let overflow = bytes.len() + src.len() > HEADER_LIMIT + BODY_LIMIT;
+        if !overflow {
+            if bytes.capacity() == 0 && !src.is_empty() {
+                bytes.reserve_exact(HEADER_LIMIT + BODY_LIMIT);
+            }
+            bytes.extend_from_slice(src);
+        }
+        src[..].zeroize();
+        src.clear();
+        if overflow {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let Some(end) = bytes
@@ -171,19 +184,31 @@ impl ntex::codec::Decoder for StrictRequest {
         match bytes.len().cmp(&(end + length)) {
             std::cmp::Ordering::Less => Ok(None),
             std::cmp::Ordering::Greater => Err(io::ErrorKind::InvalidData.into()),
-            std::cmp::Ordering::Equal => {
-                let result = Zeroizing::new(bytes.to_vec());
-                bytes.clear();
-                Ok(Some(result))
-            }
+            std::cmp::Ordering::Equal => Ok(Some(std::mem::take(&mut *bytes))),
         }
     }
 }
 
-fn ntex_validates(bytes: &[u8]) -> bool {
+fn ntex_validates(bytes: &mut [u8]) -> bool {
+    // Called only after strict validation and authentication. The ntex
+    // HTTP decoder needs framing, never a copy of the verified credential.
+    for line in bytes.split_mut(|b| *b == b'\n') {
+        if line == b"\r" {
+            break;
+        }
+        if let Some((name, value)) = line.split_at_mut_checked(b"Authorization:".len())
+            && name.eq_ignore_ascii_case(b"Authorization:")
+        {
+            for byte in value {
+                if byte.is_ascii_alphanumeric() {
+                    *byte = b'x';
+                }
+            }
+        }
+    }
     let config = ntex::http::HttpServiceConfig::new().set_max_buf_size(HEADER_LIMIT);
     let codec = ntex::http::h1::Codec::new(0, config.into());
-    let mut input = ntex::util::BytesMut::from(bytes);
+    let mut input = ntex::util::BytesMut::from(&*bytes);
     matches!(
         codec.decode(&mut input),
         Ok(Some(ntex::http::h1::CodecMessage::Request(_, _)))
@@ -291,15 +316,17 @@ async fn serve(
 ) {
     let received = ntex::time::timeout(
         ntex::time::Millis(IO_BUDGET.as_millis() as u32),
-        io.recv(&StrictRequest),
+        io.recv(&StrictRequest::default()),
     )
     .await;
     let Some(operation) = received
         .ok()
         .and_then(Result::ok)
         .flatten()
-        .filter(|bytes| ntex_validates(bytes))
-        .and_then(|bytes| operation(&bytes, token, user))
+        .and_then(|mut bytes| {
+            let op = operation(&bytes, token, user)?;
+            ntex_validates(&mut bytes).then_some(op)
+        })
     else {
         reply(&io, false, true).await;
         return;
@@ -350,6 +377,25 @@ mod tests {
     const TOKEN: &str = "abcdefghijklmnopqrstuvwxyzABCDEF";
     fn valid_request(bytes: &[u8], token: &str, user: &str) -> bool {
         operation(bytes, token, user) == Some(Operation::Notify)
+    }
+
+    #[test]
+    fn partial_requests_clear_receive_buffers_and_mask_codec_input() {
+        let decoder = StrictRequest::default();
+        let raw = request(r#"{"Id":"alice","CommandText":"check-sync"}"#, "");
+        let mut src = ntex::util::BytesMut::from(&raw[..raw.len() - 1]);
+        assert!(decoder.decode(&mut src).unwrap().is_none());
+        assert!(src.is_empty());
+        src.extend_from_slice(&raw[raw.len() - 1..]);
+        let mut frame = decoder.decode(&mut src).unwrap().unwrap();
+        assert!(src.is_empty());
+        assert!(valid_request(&frame, TOKEN, "alice"));
+        assert!(ntex_validates(&mut frame));
+        assert!(
+            !frame
+                .windows(TOKEN.len())
+                .any(|window| window == TOKEN.as_bytes())
+        );
     }
 
     #[test]

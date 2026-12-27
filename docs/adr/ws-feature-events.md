@@ -123,8 +123,9 @@ the command. The host never dials the advertised Contact.
 | 412 | No unique current registration, a pending command, rate limit or local queue failure prevented submission. |
 | Connection closed without a result | Outcome unknown. Check device state before issuing another command. |
 
-The worker accepts one connection at a time, limits headers to 4 KiB and
-the body to 1 KiB, and gives reading and handoff two seconds each. The
+The [ntex listener](ntex-listeners.md) allows 32 concurrent connections
+with one queued handoff. It limits headers to 4 KiB and the body to 1 KiB,
+and gives reading and handoff two seconds each. The
 native owner permits one outstanding command and at most one send per
 second. Only a matching final response on the same flow, disconnection
 or the 32 s deadline releases the slot. There is no automatic replay or
