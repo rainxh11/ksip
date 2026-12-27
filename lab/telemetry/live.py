@@ -1,5 +1,6 @@
 """Search real, host-generated OTLP spans and correlating HEP observations."""
 import base64
+from collections import Counter
 import json
 import os
 import signal
@@ -135,8 +136,8 @@ node_id="{node}"
             observed = [decode(b, expected_call=None) for b in frames.copy()]
             cid = next(r[15].split(b"Call-ID: ")[1].split(b"\r\n")[0].decode()
                        for r in observed if b"Call-ID: old-" in r[15])
-            args = ("https://homer.invalid", "https://grafana.invalid")
-            urls = links(tmp, node, cid, *args)
+            origins = ("https://homer.invalid", "https://grafana.invalid")
+            urls = links(tmp, node, cid, *origins)
             assert "%40parking.invalid" in urls[0] and any(trace_id in u for u in urls[1:])
             assert all("token" not in u for u in urls)
             # An unrelated local UID must be stopped before the query parser.
@@ -159,7 +160,7 @@ sys.exit(1)
                 raise AssertionError("unsafe operator origin")
             for scope, target in [("another-node", cid), (node, "missing"), (node, "a&token=x")]:
                 try:
-                    links(tmp, scope, target, *args)
+                    links(tmp, scope, target, *origins)
                 except PermissionError:
                     continue
                 raise AssertionError("unexpected trace lookup grant")
@@ -204,6 +205,22 @@ sys.exit(1)
         assert not any(r[2] == b"\x06" and b"Call-ID: cancel-" in r[15] for r in records)
         assert any(r[15].startswith(b"REGISTER ") for r in records)
         print("PASS independent capture, CANCEL, no duplicate branch, secrets absent", len(records))
+        if os.environ.get("KSIP_LAB_HOMER") == "1":
+            # Forward the exact verified frames once. Keep the original
+            # endpoint metadata and timestamp, including retransmissions.
+            groups = Counter()
+            with socket.socket(type=socket.SOCK_DGRAM) as relay:
+                for record, frame in zip(records, frames, strict=True):
+                    payload = record[15]
+                    call = payload.split(b"Call-ID: ")[1].split(b"\r\n")[0].decode()
+                    method = payload.split(b"CSeq: ")[1].split(b"\r\n")[0].split()[1]
+                    category = "registration" if method == b"REGISTER" else "call"
+                    groups[category, call] += 1
+                    assert relay.sendto(frame, ("172.29.197.21", 9060)) == len(frame)
+            assert any(kind == "registration" for kind, _ in groups)
+            assert any(cid.startswith("old-") for _, cid in groups)
+            for (kind, cid), count in groups.items():
+                print("CHECK", kind, cid, count)
 
 
 if __name__ == "__main__":

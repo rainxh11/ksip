@@ -1,0 +1,15 @@
+services:
+  homer:
+    image: ghcr.io/sipcapture/homer:11.0.394@sha256:012c98eb84cd96f44e7c95f924a8e60c469fcf6f32552652c3c0a4cb5bd49871
+    command: ["/homer", "--config-path", "/lab/homer.json", "--syslog-disable"]
+    volumes:
+      - ../homer/homer.json:/lab/homer.json:ro
+      - lake:/data/homer
+    networks: {lab: {ipv4_address: 172.29.197.21}}
+  probe:
+    environment:
+      KSIP_LAB_HOMER: "1"
+volumes:
+  lake:
+    external: true
+    name: ${KSIP_TEST_LAKE:?isolated synthetic volume required}

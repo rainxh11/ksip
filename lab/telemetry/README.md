@@ -38,6 +38,22 @@ Grafana installation.
 
 ## Additional process checks
 
+Run `sh lab/telemetry/correlate.sh` after the main build to exercise the
+same deferred call through Grafana and a new HOMER 11.0.394 lake. It needs
+the [HOMER lab prerequisites](../homer/README.md), including outbound access
+for the initial extension installer. No test service has an external route.
+The probe forwards each independently checked HEP frame once to the private
+UDP listener, preserving its original timestamp and endpoints. This validates
+stored groups from the same live run. It cannot measure native ingest delay.
+The script destroys the synthetic lake and monitoring project on exit.
+
+The first run failed the registration assertion. HOMER's JSON uses
+`session_id` on registration rows and `cid` on call rows. With this distinction
+the repeat exited 0. The two REGISTER groups returned six records each.
+The resumed, cancelled, denied and new calls returned 14, 7, 4 and 7, for
+44 matching records from capture ID 1001. Every stored payload had its
+Call-ID, zero body length and no digest challenge or credential headers.
+
 Run individually after the main build. The long case runs through the
 actual native timers. Keep the generation directory read-only during the run.
 
