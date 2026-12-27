@@ -22,6 +22,20 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 
 ### Evidence and limits
 
+- Integration · [Encrypted WS audio](benchmarks/asbc/media/bridge/README.md#chromium-media).
+  In Linux Docker, `benchmarks/asbc/media/bridge/run.ps1 -WebRTC`
+  exited 0 with 90 PASS markers, 120 SIPp calls and four Chromium
+  calls. The `-Translated` matrix plus a fresh direct Rust run exited 0
+  with 121 markers in all. Each translated call carried ICE, DTLS and
+  66–68 media packets each way across disjoint internal networks.
+  Chromium verified PCMU echo, mute and resume. BYE removed each relay.
+  A host-only offer had stalled during DTLS. A local STUN responder now
+  supplies the fixed mapping before the offer. This tests Asterisk as
+  the encrypted endpoint and RTPengine on the plain leg. The isolated
+  mapper does not model arbitrary NAT or public TURN.
+  The 08:01 UTC scheduled cleanup retained all active and uncertain
+  resources including stopped references. It reclaimed 0 bytes.
+
 - Consultation affinity · Native and benchmark contributors. Linux
   Docker `benchmarks/asbc/dispatch/run.ps1 -Build` and the extended
   rerun without rebuilding both exited 0. The [final probe](benchmarks/asbc/dispatch/README.md)
