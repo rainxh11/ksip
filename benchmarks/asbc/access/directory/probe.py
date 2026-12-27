@@ -195,13 +195,13 @@ def feature_exchange(ws):
 
 
 @contextmanager
-def router(target, combined):
+def router(target, combined, limit):
     if target == "kamailio":
         from kamailio.wire import Router
         with Router(credentials=store.lookup, topology=combined) as proxy:
             yield proxy.ws, proxy.process.pid, None
     else:
-        with load.access_server(target, 256, store.publish, LEASE, topology=combined,
+        with load.access_server(target, limit, store.publish, LEASE, topology=combined,
                                 service_token=events.SERVICE if combined else None) as state:
             yield state
 
@@ -236,15 +236,16 @@ def refresh_while_routing(path):
         raise failures[0]
 
 
-def run(target, calls, rate, combined):
+def run(target, calls, rate, combined, limit):
     if not __debug__:
         raise RuntimeError("wire checks require assertions")
     assert Path("/.dockerenv").exists() and set(os.listdir("/sys/class/net")) == {"lo"}
     assert target in ("rust", "go", "csharp", "kamailio")
+    assert 1 <= limit <= 512
     assert 1 <= calls <= 5000 and 1 <= rate <= 500 and calls / rate <= 45
     store.change(True)
     store.check_scope()
-    with router(target, combined) as (ws, pid, path):
+    with router(target, combined, limit) as (ws, pid, path):
         ws.sock.settimeout(6)
         register(ws, 1)
         initial = store.lookup()
@@ -275,8 +276,9 @@ def run(target, calls, rate, combined):
                 outbound(ws)
             result = load.measure(ws, pid, target, calls, rate, topology=combined)
             result["combined"] = combined
+            result["transactions_per_flow"] = None if target == "kamailio" else limit
         print(json.dumps(result), flush=True)
 
 
 if __name__ == "__main__":
-    run(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), bool(int(sys.argv[4])))
+    run(sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), bool(int(sys.argv[4])), int(sys.argv[5]))

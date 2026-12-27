@@ -22,6 +22,32 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 
 ### Evidence and limits
 
+- Access host and integration · [Teardown pressure](benchmarks/asbc/access/directory/README.md#pressure-and-teardown).
+  The 200-call run at 20/s originally finished 125 C# and 126 Rust and Go
+  calls with 256 slots. Four to six answered calls lacked BYE. At 512,
+  C# stopped at 170 because completed dialogs retained both aliases. The
+  revised owner keeps room for teardown at INVITE admission and retires both
+  aliases after native BYE success. The default remains 64. In Linux Docker,
+  `access/build.ps1 -OnlyHost` and `directory/run.ps1 -Combined -Calls 200
+  -Rate 20 -TransactionsPerFlow 512 -RunId teardown512` exited 0. All four
+  targets completed 800/800 calls and 2,400 requests in total. Repeating
+  with `-TransactionsPerFlow 256 -Targets csharp,go,rust -CheckTeardownLimit
+  -RunId teardown256` exited 0 for the negative test. SIPp exited 1 per
+  target with 128 completed, 72 failed and exactly 128 of each WS request.
+  These short runs overlapped other validation. The two focused native
+  tests and the Linux Docker Forge workspace format check, all-target
+  all-feature Clippy with warnings denied and all-feature tests exited 0
+  (956 passed, 20 ignored). This does not guarantee capacity for crossed
+  BYEs or arbitrary in-dialog work at the limit.
+- Access regression · `access/run.ps1 -Target <sdk> -FunctionalOnly` passed
+  69 scenarios per release component (23 access, 13 parking, 13 forks, 20
+  subscriptions). `asbc/run.ps1 -CheckHealth -CheckOptions -Calls 30 -Rate 5
+  -Image ksip:bench-access-native` on each target yielded 120 INVITEs, ACKs
+  and BYEs each at Asterisk. The locked offline Forge build with
+  `browser-edge,dns-pin`, `lab/telemetry/check.py` and
+  `lab/telemetry/correlate.sh` reported 27 PASS lines including 44 HEP
+  messages, six HOMER searches, Tempo and six Grafana series. All exited 0.
+
 - Benchmark integration · [Combined signaling](benchmarks/asbc/access/directory/README.md#combined-signaling-trial)
   passed in Linux Docker with `directory/run.ps1 -Combined -RunId combinedAccess`
   (exit 0). Four live routers each rotated and suspended credentials, exchanged

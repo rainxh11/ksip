@@ -435,6 +435,7 @@ pub struct Engine {
     delayed_enabled: bool,
     transfer_enabled: bool,
     access_update_pbx: Option<SocketAddr>,
+    reserve_dialog_teardown: bool,
     dialog_events: Option<dialog_events::Stream>,
     reliable_endpoints: Vec<flow::Endpoint>,
     disconnected_endpoints: Vec<flow::Endpoint>,
@@ -708,6 +709,7 @@ impl Engine {
             delayed_enabled: false,
             transfer_enabled: false,
             access_update_pbx: None,
+            reserve_dialog_teardown: false,
             dialog_events: None,
             reliable_endpoints: Vec::new(),
             disconnected_endpoints: Vec::new(),
@@ -721,6 +723,30 @@ impl Engine {
     /// Enable host-admitted REFER and refer-event NOTIFY on established dialogs.
     pub fn enable_dialog_transfer(&mut self) {
         self.transfer_enabled = true;
+    }
+    /// On a single-branch access leg, stop admitting new INVITEs before they
+    /// consume the transaction slots needed for one BYE per existing call.
+    pub fn reserve_dialog_teardown(&mut self) {
+        self.reserve_dialog_teardown = true;
+    }
+    fn teardown_would_overflow(&self) -> bool {
+        // A new call needs two slots. Pending initial INVITEs may each
+        // establish one more dialog. Avoid scanning until close to the cap.
+        let used = self.transactions.len() + self.dialogs.len() + 2;
+        let limit = self.config.max_transactions;
+        used > limit
+            || (used + self.transactions.len() > limit
+                && used
+                    + self
+                        .transactions
+                        .iter()
+                        .filter(|tx| {
+                            tx.key.method == "INVITE"
+                                && tx.refresh.is_none()
+                                && tx.last_status.is_none_or(|s| s < 200)
+                        })
+                        .count()
+                    > limit)
     }
     /// Enable only bodyless, non-refreshing UPDATE from this fixed UDP PBX on
     /// an admitted WS/WSS access leg. The host must validate dialog aliases and
@@ -2714,6 +2740,7 @@ impl Engine {
             || self.transactions.len() >= self.config.max_transactions
             || self.next_id == u64::MAX
             || dialogs_full
+            || (is_initial && self.reserve_dialog_teardown && self.teardown_would_overflow())
         {
             return handled(
                 local(&message, peer, 503, "Service Unavailable")

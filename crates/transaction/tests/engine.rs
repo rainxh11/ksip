@@ -5,6 +5,9 @@ fn addr(s: &str) -> SocketAddr {
     s.parse().unwrap()
 }
 fn engine() -> Engine {
+    engine_with_limit(8)
+}
+fn engine_with_limit(limit: usize) -> Engine {
     Engine::new(Config {
         advertised: addr("127.0.0.1:5060"),
         trusted_ingress: addr("127.0.0.1:5061"),
@@ -12,7 +15,7 @@ fn engine() -> Engine {
         alternate: None,
         domain: "sip.lab.invalid".into(),
         target_domain: "asterisk-a.invalid".into(),
-        max_transactions: 8,
+        max_transactions: limit,
     })
 }
 fn msg(s: &str) -> Message {
@@ -1283,6 +1286,46 @@ fn reinvite_cancel_failure_keeps_previous_targets_and_allows_ack() {
     assert_eq!(
         sent(&e.receive(bye, addr("127.0.0.1:5061"), 26).actions[0]).0,
         addr("127.0.0.1:5070")
+    );
+}
+
+#[test]
+fn access_admission_leaves_space_for_pending_and_answered_call_teardown() {
+    let caller = addr("127.0.0.1:5061");
+    let peer = addr("127.0.0.1:5070");
+    let mut e = engine_with_limit(3);
+    e.reserve_dialog_teardown();
+    let (_, _, first) = route(&mut e);
+    let second = msg(&String::from_utf8(invite().serialize())
+        .unwrap()
+        .replace("z9hG4bK-client", "z9hG4bK-other")
+        .replace("Call-ID: c1", "Call-ID: c2"));
+    let denied = |e: &mut Engine, now| {
+        let out = e.receive(second.clone(), caller, now);
+        assert_eq!(out.actions.len(), 1);
+        assert!(matches!(
+            sent(&out.actions[0]).1.start_line(),
+            ksip_sip::StartLine::Response { status: 503, .. }
+        ));
+    };
+    denied(&mut e, 12);
+    let ok = response(&first, 200, "OK");
+    let tag = ok.transaction_fields().unwrap().to_tag.unwrap().to_owned();
+    e.receive(ok, peer, 20);
+    denied(&mut e, 21);
+    let bye = in_dialog(
+        "BYE",
+        "sip:100@asterisk-a.invalid",
+        &tag,
+        2,
+        "z9hG4bK-close",
+        None,
+    );
+    let (dest, forwarded) = sent(&e.receive(bye, caller, 22).actions[0]);
+    assert_eq!(dest, peer);
+    assert_eq!(
+        sent(&e.receive(response(&forwarded, 200, "OK"), peer, 23).actions[0]).0,
+        caller
     );
 }
 

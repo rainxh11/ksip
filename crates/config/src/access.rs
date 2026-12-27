@@ -157,6 +157,9 @@ fn overlaps(listener: SocketAddr, endpoint: SocketAddr) -> bool {
             || matches!(listener.ip(), IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some_and(|v| IpAddr::V4(v) == endpoint.ip())))
 }
 impl AccessConfig {
+    /// INVITE and BYE can both remain in the retransmission window after teardown.
+    pub const MAX_TRANSACTIONS_PER_FLOW: usize = 512;
+
     pub(crate) fn validate(
         &self,
         udp: SocketAddr,
@@ -176,7 +179,7 @@ impl AccessConfig {
             || wss.is_some_and(|a| a.port() == 0)
             || self.advertised != udp
             || !(1..=256).contains(&self.pending_capacity)
-            || !(1..=256).contains(&self.max_transactions_per_flow)
+            || !(1..=Self::MAX_TRANSACTIONS_PER_FLOW).contains(&self.max_transactions_per_flow)
             || !(1_000..=32_000).contains(&self.registration_timeout_ms)
             || !(1..=300).contains(&self.credential_max_age_seconds)
             || !sibling_file(&self.credential_snapshot)
@@ -395,7 +398,13 @@ trusted_isolated_network = true
     #[test]
     fn transaction_budget_is_bounded_per_flow() {
         assert_eq!(parse(GOOD).max_transactions_per_flow, 64);
-        for (size, allowed) in [(0, false), (1, true), (256, true), (257, false)] {
+        for (size, allowed) in [
+            (0, false),
+            (1, true),
+            (256, true),
+            (512, true),
+            (513, false),
+        ] {
             let text = format!("max_transactions_per_flow = {size}\n{GOOD}");
             assert_eq!(check(&text).is_ok(), allowed);
         }

@@ -216,7 +216,7 @@ if __name__ == "__main__":
     assert set(os.listdir("/sys/class/net")) == {"lo"} and Path("/.dockerenv").is_file()
     target, calls, rate, *options = sys.argv[1:]
     limit = int(options[0]) if options else 64
-    assert len(options) <= 1 and 1 <= limit <= 256
+    assert len(options) <= 1 and 1 <= limit <= 512
     assert target in ("rust", "go", "csharp", "kamailio")
     assert 1 <= int(calls) <= 5000 and 1 <= int(rate) <= 500 and int(calls)/int(rate) <= 45
     if target == "kamailio":

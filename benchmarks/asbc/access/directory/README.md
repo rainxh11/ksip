@@ -74,6 +74,36 @@ In the 100-call run at 20 offered calls/s, each router delivered exactly
 | KSIP Go | 57.19 | 16 | 19.23 |
 | KSIP C# | 56.80 | 52 | 31.07 |
 
+### Pressure and teardown
+
+Rebuild the access host with `./benchmarks/asbc/access/build.ps1 -OnlyHost`
+before running the larger budget. These two experiments offer 200 calls per
+target in ten seconds. Both span multiple credential publications.
+
+```powershell
+$driver = './benchmarks/asbc/access/directory/run.ps1'
+& $driver -Combined -Calls 200 -Rate 20 -TransactionsPerFlow 512 -Targets csharp,go,rust,kamailio -RunId teardown512
+& $driver -Combined -Calls 200 -Rate 20 -TransactionsPerFlow 256 -Targets csharp,go,rust -RunId teardown256 -CheckTeardownLimit
+```
+
+The first command requires a clean run. The second deliberately fills the
+KSIP transaction budget. It requires SIPp to report 128 completed calls
+and 72 failures on each target, and the WS peer to count exactly 128 of
+each request. A dropped BYE fails that check. The JSON retains
+`clean: false` for each overloaded trial. Never include these trials in
+a successful throughput average.
+
+| Router | Completed with 512 KSIP slots | WS requests/s | Setup p95 (ms) | Peak PSS (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Kamailio (unchanged) | 200/200 | 58.69 | <4 | 30.30 |
+| KSIP Rust | 200/200 | 58.58 | 16 | 21.36 |
+| KSIP Go | 200/200 | 58.60 | 16 | 20.96 |
+| KSIP C# | 200/200 | 58.38 | 64 | 78.64 |
+
+These are short functional runs on a shared development host with other
+validation work in progress. See the [admission and teardown changes](../../../../docs/adr/ws-access-load.md#admission-and-teardown)
+for the original failures and operating limits.
+
 ## Directory-only trial
 
 At 20 offered calls/s, each target completed 100 calls after rotation,

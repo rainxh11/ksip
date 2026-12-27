@@ -272,7 +272,8 @@ impl Owner {
             || config.max_flows == 0
             || config.max_flows > 4096
             || config.max_transactions_per_flow == 0
-            || config.max_transactions_per_flow > 256
+            || config.max_transactions_per_flow
+                > ksip_config::AccessConfig::MAX_TRANSACTIONS_PER_FLOW
         {
             return Err(Error::Invalid);
         }
@@ -582,6 +583,7 @@ impl Owner {
             max_transactions: self.config.max_transactions_per_flow,
         });
         engine.set_active_generation(self.active_generation);
+        engine.reserve_dialog_teardown();
         if self.tenant_dial_users.is_some() {
             engine.enable_dialog_transfer();
         }

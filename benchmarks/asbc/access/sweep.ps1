@@ -3,7 +3,7 @@ param(
     [ValidateRange(1,5000)][int]$Calls = 100,
     [ValidateRange(1,500)][int[]]$Rates = @(5,10,20),
     [ValidateRange(1,10)][int]$Trials = 2,
-    [ValidateRange(1,256)][int]$TransactionsPerFlow = 256
+    [ValidateRange(1,512)][int]$TransactionsPerFlow = 256
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true

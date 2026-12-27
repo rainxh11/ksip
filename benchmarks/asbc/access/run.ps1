@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory)][ValidateSet('rust','go','csharp','kamailio')][string]$Target,
     [ValidateRange(1,5000)][int]$Calls = 30,
     [ValidateRange(1,500)][int]$Rate = 5,
-    [ValidateRange(1,256)][int]$TransactionsPerFlow = 64,
+    [ValidateRange(1,512)][int]$TransactionsPerFlow = 64,
     [switch]$AllowOverload,
     [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$RunId = 'access',
     [switch]$FunctionalOnly,

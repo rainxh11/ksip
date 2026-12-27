@@ -288,6 +288,33 @@ fn dialog_key(flow: NonZeroU64, direction: Direction, message: &Message) -> Opti
         to_tag: tx.to_tag?.to_owned(),
     })
 }
+// Called only on output from the transaction owner, after endpoint, branch
+// and dialog validation. Leave INVITE and BYE retransmission state untouched.
+fn retire_dialog_aliases(
+    aliases: &mut BTreeMap<DialogKey, DialogAlias>,
+    flow: NonZeroU64,
+    direction: Direction,
+    response: &Message,
+) {
+    if !matches!(
+        response.start_line(),
+        StartLine::Response {
+            status: 200..=299,
+            ..
+        }
+    ) || !response
+        .transaction_fields()
+        .is_ok_and(|fields| fields.cseq_method == "BYE")
+    {
+        return;
+    }
+    if let Some(mut key) = dialog_key(flow, direction, response) {
+        aliases.remove(&key);
+        std::mem::swap(&mut key.from_tag, &mut key.to_tag);
+        aliases.remove(&key);
+    }
+}
+
 fn contact_uri(message: &Message) -> Option<String> {
     let mut values = message
         .headers()
@@ -1351,6 +1378,7 @@ impl CallPath {
                             return Err("closed websocket flow");
                         }
                         let mut message = parse(&bytes)?;
+                        retire_dialog_aliases(&mut self.dialog_aliases, flow, direction, &message);
                         if matches!(message.start_line(), StartLine::Request { method, .. } if method == "UPDATE")
                             && message.headers().any(|(name, _)| {
                                 name.eq_ignore_ascii_case("contact")
@@ -1499,6 +1527,7 @@ impl CallPath {
                             return Err("invalid PBX destination");
                         }
                         let mut message = parse(&bytes)?;
+                        retire_dialog_aliases(&mut self.dialog_aliases, flow, direction, &message);
                         if matches!(message.start_line(), StartLine::Response { .. })
                             && message
                                 .transaction_fields()
@@ -2363,6 +2392,51 @@ mod tests {
                 .any(|w| w == b"10.0.0.5")
         );
     }
+    #[test]
+    fn only_confirmed_bye_retires_both_aliases_on_the_matching_leg() {
+        let flow = NonZeroU64::new(7).unwrap();
+        let direction = Direction::PbxToWs;
+        let response = |status, method: &str| {
+            parse(format!("SIP/2.0 {status} Test\r\nVia: SIP/2.0/UDP peer.invalid;branch=z9hG4bK-r\r\nFrom: <sip:bob@local.sip>;tag=callee\r\nTo: <sip:alice@local.sip>;tag=caller\r\nCall-ID: one\r\nCSeq: 2 {method}\r\nContent-Length: 0\r\n\r\n").as_bytes()).unwrap()
+        };
+        let final_bye = response(200, "BYE");
+        let forward = dialog_key(flow, direction, &final_bye).unwrap();
+        let mut reverse = forward.clone();
+        std::mem::swap(&mut reverse.from_tag, &mut reverse.to_tag);
+        let mut other = forward.clone();
+        other.from_tag = "another".into();
+        let mut aliases = BTreeMap::new();
+        for key in [forward, reverse, other.clone()] {
+            aliases.insert(
+                key,
+                DialogAlias {
+                    uri: "sip:test@proxy.invalid".into(),
+                    expires_ms: 1000,
+                },
+            );
+        }
+        for response in [
+            response(180, "BYE"),
+            response(481, "BYE"),
+            response(200, "INVITE"),
+        ] {
+            retire_dialog_aliases(&mut aliases, flow, direction, &response);
+        }
+        retire_dialog_aliases(&mut aliases, flow, Direction::WsToPbx, &final_bye);
+        retire_dialog_aliases(
+            &mut aliases,
+            NonZeroU64::new(8).unwrap(),
+            direction,
+            &final_bye,
+        );
+        assert_eq!(aliases.len(), 3);
+        for _ in 0..2 {
+            retire_dialog_aliases(&mut aliases, flow, direction, &final_bye);
+            assert_eq!(aliases.len(), 1);
+            assert!(aliases.contains_key(&other));
+        }
+    }
+
     #[test]
     fn refresh_alias_changes_only_after_success_and_for_the_opposite_endpoint() {
         let flow = NonZeroU64::new(7).unwrap();
