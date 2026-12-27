@@ -79,7 +79,7 @@ impl Destination {
         })
     }
 
-    fn allows(&self, request: &HttpRequest<WasiBody>) -> bool {
+    fn allows<B>(&self, request: &HttpRequest<B>) -> bool {
         let uri = request.uri();
         request.method() == hyper::Method::GET
             && uri.scheme_str() == Some(if self.tls.is_some() { "https" } else { "http" })
@@ -257,5 +257,52 @@ impl WasiHttpHooks for Hooks {
     }
     fn p2_outgoing_body_chunk_size(&mut self) -> usize {
         4096
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn authorize_exact_get_only_and_reject_authority_confusion() {
+        let d = Destination::new(&Origin {
+            host: "billing.internal".into(),
+            address: "172.29.77.10:8080".parse().unwrap(),
+            ca_file: None,
+            paths: vec!["/allow".into()],
+        })
+        .unwrap();
+        let uri = "http://billing.internal:8080/allow";
+        let request = || HttpRequest::get(uri).header("host", &d.authority);
+        assert!(d.allows(&request().body(()).unwrap()));
+        for wrong in [
+            "https://billing.internal:8080/allow",
+            "http://billing.internal:8080/allow?x=y",
+            "http://billing.internal:8080/allow/../other",
+            "http://denied.internal:8080/allow",
+            "http://billing.internal:9090/allow",
+            "http://172.29.77.10:8080/allow",
+        ] {
+            assert!(!d.allows(&request().uri(wrong).body(()).unwrap()));
+        }
+        for extra in [
+            "host",
+            "proxy-authorization",
+            "authorization",
+            "upgrade",
+            "connection",
+            "cookie",
+        ] {
+            assert!(!d.allows(&request().header(extra, "test").body(()).unwrap()));
+        }
+        assert!(
+            !d.allows(
+                &HttpRequest::get(uri)
+                    .header("host", "denied.internal")
+                    .body(())
+                    .unwrap()
+            )
+        );
+        assert!(!d.allows(&request().method("CONNECT").body(()).unwrap()));
     }
 }

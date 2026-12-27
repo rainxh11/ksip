@@ -213,6 +213,32 @@ pub(super) struct Pool {
     slots: Semaphore,
     queue: Semaphore,
     opened: AtomicUsize,
+    health: Mutex<Health>,
+}
+
+/// A short, per-deployment circuit for transport failures. There is no
+/// background retry. Recovery requires a new, independently authorized call.
+#[derive(Default)]
+struct Health {
+    failures: u8,
+    retry_at: Option<Instant>,
+}
+impl Health {
+    fn available(&self, now: Instant) -> bool {
+        self.retry_at.is_none_or(|at| at <= now)
+    }
+    fn observe(&mut self, result: &Result<Outcome, Code>, now: Instant) {
+        match result {
+            Ok(_) => *self = Self::default(),
+            Err(Code::Unavailable | Code::DeadlineExceeded) => {
+                self.failures = self.failures.saturating_add(1);
+                if self.failures >= 3 {
+                    self.retry_at = Some(now + Duration::from_secs(1));
+                }
+            }
+            _ => {}
+        }
+    }
 }
 enum Client {
     Http(http::Connection),
@@ -244,6 +270,7 @@ impl Pool {
             slots: Semaphore::new(service.connections),
             queue: Semaphore::new(service.connections * 2),
             opened: AtomicUsize::new(0),
+            health: Mutex::default(),
         })
     }
     fn allows(&self, op: &Operation) -> bool {
@@ -322,6 +349,11 @@ impl Pool {
             .await
             .map_err(|_| Code::QuotaExceeded)?
             .map_err(|_| Code::Unavailable)?;
+        // Charge even a failed dial or handshake. Credentials and protocol
+        // setup stay host-owned, but the guest cannot repeatedly force them.
+        if !scope.spend(request_size_bytes(&op)) || !scope.attempt() {
+            return Err(Code::QuotaExceeded);
+        }
         let idle = self.idle.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let mut client = match idle {
             Some(Client::Http(c)) if !c.closed() => Client::Http(c),
@@ -331,8 +363,8 @@ impl Pool {
                 .await
                 .map_err(|_| Code::DeadlineExceeded)??,
         };
-        if !scope.attempt() {
-            return Err(Code::QuotaExceeded);
+        if !scope.live() {
+            return Err(Code::Canceled);
         }
         intent.update(Status::Attempting);
         let response = match (&mut client, &self.config.kind, op) {
@@ -383,6 +415,30 @@ impl Pool {
     }
 }
 
+// Called only after policy has bounded all list lengths and individual values.
+fn request_size_bytes(op: &Operation) -> usize {
+    match op {
+        Operation::Get(k) | Operation::Delete(k) | Operation::Increment(k) => k.len(),
+        Operation::Set(e) => e.key.len() + e.value.len() + 4,
+        Operation::Http(r) => {
+            r.path.len()
+                + r.body.as_ref().map_or(0, Vec::len)
+                + r.idempotency_key.as_ref().map_or(0, String::len)
+        }
+        Operation::Query(q) | Operation::Execute(q) => {
+            q.name.len()
+                + q.parameters
+                    .iter()
+                    .map(|v| match v {
+                        wit::Scalar::Text(t) | wit::Scalar::DecimalText(t) => t.len(),
+                        wit::Scalar::Binary(b) => b.len(),
+                        _ => 8,
+                    })
+                    .sum::<usize>()
+        }
+    }
+}
+
 pub(super) async fn dispatch(
     scope: &Scope,
     id: String,
@@ -429,6 +485,15 @@ pub(super) async fn dispatch(
         },
     };
     intent.update(Status::Intent);
+    if !pool
+        .health
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .available(Instant::now())
+    {
+        intent.span.result(Observed::Failed);
+        return Err(failure(Code::Unavailable));
+    }
     let deadline = scope
         .deadline
         .min(Instant::now() + Duration::from_millis(pool.config.timeout_ms));
@@ -436,6 +501,10 @@ pub(super) async fn dispatch(
     let outcome = tokio::time::timeout_at(deadline.into(), pool.execute(scope, op, &mut intent))
         .await
         .unwrap_or(Err(Code::DeadlineExceeded));
+    pool.health
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .observe(&outcome, Instant::now());
     intent
         .span
         .bytes(before.saturating_sub(scope.remaining.load(Ordering::Relaxed)));
@@ -456,5 +525,32 @@ pub(super) async fn dispatch(
             Err(failure(Code::UnknownOutcome))
         }
         Err(code) => Err(failure(code)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn transport_faults_back_off_without_replay_or_cross_service_denial() {
+        let now = Instant::now();
+        let mut health = Health::default();
+        for error in [
+            Code::DeadlineExceeded,
+            Code::Unavailable,
+            Code::QuotaExceeded,
+            Code::Denied,
+        ] {
+            health.observe(&Err(error), now);
+        }
+        assert!(health.available(now));
+        health.observe(&Err(Code::Unavailable), now);
+        assert!(!health.available(now + Duration::from_millis(999)));
+        assert!(Health::default().available(now));
+        let later = now + Duration::from_secs(1);
+        assert!(health.available(later));
+        health.observe(&Ok(Outcome::Stored), later);
+        health.observe(&Err(Code::Unavailable), later);
+        assert!(health.available(later));
     }
 }

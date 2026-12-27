@@ -260,6 +260,17 @@ pub(super) fn link(linker: &mut Linker<State>, dns: bool) -> Result<()> {
             let scope = scope(state);
             let table = state.table();
             let sock = table.get_mut(&socket)?;
+            // finish-connect may be the guest's first poll of this operation.
+            // Poll once without blocking even if it did not subscribe first.
+            if let Socket::Connecting(future) = sock {
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                if let std::task::Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+                    *sock = match result {
+                        Ok(stream) => Socket::Connected(stream),
+                        Err(e) => Socket::Failed(e),
+                    };
+                }
+            }
             let stream = match sock {
                 Socket::Connected(c) => c.clone(),
                 Socket::Connecting(_) => return Ok((Err(Code::WouldBlock),)),

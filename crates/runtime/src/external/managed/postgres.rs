@@ -233,11 +233,17 @@ impl Connection {
                 .map(Outcome::Count)
                 .map_err(|_| Code::Protocol);
         }
-        let columns = statement
+        let columns: Vec<_> = statement
             .columns()
             .iter()
             .map(|c| c.name().to_owned())
             .collect();
+        if columns
+            .iter()
+            .any(|c| c.len() > 128 || !scope.spend(c.len()))
+        {
+            return Err(Code::ResponseTooLarge);
+        }
         let stream = self
             .client
             .query_raw(&statement, args)
