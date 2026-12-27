@@ -1,7 +1,9 @@
 """SIP and external-request evidence. No credentials or persistent captures."""
 from collections import Counter
+import csv
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -82,22 +84,34 @@ def upstream(cid):
                    if key == cid and dst == UPSTREAM and not response)
 
 
-def call(user):
+def call(user, *, timings=None):
     cid = uuid4().hex + "@lab.invalid"
     xml = Path("/call.xml").read_text().replace("sip.lab.invalid", DOMAIN)
     xml = xml.replace("sip:100@", f"sip:{user}@").replace("z9hG4bK-", "z9hG4bK-" + cid[:12])
     xml = xml.replace("tag=caller-", "tag=caller-" + cid[:12])
+    if timings is not None:
+        xml = xml.replace('start_txn="invite"', 'start_txn="invite" start_rtd="true"')
+        xml = xml.replace('rrs="true"', 'rrs="true" rtd="true"')
     Path("call.xml").write_text(xml)
     result = subprocess.run(["sipp", f"{ROUTER[0]}:5060", "-sf", "call.xml", "-i", CALLER,
                              "-p", "5061", "-cid_str", cid, "-nostdin", "-m", "1", "-r", "10",
-                             "-timeout", "10s", "-timeout_error"], capture_output=True, timeout=15)
+                             "-timeout", "10s", "-timeout_error"] +
+                            (["-trace_rtt", "-rtt_freq", "1"] if timings is not None else []),
+                            capture_output=True, timeout=15)
     assert result.returncode == 0, ("SIPp failure", user, result.returncode)
+    if timings is not None:
+        path, = Path(".").glob("call_*_rtt.csv")
+        with path.open() as stream:
+            row, = csv.DictReader(stream, delimiter=";")
+            timings.append(float(row["response_time_ms"]))
+        path.unlink()
     if OUTAGE:
         print(f"PASS {user} SIPp and Asterisk with both collectors unavailable")
         return cid
     wait_for(lambda: upstream(cid)["BYE"] >= 1)
     assert upstream(cid) == {"INVITE": 1, "ACK": 1, "BYE": 1}, upstream(cid)
-    print(f"PASS {user} SIPp, Asterisk and three downstream requests")
+    if timings is None:
+        print(f"PASS {user} SIPp, Asterisk and three downstream requests")
     return cid
 
 
@@ -183,6 +197,33 @@ def parallel_deadline():
     print("PASS concurrent deny and timeout (ms)", round(1000*elapsed[fast]), round(1000*elapsed[slow]))
 
 
+def managed():
+    times = {100: [], 105: []}
+    opened = Counter()
+    for i in range(21):
+        for user in ((100, 105) if i % 2 == 0 else (105, 100)):
+            before = counts()
+            call(user, timings=times[user])
+            after = counts()
+            assert after["requests"] == before["requests"] + 1
+            opened[user] += after["connections"] - before["connections"]
+    for user, values in times.items():
+        warm = sorted(values[1:])
+        print(user, "cold ms", values[0], "warm p50/p95/p99 ms",
+              *(warm[math.ceil(len(warm)*p/100)-1] for p in (50, 95, 99)),
+              "actual connections", opened[user])
+    assert 0 < opened[105] < len(times[105]), "no managed HTTP reuse"
+    before = counts()
+    call(103)
+    call(103)
+    expected = 2
+    if os.environ.get("CONTINUATION") == "1":
+        call(104)
+        expected += 1
+    assert counts()["requests"] == before["requests"] + expected
+    assert counts("172.29.77.13")["requests"] == 0
+
+
 def main():
     if os.environ.get("PRESSURE") == "1":
         from pressure import run
@@ -202,6 +243,8 @@ def main():
         threading.Thread(target=otlp.serve_forever, daemon=True).start()
         if CONTROL:
             call(100)
+        elif os.environ.get("MANAGED") == "1":
+            managed()
         else:
             before = counts()
             first = call(100)

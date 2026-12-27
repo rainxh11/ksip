@@ -11,6 +11,7 @@ uses 172.29.77.0/24. Both are internal. No ports are published.
 ./lab/external-services/sip/run.ps1
 ./lab/external-services/sip/run.ps1 -Outage
 ./lab/external-services/sip/run.ps1 -Pressure
+./lab/external-services/sip/run.ps1 -Managed
 ```
 
 Each command creates a unique Compose project and tears down its own
@@ -52,3 +53,27 @@ accepts a single trigger from the designated synthetic peer. It checks the
 identity of PID 1 before sending SIGTERM inside this test container. The
 standalone caller waits for both the service request counter and the socket
 closure. Compose then checks the router's actual exit code.
+
+## Direct and pooled HTTP on the same server
+
+Build `managed.wasm` as described in the [conformance lab](../README.md).
+The managed profile uses one guest and one host process for both paths.
+It alternates which path goes first, sends a single call at a time, and
+uses the same service, `GET /allow`, downstream dialplan and SDP. The
+HTTP/1.1 server counts only connections carrying business requests.
+SIPp measures INVITE to the final 200 response, including routing and
+Asterisk. Cold means the first call on that path, after server startup.
+
+| Path | Completed | HTTP connections | First ms | Warm p50 / p95 / p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 100 · WASI HTTP | 21 | 21 | 52 | 48 / 56 / 56 |
+| 105 · Host pool | 21 | 1 | 52 | 48 / 56 / 56 |
+
+On 2026-12-27 the debug build reused its managed connection. This small
+sample of 20 warm calls per path showed no latency improvement. The same
+run placed two calls to 103 requiring authenticated HTTP, a Redis increment
+and a PostgreSQL lookup. The Redis inspector returned two and PostgreSQL
+`pg_stat_statements` reported two customer lookups by the service role.
+All 44 calls completed. The lab decoded 528 HEP records and 572 spans
+including 44 guest invocations before per-operation telemetry was added.
+The managed runner exited 0.

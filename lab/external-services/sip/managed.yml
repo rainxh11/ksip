@@ -1,0 +1,15 @@
+services:
+  router:
+    environment: {MANAGED: "1"}
+    volumes:
+      - type: bind
+        source: ../managed.toml
+        target: /external.toml
+        read_only: true
+        bind: {create_host_path: false}
+  caller:
+    environment: {MANAGED: "1"}
+  business-postgres:
+    command: ["postgres", "-c", "shared_preload_libraries=pg_stat_statements"]
+    volumes:
+      - ../sip/statements.sql:/docker-entrypoint-initdb.d/statements.sql:ro

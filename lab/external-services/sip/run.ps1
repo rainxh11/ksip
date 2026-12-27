@@ -1,11 +1,15 @@
 param(
     [switch] $Control,
     [switch] $Outage,
-    [switch] $Pressure
+    [switch] $Pressure,
+    [switch] $Managed,
+    [switch] $Continuation
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 if (($Control -and ($Outage -or $Pressure)) -or ($Outage -and $Pressure)) { throw 'Choose a single test profile' }
+if ($Continuation) { $Managed = $true }
+if ($Managed -and ($Control -or $Pressure -or $Outage)) { throw 'Choose a single test profile' }
 $base = (Resolve-Path "$PSScriptRoot/../infra").Path
 $project = 'ksip-io-sip-' + [guid]::NewGuid().ToString('N').Substring(0,12)
 $compose = @('compose','-p',$project,'--project-directory',$base)
@@ -13,17 +17,27 @@ if (!$Control) { $compose += @('-f',"$base/compose.yml") }
 $compose += @('-f',"$PSScriptRoot/compose.yml")
 $profile = if ($Control) { 'control' } else { 'guest' }
 $compose += @('-f',"$PSScriptRoot/$profile.yml")
+if ($Managed) { $compose += @('-f',"$PSScriptRoot/managed.yml") }
 docker @compose --profile probe config -q
 try {
     docker @compose up -d --wait --wait-timeout 90
     $flags = @()
     if ($Outage) { $flags += @('-e','OUTAGE=1') }
+    if ($Continuation) { $flags += @('-e','CONTINUATION=1') }
     if ($Pressure) {
         $flags += @('-e','PRESSURE=1')
         $router = docker @compose ps -q router
         docker @compose exec -T -d router python3 -B /sip/drain.py
     }
     docker @compose run --rm -T --no-deps @flags caller
+    if ($Managed) {
+        $value = docker @compose exec -T business-redis sh -ec 'REDISCLI_AUTH=$(cat /private/inspect) redis-cli --no-auth-warning --raw --user inspector get ksip:managed'
+        if ($value -ne '2') { throw 'Unexpected Redis increment count' }
+        $sql = "SELECT COALESCE(SUM(calls),0) FROM pg_stat_statements WHERE userid='ksip_service'::regrole AND query ILIKE '%FROM customers WHERE username%'"
+        $queries = docker @compose exec -T business-postgres psql -U lab_admin -d ksip_lab -XAt -v ON_ERROR_STOP=1 -c $sql
+        if ($queries -ne '2') { throw "Expected two managed customer lookups, got $queries" }
+        Write-Output 'PASS two managed SQL lookups and two Redis increments'
+    }
     if ($Pressure) {
         $result = docker inspect --format '{{.State.ExitCode}} {{.State.Status}}' $router
         if ($result -ne '0 exited') { throw "Drain failed with $result" }
