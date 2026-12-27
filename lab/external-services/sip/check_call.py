@@ -20,6 +20,8 @@ from check import decode, SENTINEL
 
 CONTROL = os.environ.get("CONTROL") == "1"
 OUTAGE = os.environ.get("OUTAGE") == "1"
+LIVE = os.environ.get("LIVE") == "1"
+frames, batches = [], []
 CALLER = "172.29.78.20"
 UPSTREAM = socket.inet_aton("172.29.78.11")
 ROUTER = ("172.29.78.10", 5060)
@@ -37,6 +39,9 @@ class TraceSink(BaseHTTPRequestHandler):
             assert 0 < size < 1048576
             body = self.rfile.read(size)
             assert SENTINEL not in body and b"billing.internal" not in body
+            if LIVE:
+                assert len(batches) < 256
+                batches.append(body)
             for resource in json.loads(body)["resourceSpans"]:
                 for scope in resource["scopeSpans"]:
                     spans.extend(span["name"] for span in scope["spans"])
@@ -58,6 +63,9 @@ def receive(sock):
             data, peer = sock.recvfrom(65535)
             assert peer[0] == ROUTER[0]
             record = decode(data, expected_call=None)
+            if LIVE:
+                assert len(frames) < 128
+                frames.append(data)
             assert record[2] == b"\x11"
             body = record[15]
             assert b"billing.internal" not in body
@@ -158,7 +166,7 @@ def reject(user, expected, cancel=False):
             if method == "INVITE":
                 tag = re.search(rb"(?im)^to:.*?(;tag=[^;\s]+)", data).group(1).decode()
                 request(sock, user, cid, "ACK", tag)
-        time.sleep(2.1 if user == 102 else .1)
+        time.sleep(2.1 if user in (102, 106) else .1)
     assert not upstream(cid)
     after = counts()
     assert after["requests"] - before["requests"] == 1
@@ -220,6 +228,9 @@ def managed():
     if os.environ.get("CONTINUATION") == "1":
         call(104)
         expected += 1
+        reject(106, 487, cancel=True)
+        reject(106, 503)
+        expected += 2
     assert counts()["requests"] == before["requests"] + expected
     assert counts("172.29.77.13")["requests"] == 0
 
@@ -243,6 +254,12 @@ def main():
         threading.Thread(target=otlp.serve_forever, daemon=True).start()
         if CONTROL:
             call(100)
+        elif LIVE:
+            call(100)
+            call(103)
+            call(103)
+            if os.environ.get("CONTINUATION") == "1":
+                call(104)
         elif os.environ.get("MANAGED") == "1":
             managed()
         else:
@@ -259,6 +276,9 @@ def main():
         wait_for(lambda: spans.count("sip.egress") + spans.count("sip.ingress") >= len(observations))
         otlp.shutdown()
         assert not errors, errors
+        if LIVE:
+            from live import verify
+            verify(frames, batches, observations, os.environ.get("CONTINUATION") == "1")
         print("PASS", "control" if CONTROL else "external guest",
               len(observations), "HEP observations,", len(spans), "OTLP spans", Counter(spans))
 

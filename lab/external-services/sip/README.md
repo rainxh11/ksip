@@ -77,3 +77,24 @@ and a PostgreSQL lookup. The Redis inspector returned two and PostgreSQL
 All 44 calls completed. The lab decoded 528 HEP records and 572 spans
 including 44 guest invocations before per-operation telemetry was added.
 The managed runner exited 0.
+
+## Deferred decisions and end-to-end correlation
+
+From the repository root, with the managed fixture and debug server built, run
+the following checks sequentially. Both use private Docker networks.
+
+```powershell
+./lab/external-services/sip/run.ps1 -Continuation
+sh lab/telemetry/correlate.sh --continuation
+```
+
+The first run completed 45 calls, exercised cancellation (487) and the slow
+service deadline (503) on 106, and decoded 552 HEP records and 604 spans
+including 49 guest invocations and three deferred operations. The second
+routed four dialogs through the combined stack. HOMER returned all 12
+observations per dialog. Grafana queried Tempo through the provisioned
+data source and matched the SIP and operation traces. The 62 spans included
+five invocations, three managed HTTP operations, two SQL queries, two Redis
+increments, one direct WASI HTTP request and one deferred operation.
+These are synthetic functional checks on 2026-12-27. Tokens and service
+payloads must remain outside the exported attributes.

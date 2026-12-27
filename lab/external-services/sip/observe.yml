@@ -1,0 +1,11 @@
+services:
+  caller:
+    environment:
+      LIVE: "1"
+      KSIP_GRAFANA_PASSWORD: ${KSIP_GRAFANA_PASSWORD:?temporary Grafana credential required}
+    networks:
+      telemetry: {}
+networks:
+  telemetry:
+    external: true
+    name: ${KSIP_TELEMETRY_NETWORK:?isolated telemetry network required}

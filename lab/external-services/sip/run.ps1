@@ -3,12 +3,13 @@ param(
     [switch] $Outage,
     [switch] $Pressure,
     [switch] $Managed,
-    [switch] $Continuation
+    [switch] $Continuation,
+    [switch] $Observe
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 if (($Control -and ($Outage -or $Pressure)) -or ($Outage -and $Pressure)) { throw 'Choose a single test profile' }
-if ($Continuation) { $Managed = $true }
+if ($Continuation -or $Observe) { $Managed = $true }
 if ($Managed -and ($Control -or $Pressure -or $Outage)) { throw 'Choose a single test profile' }
 $base = (Resolve-Path "$PSScriptRoot/../infra").Path
 $project = 'ksip-io-sip-' + [guid]::NewGuid().ToString('N').Substring(0,12)
@@ -18,6 +19,7 @@ $compose += @('-f',"$PSScriptRoot/compose.yml")
 $profile = if ($Control) { 'control' } else { 'guest' }
 $compose += @('-f',"$PSScriptRoot/$profile.yml")
 if ($Managed) { $compose += @('-f',"$PSScriptRoot/managed.yml") }
+if ($Observe) { $compose += @('-f',"$PSScriptRoot/observe.yml") }
 docker @compose --profile probe config -q
 try {
     docker @compose up -d --wait --wait-timeout 90

@@ -34,7 +34,16 @@ for n in $(seq 1 60); do
 done
 unset password
 [ "$ready" = true ] || { echo "HOMER readiness failed" >&2; exit 1; }
-result=$(compose run --rm -T --no-deps probe)
+case "${1:-}" in
+  "") result=$(compose run --rm -T --no-deps probe) ;;
+  --external|--continuation)
+    export KSIP_TELEMETRY_NETWORK="${project}_lab"
+    if [ "$1" = --continuation ]; then set -- -Continuation; else set --; fi
+    result=$(pwsh -NoProfile -File "$root/lab/external-services/sip/run.ps1" -Observe "$@")
+    result=$(printf '%s\n' "$result" | tr -d '\r')
+    ;;
+  *) echo "Expected --external, --continuation or no arguments" >&2; exit 2 ;;
+esac
 printf '%s\n' "$result" | grep '^PASS '
 checks=$(printf '%s\n' "$result" | grep '^CHECK ')
 while read -r _ kind cid count; do
