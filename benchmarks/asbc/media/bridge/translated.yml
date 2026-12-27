@@ -1,0 +1,26 @@
+# The browser and gateway have no shared network or default route.
+services:
+  browser:
+    environment:
+      BRIDGE_TRANSLATED: "1"
+    networks: !override
+      inside: {ipv4_address: 172.29.94.21}
+  edge:
+    environment:
+      BRIDGE_TRANSLATED: "1"
+  mapper:
+    image: ksip:benchmark-driver
+    entrypoint: ["python3", "-Bu", "/mapper.py"]
+    volumes: ["./bridge/mapper.py:/mapper.py:ro"]
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks:
+      lab: {ipv4_address: 172.29.92.22}
+      inside: {ipv4_address: 172.29.94.22}
+networks:
+  inside:
+    internal: true
+    ipam:
+      config: [{subnet: 172.29.94.0/24}]

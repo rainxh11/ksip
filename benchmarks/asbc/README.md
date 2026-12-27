@@ -7,6 +7,7 @@
 | Does audio survive a rejected refresh, and when does the relay release resources? | [Asterisk and RTPengine](media/README.md) |
 | How does an authenticated WebSocket endpoint receive calls? | [Registration, dialog and fork tests](access/README.md) |
 | Can the same WebSocket make a call with real audio through the trunk? | [Two Asterisk processes and RTPengine](media/bridge/README.md) |
+| Does encrypted audio survive address and port translation? | [Chromium and local STUN](media/bridge/README.md#translated-media) |
 | What happens when a browser account is suspended? | [PostgreSQL, Digest and recovery](access/directory/README.md) |
 | Can registered UDP phones follow presence and busy lamp events? | [SDK fixtures](desk/README.md) and [Kamailio comparison](desk-reference/README.md) |
 | What happens when an upstream drains or stops? | [Two Asterisk targets](dispatch/README.md) and [Kamailio comparison](dispatch-reference/README.md) |
@@ -38,9 +39,11 @@ exercises directory-backed credentials, one tenant, a local operator event, feat
 outbound SDP and inbound Via privacy together. The [audio trial](media/bridge/README.md)
 links access and trunk routing through an Asterisk gateway. It tests recovery
 from a lost SUBSCRIBE and bounded failover to a second feature notifier.
-Desk and offline experiments still run separately. Multi-tenant trunk
-selection, broader topology hiding, media NAT traversal and durable mobile delivery
-remain outside these runs.
+The optional browser runs measure returned audio during mute and resume.
+The gateway handles ICE and DTLS-SRTP. Desk and offline experiments still
+run separately. Multiple tenants sharing the trunk, broader topology hiding,
+RTPengine termination of the browser leg and durable mobile delivery remain
+outside these combined runs.
 None of the tables estimates the cost of that combined deployment.
 
 ## UDP trunk scenario

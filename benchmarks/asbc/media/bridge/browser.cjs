@@ -2,7 +2,7 @@
 const { chromium } = require('/app/node_modules/playwright');
 const net = require('node:net');
 
-const HOST = '172.29.92.20';
+const HOST = process.env.BRIDGE_TRANSLATED === '1' ? '172.29.94.22' : '172.29.92.20';
 const PORT = 19555;
 const MAX_LINE = 128 * 1024;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -62,7 +62,7 @@ function channel(socket) {
 }
 
 async function stats(page) {
-  return page.evaluate(async () => {
+  return page.evaluate(async (expected) => {
     const lab = window.lab;
     const report = await lab.pc.getStats();
     const values = [...report.values()];
@@ -77,13 +77,14 @@ async function stats(page) {
     return {
       connection: lab.pc.connectionState, ice: lab.pc.iceConnectionState, playbackFailed: !!lab.playbackFailed,
       dtls: transport?.dtlsState, srtp: !!transport?.srtpCipher,
-      approvedPeer: (remote?.address || remote?.ip) === '172.29.92.20',
+      approvedPeer: (remote?.address || remote?.ip) === expected &&
+        (expected === '172.29.94.22' ? remote.port === 19556 : remote.port >= 10000 && remote.port <= 10100),
       sent: outbound?.packetsSent || 0, received: inbound?.packetsReceived || 0,
       decoded: inbound?.totalSamplesReceived || 0, rms,
       inboundCodec: report.get(inbound?.codecId)?.mimeType,
       outboundCodec: report.get(outbound?.codecId)?.mimeType,
     };
-  });
+  }, HOST);
 }
 
 (async () => {
@@ -98,11 +99,11 @@ async function stats(page) {
     await page.route('http://127.0.0.1/', (route) => route.fulfill({contentType: 'text/html', body: '<title>Media lab</title>'}));
     await page.goto('http://127.0.0.1/');
     stage = 'offer';
-    const offer = await page.evaluate(async () => {
+    const offer = await page.evaluate(async (translated) => {
       // A microphone grant lets Chromium gather candidates on an isolated
       // Docker interface without a default route. The sender uses the tone.
       const capture = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const pc = new RTCPeerConnection({ iceServers: [] });
+      const pc = new RTCPeerConnection({ iceServers: translated ? [{ urls: 'stun:172.29.94.22:19558' }] : [] });
       const audio = new AudioContext();
       const oscillator = audio.createOscillator();
       const gain = audio.createGain();
@@ -139,7 +140,7 @@ async function stats(page) {
         done();
       });
       return pc.localDescription.sdp;
-    });
+    }, process.env.BRIDGE_TRANSLATED === '1');
     assert(typeof offer === 'string' && offer.length <= MAX_LINE / 2, 'invalid local offer');
     console.log('OFFER ready');
     stage = 'driver connect';

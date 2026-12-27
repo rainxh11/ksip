@@ -79,7 +79,9 @@ def browser_peer():
         listener.settimeout(35)
         conn, peer = listener.accept()
         with conn, conn.makefile("rb") as stream:
-            assert peer[0] == "172.29.92.21"
+            translated = os.getenv("BRIDGE_TRANSLATED") == "1"
+            assert peer[0] == ("172.29.92.22" if translated else "172.29.92.21")
+            client_ip = "172.29.94.21" if translated else "172.29.92.21"
             conn.settimeout(35)
             offer = read_peer(stream, "offer")
             assert isinstance(offer, str) and offer.isascii() and len(offer) <= 8192
@@ -87,7 +89,7 @@ def browser_peer():
             assert offer.count("\r\nm=") == 1 and " UDP/TLS/RTP/SAVPF 0" in offer
             assert "a=fingerprint:" in offer and "a=ice-ufrag:" in offer
             candidates = [line.split() for line in offer.splitlines() if line.startswith("a=candidate:")]
-            assert any(len(parts) >= 8 and parts[4] == "172.29.92.21" and parts[2].lower() == "udp"
+            assert any(len(parts) >= 8 and parts[4] == client_ip and parts[2].lower() == "udp"
                        for parts in candidates), f"no approved UDP candidate among {len(candidates)} candidates"
 
             def echo(body):

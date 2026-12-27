@@ -1,6 +1,7 @@
 param(
     [ValidateSet('rust','go','csharp','kamailio')][string[]]$Targets = @('kamailio','rust','go','csharp'),
-    [switch]$WebRTC
+    [switch]$WebRTC,
+    [switch]$Translated
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
@@ -24,7 +25,8 @@ try {
         $project = 'ksip-asbc-bridge-' + [guid]::NewGuid().ToString('N')
         $dc = @('compose','-p',$project,'-f',"$media/compose.yml",'-f',"$media/$override",'-f',"$PSScriptRoot/compose.yml")
         if ($target -ne 'kamailio') { $dc += @('-f',"$PSScriptRoot/ksip.yml") }
-        if ($WebRTC) { $dc += @('-f',"$PSScriptRoot/webrtc.yml") }
+        if ($WebRTC -or $Translated) { $dc += @('-f',"$PSScriptRoot/webrtc.yml") }
+        if ($Translated) { $dc += @('-f',"$PSScriptRoot/translated.yml") }
         docker @dc config -q
         Write-Output "Testing $target"
         try {
@@ -36,11 +38,19 @@ try {
             $id = docker @dc ps -q edge
             docker @dc up -d --no-build --wait --wait-timeout 20 gateway
             docker @dc exec -T edge touch /tmp/ready
-            if ($WebRTC) {
+            if ($Translated) { docker @dc up -d --no-build --no-deps mapper }
+            if ($WebRTC -or $Translated) {
                 docker @dc up -d --no-build --no-deps browser
                 $browserId = docker @dc ps -aq browser
                 $browserExit = docker wait $browserId
                 docker @dc logs --no-color browser
+                if ($Translated) {
+                    docker @dc logs --no-color mapper
+                    if ($browserExit -eq '0') {
+                        $mapperId = docker @dc ps -aq mapper
+                        if ((docker wait $mapperId) -ne '0') { throw "$target translation failed" }
+                    }
+                }
                 if ($browserExit -ne '0') { throw "$target browser failed" }
             }
             $exit = docker wait $id

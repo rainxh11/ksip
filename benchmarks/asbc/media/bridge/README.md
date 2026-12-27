@@ -23,6 +23,10 @@ the [access build](../../access/README.md#build) and the
 ```powershell
 ./benchmarks/asbc/media/bridge/run.ps1
 ./benchmarks/asbc/media/bridge/run.ps1 -Targets go,csharp
+
+# For Chromium media, build the pinned Playwright fixture once.
+docker build -f lab/browser/app/Dockerfile -t ksip-browser-probe:latest .
+./benchmarks/asbc/media/bridge/run.ps1 -WebRTC
 ```
 
 Each target gets a fresh Compose project. The gateway shares the edge
@@ -81,7 +85,72 @@ of the workload, so small rate differences have little significance.
 There are two Asterisk processes. The gateway originates the second leg
 and anchors the caller's RTP. The far end answers and echoes it. The
 gateway offers PCMU only with telephone-event disabled for this profile.
-The WS peer is a synthetic SIP client using plain RTP. This trial does
-not exercise browser ICE, DTLS-SRTP, NAT traversal, phone push, multi-tenant
-dispatch or gateway failover. Use the [capacity study](../../capacity/README.md)
-for sustained load measurements on the separate UDP path.
+The default WS peer is a synthetic SIP client using plain RTP. Use the
+[capacity study](../../capacity/README.md) for sustained load measurements
+on the separate UDP path.
+
+## Chromium media
+
+With `-WebRTC`, the same registered WebSocket carries Chromium's SDP.
+The Python client handles SIP. Chromium owns the audio track, ICE agent,
+DTLS handshake and SRTP on the browser leg. A short-lived TCP channel
+on the internal network exchanges session descriptions with the driver.
+It carries sensitive ICE parameters in memory. Never publish its port.
+
+The Asterisk gateway terminates DTLS-SRTP. The trunk continues to use
+PCMU over ordinary RTP through RTPengine. The browser must select the
+gateway's media address, report a connected DTLS transport and an SRTP
+cipher, and receive increasing packet and decoded sample counts. After
+the first audio measurement, the browser silences the local tone and
+then restores it. Each transition must produce three consecutive remote
+energy measurements in the expected range while packet counters rise.
+
+The first runs exposed two setup problems. Chromium needed permission
+for a fake microphone to gather candidates without a default route.
+Asterisk also needed its media socket bound to the interface advertised
+in SDP. The direct four-target run on 2026-12-27 passed all 120
+inbound SIPp calls and four encrypted calls with mute, resume and BYE.
+The counts below are the browser's first passing audio sample, taken
+before the mute test.
+
+| Router | Packets sent | Packets received | Decoded samples |
+| --- | ---: | ---: | ---: |
+| Kamailio | 21 | 21 | 3,440 |
+| KSIP Rust | 21 | 21 | 3,200 |
+| KSIP Go | 20 | 20 | 3,200 |
+| KSIP C# | 20 | 20 | 3,120 |
+
+## Translated media
+
+Reserve a second Docker subnet, `172.29.94.0/24`, and use Docker Compose
+with support for `!override`. The trial used Compose 5.8.1. Use the same
+Playwright image as the direct Chromium run.
+
+```powershell
+./benchmarks/asbc/media/bridge/run.ps1 -Translated
+```
+
+Chromium and the gateway now have disjoint internal networks. The
+[mapper](mapper.py) has an interface on each network and no default
+route. It answers a local STUN Binding request with the external tuple
+reserved for this call. The browser must announce that server-reflexive
+candidate and its original host candidate. The driver sends the offer
+unchanged through the registered WebSocket. On the return path, the
+mapper advertises the PBX at a fixed inside address and port. It forwards
+datagrams between two connected UDP sockets pinned to the browser and
+gateway. It checks packet classes in both directions. Chromium checks the
+selected peer, encryption, decoded audio and mute transitions.
+
+An initial host-only offer reached ICE connectivity on the browser but
+DTLS stalled. With STUN discovery enabled, both peers can check the
+mapped path. This models one fixed mapping in user space. No public STUN
+or TURN service is contacted. The trial does not cover arbitrary NAT
+policies, port rebinding or mobility. Asterisk terminates encryption.
+RTPengine handles the plain RTP trunk leg.
+
+On 2026-12-27 all four translated trials completed the 30 inbound calls
+and an encrypted call each. The mapper observed five ICE packets and two
+DTLS packets each way on every run. It counted 68 media packets in each
+direction for Kamailio and Rust, 67 for Go and 66 for C#. The browser
+verified audio, mute and resume in all four calls. A fresh direct Rust
+call also passed after the translated runs.
