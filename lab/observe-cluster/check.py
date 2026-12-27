@@ -5,6 +5,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import socket
 import struct
+import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -103,14 +105,16 @@ class Traces:
 def run():
     os.umask(0o077)
     with ExitStack() as stack:
-        import tempfile
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='ksip-observe-cluster-')))
         capture = Capture(stack)
         traces = Traces(stack)
+        key = root / 'correlation.key'
+        key.write_bytes(os.urandom(32))
+        key.chmod(0o600)
         original = live.prepare_node
         def observed(stack, root, bind, users, **kwargs):
             config = root / ('observe-%s.toml' % bind[1])
-            config.write_text('[hep]\ntransport="udp"\ndestination="127.0.0.1:%d"\ncapture_id=%d\nudp_max_datagram_bytes=1792\n' % (capture.sock.getsockname()[1], 1001 if bind == INGRESS else 1002))
+            config.write_text('correlation_key_file="%s"\n[hep]\ntransport="udp"\ndestination="127.0.0.1:%d"\ncapture_id=%d\nudp_max_datagram_bytes=1792\n' % (key, capture.sock.getsockname()[1], 1001 if bind == INGRESS else 1002))
             with config.open('a') as settings:
                 settings.write('[otel]\ndestination="127.0.0.1:%d"\nnode_id="node-%d"\n' % (traces.server.server_port, 1 if bind == INGRESS else 2))
             old = os.environ.get('KSIP_OBSERVABILITY')
@@ -140,9 +144,28 @@ def run():
         assert any(f[0] == 1001 and f[1] == alice.sock.getsockname() and f[2] == INGRESS for f in matches)
         assert any(f[0] == 1002 and f[1] == OWNER and f[2] == bob.sock.getsockname() for f in matches)
         assert all((f[0] == 1001 and INGRESS in f[1:3]) or (f[0] == 1002 and OWNER in f[1:3]) for f in frames)
-        spans = traces.spans()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            spans = traces.spans()
+            if any(span['name'] == 'ksip.cluster.submit' for _, span in spans):
+                break
+            time.sleep(.05)
         nodes = {node for node, _ in spans}
         assert nodes == {'node-1', 'node-2'}, nodes
+        def attrs(span):
+            return {a['key']: a['value']['stringValue'] for a in span['attributes']}
+        invite_spans = [(node, span) for node, span in spans if attrs(span).get('sip.method') == 'INVITE']
+        first = {span['traceId'] for node, span in invite_spans if node == 'node-1'}
+        second = {span['traceId'] for node, span in invite_spans if node == 'node-2'}
+        shared = first & second
+        assert len(shared) == 1, (len(first), len(second), len(shared))
+        selected = [(node, span) for node, span in spans if span['traceId'] in shared]
+        ids1 = {span['spanId'] for node, span in selected if node == 'node-1'}
+        ids2 = {span['spanId'] for node, span in selected if node == 'node-2'}
+        assert ids1 and ids2 and ids1.isdisjoint(ids2), 'span IDs collide between nodes'
+        cluster = [attrs(span) for node, span in selected if node == 'node-1' and span['name'] == 'ksip.cluster.submit']
+        assert any(a.get('ksip.owner_node') == '1' and a.get('ksip.owner_epoch') == '11' and int(a.get('ksip.flow_id', '0')) > 0 for a in cluster), cluster
+        print('PASS shared call trace, distinct cross-node span IDs and owner/epoch/flow metadata')
         print('PASS authenticated registration, owner-routed INVITE/ACK/BYE and independent HEP endpoint decoding; frames=%d node_counts=%s trace_nodes=%s spans=%d' % (len(frames), dict(Counter(f[0] for f in frames)), sorted(nodes), len(spans)))
         live.stop(pair[0])
         time.sleep(3.3)
@@ -160,7 +183,75 @@ def run():
         print('PASS owner loss and old epoch deny stale flow; fresh registration restores routing')
 
 
+def independent_domains():
+    # These are separate server trust domains, not tenants within a deployment.
+    with ExitStack() as stack:
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='ksip-observe-scope-')))
+        receivers = [Traces(stack), Traces(stack)]
+        nodes = []
+        for i in range(2):
+            directory = root / str(i)
+            directory.mkdir(mode=0o700)
+            key = directory / 'key'
+            key.write_bytes(os.urandom(32))
+            key.chmod(0o600)
+            config = directory / 'observe.toml'
+            config.write_text('correlation_key_file="%s"\noperator_dir="%s"\n[otel]\ndestination="127.0.0.1:%d"\nnode_id="scope-%d"\n' % (key, directory, receivers[i].server.server_port, i))
+            process = subprocess.Popen([os.environ['KSIP_BIN'], '--listen', '127.0.0.1:%d' % (15160+i)],
+                                       env=dict(os.environ, KSIP_OBSERVABILITY=str(config)),
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stack.callback(live.stop, process)
+            nodes.append((directory, process))
+        start_ms = int(time.time() * 1000) - 1000
+        call = 'identical-call@scope.invalid'
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+            client.bind(('127.0.0.1', 0))
+            client.settimeout(.3)
+            for i, (_, process) in enumerate(nodes):
+                for tag in ('one', 'two'):
+                    request = ('OPTIONS sip:health@localhost SIP/2.0\r\n'
+                               'Via: SIP/2.0/UDP 127.0.0.1:%d;branch=z9hG4bK%s%d\r\n'
+                               'From: <sip:a@localhost>;tag=%s\r\n'
+                               'To: <sip:health@localhost>\r\nCall-ID: %s\r\n'
+                               'CSeq: 1 OPTIONS\r\nMax-Forwards: 10\r\nContent-Length: 0\r\n\r\n'
+                               % (client.getsockname()[1], tag, i, tag, call)).encode()
+                    deadline = time.monotonic() + 10
+                    while True:
+                        assert process.poll() is None and time.monotonic() < deadline
+                        client.sendto(request, ('127.0.0.1', 15160+i))
+                        try:
+                            reply, source = client.recvfrom(4096)
+                            assert source == ('127.0.0.1', 15160+i) and reply.startswith(b'SIP/2.0 200 ')
+                            break
+                        except socket.timeout:
+                            continue
+        def lookup(i, node):
+            request = dict(call_id=call, from_ms=start_ms, to_ms=int(time.time()*1000)+1000, node_id=node)
+            with socket.socket(socket.AF_UNIX) as sock:
+                sock.settimeout(2)
+                sock.connect(str(nodes[i][0] / 'observe.sock'))
+                sock.sendall(json.dumps(request).encode())
+                return json.loads(sock.recv(4096))
+        results = []
+        for i in range(2):
+            deadline = time.monotonic() + 4
+            while True:
+                found = lookup(i, 'scope-%d' % i)
+                if found and len(found) == 2:
+                    break
+                assert time.monotonic() < deadline, 'two in-domain traces not indexed'
+                time.sleep(.05)
+            assert lookup(i, 'scope-%d' % (1-i)) is None
+            results.append(set(found))
+            spans = receivers[i].spans()
+            exported = {span['traceId'] for _, span in spans}
+            assert set(found) <= exported
+        assert results[0].isdisjoint(results[1]), 'separate key domains share trace identifiers'
+        print('PASS separate trust domains: identical Call-ID, two distinct From-tag traces each, disjoint IDs and cross-node lookup denial')
+
+
 if __name__ == '__main__':
     if not __debug__:
         raise SystemExit('assertions required')
     run()
+    independent_domains()

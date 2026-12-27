@@ -3,7 +3,7 @@
 This Linux-only, loopback-only process gate reuses `lab/cluster-sip` and a real
 location component. It launches two separate KSIP processes with synthetic
 credentials, isolated temporary state and sockets, distinct HEP capture IDs,
-and a local UDP HEP receiver plus a local OTLP/HTTP receiver. No capture or
+a shared ephemeral 32-byte correlation key, and local UDP HEP and OTLP/HTTP receivers. No capture or
 credential is persisted. The Docker container has no external network.
 
 The harness independently decodes HEP3 framing, standard chunks, timestamps,
@@ -11,8 +11,11 @@ IPv4/UDP endpoints, sanitized messages and capture IDs. It checks authenticated
 registration, both SIP route hops, the owner's actual delivery to the callee,
 INVITE/180/200/ACK/BYE/200, then owner loss, rejection of the old checkpoint
 under a new epoch and recovery only after fresh registration. OTLP records must
-arrive from both configured instance IDs. It checks synthetic Call-ID matching
-across the HEP streams, not authorization or a trace correlation guarantee.
+arrive from both configured instance IDs. A shared trace ID with distinct span IDs
+and a submit event with owner, epoch and flow are required. A separate fixture
+uses two independent servers, separate keys, operator indexes and OTLP receivers:
+the same Call-ID with two From-tags produces distinct local trace IDs, disjoint
+across those deployments, and the other node name is rejected by each index.
 
 Run from PowerShell with the already-built Forge binary and location component:
 
@@ -35,22 +38,18 @@ are removed when the container exits.
 
 ## Evidence and limitations
 
-On 2026-12-27 the command above exited 0: two scenario groups passed; the first
-collected 29 independently decoded HEP frames (15 ingress node, 14 owner node)
-and 30 OTLP spans from both instances. Counts are scheduling dependent. A prior
-attempt to copy the cache directly as UID 10001 failed with permission denied;
-the command copies as container root then drops privileges before the harness.
-The cache binary's SHA-256 measured after the run was
-`a977ba94989a7d8c79ecac418992757c4519c42d60eff8fa9e88ad5878508ca9`;
-the binary was supplied from shared cache, so its precise source provenance was
-not independently established. The source checkout had unrelated concurrent edits.
+On 2026-12-27 the command above exited 0 with the rebuilt binary. Three
+scenario groups passed: cluster flow and observation, stale epoch and recovery,
+and separate trust-domain isolation. The first collected 29 independently
+decoded HEP frames (15 ingress node, 14 owner node) and 33 OTLP spans from both
+instances. Counts are scheduling dependent. The copied executable SHA-256 was
+`25a8b98c19189e2776da9672436c42e0fe4da656c0176230bbfd51bae37d8b2d`.
+The binary was supplied from shared cache, so its precise source provenance was
+not independently established. The source checkout had concurrent edits.
 
 These are local single-host UDP process checks, not cross-host, distributed fence,
-load, production readiness, or full H3 acceptance. There is no assertion that
-stale-epoch failures emit cluster metadata: current OTLP span facts lack owner
-and epoch, and this harness checks the denial using SIP behavior and checkpoint
-state. The source creates a random observation key per process, so equal SIP
-Call-IDs do not establish shared trace IDs across nodes. Cross-tenant and
-same-Call-ID collision/isolation checks are not implemented here; a HEP Call-ID
-is transmitted as supplied and is not an authorization boundary. The checks
-must not be interpreted as tenant isolation or complete COR-10/11 acceptance.
+load, production readiness, or full H3 acceptance. Stale-epoch denial is verified
+using SIP behavior and checkpoint state; the fixture does not require a rejected
+epoch telemetry event. The isolation fixture tests separate deployments with
+separate keys, not tenant isolation inside one deployment. A HEP Call-ID is
+transmitted as supplied and is not an authorization boundary.
