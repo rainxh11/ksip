@@ -79,7 +79,7 @@ class MockHttp(sip.Introspection):
             self.send_error(400)
             return
         body = parse_qs(self.rfile.read(size).decode())
-        self.server.wakes.append(body.get("call_id", [""])[0])
+        self.server.wakes.append((body.get("device", [""])[0], body.get("call_id", [""])[0]))
         self.send_response(204)
         self.send_header("Content-Length", "0")
         self.send_header("Connection", "close")
@@ -225,6 +225,49 @@ def ws_dialog_request(method, original, reply, *, reverse=False):
 
 
 class WireCases(unittest.TestCase):
+    def test_offline_park_rejected_registration_does_not_resume(self):
+        with Router(parking=True) as r, udp() as pbx:
+            reg, peer = r.register(pbx)
+            r.confirm(pbx, reg, peer)
+            r.ws.close()
+            time.sleep(0.3)
+            pbx.sendto(inbound_request().encode(), PROXY)
+            while not recv_udp(pbx)[0].startswith("SIP/2.0 180 "):
+                pass
+            replacement = r.client()
+            reg, peer = r.register(pbx, ws=replacement, seq=2)
+            r.confirm(pbx, reg, peer, ws=replacement, status=403)
+            pbx.settimeout(8)
+            while not pbx.recvfrom(65535)[0].startswith(b"SIP/2.0 480 "):
+                pass
+            feature.quiet(replacement.sock)
+
+    def test_offline_park_resumes_on_confirmed_replacement_flow(self):
+        with Router(parking=True) as r, udp() as pbx:
+            reg, peer = r.register(pbx)
+            r.confirm(pbx, reg, peer)
+            r.ws.close()
+            time.sleep(0.3)
+            invite = inbound_request()
+            call_id = sip.fields(invite, "Call-ID")[0]
+            pbx.sendto(invite.encode(), PROXY)
+            while not recv_udp(pbx)[0].startswith("SIP/2.0 180 "):
+                pass
+            deadline = time.monotonic() + 2
+            while not r.http.wakes and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(r.http.wakes, [("alice-blue-browser", call_id)])
+            replacement = r.client()
+            reg, peer = r.register(pbx, ws=replacement, seq=2)
+            r.confirm(pbx, reg, peer, ws=replacement)
+            replacement.sock.settimeout(8)
+            forwarded = recv_ws(replacement, "INVITE ")
+            self.assertEqual(sip.fields(forwarded, "Call-ID"), [call_id])
+            replacement.send(response(forwarded))
+            while not recv_udp(pbx)[0].startswith("SIP/2.0 200 "):
+                pass
+            feature.quiet(replacement.sock)
+
     def test_offline_park_cancel_and_late_registration(self):
         with Router(parking=True) as r, udp() as pbx:
             reg, peer = r.register(pbx)
@@ -240,7 +283,7 @@ class WireCases(unittest.TestCase):
             pbx.sendto(invite.encode(), PROXY)
             duplicate, _ = recv_udp(pbx)
             self.assertEqual(duplicate, ringing)
-            self.assertEqual(r.http.wakes, [call_id])
+            self.assertEqual(r.http.wakes, [("alice-blue-browser", call_id)])
             cancel = invite.replace("INVITE ", "CANCEL ").replace("CSeq: 1 INVITE", "CSeq: 1 CANCEL")
             pbx.sendto(cancel.encode(), PROXY)
             results = set()
@@ -257,7 +300,7 @@ class WireCases(unittest.TestCase):
             r.confirm(pbx, reg, peer, ws=other)
             time.sleep(5.3)
             feature.quiet(other.sock)
-            self.assertEqual(r.http.wakes, [call_id])
+            self.assertEqual(r.http.wakes, [("alice-blue-browser", call_id)])
 
     def test_offline_park_timeout(self):
         with Router(parking=True) as r, udp() as pbx:
@@ -278,7 +321,7 @@ class WireCases(unittest.TestCase):
                     break
             self.assertIn("180", statuses)
             self.assertEqual(statuses[-1], "480")
-            self.assertEqual(r.http.wakes, [call_id])
+            self.assertEqual(r.http.wakes, [("alice-blue-browser", call_id)])
 
     def test_feature_subscription_and_revision_fence(self):
         with Router() as r, udp() as pbx, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as notifier:
