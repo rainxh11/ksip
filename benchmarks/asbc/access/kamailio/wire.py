@@ -1,0 +1,422 @@
+"""Real loopback Kamailio fixture, run in Linux Docker with --network none.
+
+Public load interface: with registered_client() as (ws, pid). The upstream
+registration socket is released before yielding. No file or host network I/O
+is needed by the caller, except the mounted public synthetic helpers/config.
+"""
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+
+import access_server_wire as sip
+
+
+HOST = "127.0.0.1"
+PROXY = (HOST, 5060)
+UPSTREAM = (HOST, 5090)
+
+
+def udp():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(3)
+    sock.bind(UPSTREAM)
+    return sock
+
+
+def recv_udp(sock, method=None):
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        sock.settimeout(max(0.01, deadline - time.monotonic()))
+        raw, peer = sock.recvfrom(65535)
+        text = raw.decode()
+        if method and not text.startswith(method + " "):
+            assert text.startswith("SIP/2.0 100 "), text.split("\r\n", 1)[0]
+            continue
+        return text, peer
+    raise AssertionError("upstream receive timed out")
+
+
+def recv_ws(ws, prefix):
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        text = ws.recv()
+        if text.startswith(prefix):
+            return text
+        assert text.startswith("SIP/2.0 100 "), text.split("\r\n", 1)[0]
+    raise AssertionError("WS receive timed out")
+
+
+def assert_quiet(sock):
+    before = sock.gettimeout()
+    sock.settimeout(0.15)
+    try:
+        sock.recvfrom(65535)
+    except socket.timeout:
+        return
+    finally:
+        sock.settimeout(before)
+    raise AssertionError("unauthorized traffic reached the upstream")
+
+
+class Router:
+    """Owns synthetic introspection, process group, WS clients and temp files."""
+
+    def __enter__(self):
+        assert Path("/.dockerenv").is_file() and set(os.listdir("/sys/class/net")) == {"lo"}, "run only in Linux Docker with --network none"
+        self.temp = tempfile.TemporaryDirectory(prefix="ksip-kamailio-")
+        self.log = open(Path(self.temp.name) / "server.log", "w+b")
+        self.http = ThreadingHTTPServer((HOST, 0), sip.Introspection)
+        self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
+        self.thread.start()
+        self.clients = []
+        self.process = None
+        try:
+            template = Path(__file__).with_name("kamailio.cfg").read_text()
+            config = template.replace("@BASIC@", sip.BASIC).replace("@HTTP_PORT@", str(self.http.server_port))
+            path = Path(self.temp.name) / "kamailio.cfg"
+            path.write_text(config)
+            syntax = subprocess.run(["kamailio", "-c", "-f", str(path)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
+            if syntax.returncode:
+                # Syntax diagnostics contain only line references and module names.
+                raise AssertionError("configuration validation failed:\n" + syntax.stdout.decode())
+            self.process = subprocess.Popen(
+                ["kamailio", "-DD", "-E", "-m", "32", "-M", "8", "-f", str(path), "-P", str(Path(self.temp.name) / "pid")],
+                stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                assert self.process.poll() is None, "Kamailio exited during startup"
+                try:
+                    self.ws = self.client()
+                    return self
+                except (ConnectionRefusedError, socket.timeout):
+                    time.sleep(0.03)
+            raise AssertionError("Kamailio did not become ready")
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+
+    def client(self):
+        ws = sip.Ws(5080)
+        self.clients.append(ws)
+        return ws
+
+    def register(self, pbx, *, ws=None, expires=60, seq=1, call_id=None):
+        ws = ws or self.ws
+        message = sip.request("REGISTER", seq, call_id=call_id)
+        message = message.replace("expires=60", f"expires={expires}")
+        ws.send(message)
+        forwarded, peer = recv_udp(pbx, "REGISTER")
+        assert peer == PROXY
+        assert not sip.fields(forwarded, "Authorization")
+        assert not sip.fields(forwarded, "X-authorization-jwt")
+        assert sip.TOKEN not in forwarded
+        assert sip.fields(forwarded, "Contact") == [f"<sip:m-alice.blue@127.0.0.1:5060>;expires={expires}"]
+        # Before upstream success even the authenticated flow has no binding.
+        return forwarded, peer
+
+    def confirm(self, pbx, message, peer, *, ws=None, status=200, expires=60):
+        pbx.sendto(sip.pbx_reply(message, status, f"Expires: {expires}\r\n"), peer)
+        return recv_ws(ws or self.ws, f"SIP/2.0 {status} ")
+
+    def __exit__(self, exc_type, *_):
+        for ws in self.clients:
+            ws.close()
+        if self.process is not None:
+            try:
+                os.killpg(self.process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                self.process.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.process.pid, signal.SIGKILL)
+                self.process.wait(timeout=3)
+        self.http.shutdown()
+        self.http.server_close()
+        self.thread.join(timeout=2)
+        if exc_type and os.environ.get("KSIP_KAMAILIO_DEBUG"):
+            self.log.seek(0)
+            diagnostic = self.log.read().decode(errors="replace")
+            for value in (sip.TOKEN, sip.BAD_TOKEN, sip.BASIC):
+                diagnostic = diagnostic.replace(value, "[redacted]")
+            print(diagnostic[-8000:], file=sys.stderr)
+        self.log.close()
+        self.temp.cleanup()
+
+
+@contextmanager
+def registered_client():
+    """Yield (WS client, master PID) with successful upstream-confirmed binding.
+
+    PID is the live Kamailio master started with -DD, leading its own process
+    group. All Kamailio workers descend from it. UDP :5090 is free at yield.
+    Binding lasts 60 seconds; callers must keep measured trials within it.
+    """
+    with Router() as router:
+        with udp() as pbx:
+            message, peer = router.register(pbx)
+            router.confirm(pbx, message, peer)
+        yield router.ws, router.process.pid
+
+
+def inbound_request(method="INVITE", *, call_id=None, seq=1, from_value=None, to_value=None, routes=()):
+    call_id = call_id or secrets.token_hex(10) + "@lab.invalid"
+    from_value = from_value or "<sip:100@pbx.invalid>;tag=upstream"
+    to_value = to_value or "<sip:m-alice.blue@local.sip>"
+    route_headers = "".join(f"Route: {route}\r\n" for route in routes)
+    return (f"{method} sip:m-alice@127.0.0.1:5060 SIP/2.0\r\n"
+            f"Via: SIP/2.0/UDP 127.0.0.1:5090;branch=z9hG4bK{secrets.token_hex(8)};rport\r\n"
+            f"From: {from_value}\r\nTo: {to_value}\r\nCall-ID: {call_id}\r\n"
+            f"CSeq: {seq} {method}\r\nMax-Forwards: 70\r\n{route_headers}"
+            "Contact: <sip:100@127.0.0.1:5090>\r\nContent-Length: 0\r\n\r\n")
+
+
+def response(message, code=200):
+    rr = "".join(f"Record-Route: {value}\r\n" for value in sip.fields(message, "Record-Route"))
+    return sip.pbx_reply(message, code, rr + "Contact: <sip:m-alice@browser.invalid;transport=ws>\r\n").decode()
+
+
+def ws_dialog_request(method, original, reply, *, reverse=False):
+    from_value = sip.fields(original, "From")[0]
+    to_value = sip.fields(reply, "To")[0]
+    if reverse:
+        from_value, to_value = to_value, from_value
+    routes = sip.fields(original if reverse else reply, "Record-Route")
+    if not reverse:
+        routes = list(reversed(routes))
+    text = sip.request(method, 2, call_id="unused", target="sip:100@local.sip")
+    lines = text.split("\r\n")
+    replacements = {"From": from_value, "To": to_value, "Call-ID": sip.fields(original, "Call-ID")[0]}
+    lines = [f"{name}: {replacements[name]}" if (name := line.split(":", 1)[0]) in replacements else line for line in lines]
+    return "\r\n".join(lines).replace("Max-Forwards: 70\r\n", "Max-Forwards: 70\r\n" + "".join(f"Route: {r}\r\n" for r in routes))
+
+
+class WireCases(unittest.TestCase):
+    def test_load_context_releases_upstream_and_has_live_master(self):
+        with registered_client() as (ws, pid):
+            os.kill(pid, 0)
+            children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+            self.assertGreaterEqual(len(children), 3, "PID must own the worker tree")
+            with udp():
+                self.assertGreater(pid, 0)
+            ws.send(sip.request("INVITE", 2, target="sip:999@local.sip"))
+            recv_ws(ws, "SIP/2.0 403 ")
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_authentication_and_identity_denials(self):
+        with Router() as r, udp() as pbx:
+            for message in (
+                sip.request("REGISTER", 1, token=sip.BAD_TOKEN),
+                sip.request("REGISTER", 2).replace("m-alice@local.sip", "m-bob@local.sip"),
+                sip.request("REGISTER", 3).replace(f"X-authorization-jwt: {sip.TOKEN}\r\n", ""),
+                sip.request("REGISTER", 4).replace("Content-Length: 0", f"X-authorization-jwt: {sip.TOKEN}\r\nContent-Length: 0"),
+            ):
+                r.ws.send(message)
+                recv_ws(r.ws, "SIP/2.0 403 ")
+                assert_quiet(pbx)
+            r.ws.send(sip.request("INVITE", 10, target="sip:100@local.sip"))
+            recv_ws(r.ws, "SIP/2.0 403 ")
+            assert_quiet(pbx)
+
+    def test_binding_requires_upstream_success(self):
+        with Router() as r, udp() as pbx:
+            registration, peer = r.register(pbx)
+            r.ws.send(sip.request("INVITE", 2, target="sip:100@local.sip"))
+            recv_ws(r.ws, "SIP/2.0 403 ")
+            assert_quiet(pbx)
+            r.confirm(pbx, registration, peer, status=403)
+            r.ws.send(sip.request("INVITE", 3, target="sip:100@local.sip"))
+            recv_ws(r.ws, "SIP/2.0 403 ")
+            assert_quiet(pbx)
+
+    def test_flow_ownership_and_target_denials(self):
+        with Router() as r, udp() as pbx:
+            registration, peer = r.register(pbx)
+            r.confirm(pbx, registration, peer)
+            outsider = r.client()
+            outsider.send(sip.request("INVITE", 2, target="sip:100@local.sip"))
+            recv_ws(outsider, "SIP/2.0 403 ")
+            for message in (
+                sip.request("INVITE", 3, target="sip:999@local.sip"),
+                sip.request("INVITE", 4, target="sip:100@local.sip").replace("m-alice@local.sip", "m-bob@local.sip"),
+                sip.request("INVITE", 5, target="sip:100@elsewhere.invalid"),
+                sip.request("INVITE", 6, target="sip:100@local.sip").replace("Max-Forwards: 70", "Route: <sip:127.0.0.1:5090;lr>\r\nMax-Forwards: 70"),
+            ):
+                r.ws.send(message)
+                recv_ws(r.ws, "SIP/2.0 403 ")
+            assert_quiet(pbx)
+
+    def test_registration_expiration_and_removal(self):
+        with Router() as r, udp() as pbx:
+            registration, peer = r.register(pbx, expires=1)
+            r.confirm(pbx, registration, peer, expires=1)
+            time.sleep(1.1)
+            r.ws.send(sip.request("INVITE", 2, target="sip:100@local.sip"))
+            recv_ws(r.ws, "SIP/2.0 403 ")
+            registration, peer = r.register(pbx, expires=0, seq=3)
+            r.confirm(pbx, registration, peer, expires=0)
+            r.ws.send(sip.request("INVITE", 4, target="sip:100@local.sip"))
+            recv_ws(r.ws, "SIP/2.0 403 ")
+            assert_quiet(pbx)
+
+    def test_outbound_allowed_dialog(self):
+        with Router() as r, udp() as pbx:
+            registration, peer = r.register(pbx)
+            r.confirm(pbx, registration, peer)
+            invite = sip.request("INVITE", 2, target="sip:100@local.sip")
+            r.ws.send(invite)
+            forwarded, peer = recv_udp(pbx, "INVITE")
+            self.assertFalse(sip.fields(forwarded, "X-authorization-jwt"))
+            reply = response(forwarded)
+            pbx.sendto(reply.encode(), peer)
+            received = recv_ws(r.ws, "SIP/2.0 200 ")
+            ack = ws_dialog_request("ACK", invite, received)
+            r.ws.send(ack)
+            recv_udp(pbx, "ACK")
+            r.ws.send(ws_dialog_request("BYE", invite, received).replace("CSeq: 2 BYE", "CSeq: 3 BYE"))
+            bye, peer = recv_udp(pbx, "BYE")
+            pbx.sendto(sip.pbx_reply(bye, 200), peer)
+            recv_ws(r.ws, "SIP/2.0 200 ")
+
+    def inbound_dialog(self, ws_hangs_up):
+        with Router() as r, udp() as pbx:
+            registration, peer = r.register(pbx)
+            r.confirm(pbx, registration, peer)
+            invite = inbound_request()
+            pbx.sendto(invite.encode(), PROXY)
+            forwarded = recv_ws(r.ws, "INVITE ")
+            reply = response(forwarded)
+            r.ws.send(reply)
+            received, _ = recv_udp(pbx)
+            while received.startswith("SIP/2.0 100 "):
+                received, _ = recv_udp(pbx)
+            self.assertTrue(received.startswith("SIP/2.0 200 "))
+            routes = list(reversed(sip.fields(received, "Record-Route")))
+            common = dict(call_id=sip.fields(invite, "Call-ID")[0], from_value=sip.fields(invite, "From")[0], to_value=sip.fields(reply, "To")[0], routes=routes)
+            pbx.sendto(inbound_request("ACK", **common).encode(), PROXY)
+            recv_ws(r.ws, "ACK ")
+            if ws_hangs_up:
+                r.ws.send(ws_dialog_request("BYE", forwarded, reply, reverse=True))
+                bye, peer = recv_udp(pbx, "BYE")
+                pbx.sendto(sip.pbx_reply(bye, 200), peer)
+                recv_ws(r.ws, "SIP/2.0 200 ")
+            else:
+                pbx.sendto(inbound_request("BYE", seq=2, **common).encode(), PROXY)
+                bye = recv_ws(r.ws, "BYE ")
+                r.ws.send(sip.pbx_reply(bye, 200).decode())
+                received, _ = recv_udp(pbx)
+                self.assertTrue(received.startswith("SIP/2.0 200 "))
+
+    def test_inbound_upstream_bye(self):
+        self.inbound_dialog(False)
+
+    def test_inbound_ws_bye(self):
+        self.inbound_dialog(True)
+
+    def test_stale_upstream_success_cannot_replace_newer_binding(self):
+        with Router() as r, udp() as pbx:
+            first, first_peer = r.register(pbx)
+            newest = r.client()
+            second, second_peer = r.register(pbx, ws=newest, seq=2)
+            r.confirm(pbx, second, second_peer, ws=newest)
+            r.confirm(pbx, first, first_peer)
+            r.ws.send(sip.request("INVITE", 3, target="sip:100@local.sip"))
+            recv_ws(r.ws, "SIP/2.0 403 ")
+            newest.send(sip.request("INVITE", 4, target="sip:100@local.sip"))
+            forwarded, peer = recv_udp(pbx, "INVITE")
+            pbx.sendto(sip.pbx_reply(forwarded, 488), peer)
+            recv_ws(newest, "SIP/2.0 488 ")
+
+    def test_stale_registration_cseq_is_rejected(self):
+        with Router() as r, udp() as pbx:
+            call_id = secrets.token_hex(8)
+            first, peer = r.register(pbx, call_id=call_id, seq=4)
+            r.confirm(pbx, first, peer)
+            r.ws.send(sip.request("REGISTER", 3, call_id=call_id))
+            recv_ws(r.ws, "SIP/2.0 400 ")
+            assert_quiet(pbx)
+
+    def test_disconnected_registration_is_not_routable(self):
+        with Router() as r, udp() as pbx:
+            registration, peer = r.register(pbx)
+            r.confirm(pbx, registration, peer)
+            r.ws.close()
+            # Allow the kernel TCP-close notification to reach the worker.
+            time.sleep(0.15)
+            pbx.sendto(inbound_request().encode(), PROXY)
+            reply, _ = recv_udp(pbx)
+            self.assertTrue(reply.startswith("SIP/2.0 480 "))
+
+    def test_dialog_cannot_be_hijacked_by_other_flow_or_wrong_tags(self):
+        with Router() as r, udp() as pbx:
+            registration, peer = r.register(pbx)
+            r.confirm(pbx, registration, peer)
+            invite = inbound_request()
+            pbx.sendto(invite.encode(), PROXY)
+            forwarded = recv_ws(r.ws, "INVITE ")
+            reply = response(forwarded)
+            r.ws.send(reply)
+            received, _ = recv_udp(pbx)
+            while received.startswith("SIP/2.0 100 "):
+                received, _ = recv_udp(pbx)
+            bye = ws_dialog_request("BYE", forwarded, reply, reverse=True)
+            outsider = r.client()
+            outsider.send(bye)
+            recv_ws(outsider, "SIP/2.0 403 ")
+            r.ws.send(bye.replace(";tag=pbx", ";tag=forged"))
+            recv_ws(r.ws, "SIP/2.0 403 ")
+            assert_quiet(pbx)
+            # A denial must leave the actual dialog usable.
+            r.ws.send(bye)
+            forwarded_bye, peer = recv_udp(pbx, "BYE")
+            pbx.sendto(sip.pbx_reply(forwarded_bye, 200), peer)
+            recv_ws(r.ws, "SIP/2.0 200 ")
+
+    def test_udp_ingress_must_be_exact_trusted_socket(self):
+        with Router() as r, udp() as pbx, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as attacker:
+            registration, peer = r.register(pbx)
+            r.confirm(pbx, registration, peer)
+            attacker.bind((HOST, 0))
+            attacker.settimeout(2)
+            attacker.sendto(inbound_request().encode(), PROXY)
+            reply, _ = attacker.recvfrom(65535)
+            self.assertTrue(reply.startswith(b"SIP/2.0 403 "))
+            assert_quiet(pbx)
+
+    def test_cancel_and_negative_final_ack(self):
+        with Router() as r, udp() as pbx:
+            registration, peer = r.register(pbx)
+            r.confirm(pbx, registration, peer)
+            invite = sip.request("INVITE", 2, target="sip:100@local.sip")
+            r.ws.send(invite)
+            forwarded, peer = recv_udp(pbx, "INVITE")
+            pbx.sendto(sip.pbx_reply(forwarded, 180), peer)
+            recv_ws(r.ws, "SIP/2.0 180 ")
+            cancel = invite.replace("INVITE ", "CANCEL ").replace("CSeq: 2 INVITE", "CSeq: 2 CANCEL")
+            r.ws.send(cancel)
+            forwarded_cancel, cancel_peer = recv_udp(pbx, "CANCEL")
+            pbx.sendto(sip.pbx_reply(forwarded_cancel, 200), cancel_peer)
+            recv_ws(r.ws, "SIP/2.0 200 ")
+            pbx.sendto(sip.pbx_reply(forwarded, 487), peer)
+            recv_ws(r.ws, "SIP/2.0 487 ")
+            # tm generates the downstream transaction ACK itself.
+            recv_udp(pbx, "ACK")
+            ack = invite.replace("INVITE ", "ACK ").replace("CSeq: 2 INVITE", "CSeq: 2 ACK").replace("To: <sip:100@local.sip>", "To: <sip:100@local.sip>;tag=pbx")
+            r.ws.send(ack)
+            assert_quiet(pbx)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
