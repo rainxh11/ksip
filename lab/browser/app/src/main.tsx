@@ -17,6 +17,9 @@ type Call = { id: string; session: Session; direction: "incoming" | "outgoing" }
 function App() {
   const [username, setUsername] = useState("1001");
   const [password, setPassword] = useState("");
+  const [domain, setDomain] = useState("sip.lab.invalid");
+  const [token, setToken] = useState("");
+  const [environment, setEnvironment] = useState("");
   const [server, setServer] = useState("ws://172.29.91.10:8080/ws");
   const [destination, setDestination] = useState("1002");
   const [registration, setRegistration] = useState("disconnected");
@@ -101,8 +104,8 @@ function App() {
   async function connect() {
     try {
       if (agent.current) throw new Error("already connected");
-      const uri = UserAgent.makeURI(`sip:${username}@sip.lab.invalid`);
-      if (!uri || !/^100[123]$/.test(username) || !password) throw new Error("invalid input");
+      const uri = UserAgent.makeURI(`sip:${username}@${domain}`);
+      if (!uri || !/^[a-zA-Z0-9_.-]{1,64}$/.test(username) || !/^[a-zA-Z0-9.-]{1,253}$/.test(domain) || !password || /[\r\n]/.test(token + environment)) throw new Error("invalid input");
       const reportedDiagnostics = new Set<string>();
       const ua = new UserAgent({
         uri,
@@ -141,7 +144,10 @@ function App() {
         }
       });
       agent.current = ua;
-      const registrationAgent = new Registerer(ua, { logConfiguration: false });
+      const headers = token ? [`X-authorization-jwt: ${token}`, `X-environment: ${environment}`] : [];
+      const registrationAgent = new Registerer(ua, token
+        ? { logConfiguration: false, extraHeaders: headers, expires: 600, refreshFrequency: 50 }
+        : { logConfiguration: false });
       registerer.current = registrationAgent;
       registrationAgent.stateChange.addListener((state) => {
         if (state === RegistererState.Registered) setRegistration("registered");
@@ -189,9 +195,10 @@ function App() {
 
   async function startCall() {
     try {
-      const target = UserAgent.makeURI(`sip:${destination}@sip.lab.invalid`);
-      if (!agent.current || !target || !/^\d{4}$/.test(destination)) throw new Error("invalid target");
+      const target = UserAgent.makeURI(`sip:${destination}@${domain}`);
+      if (!agent.current || !target || !/^[a-zA-Z0-9_.-]{1,64}$/.test(destination)) throw new Error("invalid target");
       const session = new Inviter(agent.current, target, {
+        extraHeaders: token ? [`X-authorization-jwt: ${token}`, `X-environment: ${environment}`] : [],
         sessionDescriptionHandlerOptions: { constraints: { audio: true, video: false } }
       });
       track(session, "outgoing");
@@ -239,8 +246,8 @@ function App() {
 
   async function transfer() {
     try {
-      const uri = UserAgent.makeURI(`sip:${destination}@sip.lab.invalid`);
-      if (!uri || !/^\d{4}$/.test(destination)) throw new Error("invalid destination");
+      const uri = UserAgent.makeURI(`sip:${destination}@${domain}`);
+      if (!uri || !/^[a-zA-Z0-9_.-]{1,64}$/.test(destination)) throw new Error("invalid destination");
       await active().session.refer(uri);
       setMessage("Transfer requested");
     } catch {
@@ -287,6 +294,9 @@ function App() {
     <section aria-label="Account">
       <h2>Account</h2>
       <label>User <input aria-label="User" value={username} onChange={(event) => setUsername(event.target.value)} /></label>
+      <label>Domain <input aria-label="Domain" value={domain} onChange={(event) => setDomain(event.target.value)} /></label>
+      <label>JWT <input aria-label="JWT" type="password" value={token} onChange={(event) => setToken(event.target.value)} /></label>
+      <label>Environment <input aria-label="Environment" value={environment} onChange={(event) => setEnvironment(event.target.value)} /></label>
       <label>Password <input aria-label="Password" type="password" value={password} onChange={(event) => setPassword(event.target.value)} /></label>
       <label>WebSocket <input aria-label="WebSocket" value={server} onChange={(event) => setServer(event.target.value)} /></label>
       <div className="actions"><button onClick={() => void connect()}>Connect</button><button onClick={() => void disconnect()}>Disconnect</button></div>

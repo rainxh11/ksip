@@ -6,7 +6,8 @@ const suites: Record<string, string> = {
   denial: "denial.spec.ts",
   baseline: "baseline.spec.ts",
   "forward-enabled": "forward.spec.ts",
-  features: "features.spec.ts"
+  features: "features.spec.ts",
+  access: "access.spec.ts"
 };
 if (!(phase in suites)) throw new Error("Unsupported browser test phase");
 
@@ -29,7 +30,7 @@ export default defineConfig({
         "--use-fake-ui-for-media-stream",
         "--use-file-for-fake-audio-capture=/tmp/ksip-tone.wav",
         "--autoplay-policy=no-user-gesture-required",
-        "--host-resolver-rules=MAP ksip.lab.invalid 172.29.91.10"
+        ...(phase === "access" ? [] : ["--host-resolver-rules=MAP ksip.lab.invalid 172.29.91.10"])
       ]
     }
   },

@@ -2,7 +2,18 @@ import { expect, type Browser, type BrowserContext, type Page, type WebSocket } 
 import { readFileSync, writeFileSync } from "node:fs";
 
 export type Actor = "alice" | "bob" | "carol";
-export type Signal = { actor: Actor; direction: "sent" | "received"; type: string; cseq: string; at: number; replaces?: boolean; sipfrag?: string; frame?: "text" | "binary"; requiredHeaders?: boolean; lengthMatches?: boolean; fromHostStartsDigit?: boolean; contactHostStartsDigit?: boolean; fromHostContainerLike?: boolean; contactHostContainerLike?: boolean };
+export type Signal = { actor: Actor; direction: "sent" | "received"; type: string; cseq: string; at: number; replaces?: boolean; sayloHeaders?: boolean; sipfrag?: string; frame?: "text" | "binary"; requiredHeaders?: boolean; lengthMatches?: boolean; fromHostStartsDigit?: boolean; contactHostStartsDigit?: boolean; fromHostContainerLike?: boolean; contactHostContainerLike?: boolean };
+export type AccessProfile = { server: string; domain: string; environment: string; identities: Record<Actor, { user: string; password: string; token: string }> };
+export function accessProfile(): AccessProfile {
+  const profile = JSON.parse(readFileSync("/run/access-profile/profile.json", "utf8")) as AccessProfile;
+  if (!/^wss:\/\//.test(profile.server) || !/^[a-zA-Z0-9.-]{1,253}$/.test(profile.domain) || !profile.environment || /[\r\n]/.test(profile.environment)) throw new Error("Invalid access profile");
+  for (const actor of ["alice", "bob", "carol"] as const) {
+    const item = profile.identities?.[actor];
+    if (!item || !/^[a-zA-Z0-9_.-]{1,64}$/.test(item.user) || !item.password || !item.token || /[\r\n]/.test(item.token)) throw new Error("Invalid access identity");
+  }
+  if (new Set(Object.values(profile.identities).map((identity) => identity.user)).size !== 3) throw new Error("Distinct identities required");
+  return profile;
+}
 export type Phone = { context: BrowserContext; page: Page };
 
 function recordSocket(actor: Actor, socket: WebSocket, events: Signal[]) {
@@ -31,6 +42,7 @@ function recordSocket(actor: Actor, socket: WebSocket, events: Signal[]) {
         if (fromHost) [entry.fromHostStartsDigit, entry.fromHostContainerLike] = fromHost;
         if (contactHost) [entry.contactHostStartsDigit, entry.contactHostContainerLike] = contactHost;
       }
+      if (direction === "sent" && (request?.[1] === "REGISTER" || request?.[1] === "INVITE")) entry.sayloHeaders = /^X-authorization-jwt:\s*[^\r\n]+/im.test(packet) && /^X-environment:\s*[^\r\n]+/im.test(packet);
       if (request?.[1] === "REFER") entry.replaces = /^Refer-To:.*(?:\?|%3f)Replaces=/im.test(packet);
       if (request?.[1] === "NOTIFY") entry.sipfrag = /\r\n\r\nSIP\/2\.0\s+(\d{3})/i.exec(packet)?.[1];
       events.push(entry);
@@ -41,7 +53,7 @@ function recordSocket(actor: Actor, socket: WebSocket, events: Signal[]) {
   socket.on("framereceived", (frame) => record("received", frame.payload));
 }
 
-export async function phone(browser: Browser, actor: Actor, server: string, events: Signal[]): Promise<Phone> {
+export async function phone(browser: Browser, actor: Actor, server: string, events: Signal[], profile?: AccessProfile): Promise<Phone> {
   const context = await browser.newContext();
   try {
     await context.grantPermissions(["microphone"], { origin: "http://localhost:3000" });
@@ -57,8 +69,13 @@ export async function phone(browser: Browser, actor: Actor, server: string, even
     page.on("pageerror", () => events.push({ actor, direction: "received", type: "PAGE_ERROR", cseq: "", at: Date.now() }));
     page.on("websocket", (socket) => recordSocket(actor, socket, events));
     await page.goto("/");
-    await page.getByLabel("User", { exact: true }).fill({ alice: "1001", bob: "1002", carol: "1003" }[actor]);
-    await page.getByLabel("Password").fill(readFileSync(`/run/browser-secrets/${actor}`, "utf8").trim());
+    await page.getByLabel("User", { exact: true }).fill(profile?.identities[actor].user ?? { alice: "1001", bob: "1002", carol: "1003" }[actor]);
+    await page.getByLabel("Password").fill(profile?.identities[actor].password ?? readFileSync(`/run/browser-secrets/${actor}`, "utf8").trim());
+    if (profile) {
+      await page.getByLabel("Domain").fill(profile.domain);
+      await page.getByLabel("JWT").fill(profile.identities[actor].token);
+      await page.getByLabel("Environment").fill(profile.environment);
+    }
     await page.getByLabel("WebSocket").fill(server);
     await page.getByRole("button", { name: "Connect", exact: true }).click();
     await expect(page.getByTestId("registration")).toHaveText("registered");
