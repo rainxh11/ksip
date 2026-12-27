@@ -93,7 +93,7 @@ The fixture supports one synthetic account and a deliberately restricted
 Contact shape, one current binding, up to 60-second registration lifetimes,
 and 90-second dialog metadata. Same-Call-ID CSeq history covers the current
 registration series. The benchmark has no durable registrar, WSS, RTP,
-arbitrary dialing, push parking, sibling forking or production rate policy.
+arbitrary dialing, sibling forking or production rate policy. An opt-in offline parking experiment is described below.
 The [feature comparison](FEATURE_SCOPE.md) covers selected subscription and
 dialog requests. WS next hops pin an existing native TCP connection using
 tcpops. The profile omits Outbound, Path and NAT Contact aliasing.
@@ -112,3 +112,27 @@ The following checks apply to the [registered WebSocket profile](../README.md).
 - The [extended run](FEATURE_SCOPE.md) passed 16 tests, including the original
   14 and new event and dialog checks. The [shared report](../README.md)
   covers SIPp performance.
+
+## Opt-in offline parking experiment
+
+`Router(parking=True)` enables a separate, synthetic-only profile. An inbound
+INVITE from the trusted loopback upstream for the fixed account is suspended
+when an earlier binding exists but its WS flow has gone away or expired. Native
+TM sends 180 and handles retransmissions and CANCEL; one synchronous HTTP POST
+to the loopback mock contains the bounded Call-ID. The pending request times out
+after five seconds with 480. The usual `registered_client()` and registered
+fast path keep parking disabled. No host network or real push service is used.
+
+The wire tests cover duplicate INVITE and one observed wake, CANCEL 200 and
+INVITE 487, no INVITE to a subsequently registered WS client after the timer,
+and an uncancelled timeout. `run.ps1` on the existing image passed 18 tests,
+exit 0, on 2026-12-27. This is functional evidence only, not a load measurement
+or KSIP acceptance.
+
+This is deliberately incomplete: successful authenticated registration does
+not resume a parked INVITE; there is no device matching, persistent binding,
+wake delivery guarantee, idempotency journal, per-account quota, push failure
+handling, cancel notification, or race/concurrency qualification. A synchronous
+one-second HTTP timeout can delay processing; effect outcome may be unknown.
+The mock records received HTTP requests, not actual device notifications. Do not
+use this fixture as an equivalent comparison for the complete KSIP push flow.

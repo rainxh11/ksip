@@ -17,6 +17,7 @@ import threading
 import time
 import unittest
 from http.server import ThreadingHTTPServer
+from urllib.parse import parse_qs
 
 import access_server_wire as sip
 import subscriptions as feature
@@ -69,21 +70,41 @@ def assert_quiet(sock):
     raise AssertionError("unauthorized traffic reached the upstream")
 
 
+class MockHttp(sip.Introspection):
+    def do_POST(self):
+        if self.path != "/wake":
+            return super().do_POST()
+        size = int(self.headers.get("Content-Length", "0"))
+        if not 0 < size <= 1024:
+            self.send_error(400)
+            return
+        body = parse_qs(self.rfile.read(size).decode())
+        self.server.wakes.append(body.get("call_id", [""])[0])
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+
 class Router:
     """Owns synthetic introspection, process group, WS clients and temp files."""
+
+    def __init__(self, *, parking=False):
+        self.parking = parking
 
     def __enter__(self):
         assert Path("/.dockerenv").is_file() and set(os.listdir("/sys/class/net")) == {"lo"}, "run only in Linux Docker with --network none"
         self.temp = tempfile.TemporaryDirectory(prefix="ksip-kamailio-")
         self.log = open(Path(self.temp.name) / "server.log", "w+b")
-        self.http = ThreadingHTTPServer((HOST, 0), sip.Introspection)
+        self.http = ThreadingHTTPServer((HOST, 0), MockHttp)
+        self.http.wakes = []
         self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.thread.start()
         self.clients = []
         self.process = None
         try:
             template = Path(__file__).with_name("kamailio.cfg").read_text()
-            config = template.replace("@BASIC@", sip.BASIC).replace("@HTTP_PORT@", str(self.http.server_port)).replace("@SERVICE@", feature.SERVICE)
+            config = template.replace("@BASIC@", sip.BASIC).replace("@HTTP_PORT@", str(self.http.server_port)).replace("@SERVICE@", feature.SERVICE).replace("@PARKING@", "1" if self.parking else "0")
             path = Path(self.temp.name) / "kamailio.cfg"
             path.write_text(config)
             syntax = subprocess.run(["kamailio", "-c", "-f", str(path)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
@@ -204,6 +225,61 @@ def ws_dialog_request(method, original, reply, *, reverse=False):
 
 
 class WireCases(unittest.TestCase):
+    def test_offline_park_cancel_and_late_registration(self):
+        with Router(parking=True) as r, udp() as pbx:
+            reg, peer = r.register(pbx)
+            r.confirm(pbx, reg, peer)
+            r.ws.close()
+            time.sleep(0.3)
+            invite = inbound_request()
+            call_id = sip.fields(invite, "Call-ID")[0]
+            pbx.sendto(invite.encode(), PROXY)
+            ringing, _ = recv_udp(pbx)
+            while not ringing.startswith("SIP/2.0 180 "):
+                ringing, _ = recv_udp(pbx)
+            pbx.sendto(invite.encode(), PROXY)
+            duplicate, _ = recv_udp(pbx)
+            self.assertEqual(duplicate, ringing)
+            self.assertEqual(r.http.wakes, [call_id])
+            cancel = invite.replace("INVITE ", "CANCEL ").replace("CSeq: 1 INVITE", "CSeq: 1 CANCEL")
+            pbx.sendto(cancel.encode(), PROXY)
+            results = set()
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline and results != {"200 CANCEL", "487 INVITE"}:
+                message, _ = recv_udp(pbx)
+                status = message.split(" ", 2)[1]
+                method = sip.fields(message, "CSeq")[0].split()[1]
+                if status in ("200", "487"):
+                    results.add(status + " " + method)
+            self.assertEqual(results, {"200 CANCEL", "487 INVITE"})
+            other = r.client()
+            reg, peer = r.register(pbx, ws=other, seq=2)
+            r.confirm(pbx, reg, peer, ws=other)
+            time.sleep(5.3)
+            feature.quiet(other.sock)
+            self.assertEqual(r.http.wakes, [call_id])
+
+    def test_offline_park_timeout(self):
+        with Router(parking=True) as r, udp() as pbx:
+            reg, peer = r.register(pbx)
+            r.confirm(pbx, reg, peer)
+            r.ws.close()
+            time.sleep(0.3)
+            invite = inbound_request()
+            call_id = sip.fields(invite, "Call-ID")[0]
+            pbx.sendto(invite.encode(), PROXY)
+            deadline = time.monotonic() + 8
+            statuses = []
+            while time.monotonic() < deadline:
+                pbx.settimeout(max(0.1, deadline - time.monotonic()))
+                message = pbx.recvfrom(65535)[0].decode()
+                statuses.append(message.split(" ", 2)[1])
+                if statuses[-1] == "480":
+                    break
+            self.assertIn("180", statuses)
+            self.assertEqual(statuses[-1], "480")
+            self.assertEqual(r.http.wakes, [call_id])
+
     def test_feature_subscription_and_revision_fence(self):
         with Router() as r, udp() as pbx, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as notifier:
             notifier.bind((HOST, 5091))
