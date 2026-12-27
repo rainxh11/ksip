@@ -8,6 +8,9 @@ for Kamailio 6.0.1 and KSIP with Rust, Go and C# components. For multi-minute
 UDP load and the 10,000 calls/s overload test see the
 [capacity sweep](../capacity/README.md).
 
+For calls after a password change, account suspension and recovery, use the
+[PostgreSQL and Digest trial](directory/README.md).
+
 ## Build
 
 Use PowerShell 7 and Linux amd64 Docker. From the repository root, build

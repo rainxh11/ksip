@@ -1,0 +1,24 @@
+services:
+  directory:
+    image: postgres:17.7-bookworm@sha256:86e0b703649d7a792bd9243ee28afc9d8f7c6b2b5638077c9d6882d4d472bbfd
+    network_mode: none
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        export POSTGRES_PASSWORD="$$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
+        exec docker-entrypoint.sh postgres -c listen_addresses='' -c hba_file=/lab/pg_hba.conf
+    volumes:
+      - socket:/var/run/postgresql
+      - ./init.sql:/docker-entrypoint-initdb.d/10-directory.sql:ro
+      - ./pg_hba.conf:/lab/pg_hba.conf:ro
+    tmpfs:
+      - /var/lib/postgresql/data:rw,nosuid,nodev,size=192m
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD-SHELL", "test \"$$(head -1 /var/lib/postgresql/data/postmaster.pid)\" = 1 && psql -XAtq -U directory_reader -d postgres -c 'SELECT count(*) FROM directory.active' | grep -Eq '^[01]$$'"]
+      interval: 1s
+      retries: 40
+      timeout: 3s
+volumes:
+  socket:

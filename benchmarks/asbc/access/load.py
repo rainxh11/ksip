@@ -19,7 +19,7 @@ import access_server_wire as wire
 
 
 @contextmanager
-def registered_ksip(target, limit=64):
+def access_server(target, limit, publish=None, max_age=300):
     with TemporaryDirectory() as directory, wire.ThreadingHTTPServer(
         (wire.HOST, 0), wire.Introspection
     ) as auth:
@@ -28,11 +28,14 @@ def registered_ksip(target, limit=64):
         thread.start()
         (base / "policy.wasm").write_bytes(Path("/policy.wasm").read_bytes())
         snapshot = base / "credentials.json"
-        snapshot.write_text(json.dumps({
-            "version": 1, "created_at_unix": int(time.time()),
-            "accounts": [{"username": "m-alice.blue", "password": wire.PASSWORD}],
-        }))
-        snapshot.chmod(0o600)
+        if publish is None:
+            snapshot.write_text(json.dumps({
+                "version": 1, "created_at_unix": int(time.time()),
+                "accounts": [{"username": "m-alice.blue", "password": wire.PASSWORD}],
+            }))
+            snapshot.chmod(0o600)
+        elif not publish(snapshot):
+            raise RuntimeError("no current upstream credentials")
         config = base / "server.toml"
         config.write_text(f"""[server]
 listen = "127.0.0.1:5060"
@@ -55,7 +58,7 @@ upstream = "127.0.0.1:5090"
 allowed_sip_domain = "local.sip"
 upstream_realm = "pbx.invalid"
 credential_snapshot = "credentials.json"
-credential_max_age_seconds = 300
+credential_max_age_seconds = {max_age}
 pending_capacity = 16
 registration_timeout_ms = 4000
 [[access.accounts]]
@@ -86,21 +89,7 @@ trusted_isolated_network = true
                 except ConnectionRefusedError:
                     time.sleep(.05)
             assert ws, "WS listener unavailable"
-            with socket.socket(type=socket.SOCK_DGRAM) as pbx:
-                pbx.bind((wire.HOST, wire.PBX_PORT))
-                pbx.settimeout(5)
-                # Both timed profiles start from the same trusted PBX confirmation.
-                ws.send(wire.request("REGISTER", 1))
-                raw, peer = wire.recv_register(pbx)
-                first = raw.decode()
-                assert "m-alice.blue" in first and wire.TOKEN not in first
-                assert not wire.fields(first, "Authorization")
-                contact, = wire.fields(first, "Contact")
-                pbx.sendto(wire.pbx_reply(first, 200, f"Expires: 60\r\nContact: {contact}\r\n"), peer)
-                reply = ws.recv()
-                assert reply.startswith("SIP/2.0 200 ") and wire.TOKEN not in reply
-                assert wire.Introspection.seen == [True]
-            yield ws, server.pid
+            yield ws, server.pid, snapshot
         finally:
             if ws:
                 ws.close()
@@ -109,6 +98,26 @@ trusted_isolated_network = true
                 server.wait(timeout=5)
             auth.shutdown()
             thread.join(timeout=2)
+
+
+@contextmanager
+def registered_ksip(target, limit=64):
+    with access_server(target, limit) as (ws, pid, _):
+        with socket.socket(type=socket.SOCK_DGRAM) as pbx:
+            pbx.bind((wire.HOST, wire.PBX_PORT))
+            pbx.settimeout(5)
+            # Both timed profiles start from the same trusted PBX confirmation.
+            ws.send(wire.request("REGISTER", 1))
+            raw, peer = wire.recv_register(pbx)
+            first = raw.decode()
+            assert "m-alice.blue" in first and wire.TOKEN not in first
+            assert not wire.fields(first, "Authorization")
+            contact, = wire.fields(first, "Contact")
+            pbx.sendto(wire.pbx_reply(first, 200, f"Expires: 60\r\nContact: {contact}\r\n"), peer)
+            reply = ws.recv()
+            assert reply.startswith("SIP/2.0 200 ") and wire.TOKEN not in reply
+            assert wire.Introspection.seen == [True]
+        yield ws, pid
 
 
 def memory_kib(pid):

@@ -22,6 +22,16 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 
 ### Evidence and limits
 
+- Benchmark integration · The [directory trial](benchmarks/asbc/access/directory/README.md)
+  used PostgreSQL and a synthetic challenging registrar. The first 100-call
+  run crossed the six-second lease and failed. With two-second renewal,
+  `directory/run.ps1 -RunId renewed -Targets rust,go,csharp,kamailio`
+  passed 400/400 calls, 1,200 WS requests and four 200/200/403/200 sequences.
+  `access/sweep.ps1 -RunId afterDirectory -Trials 1 -Rates 20 -Calls 100`
+  passed 400/400 without the directory. Both exited 0 in Linux Docker.
+  The reference worker also passed 27 wire cases including five Digest tests.
+  Revocation waits for expiry on KSIP and each registration uses a new Call-ID.
+
 - Integration · After the desk, dispatcher and health profile changes, the Linux
   Docker Forge 0.2.2 commands `forge fmt --all -- --check`,
   `forge clippy --offline --locked --workspace --all-targets --all-features -- -D warnings`
