@@ -1,4 +1,7 @@
-param([Parameter(Mandatory)][ValidateSet('rust','go','csharp')][string]$Target)
+param(
+    [Parameter(Mandatory)][ValidateSet('rust','go','csharp')][string]$Target,
+    [ValidatePattern('^ksip:[a-zA-Z0-9._-]+$')][string]$ServerImage = 'ksip:bench-access'
+)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $root = (Resolve-Path "$PSScriptRoot/../../../..").Path
@@ -9,4 +12,4 @@ $args = @('run','--rm','--network','none','--memory','1g','--pids-limit','160',
     '-v',"${root}/scripts:/scripts:ro",'-v',"${access}:/access:ro",
     '-v',"${wasm}:/policy.wasm:ro",'-e','PYTHONPATH=/scripts:/access')
 if ($Target -eq 'csharp') { $args += @('-e','KSIP_TEST_CSHARP_ACCESS=1') }
-docker @args ksip:bench-access /access/tenants/probe.py /usr/local/bin/ksip /policy.wasm
+docker @args $ServerImage /access/tenants/probe.py /usr/local/bin/ksip /policy.wasm

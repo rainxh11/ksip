@@ -5,6 +5,7 @@ param(
     [ValidateRange(1,512)][int]$TransactionsPerFlow = 64,
     [switch]$AllowOverload,
     [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$RunId = 'access',
+    [ValidatePattern('^ksip:[a-zA-Z0-9._-]+$')][string]$ServerImage = 'ksip:bench-access',
     [switch]$FunctionalOnly,
     [switch]$LoadOnly
 )
@@ -25,10 +26,10 @@ if ($Target -eq 'kamailio') {
     if ($Target -eq 'csharp') { $common += @('-e','KSIP_TEST_CSHARP_ACCESS=1') }
     if (!$LoadOnly) {
         foreach ($test in 'access_server_wire','parking_wire') {
-            docker @common ksip:bench-access "/scripts/$test.py" /usr/local/bin/ksip /policy.wasm
+            docker @common $ServerImage "/scripts/$test.py" /usr/local/bin/ksip /policy.wasm
         }
-        docker @common ksip:bench-access /access/forks.py /usr/local/bin/ksip /policy.wasm
-        docker @common ksip:bench-access /access/subscriptions.py /usr/local/bin/ksip /policy.wasm
+        docker @common $ServerImage /access/forks.py /usr/local/bin/ksip /policy.wasm
+        docker @common $ServerImage /access/subscriptions.py /usr/local/bin/ksip /policy.wasm
     }
 }
 if ($FunctionalOnly) { return }
@@ -36,7 +37,7 @@ $folder = "$PSScriptRoot/../results/access-runs/$RunId"
 New-Item -ItemType Directory -Force $folder | Out-Null
 $file = "$folder/$Target.json"
 if (Test-Path $file) { throw "Output already exists at $file" }
-$image = if ($Target -eq 'kamailio') { 'ksip:bench-access-reference' } else { 'ksip:bench-access' }
+$image = if ($Target -eq 'kamailio') { 'ksip:bench-access-reference' } else { $ServerImage }
 $output = @(docker @common $image /access/load.py $Target $Calls $Rate $TransactionsPerFlow)
 $result = $output[-1] | ConvertFrom-Json
 if ($result.target -ne $Target) { throw 'Driver returned the wrong target' }
