@@ -93,6 +93,10 @@ pub(super) fn branch_authorization(
 }
 
 impl State {
+    pub(super) fn is_empty(&self) -> bool {
+        self.early.is_empty()
+    }
+
     pub(super) fn retain(&mut self, live: &HashSet<TransactionId>) {
         self.early.retain(|invite, _| live.contains(invite));
     }

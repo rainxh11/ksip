@@ -27,6 +27,7 @@ pub mod parked_native;
 pub mod parking;
 mod prack;
 mod registered_ws;
+mod slot;
 mod stream_routes;
 #[cfg(test)]
 mod timer_scan_tests;
@@ -420,7 +421,9 @@ impl Transaction {
 }
 pub struct Engine {
     config: EngineConfig,
-    transactions: Vec<Transaction>,
+    // Expiration preserves insertion order (fork siblings may share a key).
+    // Move pointers, not entire SIP messages, when the oldest entries expire.
+    transactions: Vec<slot::Slot>,
     dialogs: Vec<Dialog>,
     next_id: u64,
     branch_prefix: u64,
@@ -2052,12 +2055,16 @@ impl Engine {
             StartLine::Response { status, .. } => {
                 let status = *status;
                 if let Some(tx) = self.transactions.iter().find(|t| {
-                    t.destination == Some(peer)
+                    t.has_digest()
+                        && t.destination == Some(peer)
                         && now < t.deadline
                         && t.digest.as_ref().is_some_and(|d| d.challenge == message)
                 }) {
                     let digest = tx.digest.as_ref().expect("checked above");
                     return handled(vec![send(peer, &digest.ack)]);
+                }
+                if self.forks.is_empty() {
+                    return self.response(message, key, peer, now);
                 }
                 let branch_id = self
                     .transactions
@@ -2220,10 +2227,12 @@ impl Engine {
             None
         };
         // Duplicate server transaction: replay only the most recent cached response.
-        if let Some(tx) = self
+        let call = slot::fingerprint(&key.call_id);
+        let duplicate = self
             .transactions
             .iter()
-            .find(|t| t.source == peer && t.key == key)
+            .find(|t| t.may_match(call) && t.source == peer && t.key == key);
+        if let Some(tx) = duplicate
             && let Some(group) = self.forks.iter().find(|g| g.primary == tx.id)
         {
             return handled(
@@ -2238,11 +2247,7 @@ impl Engine {
                     .collect(),
             );
         }
-        if let Some(tx) = self
-            .transactions
-            .iter()
-            .find(|t| t.source == peer && t.key == key)
-        {
+        if let Some(tx) = duplicate {
             return handled(
                 tx.cached
                     .as_ref()
@@ -2629,7 +2634,8 @@ impl Engine {
                 );
             }
             if self.transactions.iter().any(|tx| {
-                tx.source == peer
+                tx.may_match(call)
+                    && tx.source == peer
                     && tx.key.method == "INVITE"
                     && tx.key.call_id == key.call_id
                     && tx.key.from_tag == key.from_tag
@@ -2678,12 +2684,17 @@ impl Engine {
         if is_initial && let Some(stream) = self.dialog_events.as_mut() {
             stream.prune(&self.transactions, &self.dialogs);
         }
-        let reserved_dialogs = self.dialogs.len()
-            + self
-                .transactions
-                .iter()
-                .filter(|t| t.key.method == "INVITE" && t.last_status.is_none_or(|s| s < 200))
-                .count();
+        // Each transaction reserves at most one dialog. Only count the
+        // individual reservations when the upper bound reaches capacity.
+        let dialogs_full = is_initial
+            && self.dialogs.len() + self.transactions.len() >= self.config.max_transactions
+            && self.dialogs.len()
+                + self
+                    .transactions
+                    .iter()
+                    .filter(|t| t.key.method == "INVITE" && t.last_status.is_none_or(|s| s < 200))
+                    .count()
+                >= self.config.max_transactions;
         if (is_initial
             && self
                 .dialog_events
@@ -2691,7 +2702,7 @@ impl Engine {
                 .is_some_and(dialog_events::Stream::blocked))
             || self.transactions.len() >= self.config.max_transactions
             || self.next_id == u64::MAX
-            || (is_initial && reserved_dialogs >= self.config.max_transactions)
+            || dialogs_full
         {
             return handled(
                 local(&message, peer, 503, "Service Unavailable")
@@ -2918,7 +2929,7 @@ impl Engine {
                 }
             }
         }
-        self.transactions.push(tx);
+        self.transactions.push(slot::Slot::new(tx));
         handled(actions)
     }
     /// Apply a guest result only to the still-current pending revision.
@@ -2929,7 +2940,14 @@ impl Engine {
         decision: RouteDecision,
         now: u64,
     ) -> Vec<Action> {
-        if self.transactions.iter().any(|t| t.id == id && t.reserved) {
+        // IDs are unique and most completions belong to a recent request.
+        if self
+            .transactions
+            .iter()
+            .rev()
+            .find(|t| t.id == id)
+            .is_some_and(|t| t.reserved)
+        {
             return vec![];
         }
         let (decision, staged) = match decision {
@@ -2949,7 +2967,7 @@ impl Engine {
             }
             other => other,
         };
-        let Some(tx) = self.transactions.iter_mut().find(|t| {
+        let Some(tx) = self.transactions.iter_mut().rev().find(|t| {
             t.id == id
                 && t.revision == revision
                 && t.forwarded.is_none()
@@ -3125,7 +3143,8 @@ impl Engine {
             && !self.access_update_route(&update.original, &update.key, update.source, now)
                 .is_some_and(|route| route.destination == peer && matches!(update.original.start_line(), StartLine::Request { uri, .. } if *uri == route.target))
         { return handled(vec![]); }
-        let Some(tx) = self.transactions.iter_mut().find(|t| {
+        // Native Via branches include the unique transaction ID.
+        let Some(tx) = self.transactions.iter_mut().rev().find(|t| {
             t.destination == Some(peer)
                 && t.branch == key.branch
                 && key.sent_by
@@ -3147,6 +3166,7 @@ impl Engine {
         }) else {
             return handled(vec![]);
         };
+        let tx: &mut Transaction = tx;
         if !registered_ws::response_allowed(registered_web, tx, &message, status) {
             return handled(vec![]);
         }
@@ -3941,6 +3961,7 @@ impl Engine {
         let expired_answers: Vec<_> = self
             .transactions
             .iter()
+            .filter(|tx| tx.has_answers())
             .flat_map(|tx| {
                 tx.fork_answers.iter().filter_map(move |a| {
                     a.deadline()
@@ -3963,6 +3984,9 @@ impl Engine {
         }
         let previous_count = self.transactions.len();
         self.transactions.retain_mut(|tx| {
+            if groups.is_empty() && !tx.due(now) {
+                return true;
+            }
             let group = groups.get(&tx.id).copied();
             if tx.reserved {
                 return true;
@@ -4207,7 +4231,9 @@ impl Engine {
                 .actions,
             );
         }
-        if self.transactions.len() != previous_count {
+        if self.transactions.len() != previous_count
+            && (!self.forks.is_empty() || !self.prack.is_empty())
+        {
             let live: std::collections::HashSet<_> =
                 self.transactions.iter().map(|t| t.id).collect();
             self.forks.retain(|g| live.contains(&g.primary));
@@ -4216,24 +4242,10 @@ impl Engine {
         self.ticket_fork_cleanups(&mut actions);
         actions
     }
-    // Unlike next_deadline, tick only needs to know whether any timer is due.
-    // Keep this predicate equivalent to the deadline sources below; it must
-    // never cache timer state because many native paths can change deadlines.
+    // The full scan below remains an independent reference for the slot predicate.
     fn has_due_timer(&self, now: u64) -> bool {
-        let due = |at: Option<u64>| at.is_some_and(|at| at <= now);
-        self.transactions.iter().any(|t| {
-            !t.reserved
-                && (t.deadline <= now
-                    || (t.last_status.is_none_or(|s| s < 200) && due(t.cancel_invite_deadline))
-                    || due(t.retransmit)
-                    || due(t.cancel_retransmit)
-                    || (t.cancel_retransmit.is_some() && due(t.cancel_deadline))
-                    || due(t.server_retransmit)
-                    || due(t.operation_deadline)
-                    || due(t.media_pending.as_ref().map(|p| p.deadline))
-                    || t.fork_answers.iter().any(|a| due(a.deadline()))
-                    || due(t.media_cleanup_at))
-        }) || self.forks.iter().any(|g| !g.complete && g.expires <= now)
+        self.transactions.iter().any(|t| t.due(now))
+            || self.forks.iter().any(|g| !g.complete && g.expires <= now)
             || self.dialogs.iter().any(|dialog| dialog.expires <= now)
     }
     pub fn next_deadline(&self) -> Option<u64> {

@@ -207,6 +207,7 @@ impl Engine {
         else {
             return Vec::new();
         };
+        let tx: &mut super::Transaction = tx;
         let answer = &mut tx.fork_answers[index];
         if answer
             .deadline()

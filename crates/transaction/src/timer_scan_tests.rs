@@ -86,3 +86,23 @@ fn due_scan_tracks_timer_changes_without_stale_cache() {
     engine.transactions.clear();
     assert_matches_minimum(&engine);
 }
+
+#[test]
+fn moving_slots_preserves_the_summary_and_mutation_rechecks_the_key_and_deadline() {
+    let mut engine = engine_with_transaction();
+    let mut other = engine_with_transaction();
+    let slot = &mut other.transactions[0];
+    slot.deadline = 500;
+    let old = slot::fingerprint(&slot.key.call_id);
+    assert!(slot.may_match(old));
+    assert!(!slot.due(499));
+    engine.transactions.append(&mut other.transactions);
+    engine.transactions.remove(0);
+    let moved = &mut engine.transactions[0];
+    moved.key.call_id = "changed".into();
+    moved.deadline = 100;
+    assert!(moved.due(100));
+    assert!(moved.may_match(slot::fingerprint("changed")));
+    assert!(!moved.may_match(old));
+    assert_matches_minimum(&engine);
+}

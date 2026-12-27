@@ -1,6 +1,6 @@
 //! Bounded, host-only dialog transition observations. This is not a durable
 //! journal and an overflow can lose closed-dialog history irrecoverably.
-use super::{Action, Dialog, Engine, Transaction, TransactionId, dialog_delete, flow::Endpoint};
+use super::{Action, Dialog, Engine, TransactionId, dialog_delete, flow::Endpoint};
 
 /// Numeric correlation is unique only within one native Engine lifetime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -98,7 +98,7 @@ impl Stream {
             d.call_id == call_id && d.caller_tag == caller_tag && d.callee_tag == callee_tag
         })
     }
-    pub(super) fn prune(&mut self, transactions: &[Transaction], dialogs: &[Dialog]) {
+    pub(super) fn prune(&mut self, transactions: &[super::slot::Slot], dialogs: &[Dialog]) {
         self.history.retain(|d| {
             transactions.iter().any(|t| {
                 t.key.method == "INVITE"

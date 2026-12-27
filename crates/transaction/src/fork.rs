@@ -264,7 +264,7 @@ impl Engine {
             .find(|tx| tx.id == id)
             .expect("staged primary")
             .revision = revision;
-        self.transactions.push(sibling);
+        self.transactions.push(super::slot::Slot::new(sibling));
         self.forks.push(group);
         vec![send(peer, &message)]
     }
@@ -400,7 +400,7 @@ impl Engine {
         primary.relay_attempted = true;
         primary.revision = next_revision;
         primary.retransmit = None;
-        self.transactions.push(sibling);
+        self.transactions.push(super::slot::Slot::new(sibling));
         self.forks.push(group);
         vec![
             send(legs[0].0.peer(), &messages[0]),
@@ -787,7 +787,7 @@ impl Engine {
         } else {
             None
         };
-        self.transactions.push(sibling);
+        self.transactions.push(super::slot::Slot::new(sibling));
         if parallel {
             if self.media_enabled {
                 actions.push(alternate_offer.expect("validated fork offer identity"));
