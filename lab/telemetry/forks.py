@@ -30,6 +30,7 @@ class Sink(BaseHTTPRequestHandler):
                             for scope in resource["scopeSpans"])
         self.send_response(200)
         self.end_headers()
+        self.wfile.write(b"{}")
 
     def log_message(self, *args):
         pass

@@ -280,7 +280,44 @@ fn attr(name: &str, value: impl ToString) -> Value {
     json!({"key":name,"value":{"stringValue":value.to_string()}})
 }
 
-fn send(config: &Otel, spans: Vec<Value>) -> std::io::Result<bool> {
+// The qualified collector returns a fixed-length JSON document and closes the
+// connection. A 200 can still report partial rejection. Never retry a batch.
+fn accepted(reply: &[u8], count: u64) -> Option<u64> {
+    let text = std::str::from_utf8(reply).ok()?;
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let mut lines = head.lines();
+    let mut status = lines.next()?.split_whitespace();
+    if !matches!(status.next(), Some("HTTP/1.0" | "HTTP/1.1")) || status.next()? != "200" {
+        return None;
+    }
+    let mut length = None;
+    for line in lines {
+        let (name, value) = line.split_once(':')?;
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return None;
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            if length.is_some() {
+                return None;
+            }
+            length = Some(value.trim().parse::<usize>().ok()?);
+        }
+    }
+    if length.is_some_and(|n| n != body.len()) {
+        return None;
+    }
+    let result: Value = serde_json::from_str(body).ok()?;
+    let Some(partial) = result.as_object()?.get("partialSuccess") else {
+        return Some(count);
+    };
+    let Some(n) = partial.as_object()?.get("rejectedSpans") else {
+        return Some(count);
+    };
+    count.checked_sub(n.as_u64().or_else(|| n.as_str()?.parse().ok())?)
+}
+
+fn send(config: &Otel, spans: Vec<Value>) -> std::io::Result<u64> {
+    let n = spans.len() as u64;
     let body=json!({"resourceSpans":[{"resource":{"attributes":[attr("service.name","ksip"),attr("service.instance.id",&config.node_id)]},"scopeSpans":[{"scope":{"name":"ksip.native","version":"1"},"spans":spans}]}]}).to_string();
     let timeout = Duration::from_millis(200);
     let mut conn = crate::export::Timed::connect(&config.destination, timeout)?;
@@ -291,9 +328,12 @@ fn send(config: &Otel, spans: Vec<Value>) -> std::io::Result<bool> {
     );
     conn.write_all(headers.as_bytes())?;
     conn.write_all(body.as_bytes())?;
-    let mut reply = [0; 12];
-    conn.read_exact(&mut reply)?;
-    Ok(reply == *b"HTTP/1.1 200" || reply == *b"HTTP/1.0 200")
+    let mut reply = Vec::new();
+    conn.take(16385).read_to_end(&mut reply)?;
+    if reply.len() > 16384 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    accepted(&reply, n).ok_or_else(|| std::io::ErrorKind::InvalidData.into())
 }
 pub(crate) struct Worker {
     sender: Option<Sender>,
@@ -332,10 +372,14 @@ impl Worker {
                     if n == 0 {
                         continue;
                     }
-                    if valid.load(Acquire) && send(&config, batch).unwrap_or(false) {
-                        SENT.fetch_add(n, Relaxed);
+                    let sent = if valid.load(Acquire) {
+                        send(&config, batch).unwrap_or(0)
                     } else {
-                        LOST.fetch_add(n, Relaxed);
+                        0
+                    };
+                    SENT.fetch_add(sent, Relaxed);
+                    if sent < n {
+                        LOST.fetch_add(n - sent, Relaxed);
                         thread::sleep(Duration::from_millis(40))
                     }
                 }
@@ -346,6 +390,29 @@ impl Worker {
             alive,
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_collector_responses() {
+    let response = |body: &str| accepted(format!("HTTP/1.1 200 OK\r\n\r\n{body}").as_bytes(), 3);
+    assert_eq!(response("{}"), Some(3));
+    assert_eq!(
+        response(r#"{"partialSuccess":{"rejectedSpans":"1"}}"#),
+        Some(2)
+    );
+    assert_eq!(
+        response(r#"{"partialSuccess":{"rejectedSpans":3}}"#),
+        Some(0)
+    );
+    assert_eq!(response(r#"{"partialSuccess":{"rejectedSpans":4}}"#), None);
+    assert_eq!(response(r#"{"partialSuccess":false}"#), None);
+    assert_eq!(
+        accepted(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n{}", 3),
+        None
+    );
+    assert_eq!(accepted(b"HTTP/1.1 503 Down\r\n\r\n{}", 3), None);
+    assert_eq!(accepted(b"HTTP/1.1 200", 3), None);
 }
 pub(crate) fn publish(mut next: Option<Worker>, current: &mut Option<Worker>) {
     let mut tx = ACTIVE.write().unwrap_or_else(|p| p.into_inner());

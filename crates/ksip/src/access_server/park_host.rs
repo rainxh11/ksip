@@ -648,6 +648,26 @@ impl ParkHost {
         let Some(call) = self.calls.get_mut(&id) else {
             return Ok(());
         };
+        if matches!(&call.wake, Some(WakeDelivery::Pending(key)) if key == effect_id) {
+            let event = match outcome {
+                Outcome::Completed => "ksip.push.accepted",
+                Outcome::Unknown => "ksip.push.unknown",
+                Outcome::NoTargets => "ksip.push.no_targets",
+                Outcome::Expired => "ksip.push.expired",
+                Outcome::JournalFailed => "ksip.push.journal_failed",
+                Outcome::NotQueued => "ksip.push.not_queued",
+                Outcome::Suppressed => "ksip.push.suppressed",
+                Outcome::Queued => return Ok(()),
+            };
+            call.trace.emit(
+                event,
+                Facts {
+                    generation: call.generation_id,
+                    wait: id,
+                    ..Facts::default()
+                },
+            );
+        }
         let Some(failure) = settle_wake(&mut call.wake, effect_id, outcome) else {
             return Ok(());
         };
