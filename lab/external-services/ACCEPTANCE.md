@@ -28,7 +28,7 @@ diagnostic output out of version control.
 | NET-13, NET-14 | Passed. TLS with the configured CA succeeded, mismatched hostname failed, oversized and delayed responses respected limits. |
 | NET-15, OBS-IO-07 | Partial. Single-deployment pressure admitted eight slow operations out of twelve and recovered. Tenant mismatch is refused during configuration. Shared-process multi-tenant traffic is unsupported. |
 | SVC-01 through SVC-04 | Passed. Authenticated HTTP, redirect, 503 and timeout, named query with exact decimal and NULL, injection-shaped bound input, denied statement and guest role control. |
-| SVC-05, SVC-06 | Row, wire and time bounds implemented. Slow statement and excess rows rejected. Lock contention is unmeasured. No transaction handle or multi-statement operation is exposed. |
+| SVC-05, SVC-06 | Slow statements and excess rows rejected. The TLS overlay observed a held advisory lock, required a competing query to wait for the configured 100 ms lock timeout and verified a clean query after release. No transaction handle or multi-statement operation is exposed. |
 | SVC-08, SVC-09 | Passed. Concurrent increments, host key rejection, remote ACL and independent Redis values. |
 | SVC-07, SVC-10 | Passed. Binary SET, GET, DEL, expiring key and an injected MOVED reply. The denied endpoint received zero HTTP requests. |
 | SVC-11 through SVC-14 | Shared pool, bounded acquisition and recovery, unknown service denial and redaction passed. There are no cross-tenant handles. The synthetic comparison measured one managed connection for 21 HTTP requests and 21 direct connections. |
@@ -45,7 +45,10 @@ diagnostic output out of version control.
 | OBS-IO-02 | TCP observation reports connection outcome only. Direct encrypted database traffic was not exercised. |
 | OBS-IO-04, OBS-IO-05, OBS-IO-08, OBS-IO-09 | See the measured SIP procedure for latency, pressure, shutdown, direct versus pooled HTTP, Asterisk control and observer checks. Debug-build results under shared host load are not production targets. |
 
-The final managed conformance and generation run returned exit 0. It observed
+The separate TLS run returned exit 0. Managed authenticated HTTPS, Redis
+with its plaintext port disabled, PostgreSQL with the backend SSL flag set,
+wrong-name rejection and lock recovery passed with disposable lab roots.
+The managed conformance and generation run returned exit 0. It observed
 27 HTTP requests on 19 connections, seven slow requests, two TCP echoes,
 two distinct reservation effects from two writes and zero denied-target
 requests. The generation and Redis reply-loss test took 19.27 seconds.

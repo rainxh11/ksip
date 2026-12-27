@@ -134,7 +134,7 @@ impl Guest for Fixture {
             #[cfg(feature = "managed")]
             "103" | "105" | "130" | "131" | "132" | "133" | "134" | "135" | "136" | "137"
             | "138" | "139" | "140" | "141" | "142" | "143" | "144" | "145" | "146" | "147"
-            | "148" => managed::check(user),
+            | "148" | "154" | "155" | "156" | "157" | "158" => managed::check(user),
             #[cfg(feature = "database")]
             "120" => {
                 exchange("redis.internal", 6379, database::redis);

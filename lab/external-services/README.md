@@ -97,6 +97,19 @@ namespace. Verify read-only statements when approving the deployment.
 Only synthetic plaintext services are used here. These runs do not qualify
 production database TLS, failover, cluster redirects or arbitrary drivers.
 
+## Managed TLS and lock contention
+
+Use the managed procedure with a fresh project. Before starting Compose add
+`$compose += @('-f','lab/external-services/tls.yml')`. In the conformance
+command add `-e KSIP_TLS=1` before the development image. The overlay issues
+separate one-day server certificates on an offline initializer. Redis
+disables its plaintext listener. The PostgreSQL client negotiates SSL before
+authentication and checks the backend's own SSL flag. A separate wrong-name
+Redis grant must fail. The lock probe observes a held PostgreSQL advisory
+lock in pg_locks, times out a competing query and verifies a fresh query.
+The TLS variant only runs these checks. The original managed procedure
+retains the plaintext fault relay on its isolated network.
+
 ## Deferred work and fault injection
 
 The managed command also runs the ignored `external_generations` integration

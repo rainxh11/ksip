@@ -1,0 +1,18 @@
+hold = { sql = "WITH l AS MATERIALIZED (SELECT pg_advisory_xact_lock(17001)) SELECT count(*) FROM l WHERE pg_sleep(0.24) IS NOT NULL", write = false }
+compete = { sql = "SELECT 1 FROM pg_advisory_xact_lock(17001)", write = false }
+held = { sql = "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND objid=17001 AND granted", write = false }
+encrypted = { sql = "SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()", write = false }
+
+[[external.service]]
+name = "wrong"
+host = "wrong.internal"
+address = "172.29.77.12:6380"
+secret_file = "/run/ksip/redis-service"
+epoch = 1
+connections = 1
+timeout_ms = 350
+ca_file = "/run/ksip/db-ca.pem"
+[external.service.kind.redis]
+user = "ksip_service"
+prefix = "ksip:"
+operations = ["get"]

@@ -161,6 +161,18 @@ pub(super) fn check(user: &str) -> bool {
             invoke("loss", Operation::Get("lost".into())),
             Err(ErrorCode::Protocol)
         ),
+        "154" => matches!(query("hold", None), Ok(Outcome::Rows(_))),
+        "155" => matches!(query("compete", None), Err(ErrorCode::Protocol)),
+        "156" => {
+            matches!(query("held",None),Ok(Outcome::Rows(r)) if matches!(r.rows[0].as_slice(),[Scalar::Integer(1)]))
+        }
+        "157" => {
+            matches!(query("encrypted",None),Ok(Outcome::Rows(r)) if matches!(r.rows[0].as_slice(),[Scalar::Boolean(true)]))
+        }
+        "158" => matches!(
+            invoke("wrong", Operation::Get("lost".into())),
+            Err(ErrorCode::Unavailable)
+        ),
         _ => false,
     }
 }

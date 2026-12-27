@@ -34,6 +34,7 @@ fn main() -> anyhow::Result<()> {
     let slots = profile.stores;
     let database = !profile.guest_secrets.is_empty();
     let managed = !profile.service.is_empty();
+    let tls = managed && profile.service.iter().all(|s| s.ca_file.is_some());
     let registry = Registry::new(profile, bytes, &config.domain, &[])?;
     let runtime = ExternalRuntime::compile(bytes, registry.clone())?;
     let init = Initialization {
@@ -48,6 +49,11 @@ fn main() -> anyhow::Result<()> {
         .enable_all()
         .build()?;
     executor.block_on(async {
+        if tls {
+            secure_services(&runtime,&init).await;
+            assert_eq!(registry.available(),slots);
+            return;
+        }
         for user in [100,101,110,111,112,113,114,115,116,117,118,119].into_iter().chain([120,121].into_iter().filter(|_|database)).chain([103,105,130,131,132,133,134,135,136,137,138,139].into_iter().filter(|_|managed)) {
             let ctl=Arc::new(Control::default());
             let result=runtime.invoke(&init,request(user),ctl.clone(),Instant::now()+Duration::from_secs(1)).await;
@@ -148,4 +154,47 @@ fn main() -> anyhow::Result<()> {
         }
     });
     Ok(())
+}
+
+async fn secure_services(runtime: &ExternalRuntime, init: &Initialization) {
+    let call = |user| {
+        runtime.invoke(
+            init,
+            request(user),
+            Arc::default(),
+            Instant::now() + Duration::from_secs(1),
+        )
+    };
+    for user in [103, 157, 158, 130] {
+        let result = call(user).await;
+        assert!(
+            matches!(result, Ok(Decision::Relay(_))),
+            "TLS case {user}: {result:?}"
+        );
+    }
+    println!(
+        "authenticated managed HTTPS, Redis TLS, PostgreSQL SSL and hostname rejection passed"
+    );
+    let (held, ()) = tokio::join!(call(154), async {
+        tokio::time::timeout(Duration::from_millis(130), async {
+            while !matches!(call(156).await, Ok(Decision::Relay(_))) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let started = Instant::now();
+        assert!(matches!(call(155).await, Ok(Decision::Relay(_))));
+        assert!(started.elapsed() >= Duration::from_millis(95));
+    });
+    assert!(matches!(held, Ok(Decision::Relay(_))));
+    assert!(matches!(call(157).await, Ok(Decision::Relay(_))));
+    assert!(
+        runtime
+            .registry
+            .pool_usage()
+            .iter()
+            .all(|(_, busy, _, _)| *busy == 0)
+    );
+    println!("PostgreSQL advisory lock timeout and clean recovery passed");
 }
