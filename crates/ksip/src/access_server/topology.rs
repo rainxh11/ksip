@@ -236,7 +236,7 @@ impl State {
     pub fn disconnect(&mut self, flow: NonZeroU64) {
         self.routes.disconnect(flow);
     }
-    pub fn check_initial(&self, message: &Message) -> Result<(), &'static str> {
+    pub fn check_initial(message: &Message) -> Result<(), &'static str> {
         if matches!(message.start_line(), StartLine::Request { method, .. } if method == "INVITE")
             && message
                 .transaction_fields()

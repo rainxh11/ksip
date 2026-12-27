@@ -135,7 +135,7 @@ def legacy_scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
 
 def main(scenario=legacy_scenario, components=("allow.wasm", "deny.wasm"), *,
          after_crash=None, initial_records=0, initial_ids=(), journal_max_ids=None,
-         telemetry_lab=False, fixed_component=False, external_lab=False):
+         telemetry_lab=False, fixed_component=False, external_lab=False, via_privacy=False):
     interfaces = set(os.listdir("/sys/class/net"))
     isolated = interfaces == {"lo"}
     if telemetry_lab and external_lab:
@@ -205,6 +205,7 @@ domain='local.sip'
 ws_listen='{gate.HOST}:{ws_port}'
 allowed_origins=[]
 [access]
+hide_via_topology={str(via_privacy).lower()}
 dial_users=['100']
 ws_advertised='{gate.HOST}:{ws_port}'
 advertised='{gate.HOST}:{udp}'

@@ -178,8 +178,7 @@ impl AccessConfig {
         ws: Option<SocketAddr>,
         wss: Option<SocketAddr>,
     ) -> Result<(), ConfigError> {
-        if (self.hide_via_topology && self.push.is_some())
-            || self.allowed_sip_domain != domain
+        if self.allowed_sip_domain != domain
             || !valid_domain(&self.allowed_sip_domain)
             || !valid_domain(&self.upstream_realm)
             || !private_endpoint(self.upstream)
@@ -521,10 +520,10 @@ trusted_isolated_network = true
         }
     }
     #[test]
-    fn via_topology_is_explicit_and_disallows_push_parking() {
+    fn via_topology_is_explicit_with_or_without_push_parking() {
         assert!(!parse(GOOD).hide_via_topology);
         let enabled = GOOD.replace("dial_users =", "hide_via_topology = true\ndial_users =");
-        assert!(check(&enabled).is_err());
+        assert!(check(&enabled).is_ok());
         let no_push = enabled.split("[push]").next().unwrap();
         assert!(check(no_push).is_ok());
     }

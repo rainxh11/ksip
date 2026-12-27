@@ -16,7 +16,8 @@ def run():
             with gateway.lock:
                 gateway.requests.clear()
                 gateway.error = None
-            reload_wire.main(module.scenario(mode), ("active.wasm",), fixed_component=True)
+            reload_wire.main(module.scenario(mode), ("active.wasm",), fixed_component=True,
+                             via_privacy=True)
 
 
 if __name__ == "__main__":

@@ -1101,7 +1101,7 @@ impl CallPath {
         wall: u64,
     ) -> Result<(), &'static str> {
         let message = if let Some(topology) = &self.topology {
-            topology.check_initial(&message)?;
+            super::topology::State::check_initial(&message)?;
             topology.inbound(endpoint(&flow), &message, now_ms)?
         } else {
             message
@@ -1248,7 +1248,7 @@ impl CallPath {
                 .map_err(|_| "PBX send failed");
         }
         let message = if let Some(topology) = &self.topology {
-            topology.check_initial(&message)?;
+            super::topology::State::check_initial(&message)?;
             topology.inbound(Endpoint::Udp(self.pbx), &message, now_ms)?
         } else {
             message

@@ -202,9 +202,13 @@ impl ParkHost {
         policy
             .set_generation(generation.clone())
             .map_err(|_| "offline generation unavailable")?;
+        let mut path =
+            park_path::Path::new(access.pending_capacity).map_err(|_| "invalid park capacity")?;
+        if access.hide_via_topology {
+            path = path.with_via_privacy(access.advertised);
+        }
         Ok(Some(Self {
-            path: park_path::Path::new(access.pending_capacity)
-                .map_err(|_| "invalid park capacity")?,
+            path,
             policy,
             generation,
             accounts: access
@@ -1772,6 +1776,13 @@ mod tests {
     }
     #[test]
     fn parked_ws_dialog_maps_both_faces_and_tears_down() {
+        check_parked_dialog(false);
+    }
+    #[test]
+    fn parked_ws_via_privacy_checks_peer_and_restores_both_directions() {
+        check_parked_dialog(true);
+    }
+    fn check_parked_dialog(privacy: bool) {
         use ksip::push::contact::Wake;
         use ksip_transaction::{
             deferred::Identity,
@@ -1852,6 +1863,9 @@ mod tests {
             })
             .unwrap();
         let mut path = park_path::Path::new(4).unwrap();
+        if privacy {
+            path = path.with_via_privacy(core);
+        }
         let staged = path
             .stage(
                 engine,
@@ -1884,10 +1898,22 @@ mod tests {
             )
             .unwrap();
         let branch = path.transform_claim(id, endpoint, ws, 1002).unwrap();
-        let Action::Send { bytes, .. } = &branch[0] else {
+        let Action::Send { bytes, peer } = &branch[0] else {
             panic!("branch")
         };
-        let branch = Message::parse_datagram(bytes, &ParseLimits::default()).unwrap();
+        let Send::Reliable {
+            bytes,
+            endpoint: dest,
+        } = path.resolve_send(id, *peer, bytes.clone()).unwrap()
+        else {
+            panic!("WS branch")
+        };
+        assert_eq!(dest, endpoint);
+        let branch = Message::parse_datagram(&bytes, &ParseLimits::default()).unwrap();
+        assert_eq!(
+            branch.via_chain().unwrap().len(),
+            if privacy { 1 } else { 2 }
+        );
         assert!(
             branch
                 .header_values("to")
@@ -1928,6 +1954,21 @@ mod tests {
             .to_tag
             .unwrap()
             .to_owned();
+        if privacy {
+            assert!(
+                path.receive(response.clone(), Endpoint::Udp(pbx), 1003)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(path.owns_message(&response));
+            let forged = raw.replace(
+                "Content-Length:",
+                "Via: SIP/2.0/UDP forged.invalid;branch=z9hG4bK-fake\r\nContent-Length:",
+            );
+            let forged =
+                Message::parse_datagram(forged.as_bytes(), &ParseLimits::default()).unwrap();
+            assert!(path.receive(forged, endpoint, 1003).is_err());
+        }
         let (_, native) = path.receive(response, endpoint, 1003).unwrap().unwrap();
         let Action::Send { bytes, .. } = &native.actions[0] else {
             panic!("response")
@@ -1955,6 +1996,15 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(sent.actions.len(), 1);
+        let Action::Send { peer, bytes } = &sent.actions[0] else {
+            panic!("ACK")
+        };
+        let Send::Reliable { bytes, .. } = path.resolve_send(id, *peer, bytes.clone()).unwrap()
+        else {
+            panic!("WS ACK")
+        };
+        let ack = Message::parse_datagram(&bytes, &ParseLimits::default()).unwrap();
+        assert_eq!(ack.via_chain().unwrap().len(), if privacy { 1 } else { 2 });
         let ws_alias = calls[&id].ws_alias.as_ref().unwrap();
         let bye = format!(
             "BYE {ws_alias} SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK-bye\r\nFrom: <sip:m-e2e.mobile@example.test>;tag={tag}\r\nTo: <sip:caller@pbx.invalid>;tag=caller\r\nCall-ID: parked-dialog\r\nCSeq: 2 BYE\r\nRoute: <{ws_face}>\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n"
@@ -1969,7 +2019,12 @@ mod tests {
             panic!("BYE")
         };
         assert_eq!(*peer, pbx);
-        let sent = Message::parse_datagram(bytes, &ParseLimits::default()).unwrap();
+        let Send::Datagram { bytes, .. } = path.resolve_send(id, *peer, bytes.clone()).unwrap()
+        else {
+            panic!("UDP BYE")
+        };
+        let sent = Message::parse_datagram(&bytes, &ParseLimits::default()).unwrap();
+        assert_eq!(sent.via_chain().unwrap().len(), if privacy { 1 } else { 2 });
         assert!(
             matches!(sent.start_line(),StartLine::Request {method,uri} if method=="BYE" && uri=="sip:caller@pbx.invalid")
         );

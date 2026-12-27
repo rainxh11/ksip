@@ -3,13 +3,14 @@
 //! another engine. The access server must route correlated packets here first.
 use ksip::{
     access::{
+        call_wire::via::Mapper,
         device::{DeviceEvent, Store},
         parking::{Owner, ParkResult},
     },
     push,
 };
 use ksip_registrar::Registrar;
-use ksip_sip::{Message, ParseLimits};
+use ksip_sip::{Message, ParseLimits, StartLine};
 use ksip_transaction::{
     Action, Engine, Outcome, TransactionId,
     deferred::{Identity, Limits},
@@ -19,6 +20,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
 
 struct Entry<G> {
+    via: Option<Mapper>,
     engine: Engine,
     parked: Option<Parked<G>>,
     transaction: TransactionId,
@@ -36,6 +38,7 @@ struct Parked<G> {
     registration_revision: u64,
 }
 pub struct Path<G> {
+    sent_by: Option<String>,
     entries: BTreeMap<u64, Entry<G>>,
     fingerprints: BTreeMap<String, u64>,
     capacity: usize,
@@ -118,11 +121,29 @@ impl<G> Path<G> {
             return Err(Error::Invalid);
         }
         Ok(Self {
+            sent_by: None,
             entries: BTreeMap::new(),
             fingerprints: BTreeMap::new(),
             capacity,
             next: 1,
         })
+    }
+
+    pub fn with_via_privacy(mut self, advertised: std::net::SocketAddr) -> Self {
+        self.sent_by = Some(advertised.to_string());
+        self
+    }
+
+    // A parked engine has four native transaction slots and up to two
+    // fork legs. Reserve before publishing a wake or committing a live fork.
+    // Each incarnation drops its own mappings when the native engine reaps.
+    fn reserve_via(&self) -> Result<Option<Mapper>, Error> {
+        if self.sent_by.is_none() {
+            return Ok(None);
+        }
+        let mut mapper = Mapper::new(8).map_err(|_| Error::Capacity)?;
+        mapper.reserve(self.next, 8).map_err(|_| Error::Capacity)?;
+        Ok(Some(mapper))
     }
 
     /// Retain an already admitted live fork in the same correlation map as
@@ -157,6 +178,9 @@ impl<G> Path<G> {
         if self.entries.len() >= self.capacity || self.next == u64::MAX {
             return Err(failure(engine, Error::Capacity));
         }
+        let Ok(via) = self.reserve_via() else {
+            return Err(failure(engine, Error::Capacity));
+        };
         let Some((qualified, mobile)) = ksip_sip::SipUri::parse(&identity.aor)
             .ok()
             .and_then(|uri| uri.user)
@@ -192,6 +216,7 @@ impl<G> Path<G> {
         self.entries.insert(
             id,
             Entry {
+                via,
                 engine,
                 parked: None,
                 transaction,
@@ -236,7 +261,9 @@ impl<G> Path<G> {
             .values()
             .filter(|e| e.identity == identity && (active_wait(e, now_ms) || late_open(e, now_ms)))
             .count();
-        if self.entries.len() >= self.capacity
+        let via = self.reserve_via();
+        if via.is_err()
+            || self.entries.len() >= self.capacity
             || tenant_count >= 64
             || aor_count >= 4
             || self.next == u64::MAX
@@ -330,6 +357,7 @@ impl<G> Path<G> {
         self.entries.insert(
             id,
             Entry {
+                via: via.expect("checked parked capacity"),
                 engine,
                 parked: Some(Parked {
                     owner,
@@ -670,6 +698,9 @@ impl<G> Path<G> {
         endpoint: Endpoint,
         now_ms: u64,
     ) -> Result<Option<(u64, Outcome)>, Error> {
+        if self.sent_by.is_some() {
+            super::topology::State::check_initial(&message).map_err(|_| Error::Invalid)?;
+        }
         let mut matches = self.entries.iter().filter_map(|(id, e)| {
             e.engine
                 .is_correlated_endpoint(&message, endpoint)
@@ -682,6 +713,26 @@ impl<G> Path<G> {
             return Err(Error::Ambiguous);
         }
         let entry = self.entries.get_mut(&id).expect("selected entry");
+        // Correlation above uses the native branch and exact endpoint. Restore
+        // the lower hops before transaction validation. Locally derived CANCEL
+        // has only the native Via and is checked against the retained CANCEL.
+        let mut message = message;
+        if let Some(via) = &entry.via
+            && matches!(message.start_line(), StartLine::Response { .. })
+            && message
+                .transaction_fields()
+                .map_err(|_| Error::Invalid)?
+                .cseq_method
+                != "CANCEL"
+        {
+            let (owner, restored) = via
+                .restore(endpoint, &message)
+                .map_err(|_| Error::Rejected)?;
+            if owner != id {
+                return Err(Error::Ambiguous);
+            }
+            message = restored;
+        }
         let outcome = entry.engine.receive_endpoint(message, endpoint, now_ms);
         if let Some(parked) = &mut entry.parked {
             parked
@@ -804,17 +855,42 @@ impl<G> Path<G> {
         Ok(actions)
     }
     pub fn resolve_send(
-        &self,
+        &mut self,
         id: u64,
         peer: std::net::SocketAddr,
         bytes: Vec<u8>,
     ) -> Result<Send, Error> {
-        Ok(self
-            .entries
-            .get(&id)
-            .ok_or(Error::Missing)?
-            .engine
-            .resolve_send(peer, bytes))
+        let entry = self.entries.get_mut(&id).ok_or(Error::Missing)?;
+        let mut send = entry.engine.resolve_send(peer, bytes);
+        let Some(sent_by) = &self.sent_by else {
+            return Ok(send);
+        };
+        let mapper = entry.via.as_mut().ok_or(Error::Missing)?;
+        let (endpoint, bytes) = match &mut send {
+            Send::Datagram { peer, bytes } => (Endpoint::Udp(*peer), bytes),
+            Send::Reliable { endpoint, bytes } => (*endpoint, bytes),
+        };
+        let message =
+            Message::parse_datagram(bytes, &ParseLimits::default()).map_err(|_| Error::Invalid)?;
+        if let StartLine::Request { method, .. } = message.start_line() {
+            let chain = message.via_chain().map_err(|_| Error::Invalid)?;
+            if !chain
+                .first()
+                .is_some_and(|v| v.sent_by.eq_ignore_ascii_case(sent_by))
+            {
+                return Err(Error::Invalid);
+            }
+            if chain.len() > 1 {
+                let hidden = if method == "ACK" {
+                    mapper.hide_ack(sent_by, &message)
+                } else {
+                    mapper.hide(id, endpoint, sent_by, &message)
+                }
+                .map_err(|_| Error::Rejected)?;
+                *bytes = hidden.serialize();
+            }
+        }
+        Ok(send)
     }
 }
 
