@@ -369,6 +369,11 @@ impl Service {
             .map_err(|_| "observation key unavailable")?;
         let key = Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &secret));
         let listener = settings.metrics.map(TcpListener::bind).transpose()?;
+        let operator = settings
+            .operator_dir
+            .as_deref()
+            .map(crate::operator::Operator::open)
+            .transpose()?;
         if let Some(l) = &listener {
             l.set_nonblocking(true)?
         }
@@ -400,8 +405,10 @@ impl Service {
                         let result = config::read(&path)
                             .and_then(|s| Settings::parse(&s))
                             .and_then(|(cfg, t)| {
-                                if cfg.metrics != settings.metrics {
-                                    return Err("metrics address requires restart");
+                                if cfg.metrics != settings.metrics
+                                    || cfg.operator_dir != settings.operator_dir
+                                {
+                                    return Err("management endpoints require restart");
                                 }
                                 let trace = if cfg.otel != otel {
                                     Some(
@@ -439,6 +446,9 @@ impl Service {
                     }
                     if let Some(l) = &listener {
                         scrape(l)
+                    }
+                    if let Some(op) = &operator {
+                        op.poll(&key, otel.as_ref().map(|o| o.node_id.as_str()))
                     }
                     thread::park_timeout(Duration::from_millis(10));
                 }

@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 from check import decode
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "parking"))
 import reload_wire
+from observation_links import links
 
 grafana = "http://grafana:3000/api/"
 prom = "datasources/proxy/uid/ksip-prom/api/v1/"
@@ -82,6 +83,7 @@ def verify_traces(node):
     assert any(attrs(s).get("sip.method") == "REGISTER" for s in registration)
     assert any(attrs(s).get("network.transport") == "ws" for s in events)
     print("PASS Tempo wait, push, generation pin, distinct linked REGISTER and WS resume")
+    return trace_id
 
 
 def run():
@@ -95,6 +97,7 @@ def run():
         node = "edge-" + os.urandom(5).hex()
         cfg = Path(tmp) / "observe.toml"
         cfg.write_text(f'''metrics="172.29.197.10:19400"
+operator_dir="{tmp}"
 [hep]
 destination="127.0.0.1:{udp.getsockname()[1]}"
 capture_id=1001
@@ -124,7 +127,21 @@ node_id="{node}"
             result = query(prom + "query?query=ksip_hep_sent")["data"]["result"]
             assert result and int(result[0]["value"][1]) > 0
             print("PASS Prometheus scrape through Grafana")
-            verify_traces(node)
+            trace_id = verify_traces(node)
+            observed = [decode(b, expected_call=None) for b in frames.copy()]
+            cid = next(r[15].split(b"Call-ID: ")[1].split(b"\r\n")[0].decode()
+                       for r in observed if b"Call-ID: old-" in r[15])
+            args = ("https://homer.invalid", "https://grafana.invalid")
+            urls = links(tmp, node, cid, *args)
+            assert "%40parking.invalid" in urls[0] and any(trace_id in u for u in urls[1:])
+            assert all("token" not in u for u in urls)
+            for scope, target in [("another-node", cid), (node, "missing"), (node, "a&token=x")]:
+                try:
+                    links(tmp, scope, target, *args)
+                except PermissionError:
+                    continue
+                raise AssertionError("unexpected trace lookup grant")
+            print("PASS protected operator lookup, node scope and URL encoding")
 
         try:
             reload_wire.main(scenario=check, telemetry_lab=True)

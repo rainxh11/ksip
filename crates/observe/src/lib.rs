@@ -3,6 +3,7 @@
 mod config;
 mod export;
 pub mod hep;
+mod operator;
 pub mod privacy;
 mod service;
 pub mod trace;

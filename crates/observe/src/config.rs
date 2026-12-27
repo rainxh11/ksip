@@ -11,6 +11,7 @@ pub struct Settings {
     pub hep: Option<Hep>,
     pub otel: Option<Otel>,
     pub metrics: Option<SocketAddr>,
+    pub operator_dir: Option<PathBuf>,
 }
 #[derive(Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]

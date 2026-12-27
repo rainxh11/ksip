@@ -41,11 +41,7 @@ pub fn sanitize<'a>(msg: &'a Message, key: &hmac::Key) -> Option<Sanitized<'a>> 
         return None;
     }
     let call_id = fields.call_id;
-    if call_id.len() > 255
-        || !call_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"@._+-:~[]".contains(&b))
-    {
+    if !valid_call_id(call_id) {
         return None;
     }
     let status = match msg.start_line() {
@@ -82,4 +78,11 @@ pub fn sanitize<'a>(msg: &'a Message, key: &hmac::Key) -> Option<Sanitized<'a>> 
         call_id,
         status,
     })
+}
+
+pub(crate) fn valid_call_id(value: &str) -> bool {
+    (1..=255).contains(&value.len())
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"@._+-:~[]".contains(&b))
 }

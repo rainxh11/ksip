@@ -38,6 +38,7 @@ pub(crate) fn metrics() -> String {
 
 #[derive(Clone, Copy, Default)]
 pub struct Context {
+    call: u128,
     trace: u128,
     branch: u64,
     dialog: u64,
@@ -93,6 +94,10 @@ fn digest(key: &hmac::Key, parts: &[&[u8]]) -> u128 {
     u128::from_be_bytes(h.sign().as_ref()[..16].try_into().unwrap()).max(1)
 }
 
+pub(crate) fn call_key(key: &hmac::Key, call_id: &str) -> u128 {
+    digest(key, &[b"lookup", call_id.as_bytes()])
+}
+
 impl Context {
     pub fn from_message(m: &Message) -> Self {
         with_sender(|s| {
@@ -103,6 +108,7 @@ impl Context {
             let from = f.from_tag.unwrap_or_default().as_bytes();
             let to = f.to_tag.unwrap_or_default().as_bytes();
             Self {
+                call: call_key(&s.key, f.call_id),
                 trace: digest(&s.key, &[b"call", id, from]),
                 branch: digest(&s.key, &[b"branch", id, f.via.branch.as_bytes()]) as u64,
                 dialog: if to.is_empty() {
@@ -307,6 +313,9 @@ impl Worker {
                             LOST.fetch_add(1, Relaxed);
                             continue;
                         }
+                        if e.transport.is_some() {
+                            crate::operator::insert(e.ctx.call, e.ctx.trace, e.at, e.queued);
+                        }
                         batch.push(links.span(&e))
                     }
                     let n = batch.len() as u64;
@@ -338,5 +347,6 @@ pub(crate) fn publish(mut next: Option<Worker>, current: &mut Option<Worker>) {
     drop(tx);
     if let Some(old) = std::mem::replace(current, next) {
         let _ = old.join.join();
+        crate::operator::clear();
     }
 }
