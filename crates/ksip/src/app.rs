@@ -230,11 +230,24 @@ fn process_job(
             .collect(),
         body: job.message.body().to_vec(),
     };
+    let started = std::time::Instant::now();
     let result = if allow_edits {
         runtime.invoke_with_edits(initialization, request)
     } else {
         runtime.invoke(initialization, request)
     };
+    ksip_observe::trace::Context::from_message(&job.message).emit(
+        if result.is_err() {
+            "ksip.wasm.failed"
+        } else {
+            "ksip.wasm.invoke"
+        },
+        ksip_observe::trace::Facts {
+            generation: initialization.generation,
+            elapsed: started.elapsed(),
+            ..Default::default()
+        },
+    );
     let Ok(Ok(decision)) = result else {
         return fallback(&job.message);
     };

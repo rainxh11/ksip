@@ -1,0 +1,96 @@
+{
+  "title": "KSIP · Signaling observation",
+  "uid": "ksip-observe",
+  "schemaVersion": 41,
+  "refresh": "5s",
+  "time": {
+    "from": "now-15m",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "HEP local writes / second",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ksip-prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(ksip_hep_sent[1m])"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "HEP reserved bytes",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ksip-prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "ksip_hep_bytes"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Loss and uncertain writes / second",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ksip-prom"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 9,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate({__name__=~\"ksip_hep_(unavailable|uncertain|quota|expired|revoked|invalid|busy|oversize)\"}[1m])"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Trace pipeline / second",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ksip-prom"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 9,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate({__name__=~\"ksip_otel_(accepted|dropped)\"}[1m])"
+        }
+      ]
+    }
+  ]
+}

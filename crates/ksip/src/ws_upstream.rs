@@ -1084,6 +1084,26 @@ impl Coordinator {
                             continue;
                         }
                         let retention = success_cache_ms(&committed.response).unwrap_or(0);
+                        if let Some(d) = &committed.device_event {
+                            use ksip_observe::trace::{Binding, Context, Facts};
+                            Context::from_message(&pending.original).link(
+                                "ksip.registrar.commit",
+                                Facts {
+                                    transaction: id,
+                                    generation: pending
+                                        .policy
+                                        .as_ref()
+                                        .map_or(0, |p| p._generation.generation),
+                                    revision: d.registration_revision,
+                                    ..Facts::default()
+                                },
+                                Some(Binding {
+                                    tenant: &d.tenant,
+                                    device: d.device.get().get(),
+                                    revision: d.registration_revision,
+                                }),
+                            );
+                        }
                         let bytes = committed.response.serialize();
                         let expired_response = pending
                             .original

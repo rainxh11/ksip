@@ -60,7 +60,7 @@ fn inc(counter: &AtomicU64) {
     counter.fetch_add(1, Relaxed);
 }
 pub fn metrics() -> String {
-    M.render()
+    M.render() + &crate::trace::metrics()
 }
 struct Permit(Arc<AtomicUsize>);
 impl Drop for Permit {
@@ -218,7 +218,7 @@ struct Observation<'a> {
     started: Instant,
 }
 pub fn enabled() -> bool {
-    ENABLED.load(Acquire)
+    ENABLED.load(Acquire) || crate::trace::enabled()
 }
 fn capture(
     incoming: bool,
@@ -227,7 +227,17 @@ fn capture(
     peer: Option<SocketAddr>,
     data: Payload<'_>,
 ) {
-    if !enabled() {
+    if crate::trace::enabled() {
+        match data {
+            Payload::Parsed(m) => crate::trace::observe(incoming, transport, m),
+            Payload::Wire(bytes) => {
+                if let Ok(m) = Message::parse_datagram(bytes, &ParseLimits::default()) {
+                    crate::trace::observe(incoming, transport, &m)
+                }
+            }
+        }
+    }
+    if !ENABLED.load(Acquire) {
         return;
     }
     let (src, dst) = if incoming {
@@ -366,6 +376,11 @@ impl Service {
         let done = stop.clone();
         let reload = Arc::new(AtomicBool::new(false));
         signal_hook::flag::register(signal_hook::consts::SIGUSR2, reload.clone())?;
+        let initial_trace = settings
+            .otel
+            .clone()
+            .map(|o| crate::trace::Worker::stage(o, key.clone()))
+            .transpose()?;
         let initial = settings
             .hep
             .map(|h| Worker::stage(h, trust, key.clone()))
@@ -375,6 +390,9 @@ impl Service {
             .name("ksip-observe".into())
             .spawn(move || {
                 let mut worker = None;
+                let mut traces = None;
+                let mut otel = settings.otel;
+                crate::trace::publish(initial_trace, &mut traces);
                 publish(initial, &mut worker);
                 let _ = ready.send(());
                 while !done.load(Acquire) {
@@ -385,13 +403,30 @@ impl Service {
                                 if cfg.metrics != settings.metrics {
                                     return Err("metrics address requires restart");
                                 }
-                                cfg.hep
+                                let trace = if cfg.otel != otel {
+                                    Some(
+                                        cfg.otel
+                                            .clone()
+                                            .map(|o| crate::trace::Worker::stage(o, key.clone()))
+                                            .transpose()
+                                            .map_err(|_| "trace worker unavailable")?,
+                                    )
+                                } else {
+                                    None
+                                };
+                                let hep = cfg
+                                    .hep
                                     .map(|h| Worker::stage(h, t, key.clone()))
                                     .transpose()
-                                    .map_err(|_| "export worker unavailable")
+                                    .map_err(|_| "export worker unavailable")?;
+                                Ok((hep, trace, cfg.otel))
                             });
                         match result {
-                            Ok(next) => {
+                            Ok((next, trace, new_otel)) => {
+                                if let Some(candidate) = trace {
+                                    crate::trace::publish(candidate, &mut traces);
+                                    otel = new_otel;
+                                }
                                 publish(next, &mut worker);
                                 inc(&M.reloads);
                                 eprintln!("KSIP observation policy published")
@@ -408,6 +443,7 @@ impl Service {
                     thread::park_timeout(Duration::from_millis(10));
                 }
                 publish(None, &mut worker);
+                crate::trace::publish(None, &mut traces);
             })?;
         started.recv()?;
         Ok(Some(Self { stop, join }))

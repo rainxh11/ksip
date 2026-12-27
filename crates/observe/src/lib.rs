@@ -5,5 +5,6 @@ mod export;
 pub mod hep;
 pub mod privacy;
 mod service;
+pub mod trace;
 pub use hep::Transport;
 pub use service::{ObserveUdp, Service, enabled, metrics, received, send_failed, wire};

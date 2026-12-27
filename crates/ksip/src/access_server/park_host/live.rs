@@ -176,6 +176,8 @@ impl ParkHost {
         self.calls.insert(
             id,
             Call {
+                trace: pending.trace,
+                generation_id: pending.generation.id,
                 tenant: pending.identity.tenant,
                 aor: pending.identity.aor,
                 call_id,

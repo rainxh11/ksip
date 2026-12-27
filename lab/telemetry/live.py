@@ -1,0 +1,145 @@
+"""Search real, host-generated OTLP spans and correlating HEP observations."""
+import base64
+import json
+import os
+from pathlib import Path
+import socket
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from urllib.parse import urlencode
+
+from check import decode
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "parking"))
+import reload_wire
+
+grafana = "http://grafana:3000/api/"
+prom = "datasources/proxy/uid/ksip-prom/api/v1/"
+tempo = "datasources/proxy/uid/ksip-tempo/api/"
+gate = reload_wire.gate
+secrets = (gate.TOKEN, gate.PASSWORD, gate.BASIC, gate.PUSH_SECRET, gate.PUSH_TOKEN)
+
+
+def query(path):
+    auth = base64.b64encode(("admin:" + os.environ["KSIP_GRAFANA_PASSWORD"]).encode()).decode()
+    req = urllib.request.Request(grafana + path, headers={"Authorization": "Basic " + auth,
+                                                            "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=5) as reply:
+        data = reply.read()
+        assert all(s.encode() not in data for s in secrets)
+        return json.loads(data)
+
+
+def eventually(action, timeout=50):
+    until = time.monotonic() + timeout
+    while True:
+        try:
+            result = action()
+            if result:
+                return result
+        except OSError:
+            if time.monotonic() >= until:
+                raise
+        assert time.monotonic() < until, "observation not indexed before deadline"
+        time.sleep(1)
+
+
+def spans(trace):
+    return [span for batch in trace.get("batches", trace.get("resourceSpans", []))
+            for scope in batch.get("scopeSpans", []) for span in scope["spans"]]
+
+
+def attrs(span):
+    return {v["key"]: v["value"]["stringValue"] for v in span["attributes"]}
+
+
+def verify_traces(node):
+    search = tempo + "search?" + urlencode({"q": '{ resource.service.instance.id = "' +
+                                             node + '" && name = "ksip.deferred.resume" }'})
+    hits = eventually(lambda: query(search).get("traces"))
+    trace_id = hits[0]["traceID"]
+    events = spans(query(tempo + "traces/" + trace_id))
+    names = [s["name"] for s in events]
+    print("Tempo events", names)
+    assert {"sip.ingress", "sip.egress", "ksip.deferred.wait", "ksip.push.submit",
+            "ksip.deferred.resume_requested", "ksip.deferred.resume"} <= set(names)
+    assert names.count("ksip.push.submit") == names.count("ksip.deferred.resume") == 1
+    wait, resume = [next(s for s in events if s["name"] == n) for n in
+                    ("ksip.deferred.wait", "ksip.deferred.resume")]
+    assert attrs(wait)["ksip.generation"] == attrs(resume)["ksip.generation"] == "1"
+    assert attrs(wait)["ksip.wait_id"] == attrs(resume)["ksip.wait_id"]
+    assert int(wait["startTimeUnixNano"]) < int(resume["startTimeUnixNano"])
+    linked = resume["links"][0]
+    link_id = linked["traceId"]
+    if len(link_id) != 32:
+        link_id = base64.b64decode(link_id).hex()
+    assert link_id != trace_id
+    registration = spans(query(tempo + "traces/" + link_id))
+    assert any(s["name"] == "ksip.registrar.commit" and
+               s["spanId"] == linked["spanId"] for s in registration)
+    assert any(attrs(s).get("sip.method") == "REGISTER" for s in registration)
+    assert any(attrs(s).get("network.transport") == "ws" for s in events)
+    print("PASS Tempo wait, push, generation pin, distinct linked REGISTER and WS resume")
+
+
+def run():
+    dashboard = eventually(lambda: query("dashboards/uid/ksip-observe"))
+    assert len(dashboard["dashboard"]["panels"]) == 4
+    assert query(prom + "rules")["data"]["groups"][0]["name"] == "ksip-observation"
+    print("PASS Grafana dashboard and alert rules")
+    with tempfile.TemporaryDirectory() as tmp, socket.socket(type=socket.SOCK_DGRAM) as udp:
+        udp.bind(("127.0.0.1", 0))
+        udp.settimeout(.2)
+        node = "edge-" + os.urandom(5).hex()
+        cfg = Path(tmp) / "observe.toml"
+        cfg.write_text(f'''metrics="172.29.197.10:19400"
+[hep]
+destination="127.0.0.1:{udp.getsockname()[1]}"
+capture_id=1001
+transport="udp"
+[otel]
+destination="172.29.197.20:4318"
+node_id="{node}"
+''')
+        os.environ["KSIP_OBSERVABILITY"] = str(cfg)
+        frames = []
+        done = threading.Event()
+
+        def receiver():
+            while not done.is_set():
+                try:
+                    frames.append(udp.recv(65535))
+                except socket.timeout:
+                    pass
+
+        thread = threading.Thread(target=receiver)
+        thread.start()
+        sys.argv = [__file__, "/cache/forge-target/debug/ksip", "/generations/allow.wasm",
+                    "/generations/deny.wasm"]
+
+        def check(*args):
+            reload_wire.legacy_scenario(*args)
+            result = query(prom + "query?query=ksip_hep_sent")["data"]["result"]
+            assert result and int(result[0]["value"][1]) > 0
+            print("PASS Prometheus scrape through Grafana")
+            verify_traces(node)
+
+        try:
+            reload_wire.main(scenario=check, telemetry_lab=True)
+        finally:
+            done.set()
+            thread.join()
+        assert frames and all(s.encode() not in b for s in secrets for b in frames)
+        records = [decode(b, expected_call=None) for b in frames]
+        old = [r for r in records if b"Call-ID: old-" in r[15]]
+        assert any(r[2] == b"\x11" and r[15].startswith(b"INVITE ") for r in old)
+        assert sum(r[2] == b"\x06" and r[15].startswith(b"INVITE ") for r in old) == 1
+        assert not any(r[2] == b"\x06" and b"Call-ID: cancel-" in r[15] for r in records)
+        assert any(r[15].startswith(b"REGISTER ") for r in records)
+        print("PASS independent capture, CANCEL, no duplicate branch, secrets absent", len(records))
+
+
+if __name__ == "__main__":
+    run()

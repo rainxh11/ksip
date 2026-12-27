@@ -27,7 +27,7 @@ REQUEST = (
 )
 
 
-def decode(data):
+def decode(data, expected_call=b"probe-777@test"):
     assert data[:4] == b"HEP3" and len(data) == int.from_bytes(data[4:6], "big")
     assert SENTINEL not in data
     pos, fields = 6, {}
@@ -40,10 +40,11 @@ def decode(data):
     assert set(fields) == {1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 15}
     assert fields[1] == b"\x02" and fields[11] == b"\x01"
     assert int.from_bytes(fields[12], "big") == 1001
-    assert abs(time.time() - int.from_bytes(fields[9], "big")) < 20
+    assert abs(time.time() - int.from_bytes(fields[9], "big")) < (20 if expected_call else 180)
     assert int.from_bytes(fields[10], "big") < 1_000_000
     assert fields[15].endswith(b"Content-Length: 0\r\n\r\n")
-    assert b"Call-ID: probe-777@test\r\n" in fields[15]
+    if expected_call:
+        assert b"Call-ID: " + expected_call + b"\r\n" in fields[15]
     return fields
 
 

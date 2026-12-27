@@ -1,0 +1,54 @@
+name: ksip-telemetry
+services:
+  collector:
+    image: otel/opentelemetry-collector-contrib:0.143.0@sha256:3bc07732530c87c53f9103b01a3afed972fdeba26087a590c1098781736e58c2
+    command: ["--config=/etc/collector.yaml"]
+    volumes: ["./collector.yaml:/etc/collector.yaml:ro"]
+    networks: {lab: {ipv4_address: 172.29.197.20}}
+    mem_limit: 256m
+  tempo:
+    image: grafana/tempo:2.9.0@sha256:65a5789759435f1ef696f1953258b9bbdb18eb571d5ce711ff812d2e128288a4
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes: ["./tempo.yaml:/etc/tempo.yaml:ro"]
+    networks: [lab]
+    mem_limit: 768m
+  prometheus:
+    image: prom/prometheus:v3.8.1@sha256:2b6f734e372c1b4717008f7d0a0152316aedd4d13ae17ef1e3268dbfaf68041b
+    command: ["--config.file=/etc/prometheus/ksip.yml", "--storage.tsdb.retention.time=2h", "--storage.tsdb.retention.size=128MB"]
+    volumes: ["./prometheus.yml:/etc/prometheus/ksip.yml:ro","./alerts.yml:/etc/prometheus/alerts.yml:ro"]
+    networks: [lab]
+    mem_limit: 256m
+  grafana:
+    image: grafana/grafana:12.3.1@sha256:2175aaa91c96733d86d31cf270d5310b278654b03f5718c59de12a865380a31f
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${KSIP_GRAFANA_PASSWORD:?generate an ephemeral lab password}
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./sources.yaml:/etc/grafana/provisioning/datasources/ksip.yaml:ro
+      - ./boards.yaml:/etc/grafana/provisioning/dashboards/ksip.yaml:ro
+      - ./dashboard.json:/var/lib/ksip/observations.json:ro
+    networks: [lab]
+    mem_limit: 512m
+  probe:
+    image: ksip-dev:0.2.2
+    profiles: [test]
+    networks: {lab: {ipv4_address: 172.29.197.10}}
+    volumes:
+      - cache:/cache:ro
+      - ./:/workspace/lab/telemetry:ro
+      - ../parking:/workspace/lab/parking:ro
+      - ../../scripts:/workspace/scripts:ro
+      - ../../.cache/homer/generations:/generations:ro
+    environment:
+      KSIP_GRAFANA_PASSWORD: ${KSIP_GRAFANA_PASSWORD:?generate an ephemeral lab password}
+      PYTHONDONTWRITEBYTECODE: "1"
+    command: ["python3","-u","lab/telemetry/live.py"]
+networks:
+  lab:
+    internal: true
+    ipam: {config: [{subnet: 172.29.197.0/24}]}
+volumes:
+  cache: {external: true, name: ksip-cache}

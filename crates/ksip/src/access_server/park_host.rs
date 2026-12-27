@@ -17,6 +17,7 @@ use ksip::{
     ws_access::Registry,
     ws_upstream::{Coordinator, Event},
 };
+use ksip_observe::trace::{Binding, Context as Trace, Facts};
 use ksip_registrar::Registrar;
 use ksip_sip::{Message, ParseLimits, SipUri, StartLine};
 use ksip_transaction::{
@@ -53,6 +54,7 @@ enum Target {
     NoInvite,
 }
 struct Pending {
+    trace: Trace,
     engine: Engine,
     generation: Arc<ksip::generation::Generation>,
     transaction: TransactionId,
@@ -114,6 +116,8 @@ fn settle_wake(
 }
 
 struct Call {
+    trace: Trace,
+    generation_id: u64,
     tenant: String,
     aor: String,
     call_id: String,
@@ -582,6 +586,7 @@ impl ParkHost {
         self.pending.insert(
             id,
             Pending {
+                trace: Trace::from_message(&message),
                 engine,
                 generation,
                 transaction,
@@ -733,6 +738,22 @@ impl ParkHost {
             saved,
         };
         let allow_siblings = baseline.is_none() && resume.generation.has_late_fork_policy();
+        if let Some(call) = self.calls.get(&resume.id) {
+            call.trace.link(
+                "ksip.deferred.resume_requested",
+                Facts {
+                    generation: resume.generation.id,
+                    wait: resume.id,
+                    revision: resume.revision,
+                    ..Facts::default()
+                },
+                Some(Binding {
+                    tenant: &device.tenant,
+                    device: device.device.get().get(),
+                    revision: device.registration_revision,
+                }),
+            );
+        }
         if self
             .policy
             .submit_registered(
@@ -871,6 +892,26 @@ impl ParkHost {
                 |id| ctx.flows.is_live(id),
             )
             .map_err(|_| "park claim rejected")?;
+        if let Some(call) = self.calls.get(&id) {
+            call.trace.link(
+                if marker.decline {
+                    "ksip.deferred.declined"
+                } else {
+                    "ksip.deferred.resume"
+                },
+                Facts {
+                    generation: call.generation_id,
+                    wait: id,
+                    revision: device.registration_revision,
+                    ..Facts::default()
+                },
+                Some(Binding {
+                    tenant: &device.tenant,
+                    device: device.device.get().get(),
+                    revision: device.registration_revision,
+                }),
+            );
+        }
         let actions = if marker.decline {
             actions
         } else {
@@ -956,6 +997,14 @@ impl ParkHost {
         if call.cancel {
             return Ok(());
         }
+        call.trace.emit(
+            "ksip.deferred.closed",
+            Facts {
+                generation: call.generation_id,
+                wait: id,
+                ..Facts::default()
+            },
+        );
         if call.wake.is_none() {
             call.cancel = true;
             return Ok(());
@@ -1080,6 +1129,14 @@ impl ParkHost {
                 p.generation.clone(),
             ) {
                 Ok(staged) => {
+                    let facts = Facts {
+                        transaction: p.transaction.0,
+                        generation: p.generation.id,
+                        wait: staged.id,
+                        revision: p.revision,
+                        ..Facts::default()
+                    };
+                    p.trace.emit("ksip.deferred.wait", facts);
                     if let Some((device, flow)) = race {
                         let fingerprint = digest(&staged.call_id);
                         let Some(endpoint) = flow_endpoint(ctx, flow) else {
@@ -1093,6 +1150,8 @@ impl ParkHost {
                         self.calls.insert(
                             staged.id,
                             Call {
+                                trace: p.trace,
+                                generation_id: p.generation.id,
                                 tenant: p.identity.tenant,
                                 aor: p.identity.aor,
                                 call_id: staged.call_id,
@@ -1151,9 +1210,12 @@ impl ParkHost {
                         self.send_path(ctx, staged.id, actions)?;
                         continue;
                     }
+                    p.trace.emit("ksip.push.submit", facts);
                     self.calls.insert(
                         staged.id,
                         Call {
+                            trace: p.trace,
+                            generation_id: p.generation.id,
                             tenant: p.identity.tenant,
                             aor: p.identity.aor,
                             call_id: staged.call_id,
@@ -1792,6 +1854,8 @@ mod tests {
         let mut calls = BTreeMap::from([(
             id,
             Call {
+                trace: Trace::default(),
+                generation_id: 1,
                 tenant: "2251399624".into(),
                 aor: aor.into(),
                 call_id: staged.call_id,

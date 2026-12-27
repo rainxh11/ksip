@@ -119,6 +119,8 @@ impl Workers {
                     let Ok(job) = job else {
                         return;
                     };
+                    let trace = ksip_observe::trace::Context::from_message(&job.message);
+                    let started = Instant::now();
                     let decision = if job.queued_at.elapsed() > Duration::from_millis(250) {
                         stats.late.fetch_add(1, Ordering::Relaxed);
                         WorkDecision::Native(RouteDecision::Failed)
@@ -134,6 +136,26 @@ impl Workers {
                     } else {
                         decision
                     };
+                    trace.emit(
+                        match &decision {
+                            WorkDecision::GuestTrap => "ksip.wasm.trap",
+                            WorkDecision::Suspend { .. } => "ksip.wasm.suspend",
+                            WorkDecision::Native(RouteDecision::Failed) => "ksip.route.failed",
+                            WorkDecision::Native(
+                                RouteDecision::Relay { .. }
+                                | RouteDecision::EditedRelay { .. }
+                                | RouteDecision::Fork { .. },
+                            ) => "ksip.branch.planned",
+                            _ => "ksip.route.evaluated",
+                        },
+                        ksip_observe::trace::Facts {
+                            transaction: job.id.0,
+                            revision: job.revision,
+                            generation: job.executor.id,
+                            elapsed: started.elapsed(),
+                            ..Default::default()
+                        },
+                    );
                     // Never block worker or transport if completions are saturated; native timer will expire the transaction.
                     stats.pending.fetch_add(1, Ordering::Release);
                     if results

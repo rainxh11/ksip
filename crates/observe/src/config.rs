@@ -9,7 +9,16 @@ use std::{io::Read, net::SocketAddr, path::PathBuf, sync::Arc};
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     pub hep: Option<Hep>,
+    pub otel: Option<Otel>,
     pub metrics: Option<SocketAddr>,
+}
+#[derive(Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Otel {
+    pub destination: SocketAddr,
+    pub node_id: String,
+    #[serde(default = "capacity")]
+    pub capacity: usize,
 }
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -96,6 +105,18 @@ impl Settings {
         let config: Self = toml::from_str(text).map_err(|_| "invalid observation TOML")?;
         if config.metrics.is_some_and(|m| !private(m)) {
             return Err("unsafe metrics address");
+        }
+        if config.otel.as_ref().is_some_and(|o| {
+            !private(o.destination)
+                || o.node_id.is_empty()
+                || o.node_id.len() > 64
+                || !o
+                    .node_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                || !(1..=16384).contains(&o.capacity)
+        }) {
+            return Err("invalid OTLP settings");
         }
         let Some(h) = &config.hep else {
             return Ok((config, None));

@@ -1,0 +1,13 @@
+groups:
+  - name: ksip-observation
+    rules:
+      - alert: KSIPObservationLoss
+        expr: sum(increase({__name__=~"ksip_hep_(unavailable|uncertain|expired|quota|busy|worker_errors)|ksip_otel_dropped"}[1m])) > 0
+        for: 10s
+        annotations:
+          summary: "Check exporter pressure, collector availability and loss counters"
+      - alert: KSIPObservationScrapeMissing
+        expr: up{job="ksip"} == 0
+        for: 30s
+        annotations:
+          summary: "Observation endpoint is unavailable. Check SIP readiness separately."

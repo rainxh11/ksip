@@ -1,6 +1,7 @@
 """Signed generation swaps while real access-profile calls are parked.
 
-Only for an isolated Docker --network none container with synthetic identities.
+Requires Docker network isolation and synthetic identities. The telemetry
+runner can explicitly select its dedicated internal bridge without a gateway.
 """
 import hashlib
 import os
@@ -133,8 +134,18 @@ def legacy_scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
 
 
 def main(scenario=legacy_scenario, components=("allow.wasm", "deny.wasm"), *,
-         after_crash=None, initial_records=0, initial_ids=(), journal_max_ids=None):
-    if not Path("/.dockerenv").is_file() or set(os.listdir("/sys/class/net")) != {"lo"}:
+         after_crash=None, initial_records=0, initial_ids=(), journal_max_ids=None,
+         telemetry_lab=False):
+    interfaces = set(os.listdir("/sys/class/net"))
+    isolated = interfaces == {"lo"}
+    if telemetry_lab and interfaces == {"lo", "eth0"}:
+        routes = [line.split() for line in Path("/proc/net/route").read_text().splitlines()[1:]]
+        isolated = (len(routes) == 1 and routes[0][:3] == ["eth0", "00C51DAC", "00000000"]
+                    and routes[0][7] == "00FFFFFF"
+                    and socket.gethostbyname(socket.gethostname()) == "172.29.197.10"
+                    and not any(line.split()[-1] != "lo" for line in
+                                Path("/proc/net/if_inet6").read_text().splitlines()))
+    if not Path("/.dockerenv").is_file() or not isolated:
         raise SystemExit("run only inside Docker --network none")
     if len(sys.argv) != len(components) + 2:
         raise SystemExit("usage: " + sys.argv[0] + " KSIP_BINARY " + " ".join(components))
