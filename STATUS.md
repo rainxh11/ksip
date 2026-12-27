@@ -3,8 +3,8 @@
 ## 2026-12-27 · Native observation, public tooling and external services
 
 Codex owns integration. Each mandatory HOMER matrix row, public guide set,
-CLI distribution, full ASBC port and WASI milestone counts once. The new
-SIPp capacity and profiling request counts as one additional item. The
+CLI distribution, full ASBC port and WASI milestone counts once. SIPp
+capacity and profiling count as one item, and the ntex migration as one. The
 percentages apply only to this work, rounded to one decimal. A source point
 requires reviewed code and an acceptance point requires reproducible evidence
 in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
@@ -18,9 +18,82 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 | Full ASBC port | Benchmarks | 0/1 · 0% | 0/1 · 0% |
 | External services N0–N4, isolated deployment | WASI and integration | 5/5 · 100% | 5/5 · 100% |
 | Capacity and profiling | Integration and profiling | 1/1 · 100% | 1/1 · 100% |
-| **Total** | | **59/60 · 98.3%** | **59/60 · 98.3%** |
+| WebSocket and HTTP migration | Transport, HTTP and integration | 1/1 · 100% | 1/1 · 100% |
+| **Total** | | **60/61 · 98.4%** | **60/61 · 98.4%** |
 
 ### Evidence and limits
+
+- Integration · [ntex listener migration](docs/adr/ntex-listeners.md).
+  Replaced the per-connection thread and eventfd on native WS and WSS.
+  The fixed-PBX bridge, operator API and metrics endpoint also use ntex.
+  The 08:31 UTC local Docker inspection recovered 0 bytes. The first
+  bridge build missed an import, and the first credential-buffer build
+  needed an immutable slice for the HTTP codec. Both were fixed. Nine
+  command tests passed. The first full test run then found an interrupted
+  TLS handshake missing from the shutdown totals. Three focused server
+  tests and an eight-connection regression passed after fixing cancellation.
+  Linux Docker Forge 0.2.2 format check, offline locked workspace Clippy
+  (all targets, all features, warnings denied) and workspace tests
+  (all features) exited 0 with 983 passed, 21 ignored. The separate
+  `forge test --offline --locked -p ksip-ws-edge -- --ignored` ran
+  against `KSIP_ARTIFACTS=/workspace/artifacts` and passed all three,
+  including a 22-second ringing hold and verified WS and WSS bridge
+  traffic. The [browser lab](lab/browser/README.md) initially rejected
+  its own fixed Vite origin. With the correct origin per test phase,
+  `lab/browser/run.sh` exited 0 for nine Chromium cases with Asterisk,
+  including forwarding, DND, mute, ordered answer, both transfers and
+  denial. No production origin setting changed.
+
+- Integration · The [listener comparison](benchmarks/asbc/access/README.md#listener-comparison)
+  ran with two local release images. `access/listeners.ps1` ran once
+  with the original 5 ms owner sleep, then in reverse order after
+  switching to a timed event receive. Both exited 0 on all three SDKs.
+  Two additional C# pairs exited 0. All 3,360 SIPp calls succeeded over
+  16 individual trials. The final build used 12 threads at 32 flows
+  versus 42, with higher PSS. HTTP query rates rose from about 49/s to
+  194/s. C# call setup varied substantially. The 09:01 UTC scheduled
+  cleanup reclaimed 0 bytes. After testing, integration released four
+  temporary image tags, preserving the baseline and final images.
+
+- Integration · The final access owner passed locked offline workspace
+  format, strict Clippy and tests again (983 passed, 21 ignored).
+  Three focused WS owner tests passed. The combined `browser-edge,dns-pin`
+  build and `lab/telemetry/{check,transports,failure,effects}.py` plus
+  `lab/telemetry/correlate.sh` exited 0 with 53 PASS markers on two runs,
+  before and after replacing the owner sleep. Each run found 44 frames
+  across six HOMER searches, samples in six Grafana series and a linked
+  Tempo trace. The induced HEP loss alert fired. WS and WSS each emitted
+  two SIP records with no keepalive records.
+
+- Integration · `benchmarks/asbc/access/build.ps1 -OnlyHost`,
+  `tenants/run.ps1` and `run.ps1 -FunctionalOnly` in the access directory
+  passed for the final host and all three SDKs. Each passed 75 scenarios
+  plus five tenant checks. The [matched sweep](benchmarks/asbc/access/README.md#kamailio-and-the-three-sdks-after-migration)
+  ran with `-Calls 210 -Rates 30 -Trials 2 -TransactionsPerFlow 512`,
+  exit 0. All 1,680 calls succeeded. Rust and Go used less peak PSS than
+  Kamailio but had a higher p95. C# p95 ranged from 64 to 300 ms.
+  Next gate for the full port is a single policy covering the separate
+  tenant, offline, feature and trunk routing cases together.
+  The Linux Docker link check passed 423 relative links in 41 documents.
+  The current tracked tree passed the private-name check.
+
+- Integration · [Four-router comparison](benchmarks/asbc/README.md#run-the-comparison).
+  Before the ntex migration, `benchmarks/asbc/compare.ps1 -RunId matchedprofiles1`
+  and `-RunId jointprofiles2 -Extended` exited 0. The latter exercised
+  all four targets through separate SIPp, authentication, dialog, desk,
+  event, failover, offline delivery and encrypted media fixtures.
+  The scenarios use separate services for some roles. They do not
+  establish equivalence to one integrated production routing policy.
+
+- Integration · [Registered access](benchmarks/asbc/access/README.md).
+  Before the migration, the Docker host rebuild and three SDK functional
+  runs passed. Each ran 23 access, 13 parking, 13 fork and 26 feature
+  scenarios (75 cases and two summary markers). The reference passed
+  36 cases. The [two-tenant probes](benchmarks/asbc/access/tenants/README.md)
+  exited 0 on all four targets, with five checks each. The reference
+  passed again with distinct synthetic passwords. An authenticated
+  registration lookup now precedes check-sync. The test covers distinct
+  usernames on one PBX. It does not establish shared-name isolation.
 
 - Integration · [Browser to RTPengine](benchmarks/asbc/media/bridge/README.md#rtpengine-as-the-browser-endpoint).
   Linux Docker `access/build.ps1 -OnlyHost` and the four-target
