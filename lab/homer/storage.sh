@@ -10,7 +10,8 @@ vol="${project}_homer-data"
 copy="${project}_copy"
 old=ghcr.io/sipcapture/homer@sha256:7bd4b2c71e1caebd6c50683bcbdc54e45c69bb0736fade7d31aa1d84a0d32ba2
 new=ghcr.io/sipcapture/homer:11.0.394@sha256:012c98eb84cd96f44e7c95f924a8e60c469fcf6f32552652c3c0a4cb5bd49871
-compose() { docker compose -p "$project" -f "$file" --profile ksip --profile test "$@"; }
+compose() { docker compose -p "$project" -f "$file" -f "$root/lab/homer/upgrade.yml" --profile ksip --profile test "$@"; }
+if docker container inspect "$project-replay" >/dev/null 2>&1; then echo 'Rehearsal name in use' >&2; exit 1; fi
 if [ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$project")" ] || docker volume inspect "$vol" >/dev/null 2>&1 || docker volume inspect "$copy" >/dev/null 2>&1; then echo 'Project collision' >&2; exit 1; fi
 cleanup() {
     status=$?; trap - EXIT INT TERM
@@ -29,7 +30,7 @@ docker image inspect "$old" "$new" ksip-homer-sipp:3.7.3 ksip-p1-sip-asterisk:20
 compose config -q
 docker volume create "$vol" >/dev/null
 # The release installer downloads extensions; neither downloads nor data are committed.
-docker run --rm --network bridge -v "$vol:/data/homer" --entrypoint /homer "$new" system --install-extensions >/dev/null
+docker run --rm --network bridge -v "$vol:/data/homer" --entrypoint /homer "$old" system --install-extensions >/dev/null
 compose up -d homer asterisk ksip >/dev/null
 container=$(compose ps -q homer)
 password=''
@@ -64,19 +65,26 @@ search() {
     echo "Search failed: $2 expected=$3" >&2; return 1
 }
 ready "$container"; deny "$container"
+test "$(docker inspect --format '{{.Image}}' "$container")" = "$(docker image inspect --format '{{.Id}}' "$old")"
+echo 'PASS synthetic lake initialized by 11.0.393'
 compose run --rm -T --no-deps --entrypoint python3 sipp /lab/retention_seed.py
 search "$container" retention-old@lab.invalid 1
 search "$container" retention-recent@lab.invalid 1
 compose stop homer >/dev/null
 # Copy a stopped synthetic lake only; never copy another project's data.
 docker volume create "$copy" >/dev/null
-docker run --rm --network none -v "$vol:/source:ro" -v "$copy:/copy" --entrypoint sh ksip-homer-sipp:3.7.3 -c 'cp -a /source/. /copy/; du -sb /source /copy'
+docker run --rm --network none -v "$vol:/source:ro" -v "$copy:/copy" --entrypoint sh ksip-homer-sipp:3.7.3 -ec '
+    bytes=$(du -sb /source | cut -f1)
+    test "$bytes" -le 268435456
+    cp -a /source/. /copy/
+    du -sb /source /copy
+    test "$bytes" = "$(du -sb /copy | cut -f1)"'
 net="${project}_lab"
 replay_start() {
     docker run -d --name "$project-replay" --network "$net" --ip 172.29.198.2 -v "$copy:/data/homer" -v "$root/lab/homer/homer.json:/lab/homer.json:ro" "$1" /homer --config-path /lab/homer.json --syslog-disable >/dev/null
     ready "$project-replay"
 }
-replay_stop() { docker rm -f "$project-replay" >/dev/null; }
+replay_stop() { docker stop --time 20 "$project-replay" >/dev/null; docker rm "$project-replay" >/dev/null; }
 replay_start "$old"; deny "$project-replay"
 search "$project-replay" retention-old@lab.invalid 1
 search "$project-replay" retention-recent@lab.invalid 1
@@ -96,6 +104,13 @@ search "$project-replay" upgrade-recent@lab.invalid 1
 search "$project-replay" retention-old@lab.invalid 0
 replay_stop
 echo 'PASS synthetic offline-copy upgrade, retention and rollback checks'
+compose start homer >/dev/null
+ready "$container"
+search "$container" retention-old@lab.invalid 1
+search "$container" retention-recent@lab.invalid 1
+search "$container" upgrade-recent@lab.invalid 0
+compose stop homer >/dev/null
+echo 'PASS original snapshot remains independently restorable'
 # The data mount below is a new, container-local 256 MiB tmpfs, not a host
 # filesystem or a named volume. The memory limit bounds total container usage.
 docker run -d --name "$project-replay" --network "$net" --ip 172.29.198.2 --memory 768m --user 0 --tmpfs /data/homer:rw,exec,size=256m,uid=1000,gid=1000 -v "$copy:/seed:ro" -v "$root/lab/homer/homer.json:/lab/homer.json:ro" --entrypoint sh "$new" -ec 'cp -a /seed/. /data/homer/; chown -R 1000:1000 /data/homer; exec su -s /bin/sh homer -c "exec /homer --config-path /lab/homer.json --syslog-disable"' >/dev/null

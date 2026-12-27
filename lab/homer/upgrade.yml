@@ -1,0 +1,4 @@
+# Bootstrap the source lake on the previous qualified image.
+services:
+  homer:
+    image: ghcr.io/sipcapture/homer@sha256:7bd4b2c71e1caebd6c50683bcbdc54e45c69bb0736fade7d31aa1d84a0d32ba2
