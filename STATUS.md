@@ -22,6 +22,23 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 
 ### Evidence and limits
 
+- Benchmark integration · [Linked WS and trunk audio](benchmarks/asbc/media/bridge/README.md).
+  Linux Docker `./benchmarks/asbc/media/bridge/run.ps1 -Targets go,csharp,kamailio,rust`
+  exited 0 with 40 checks. Each target confirmed registration from a
+  PostgreSQL-backed Digest challenge, recovered a lost SUBSCRIBE, blocked
+  two destinations and completed 30 SIPp calls. Each reused the same WS
+  flow for a PCMU call through an Asterisk gateway, a separate trunk proxy,
+  RTPengine and a second Asterisk process. Two random payloads returned,
+  the relay saw traffic and its session disappeared after BYE on all four.
+  The first gateway returned 503 until the trunk gained a Docker DNS alias.
+  The fixed media profile rejected telephone-event, so the gateway offers
+  PCMU alone. `access/kamailio/run.ps1` passed 29 tests with networking
+  disabled. The Docker link check passed 359 links in 32 documents.
+  This checks a single tenant with synthetic registration and plain RTP.
+  Multi-tenant trunk selection, broader topology handling, NAT, notifier
+  failover, durable device delivery and management operations still lack
+  a matched combined run. The full port remains open.
+
 - Feature events · An unanswered renewal kept retransmitting after watch
   expiry. The Rust wire regression failed before the change (exit 1).
   Native retries and timeout cleanup now require the owning transaction

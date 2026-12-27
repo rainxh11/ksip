@@ -139,14 +139,20 @@ class MockHttp(sip.Introspection):
 class Router:
     """Owns synthetic introspection, process group, WS clients and temp files."""
 
-    def __init__(self, *, parking=False, barrier=False, credentials=None, topology=False):
+    def __init__(self, *, parking=False, barrier=False, credentials=None, topology=False, media_lab=False):
+        self.media_lab = media_lab
         self.parking = parking
         self.barrier = barrier
         self.credentials = credentials
         self.topology = topology
 
     def __enter__(self):
-        assert Path("/.dockerenv").is_file() and set(os.listdir("/sys/class/net")) == {"lo"}, "run only in Linux Docker with --network none"
+        assert Path("/.dockerenv").is_file()
+        if self.media_lab:
+            from bridge import check_network
+            check_network()
+        else:
+            assert set(os.listdir("/sys/class/net")) == {"lo"}, "run only in Linux Docker with --network none"
         self.temp = tempfile.TemporaryDirectory(prefix="ksip-kamailio-")
         self.log = open(Path(self.temp.name) / "server.log", "w+b")
         self.http = ThreadingHTTPServer((HOST, 0), MockHttp)

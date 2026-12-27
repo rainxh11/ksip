@@ -1,0 +1,42 @@
+param(
+    [ValidateSet('rust','go','csharp','kamailio')][string[]]$Targets = @('kamailio','rust','go','csharp')
+)
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$media = (Resolve-Path "$PSScriptRoot/..").Path
+if (!$Targets -or ($Targets | Sort-Object -Unique).Count -ne $Targets.Count) { throw 'Select distinct targets' }
+$backup = @{}
+foreach ($key in 'MEDIA_TARGET','MEDIA_IMAGE','ACCESS_IMAGE') {
+    $backup[$key] = [Environment]::GetEnvironmentVariable($key)
+}
+try {
+    foreach ($target in $Targets) {
+        $env:MEDIA_TARGET = $target.ToLowerInvariant()
+        $env:MEDIA_IMAGE = 'ksip:bench-access-native'
+        $env:ACCESS_IMAGE = 'ksip:bench-access'
+        $override = 'ksip.yml'
+        if ($target -eq 'kamailio') {
+            $env:MEDIA_IMAGE = 'ksip:benchmark-kamailio'
+            $env:ACCESS_IMAGE = 'ksip:bench-access-reference'
+            $override = 'reference.yml'
+        }
+        $project = 'ksip-asbc-bridge-' + [guid]::NewGuid().ToString('N')
+        $dc = @('compose','-p',$project,'-f',"$media/compose.yml",'-f',"$media/$override",'-f',"$PSScriptRoot/compose.yml")
+        if ($target -ne 'kamailio') { $dc += @('-f',"$PSScriptRoot/ksip.yml") }
+        docker @dc config -q
+        Write-Output "Testing $target"
+        try {
+            docker @dc up -d --no-build --wait --wait-timeout 45 directory rtpengine asterisk router
+            docker @dc up -d --no-build --wait --wait-timeout 55 edge
+            $id = docker @dc ps -q edge
+            docker @dc up -d --no-build --wait --wait-timeout 20 gateway
+            docker @dc exec -T edge touch /tmp/ready
+            $exit = docker wait $id
+            if ($exit -ne '0') { throw "$target call failed" }
+        } finally {
+            try { docker @dc logs --no-color edge } finally { docker @dc down -v }
+        }
+    }
+} finally {
+    foreach ($key in $backup.Keys) { [Environment]::SetEnvironmentVariable($key, $backup[$key]) }
+}

@@ -1,0 +1,8 @@
+services:
+  edge:
+    volumes:
+      - type: bind
+        source: ../results/access/${MEDIA_TARGET:?}.wasm
+        target: /policy.wasm
+        read_only: true
+        bind: {create_host_path: false}

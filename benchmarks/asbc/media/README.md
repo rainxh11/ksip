@@ -3,6 +3,8 @@
 Use this test to check that a successful SIP dialog carries audio and that
 failed calls release their relay resources. It runs each target separately
 on the internal Docker subnet `172.29.92.0/24`. No host ports are published.
+For a registered caller, follow the [WebSocket to trunk audio trial](bridge/README.md)
+after building these images.
 
 ```text
 SIPp or PCMU client ── SIP ──▶ router ── SIP ──▶ Asterisk Echo()

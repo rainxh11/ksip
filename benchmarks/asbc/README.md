@@ -6,6 +6,7 @@
 | What happens after ringing or an upstream error? | [Busy, retransmission and CANCEL](extended/README.md) |
 | Does audio survive a rejected refresh, and when does the relay release resources? | [Asterisk and RTPengine](media/README.md) |
 | How does an authenticated WebSocket endpoint receive calls? | [Registration, dialog and fork tests](access/README.md) |
+| Can the same WebSocket make a call with real audio through the trunk? | [Two Asterisk processes and RTPengine](media/bridge/README.md) |
 | What happens when a browser account is suspended? | [PostgreSQL, Digest and recovery](access/directory/README.md) |
 | Can registered UDP phones follow presence and busy lamp events? | [SDK fixtures](desk/README.md) and [Kamailio comparison](desk-reference/README.md) |
 | What happens when an upstream drains or stops? | [Two Asterisk targets](dispatch/README.md) and [Kamailio comparison](dispatch-reference/README.md) |
@@ -32,10 +33,12 @@ handling. The four targets run independently against synthetic peers.
 
 The [combined browser run](access/directory/README.md#combined-signaling-trial)
 exercises directory-backed credentials, one tenant, feature notifications,
-outbound SDP and inbound Via privacy together. The trunk, desk and offline
-experiments still run separately. Multi-tenant trunk selection, broader topology
-hiding, NAT and media handling, event-server retry, durable mobile delivery
-and management commands remain outside that run.
+outbound SDP and inbound Via privacy together. The [audio trial](media/bridge/README.md)
+links access and trunk routing through an Asterisk gateway. It tests recovery
+from a lost SUBSCRIBE at one notifier. Desk and offline experiments still run
+separately. Multi-tenant trunk selection, broader topology hiding, NAT,
+event-server failover, durable mobile delivery and management commands
+remain outside these runs.
 None of the tables estimates the cost of that combined deployment.
 
 ## UDP trunk scenario

@@ -1,0 +1,54 @@
+# Overlay on media/compose.yml. Paths are relative to that file.
+services:
+  router:
+    networks:
+      lab:
+        aliases: [sip.lab.invalid]
+  directory:
+    extends:
+      file: ../access/directory/compose.yml
+      service: directory
+  edge:
+    image: ${ACCESS_IMAGE:?}
+    entrypoint: ["python3", "-Bu", "/bridge/bridge.py", "${MEDIA_TARGET:?}"]
+    working_dir: /tmp
+    environment:
+      PYTHONPATH: /scripts:/access:/access/directory:/bridge:/lab/parking
+    volumes:
+      - ../access:/access:ro
+      - ./bridge/bridge.py:/bridge/bridge.py:ro
+      - ../../../scripts:/scripts:ro
+      - ../../../lab/parking:/lab/parking:ro
+      - ../../../lab/media/probe.py:/bridge/relay.py:ro
+      - socket:/directory:ro
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=128m,mode=1777
+      - /artifacts:rw,nosuid,nodev,size=8m,mode=1777
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 1g
+    pids_limit: 160
+    networks:
+      lab: {ipv4_address: 172.29.92.20}
+    # The trunk hostname is a Docker DNS alias on this internal network.
+    healthcheck:
+      test: ["CMD", "test", "-f", "/tmp/registered"]
+      interval: 1s
+      retries: 45
+      timeout: 2s
+  gateway:
+    image: ksip:bench-media-pbx
+    network_mode: service:edge
+    volumes:
+      - ./bridge/pjsip.conf:/etc/asterisk/pjsip.conf:ro
+      - ./bridge/extensions.conf:/etc/asterisk/extensions.conf:ro
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'pjsip show transports' | grep -q '127.0.0.1:5090'"]
+      interval: 1s
+      retries: 15
+      timeout: 2s
+volumes:
+  socket:

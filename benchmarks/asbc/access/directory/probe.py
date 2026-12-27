@@ -200,10 +200,10 @@ def feature_exchange(ws):
 
 
 @contextmanager
-def router(target, combined, limit):
+def router(target, combined, limit, *, media_lab=False):
     if target == "kamailio":
         from kamailio.wire import Router
-        with Router(credentials=store.lookup, topology=combined) as proxy:
+        with Router(credentials=store.lookup, topology=combined, media_lab=media_lab) as proxy:
             yield proxy.ws, proxy.process.pid, None
     else:
         with load.access_server(target, limit, store.publish, LEASE, topology=combined,
