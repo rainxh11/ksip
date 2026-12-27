@@ -494,6 +494,23 @@ impl Service {
                 }
                 publish(None, &mut worker);
                 crate::trace::publish(None, &mut traces);
+                let settled = [
+                    &M.sent,
+                    &M.unavailable,
+                    &M.expired,
+                    &M.uncertain,
+                    &M.revoked,
+                ]
+                .into_iter()
+                .map(|n| n.load(Relaxed))
+                .sum::<u64>();
+                eprintln!(
+                    "KSIP observation stopped admitted={} settled={} retained={} revoked={}",
+                    M.admitted.load(Relaxed),
+                    settled,
+                    M.retained.load(Relaxed),
+                    M.revoked.load(Relaxed)
+                );
             })?;
         started.recv()?;
         Ok(Some(Self { stop, join }))

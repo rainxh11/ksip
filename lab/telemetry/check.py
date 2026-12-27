@@ -2,6 +2,7 @@
 import contextlib
 import ipaddress
 import os
+import re
 from pathlib import Path
 import signal
 import socket
@@ -135,7 +136,12 @@ def server(directory):
                 raise
             assert time.monotonic() - start < 1.6
             logs.seek(0)
-            assert SENTINEL not in logs.read()
+            data = logs.read()
+            assert SENTINEL not in data
+            stopped = re.search(rb"observation stopped admitted=(\d+) settled=(\d+) retained=(\d+) revoked=(\d+)", data)
+            assert stopped, "shutdown accounting unavailable"
+            admitted, settled, retained, revoked = map(int, stopped.groups())
+            assert admitted == settled and retained == 0 and revoked > 0
 
 
 def probe(client):
@@ -218,6 +224,18 @@ def main():
             assert probe(client) == expected
         assert metrics()["bytes"] <= 4096
         wait_for("quota", 1)
+        # Revoke a populated worker while opening an unrelated UDP sink.
+        # Tightened selection must hold even for repeated older Call-IDs.
+        reload(config(udp.getsockname()[1], "udp", 'exclude_methods=["OPTIONS"]\n'))
+        assert probe(client) == expected
+        assert metrics()["filtered"] == 2
+        udp.settimeout(.15)
+        try:
+            udp.recv(4096)
+            raise AssertionError("revoked data arrived at a different destination")
+        except socket.timeout:
+            pass
+        print("PASS endpoint replacement, old queue isolation and immediate exclusion")
         reload("")
         assert probe(client) == expected
         m = metrics()
@@ -230,6 +248,12 @@ def main():
         assert m["admitted"] == sum(m[k] for k in
             ("sent", "unavailable", "uncertain", "expired", "revoked")), m
         print("PASS stall, bounded admission, disable and conservation", m)
+        # A fresh listener intentionally never answers the TLS ClientHello.
+        reload(config(port, "tls", f'ca_file="{tmp}/lab.pem"\nserver_name="collector"\n'
+                      'queue_capacity=32\n').replace("timeout_ms=100", "timeout_ms=600"))
+        for _ in range(8):
+            assert probe(client) == expected
+        assert metrics()["retained"] >= 2
     print("PASS bounded shutdown and log sentinel")
 
 
