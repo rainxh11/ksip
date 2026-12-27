@@ -509,6 +509,17 @@ trusted_isolated_network = true
         std::fs::write(&path, &profile).unwrap();
         let loaded = super::super::Config::load(&path).unwrap();
         assert!(loaded.access.is_some() && loaded.registrar.is_none());
+        let proxied = profile
+            .replace("ws_listen='127.0.0.1:8080'", "ws_listen='10.1.0.3:8080'")
+            .replace("[websocket]", "[websocket]\ntrusted_wss_proxy='10.1.0.2'");
+        std::fs::write(&path, &proxied).unwrap();
+        assert_eq!(
+            super::super::Config::load(&path).unwrap_err().to_string(),
+            "invalid access call route"
+        );
+        let routed = proxied.replace("[access]", "[access]\nwss_advertised='10.1.0.2:443'");
+        std::fs::write(&path, routed).unwrap();
+        assert!(super::super::Config::load(&path).is_ok());
         assert_eq!(loaded.config_json, br#"{"domain":"sip.lab.invalid"}"#);
         for invalid in [
             profile.replace("workers=1", "workers=9"),

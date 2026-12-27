@@ -1105,7 +1105,11 @@ impl Config {
                 raw.server.listen,
                 &raw.application.domain,
                 websocket.ws_listen,
-                websocket.wss_listen,
+                // A trusted proxy also delivers secure dialogs on the WS socket.
+                // Require a WSS Record-Route address for those return legs.
+                websocket.wss_listen.or(websocket
+                    .ws_listen
+                    .filter(|_| websocket.trusted_wss_proxy.is_some())),
             )?;
         }
         if raw.server.listen.port() == 0 {
