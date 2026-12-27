@@ -183,13 +183,66 @@ def early_and_revoke(phone, event, server):
     print('PASS early NOTIFY and no resurrection after unregister and re-register', flush=True)
 
 
-def timeout_case(phone, event, server):
+def early_failure_and_revoke(phone, event, backup, server):
+    route = f'<sip:{addr(server)};lr>'
+    call, tag = token(), token()
+    phone.sock.sendto(make_sub(phone, call, 'dialog'), server)
+    sent = receive(event, server, call, '1 SUBSCRIBE')
+    notify(event, server, phone, call, 'dialog', tag, route, 1, 'pending;expires=30')
+    incoming = receive(phone.sock, server, call, '1 NOTIFY')
+    phone.answer(server, incoming, '200 OK', call)
+    receive(event, server, call, '1 NOTIFY')
+    event.sendto(encode(['SIP/2.0 503 Failure', *[f'Via: {v}' for v in values(sent, 'Via')],
+        f'From: {field(sent, "From")}', f'To: {field(sent, "To")};tag={tag}',
+        f'Call-ID: {call}', 'CSeq: 1 SUBSCRIBE']), server)
+    assert receive(phone.sock, server, call, '1 SUBSCRIBE').startswith('SIP/2.0 503 ')
+    assert_no_delivery(backup, call)
+    call = token()
+    phone.sock.sendto(make_sub(phone, call, 'presence'), server)
+    sent = receive(event, server, call, '1 SUBSCRIBE')
+    phone.register(server, expires=0)
+    event.sendto(encode(['SIP/2.0 503 Failure', *[f'Via: {v}' for v in values(sent, 'Via')],
+        f'From: {field(sent, "From")}', f'To: {field(sent, "To")};tag={token()}',
+        f'Call-ID: {call}', 'CSeq: 1 SUBSCRIBE']), server)
+    assert_no_delivery(backup, call)
+    phone.register(server)
+    print('PASS early NOTIFY and unregistration prevent failover', flush=True)
+
+
+def provisional_case(phone, event, backup, server):
+    call, tag = token(), token()
+    phone.sock.sendto(make_sub(phone, call, 'dialog'), server)
+    sent = receive(event, server, call, '1 SUBSCRIBE')
+    common = [*[f'Via: {v}' for v in values(sent, 'Via')],
+        f'From: {field(sent, "From")}', f'To: {field(sent, "To")};tag={tag}',
+        f'Call-ID: {call}', 'CSeq: 1 SUBSCRIBE']
+    event.sendto(encode(['SIP/2.0 180 Ringing', *common]), server)
+    assert receive(phone.sock, server, call, '1 SUBSCRIBE').startswith('SIP/2.0 180 ')
+    assert_no_delivery(backup, call, 16.5)
+    event.sendto(encode(['SIP/2.0 503 Failure', *common]), server)
+    alternate = receive(backup, server, call, '1 SUBSCRIBE')
+    respond(backup, server, alternate, token(), f'sip:bob@{addr(backup.getsockname())}', 60)
+    assert receive(phone.sock, server, call, '1 SUBSCRIBE').startswith('SIP/2.0 200 ')
+    print('PASS provisional stops silence retry but final failure retries', flush=True)
+
+
+def timeout_case(phone, event, backup, server):
     call = token()
     phone.register(server, expires=90)
+    phone.sock.sendto(make_sub(phone, call, 'dialog'), server)
+    first = receive(event, server, call, '1 SUBSCRIBE')
+    alternate = receive(backup, server, call, '1 SUBSCRIBE', timeout=20)
+    assert values(first, 'Via')[0] != values(alternate, 'Via')[0]
+    respond(backup, server, alternate, token(), f'sip:bob@{addr(backup.getsockname())}', 60)
+    assert receive(phone.sock, server, call, '1 SUBSCRIBE', timeout=3).startswith('SIP/2.0 200 ')
+    print('PASS silent primary switches to successful backup', flush=True)
+    call = token()
     packet = make_sub(phone, call, 'presence')
     phone.sock.sendto(packet, server)
     first = receive(event, server, call, '1 SUBSCRIBE')
-    expired = receive(phone.sock, server, call, '1 SUBSCRIBE', timeout=37)
+    alternate = receive(backup, server, call, '1 SUBSCRIBE', timeout=20)
+    assert values(first, 'Via')[0] != values(alternate, 'Via')[0], 'alternate reused branch'
+    expired = receive(phone.sock, server, call, '1 SUBSCRIBE', timeout=20)
     assert expired.startswith('SIP/2.0 408 '), 'missing timeout response'
     repeats = 0
     while select.select([event], [], [], 0)[0]:
@@ -200,6 +253,45 @@ def timeout_case(phone, event, server):
     assert receive(phone.sock, server, call, '1 SUBSCRIBE') == expired
     assert_no_delivery(event, call)
     print(f'PASS notifier timeout, {repeats} identical repeats and cached 408', flush=True)
+
+
+def failover_cases(phone, event, backup, server, package):
+    route = f'<sip:{addr(server)};lr>'
+    for status in (408, 500, 503, 403):
+        call, tag = token(), token()
+        phone.sock.sendto(make_sub(phone, call, package), server)
+        first = receive(event, server, call, '1 SUBSCRIBE')
+        event.sendto(encode([f'SIP/2.0 {status} Failure', *[f'Via: {v}' for v in values(first, 'Via')],
+            f'From: {field(first, "From")}', f'To: {field(first, "To")};tag={tag}',
+            f'Call-ID: {call}', 'CSeq: 1 SUBSCRIBE']), server)
+        if status == 403:
+            assert receive(phone.sock, server, call, '1 SUBSCRIBE').startswith('SIP/2.0 403 ')
+            assert_no_delivery(backup, call)
+            continue
+        second = receive(backup, server, call, '1 SUBSCRIBE')
+        assert values(first, 'Via')[0] != values(second, 'Via')[0]
+        # Late successful response and NOTIFY from the primary cannot steal the watch.
+        respond(event, server, first, tag, f'sip:bob@{addr(event.getsockname())}', 60)
+        notify(event, server, phone, call, package, tag, route, 1, 'active;expires=55')
+        assert_no_delivery(phone.sock, call, .3)
+        backup_tag = token()
+        contact = f'sip:bob@{addr(backup.getsockname())}'
+        respond(backup, server, second, backup_tag, contact, 60)
+        assert receive(phone.sock, server, call, '1 SUBSCRIBE').startswith('SIP/2.0 200 ')
+        notify(backup, server, phone, call, package, backup_tag, route, 1, 'active;expires=55')
+        incoming = receive(phone.sock, server, call, '1 NOTIFY')
+        phone.answer(server, incoming, '200 OK', call)
+        receive(backup, server, call, '1 NOTIFY')
+        update = make_sub(phone, call, package, seq=2, target=contact,
+            to=f'<sip:bob@{DOMAIN}>;tag={backup_tag}', extra=(f'Route: {route}',))
+        phone.sock.sendto(update, server)
+        refreshed = receive(backup, server, call, '2 SUBSCRIBE')
+        backup.sendto(encode(['SIP/2.0 503 Failure', *[f'Via: {v}' for v in values(refreshed, 'Via')],
+            f'From: {field(refreshed, "From")}', f'To: {field(refreshed, "To")}',
+            f'Call-ID: {call}', 'CSeq: 2 SUBSCRIBE']), server)
+        assert receive(phone.sock, server, call, '2 SUBSCRIBE').startswith('SIP/2.0 503 ')
+        assert_no_delivery(event, call, .3)
+    print(f'PASS {package} retry statuses, 403, stale primary, pinned refresh', flush=True)
 
 
 def main():
@@ -214,6 +306,8 @@ def main():
         stranger = Endpoint(stack, 'alice')
         event = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         event.bind((HOST, 0))
+        backup = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        backup.bind((HOST, 0))
         impostor = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         impostor.bind((HOST, 0))
         reservation = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -239,6 +333,7 @@ credentials = "users.ha1"
 nonce_ttl_seconds = 30
 received_udp = true
 event_peer = "{addr(event.getsockname())}"
+backup_event_peer = "{addr(backup.getsockname())}"
 ''', encoding='ascii')
         with subprocess.Popen([binary, '--config', str(config)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
             try:
@@ -261,8 +356,11 @@ event_peer = "{addr(event.getsockname())}"
                 negative_sub(alice, server, event, 'forged trust header', extra=('X-Trusted: true',))
                 for package in ('dialog', 'presence'):
                     scenario(alice, event, impostor, server, package)
+                    failover_cases(alice, event, backup, server, package)
                 early_and_revoke(alice, event, server)
-                timeout_case(alice, event, server)
+                early_failure_and_revoke(alice, event, backup, server)
+                provisional_case(alice, event, backup, server)
+                timeout_case(alice, event, backup, server)
                 alice.register(server, expires=0)
                 negative_sub(alice, server, event, 'unregister revokes access')
             finally:

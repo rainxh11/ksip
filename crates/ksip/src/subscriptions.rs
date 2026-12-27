@@ -1,4 +1,4 @@
-//! Registered UDP phones can watch a local identity at one fixed notifier.
+//! Registered UDP phones can watch a local identity at trusted notifiers.
 //! Only initial requests invoke the pinned Wasm policy. Native state owns
 //! both directions, timers and replay. No source address comes from a URI.
 mod headers;
@@ -17,6 +17,9 @@ const MAX_PER_SOURCE: usize = 16;
 
 struct Watch {
     phone: SocketAddr,
+    provider: SocketAddr,
+    retry_at: Option<u64>,
+    retry_allowed: bool,
     source: String,
     target: String,
     contact: String,
@@ -57,6 +60,7 @@ struct Pending {
 
 pub struct Relay {
     provider: SocketAddr,
+    backup: Option<SocketAddr>,
     advertised: SocketAddr,
     domain: String,
     policy: policy::Policy,
@@ -132,12 +136,14 @@ fn envelope(m: &Message) -> bool {
 impl Relay {
     pub fn new(
         provider: SocketAddr,
+        backup: Option<SocketAddr>,
         advertised: SocketAddr,
         domain: String,
         generation: Arc<Generation>,
     ) -> std::io::Result<Self> {
         Ok(Self {
             provider,
+            backup,
             advertised,
             domain,
             policy: policy::Policy::start(generation, advertised)?,
@@ -184,7 +190,7 @@ impl Relay {
         };
         self.watches.get(f.call_id).is_some_and(|w| {
             if f.cseq_method == "NOTIFY" {
-                peer == self.provider
+                peer == w.provider
                     && f.to_tag == Some(&w.phone_tag)
                     && f.from_tag.is_some()
                     && w.server_tag
@@ -204,6 +210,23 @@ impl Relay {
         if now >= self.recheck_at {
             self.watches.retain(|_, w| w.current(registrar, now));
             self.recheck_at = now.saturating_add(1000);
+        }
+        if let Some(backup) = self.backup {
+            for w in self.watches.values_mut() {
+                if w.retry_at.is_some_and(|at| now >= at)
+                    && w.server_tag.is_none()
+                    && w.current(registrar, now)
+                {
+                    w.retry_at = None;
+                    w.retry_allowed = false;
+                    if let Some((id, _)) = w.subscribe
+                        && let Some(bytes) = self.tx.retry(id, backup, self.advertised, now)
+                    {
+                        w.provider = backup;
+                        out.push((backup, bytes));
+                    }
+                }
+            }
         }
         for (key, packet) in self.tx.tick(now) {
             if let Some((call, w)) = self.watches.iter().find(|(_, w)| w.contains(key)) {
@@ -244,6 +267,8 @@ impl Relay {
                 id,
             ) {
                 watch.deadline = now.saturating_add(35_000);
+                watch.retry_at = self.backup.map(|_| now.saturating_add(16_000));
+                watch.retry_allowed = self.backup.is_some();
                 self.watches.insert(fields.call_id.to_owned(), watch);
                 out.push((self.provider, bytes));
             }
@@ -276,6 +301,7 @@ impl Relay {
                 // A provider may retransmit the terminal NOTIFY after the watch
                 // has been released. A phone must still own its original binding.
                 if peer != self.provider
+                    && Some(peer) != self.backup
                     && !bytes.starts_with(b"SIP/2.0 408 ")
                     && !self
                         .watches
@@ -300,6 +326,7 @@ impl Relay {
         if f.to_tag.is_none() {
             if method != "SUBSCRIBE"
                 || peer == self.provider
+                || Some(peer) == self.backup
                 || !m.body().is_empty()
                 || m.header_values("route").next().is_some()
                 || m.header_values("subscription-state").next().is_some()
@@ -330,6 +357,9 @@ impl Relay {
             let revision = registrar.subscription_revision(from, contact, peer, to, now / 1000)?;
             let watch = Watch {
                 phone: peer,
+                provider: self.provider,
+                retry_at: None,
+                retry_allowed: false,
                 source: from.into(),
                 target: to.into(),
                 contact: contact.into(),
@@ -371,7 +401,7 @@ impl Relay {
                 || to != w.target
                 || tag != w.phone_tag
                 || f.to_tag != w.server_tag.as_deref()
-                || *uri != w.provider_contact(self.provider)
+                || *uri != w.provider_contact(w.provider)
                 || address(m, "contact", None)? != w.contact
                 || !m.body().is_empty()
                 || m.header_values("subscription-state").next().is_some()
@@ -381,13 +411,13 @@ impl Relay {
             let expiry = headers::expires(m)?;
             let bytes = self
                 .tx
-                .begin(now, m, peer, self.provider, self.advertised, id)?;
+                .begin(now, m, peer, w.provider, self.advertised, id)?;
             w.subscription_seq = f.cseq_number;
             w.subscribe = Some((id, expiry));
-            Some((self.provider, bytes))
+            Some((w.provider, bytes))
         } else {
             if method != "NOTIFY"
-                || peer != self.provider
+                || peer != w.provider
                 || w.notify.is_some()
                 || from != w.target
                 || to != w.source
@@ -396,7 +426,7 @@ impl Relay {
                 || *uri != w.contact
                 || w.notification_seq.is_some_and(|s| f.cseq_number <= s)
                 || (m.header_values("contact").next().is_some()
-                    && address(m, "contact", None)? != w.provider_contact(self.provider))
+                    && address(m, "contact", None)? != w.provider_contact(w.provider))
                 || !headers::valid_body(m, &event.package)
             {
                 return None;
@@ -407,6 +437,8 @@ impl Relay {
             }
             let bytes = self.tx.begin(now, m, peer, w.phone, self.advertised, id)?;
             w.server_tag = Some(tag.into());
+            w.retry_at = None;
+            w.retry_allowed = false;
             w.notification_seq = Some(f.cseq_number);
             w.notify = Some(id);
             match state {
@@ -445,13 +477,16 @@ impl Relay {
         }
         if *status < 200 {
             self.tx.provisional(id, now);
+            if w.subscribe.is_some_and(|(key, _)| key == id) {
+                w.retry_at = None;
+            }
             if *status == 100 {
                 return None;
             }
-            let dest = if peer == self.provider {
+            let dest = if peer == w.provider {
                 w.phone
             } else {
-                self.provider
+                w.provider
             };
             return Some((dest, m.remove_top_via().ok()?.serialize()));
         }
@@ -465,10 +500,21 @@ impl Relay {
             {
                 return None;
             }
+            if matches!(*status, 408 | 500 | 503)
+                && w.retry_allowed
+                && w.server_tag.is_none()
+                && let Some(backup) = self.backup
+                && let Some(bytes) = self.tx.retry(id, backup, self.advertised, now)
+            {
+                w.retry_at = None;
+                w.retry_allowed = false;
+                w.provider = backup;
+                return Some((backup, bytes));
+            }
             let granted = if success {
                 let expiry = headers::expires(m)?;
                 if expiry > requested
-                    || address(m, "contact", None)? != w.provider_contact(self.provider)
+                    || address(m, "contact", None)? != w.provider_contact(w.provider)
                 {
                     return None;
                 }
@@ -478,6 +524,8 @@ impl Relay {
             };
             let packet = self.tx.finish(now, id, m)?;
             w.subscribe = None;
+            w.retry_at = None;
+            w.retry_allowed = false;
             if let Some(expiry) = granted {
                 w.server_tag = Some(tag.into());
                 w.stopping |= expiry == 0;

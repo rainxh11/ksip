@@ -38,7 +38,7 @@ try {
     $profile = if ($Target -eq 'csharp') { '1' } else { '0' }
     docker run @common --network none --user '10001:10001' --cap-drop ALL --read-only --tmpfs '/tmp:rw,nosuid,nodev,noexec,size=16m' `
         -e "KSIP_TEST_CSHARP_DESK=$profile" -v "${repo}/lab:/work/lab:ro" -v "${work}/ksip:/candidate:ro" -v "${component}:/policy.wasm:ro" `
-        -w /work ksip-dev:0.2.2 timeout 120 python3 -Bu lab/desk-phones/probe.py /candidate /policy.wasm
+        -w /work ksip-dev:0.2.2 timeout 180 python3 -Bu lab/desk-phones/probe.py /candidate /policy.wasm
     if ((docker image inspect $ServerImage --format '{{.Id}}') -ne $imageId) { throw 'Server image changed during the run' }
 } finally {
     if ($container) { docker rm -f $container | Out-Null }

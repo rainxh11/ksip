@@ -212,6 +212,8 @@ pub struct RegistrarConfig {
     pub received_udp: bool,
     /// Fixed host-only destination for registrar event packages, when enabled.
     pub event_peer: Option<SocketAddr>,
+    /// Optional host-only alternate event peer for initial subscriptions.
+    pub backup_event_peer: Option<SocketAddr>,
     pub cluster: Option<RegistrarCluster>,
 }
 
@@ -480,6 +482,7 @@ struct RawRegistrar {
     #[serde(default)]
     received_udp: bool,
     event_peer: Option<SocketAddr>,
+    backup_event_peer: Option<SocketAddr>,
     cluster: Option<RegistrarCluster>,
 }
 #[derive(Deserialize)]
@@ -838,6 +841,7 @@ fn load_registrar(
             persistence: setting.persistence,
             received_udp: setting.received_udp,
             event_peer: setting.event_peer,
+            backup_event_peer: setting.backup_event_peer,
             cluster: setting.cluster,
         })
     }
@@ -1337,37 +1341,50 @@ impl Config {
         {
             return Err(ConfigError("incompatible C# desk profile configuration"));
         }
-        if let Some(registrar) = raw.registrar.as_ref()
-            && let Some(peer) = registrar.event_peer
-        {
-            let valid_peer = match peer {
-                SocketAddr::V4(addr) => {
-                    let ip = addr.ip();
-                    (ip.is_loopback() || ip.is_private())
+        if let Some(registrar) = raw.registrar.as_ref() {
+            if registrar.backup_event_peer.is_some()
+                && (registrar.event_peer.is_none()
+                    || registrar.backup_event_peer == registrar.event_peer)
+            {
+                return Err(ConfigError("invalid backup registrar event peer"));
+            }
+            for peer in [registrar.event_peer, registrar.backup_event_peer]
+                .into_iter()
+                .flatten()
+            {
+                let valid_peer = match peer {
+                    SocketAddr::V4(addr) => {
+                        let ip = addr.ip();
+                        (ip.is_loopback() || ip.is_private())
                         // The operator must also exclude directed broadcast addresses
                         // on the actual subnet. A host address alone cannot tell us its prefix.
                         && ip.octets()[3] != 255
                         && addr.port() != 0
+                    }
+                    SocketAddr::V6(_) => false,
+                };
+                let listener_ip = match raw.server.listen.ip() {
+                    IpAddr::V6(ip) => ip
+                        .to_ipv4_mapped()
+                        .map(IpAddr::V4)
+                        .unwrap_or(IpAddr::V6(ip)),
+                    ip => ip,
+                };
+                if !valid_peer
+                    || !registrar.received_udp
+                    || registrar
+                        .cluster
+                        .as_ref()
+                        .is_some_and(|cluster| cluster.peer_sip == peer)
+                    || !matches!(raw.routing.profile, Profile::Strict | Profile::CsharpDesk)
+                    || raw.reload.is_some()
+                    || raw.routing.allow_edits
+                    || peer == normalize_endpoint(registrar.advertised)?
+                    || (peer.port() == raw.server.listen.port()
+                        && (listener_ip.is_unspecified() || peer.ip() == listener_ip))
+                {
+                    return Err(ConfigError("invalid or incompatible registrar event peer"));
                 }
-                SocketAddr::V6(_) => false,
-            };
-            let listener_ip = match raw.server.listen.ip() {
-                IpAddr::V6(ip) => ip
-                    .to_ipv4_mapped()
-                    .map(IpAddr::V4)
-                    .unwrap_or(IpAddr::V6(ip)),
-                ip => ip,
-            };
-            if !valid_peer
-                || !registrar.received_udp
-                || !matches!(raw.routing.profile, Profile::Strict | Profile::CsharpDesk)
-                || raw.reload.is_some()
-                || raw.routing.allow_edits
-                || peer == normalize_endpoint(registrar.advertised)?
-                || (peer.port() == raw.server.listen.port()
-                    && (listener_ip.is_unspecified() || peer.ip() == listener_ip))
-            {
-                return Err(ConfigError("invalid or incompatible registrar event peer"));
             }
         }
         if let Some(cluster) = raw.registrar.as_ref().and_then(|r| r.cluster.as_ref())
@@ -1952,6 +1969,27 @@ mod durable_config_tests {
             assert!(Config::load(&path).is_err(), "accepted {peer}");
         }
         let enabled = format!("{base}event_peer='127.0.0.1:5070'\n");
+        std::fs::write(
+            &path,
+            format!("{enabled}backup_event_peer='127.0.0.1:5071'\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            Config::load(&path)
+                .unwrap()
+                .registrar
+                .unwrap()
+                .backup_event_peer,
+            Some("127.0.0.1:5071".parse().unwrap())
+        );
+        for bad in [
+            format!("{enabled}backup_event_peer='127.0.0.1:5070'\n"),
+            format!("{enabled}backup_event_peer='8.8.8.8:5071'\n"),
+            format!("{base}backup_event_peer='127.0.0.1:5071'\n"),
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(Config::load(&path).is_err());
+        }
         let desk = enabled.replace("[routing]", "[routing]\nprofile='csharp-desk'");
         std::fs::write(&path, &desk).unwrap();
         let config = Config::load(&path).unwrap();

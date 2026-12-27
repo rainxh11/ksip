@@ -26,8 +26,8 @@ KSIP_LAB_SERVER_IMAGE=ksip:desk-events sh lab/desk-phones/run.sh
 The runner extracts the binary by image ID. The test process and all
 peers use loopback in a non-root container with no external network.
 Each run leaves only image identity, hashes, result markers and exit
-status in a fresh directory under `artifacts`. The timeout case needs
-32 seconds. The overall limit is 120 seconds.
+status in a fresh directory under `artifacts`. The silent-primary cases need
+about 48 seconds. The overall limit is 180 seconds.
 
 ## Configuration and checks
 
@@ -47,7 +47,15 @@ credentials = "users.ha1"
 nonce_ttl_seconds = 30
 received_udp = true
 event_peer = "127.0.0.1:5070"
+backup_event_peer = "127.0.0.1:5071"
 ```
+
+The optional backup must be a distinct private IPv4 tuple. Initial requests
+retry once after 408, 500, 503 or 16 seconds of silence, retaining the original
+32-second transaction deadline. An early NOTIFY, in-dialog request, or 403
+does not trigger failover. Subsequent traffic stays with the selected peer.
+A provisional response suppresses the silence timer, but an eligible final
+response can still trigger the single retry before the deadline.
 
 The fixture permits Alice and Bob as watch targets and denies Carol.
 Only explicit Expires values up to 3600 seconds are accepted. The host

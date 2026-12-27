@@ -204,6 +204,48 @@ impl Table {
             .map(|e| e.key)
     }
 
+    // Replace only the outgoing client transaction; retain the original
+    // server transaction and deadline so late packets cannot take ownership.
+    pub(super) fn retry(
+        &mut self,
+        key: u64,
+        dest: SocketAddr,
+        advertised: SocketAddr,
+        now: u64,
+    ) -> Option<Vec<u8>> {
+        let entry = self.entries.iter_mut().find(|e| {
+            e.key == key && !e.timed_out && e.final_response.is_none() && now < e.deadline
+        })?;
+        let fields = entry.request.transaction_fields().ok()?;
+        if fields.cseq_method != "SUBSCRIBE" || fields.to_tag.is_some() {
+            return None;
+        }
+        let mut random = [0u8; 16];
+        SystemRandom::new().fill(&mut random).ok()?;
+        let branch = format!(
+            "z9hG4bK-{}",
+            random
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
+        let route = format!("sip:{advertised};lr");
+        let forwarded = entry
+            .request
+            .forward_request(&advertised.to_string(), &branch, None, Some(&route))
+            .ok()?
+            .serialize();
+        if forwarded.len() > MAX_PACKET {
+            return None;
+        }
+        entry.dest = dest;
+        entry.outgoing_branch = branch;
+        entry.forwarded = forwarded.clone();
+        entry.next = now.saturating_add(T1);
+        entry.interval = T1;
+        Some(forwarded)
+    }
+
     pub(super) fn provisional(&mut self, key: u64, now: u64) {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.key == key) {
             entry.interval = T2;
@@ -344,5 +386,20 @@ mod tests {
         assert!(table.timeout(1).is_none());
         assert!(table.tick(64_000).is_empty());
         assert_eq!(table.replay(&req, addr(1)), Replay::Fresh);
+    }
+
+    #[test]
+    fn retry_replaces_branch_and_peer_without_extending_deadline() {
+        let mut table = Table::new();
+        let req = request();
+        let first = table.begin(0, &req, addr(1), addr(2), addr(3), 1).unwrap();
+        let second = table.retry(1, addr(4), addr(3), 16_000).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(table.match_reply(&response(&first), addr(2)), None);
+        assert_eq!(table.match_reply(&response(&second), addr(2)), None);
+        assert_eq!(table.match_reply(&response(&second), addr(4)), Some(1));
+        assert_eq!(table.replay(&req, addr(1)), Replay::Pending);
+        assert_eq!(table.tick(32_000), vec![(1, None)]);
+        assert!(table.retry(1, addr(2), addr(3), 32_000).is_none());
     }
 }

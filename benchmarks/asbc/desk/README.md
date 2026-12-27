@@ -31,7 +31,7 @@ and clock virtualization. Never run this with production data or endpoints.
 
 The probe covers dialog and presence subscriptions, matching NOTIFY and
 responses, refresh, unsubscribe, retransmission, unregister revocation,
-notifier timeout, and forged or unsupported inputs. It checks signaling, not
+notifier failover, timeout, stale traffic, and forged or unsupported inputs. It checks signaling, not
 physical phones, media, production capacity or deployment equivalence. The
 Rust and Go guests have no WASI imports. C# requires host support for its
 restricted profile; without it, the C# run must fail rather than grant broad
@@ -39,6 +39,16 @@ WASI access. This is a synthetic KSIP language comparison, not a claim of
 Kamailio parity.
 
 ## Evidence
+
+Failover checks on 2026-12-27 used `ksip:bench-desk-native` image
+`sha256:c35abcf7be0cfce0d96658d34e804730b98ea30c0d2b2d32548fa5c860f85b6f`
+(binary SHA-256 `e810b2ee49a7e49d5628074ba8943d4fe65c8208a5587db3ae862206df227ef5`).
+`./benchmarks/asbc/desk/run.ps1 -Target rust`, `-Target go` and
+`-Target csharp` each exited 0. C# restore could not reach vulnerability feeds
+(NU1900); the adapter build emitted an upstream unused-variable warning.
+The synthetic wire cases cover both event packages, eligible final failures,
+403, stale primary traffic, pinned refresh, early NOTIFY, registration
+revocation, provisional responses, silence failover and the original timeout.
 
 On 2026-12-27, against `ksip:bench-desk-native` image
 `sha256:d718df779149fdb98d23acd8f916ae72a594327dffc82f7b8f60199c14b75d1d`

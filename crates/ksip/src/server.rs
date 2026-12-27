@@ -708,6 +708,7 @@ pub(crate) fn run_with_args(
     {
         Some(ksip::subscriptions::Relay::new(
             peer,
+            reg.backup_event_peer,
             reg.advertised,
             c.domain.clone(),
             generations

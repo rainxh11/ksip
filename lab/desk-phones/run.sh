@@ -28,7 +28,7 @@ docker run --rm --network none --user 10001:10001 --cap-drop ALL --read-only \
     --tmpfs /tmp:rw,nosuid,nodev,noexec,size=16m \
     -v "$PWD/lab:/work/lab:ro" -v "$root/ksip:/candidate:ro" \
     -v "$PWD/artifacts/desk-phone-lab.wasm:/policy.wasm:ro" -w /work \
-    ksip-dev:0.2.2 timeout 120 python3 -Bu lab/desk-phones/probe.py /candidate /policy.wasm \
+    ksip-dev:0.2.2 timeout 180 python3 -Bu lab/desk-phones/probe.py /candidate /policy.wasm \
     > "$root/results.log" 2>&1 || { cat "$root/results.log"; exit 1; }
 cat "$root/results.log"
 test "$(docker image inspect "$image" --format '{{.Id}}')" = "$id"
