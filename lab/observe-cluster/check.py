@@ -19,6 +19,21 @@ import live
 from wire import Endpoint, INGRESS, OWNER, invite
 
 
+class ReplayEndpoint(Endpoint):
+    """Keep the authenticated request in memory only until its first replay."""
+    def send(self, server, method, uri, to, call, seq, extra=(), branch=None):
+        via = super().send(server, method, uri, to, call, seq, extra, branch)
+        if method == "REGISTER" and any(h.startswith("Authorization:") for h in extra):
+            self.replay = (server, method, uri, to, call, seq, extra, via)
+        return via
+
+    def retransmit(self):
+        server, _, _, _, call, seq, _, _ = self.replay
+        super().send(*self.replay)
+        del self.replay
+        assert self.receive(server, call, f"{seq} REGISTER").startswith("SIP/2.0 200 ")
+
+
 def decode(data):
     assert data[:4] == b'HEP3' and int.from_bytes(data[4:6], 'big') == len(data)
     pos, fields = 6, {}
@@ -79,6 +94,7 @@ class Traces:
                 owner.items.append(json.loads(body))
                 self.send_response(200)
                 self.end_headers()
+                self.wfile.write(b'{}')
             def log_message(self, *_):
                 pass
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -127,14 +143,26 @@ def run():
                 else:
                     os.environ['KSIP_OBSERVABILITY'] = old
         live.prepare_node = observed
-        alice, bob = Endpoint(stack, 'alice'), Endpoint(stack, 'bob')
+        alice, bob = ReplayEndpoint(stack, 'alice'), Endpoint(stack, 'bob')
         pair = live.paired(stack, root, alice, bob)
         live.published(pair, bob, True)
+        alice.retransmit()
         time.sleep(.2)
         invite(alice, bob, egress=OWNER)
         time.sleep(.5)
         assert capture.error is None, capture.error
         frames = capture.frames[:]
+        for client in (alice, bob):
+            registration = [f[3] for f in frames if 'Call-ID: '+client.registration+'\r\n' in f[3]]
+            assert any(p.startswith('SIP/2.0 401 ') for p in registration)
+            assert any(p.startswith('SIP/2.0 200 ') for p in registration)
+            assert sum(p.startswith('REGISTER ') for p in registration) >= 2
+            if client is alice:
+                assert sum(p.startswith('REGISTER ') and f'CSeq: {alice.seq} REGISTER' in p
+                           for p in registration) == 2
+            assert all('nonce=' not in p and 'WWW-Authenticate:' not in p and
+                       'Authorization:' not in p for p in registration)
+        print('PASS two Digest REGISTER challenge and success exchanges without authentication material')
         invites = [f for f in frames if f[3].startswith('INVITE ')]
         calls = Counter(next(line[9:] for line in f[3].split('\r\n') if line.startswith('Call-ID: ')) for f in invites)
         common = [call for call in calls if {f[0] for f in invites if 'Call-ID: '+call+'\r\n' in f[3]} == {1001, 1002}]
@@ -152,6 +180,8 @@ def run():
             time.sleep(.05)
         nodes = {node for node, _ in spans}
         assert nodes == {'node-1', 'node-2'}, nodes
+        replays = [(node, span) for node, span in spans if span['name'] == 'ksip.registrar.retransmission']
+        assert len(replays) == 1 and replays[0][0] == 'node-1'
         def attrs(span):
             return {a['key']: a['value']['stringValue'] for a in span['attributes']}
         invite_spans = [(node, span) for node, span in spans if attrs(span).get('sip.method') == 'INVITE']

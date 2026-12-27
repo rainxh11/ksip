@@ -22,6 +22,10 @@ const CACHE_LIMIT: usize = 1024;
 const CACHE_SECONDS: u64 = 32;
 const MAX_REGISTER_DATAGRAM: usize = 8192;
 const MAX_REGISTER_FLOWS: usize = 1024;
+fn trace_retransmission(message: &Message) {
+    ksip_observe::trace::Context::from_message(message)
+        .emit("ksip.registrar.retransmission", Default::default());
+}
 enum PrepareError {
     InvalidResponse,
     Allocation,
@@ -158,6 +162,7 @@ impl Server {
             .iter()
             .find(|item| item.peer == peer && item.request_digest == digest)
         {
+            trace_retransmission(message);
             return Some((cached.response.clone(), None));
         }
         let original = self.registrar.clone();
@@ -400,6 +405,7 @@ impl Server {
                     .is_ok_and(|snapshot| snapshot.revision == *revision)
             });
             if valid {
+                trace_retransmission(message);
                 return flow.alive.load(Ordering::Acquire).then_some(FlowReply {
                     response,
                     event: None,
@@ -834,6 +840,7 @@ impl Server {
                     return local(message, 403, "Forbidden");
                 }
             }
+            trace_retransmission(message);
             return Some(self.cache[index].response.clone());
         }
         let fields = match if self.received_udp {

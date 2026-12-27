@@ -483,6 +483,18 @@ mod tests {
     use std::sync::Barrier;
 
     #[test]
+    fn rejected_send_has_no_egress_observation() {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let before = M.attempted.load(Relaxed);
+        ENABLED.store(true, Release);
+        let result = server.sip_send_to(b"not sent", "127.0.0.1:0".parse().unwrap());
+        ENABLED.store(false, Release);
+        assert!(result.is_err());
+        assert_eq!(M.send_errors.load(Relaxed), 1);
+        assert_eq!(M.attempted.load(Relaxed), before);
+    }
+
+    #[test]
     fn count_and_byte_permits_cover_inflight_packets() {
         for (count, bytes, expected) in [(2, 32768, 2), (16, 6144, 3)] {
             let (config, _) = Settings::parse(&format!(

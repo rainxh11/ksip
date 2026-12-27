@@ -53,3 +53,11 @@ using SIP behavior and checkpoint state; the fixture does not require a rejected
 epoch telemetry event. The isolation fixture tests separate deployments with
 separate keys, not tenant isolation inside one deployment. A HEP Call-ID is
 transmitted as supplied and is not an authorization boundary.
+
+The additional authenticated REGISTER replay run returned two challenges
+and two successful authentications, then the exact cached 200 for the
+identical authenticated request. Both copies appeared in HEP, no digest
+headers or nonce appeared there, and only one registrar retransmission
+event appeared in OTLP. The same command passed with 31 HEP records
+(17 and 14) and 36 spans. The owner loss check intentionally produced
+a cluster session error.
