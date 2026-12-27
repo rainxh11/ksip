@@ -3,15 +3,15 @@ import { readFileSync, writeFileSync } from "node:fs";
 
 export type Actor = "alice" | "bob" | "carol";
 export type Signal = { actor: Actor; direction: "sent" | "received"; type: string; cseq: string; at: number; replaces?: boolean; sayloHeaders?: boolean; sipfrag?: string; frame?: "text" | "binary"; requiredHeaders?: boolean; lengthMatches?: boolean; fromHostStartsDigit?: boolean; contactHostStartsDigit?: boolean; fromHostContainerLike?: boolean; contactHostContainerLike?: boolean };
-export type AccessProfile = { server: string; domain: string; environment: string; identities: Record<Actor, { user: string; password: string; token: string }> };
+export type AccessProfile = { server: string; domain: string; environment: string; identities: Record<Actor, { user: string; dial: string; password: string; token: string }> };
 export function accessProfile(): AccessProfile {
   const profile = JSON.parse(readFileSync("/run/access-profile/profile.json", "utf8")) as AccessProfile;
   if (!/^wss:\/\//.test(profile.server) || !/^[a-zA-Z0-9.-]{1,253}$/.test(profile.domain) || !profile.environment || /[\r\n]/.test(profile.environment)) throw new Error("Invalid access profile");
   for (const actor of ["alice", "bob", "carol"] as const) {
     const item = profile.identities?.[actor];
-    if (!item || !/^[a-zA-Z0-9_.-]{1,64}$/.test(item.user) || !item.password || !item.token || /[\r\n]/.test(item.token)) throw new Error("Invalid access identity");
+    if (!item || !/^[a-zA-Z0-9_.-]{1,64}$/.test(item.user) || !/^\d{1,32}$/.test(item.dial) || !item.password || !item.token || /[\r\n]/.test(item.token)) throw new Error("Invalid access identity");
   }
-  if (new Set(Object.values(profile.identities).map((identity) => identity.user)).size !== 3) throw new Error("Distinct identities required");
+  if (new Set(Object.values(profile.identities).map((identity) => identity.user)).size !== 3 || new Set(Object.values(profile.identities).map((identity) => identity.dial)).size !== 3) throw new Error("Distinct identities and dial extensions required");
   return profile;
 }
 export type Phone = { context: BrowserContext; page: Page };
@@ -56,7 +56,21 @@ function recordSocket(actor: Actor, socket: WebSocket, events: Signal[]) {
 export async function phone(browser: Browser, actor: Actor, server: string, events: Signal[], profile?: AccessProfile): Promise<Phone> {
   const context = await browser.newContext();
   try {
-    await context.grantPermissions(["microphone"], { origin: "http://localhost:3000" });
+    const origin = profile ? (process.env.KSIP_BROWSER_ORIGIN ?? "http://127.0.0.1:18766") : "http://localhost:3000";
+    if (profile && origin !== "http://127.0.0.1:18766") {
+      // Fulfil the synthetic application from the local lab server while preserving
+      // the selected page origin for Chromium's WebSocket Origin header.
+      await context.route(`${origin}/**`, async (route) => {
+        if (route.request().method() !== "GET") { await route.abort(); return; }
+        const source = new URL(route.request().url());
+        const local = new URL("http://127.0.0.1:18766");
+        local.pathname = source.pathname;
+        local.search = source.search;
+        const response = await fetch(local);
+        await route.fulfill({ status: response.status, headers: { "content-type": response.headers.get("content-type") ?? "application/octet-stream" }, body: Buffer.from(await response.arrayBuffer()) });
+      });
+    }
+    await context.grantPermissions(["microphone"], { origin });
     const page = await context.newPage();
     const diagnostics = new Set(["SIP_ERROR", "SIP_WARNING", "SIP_PARSE", "SIP_UNSUPPORTED_CONTENT", "SIP_MISSING_HEADER", "SIP_LENGTH", "SIP_VIA_MISMATCH", "SIP_TRANSPORT"]);
     await page.exposeFunction("ksipRecordDiagnostic", (code: unknown) => {

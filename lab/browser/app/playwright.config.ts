@@ -10,6 +10,9 @@ const suites: Record<string, string> = {
   access: "access.spec.ts"
 };
 if (!(phase in suites)) throw new Error("Unsupported browser test phase");
+const origin = phase === "access" ? (process.env.KSIP_BROWSER_ORIGIN ?? "http://127.0.0.1:18766") : "http://localhost:3000";
+const parsedOrigin = new URL(origin);
+if (parsedOrigin.origin !== origin || (parsedOrigin.protocol !== "https:" && origin !== "http://127.0.0.1:18766")) throw new Error("Invalid browser origin");
 
 export default defineConfig({
   testDir: "./tests",
@@ -20,7 +23,7 @@ export default defineConfig({
   workers: 1,
   reporter: [["./tests/reporter.ts"]],
   use: {
-    baseURL: "http://localhost:3000",
+    baseURL: origin,
     trace: "off",
     screenshot: "off",
     video: "off",
@@ -35,8 +38,8 @@ export default defineConfig({
     }
   },
   webServer: {
-    command: "npm run dev",
-    url: "http://localhost:3000",
+    command: phase === "access" ? "./node_modules/.bin/vite preview --host 127.0.0.1 --port 18766 --strictPort" : "npm run dev",
+    url: phase === "access" ? "http://127.0.0.1:18766" : "http://localhost:3000",
     timeout: 30_000,
     reuseExistingServer: false
   }

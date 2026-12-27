@@ -51,7 +51,7 @@ test("access registration, two-party call, mute and teardown", async ({ browser 
     const bob = await phone(browser, "bob", server, events, profile); opened.push(bob);
     const carol = await phone(browser, "carol", server, events, profile); opened.push(carol);
     stage = "call";
-    await call(alice, profile.identities.bob.user); await answer(bob);
+    await call(alice, profile.identities.bob.dial); await answer(bob);
     await expect(alice.page.getByTestId("call-1")).toContainText("Established");
     await expect(bob.page.getByTestId("call-1")).toContainText("Established");
     verifyRegistrationAndInvite(events);
@@ -78,13 +78,13 @@ test("unattended REFER transfers Bob to Carol with two-way audio", async ({ brow
     const bob = await phone(browser, "bob", server, events, profile); opened.push(bob);
     const carol = await phone(browser, "carol", server, events, profile); opened.push(carol);
     stage = "initial-call";
-    await call(alice, profile.identities.bob.user); await answer(bob);
+    await call(alice, profile.identities.bob.dial); await answer(bob);
     await expect(alice.page.getByTestId("call-1")).toContainText("Established");
     await expect(bob.page.getByTestId("call-1")).toContainText("Established");
     await audible(alice); await audible(bob);
     verifyRegistrationAndInvite(events);
     stage = "refer";
-    await alice.page.getByLabel("Destination").fill(profile.identities.carol.user);
+    await alice.page.getByLabel("Destination").fill(profile.identities.carol.dial);
     await alice.page.getByRole("button", { name: "Transfer", exact: true }).click();
     await expect.poll(() => events.some((e) => e.actor === "alice" && e.direction === "sent" && e.type === "REFER" && e.replaces === false)).toBe(true);
     stage = "carol-answer";
@@ -114,7 +114,7 @@ test("attended REFER Replaces transfers the consultation with two-way audio", as
     const bob = await phone(browser, "bob", server, events, profile); opened.push(bob);
     const carol = await phone(browser, "carol", server, events, profile); opened.push(carol);
     stage = "initial-call";
-    await call(alice, profile.identities.bob.user); await answer(bob);
+    await call(alice, profile.identities.bob.dial); await answer(bob);
     await expect(alice.page.getByTestId("call-1")).toContainText("Established");
     await expect(bob.page.getByTestId("call-1")).toContainText("Established");
     await audible(alice); await audible(bob);
@@ -123,7 +123,7 @@ test("attended REFER Replaces transfers the consultation with two-way audio", as
     await alice.page.getByRole("button", { name: "Hold", exact: true }).click();
     await expect(alice.page.getByTestId("message")).toHaveText("Call held");
     stage = "consultation";
-    await call(alice, profile.identities.carol.user); await answer(carol);
+    await call(alice, profile.identities.carol.dial); await answer(carol);
     await expect(alice.page.getByTestId("call-2")).toContainText("Established");
     await expect(carol.page.getByTestId("call-1")).toContainText("Established");
     await audible(alice); await audible(carol);
