@@ -63,10 +63,9 @@ fn one<'a>(message: &'a Message, name: &'a str) -> Result<&'a str, ParseError> {
     Ok(value)
 }
 
-fn parse_via(value: &str) -> Result<Via<'_>, ParseError> {
-    if !valid_via(value) || value.contains(',') {
-        return Err(ParseError::InvalidTransaction);
-    }
+// Both callers validate the complete header before splitting it. The branch
+// rules below are stricter than the general Via grammar used by local replies.
+fn transaction_hop(value: &str) -> Result<Via<'_>, ParseError> {
     let (protocol, rest) = value
         .trim()
         .split_once(char::is_whitespace)
@@ -105,7 +104,7 @@ fn top_via(message: &Message) -> Result<Via<'_>, ParseError> {
     if !valid_via(value) {
         return Err(ParseError::InvalidTransaction);
     }
-    parse_via(
+    transaction_hop(
         value
             .split(',')
             .next()
@@ -166,8 +165,11 @@ impl Message {
     pub fn via_chain(&self) -> Result<Vec<Via<'_>>, ParseError> {
         let mut chain = Vec::new();
         for value in self.header_values("via") {
+            if !valid_via(value) {
+                return Err(ParseError::InvalidTransaction);
+            }
             for hop in value.split(',') {
-                chain.push(parse_via(hop)?);
+                chain.push(transaction_hop(hop)?);
             }
         }
         if chain.is_empty() {

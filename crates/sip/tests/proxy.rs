@@ -7,6 +7,34 @@ fn parse(s: &str) -> Message {
 }
 
 #[test]
+fn via_fast_path_keeps_host_validation_and_checks_the_whole_field() {
+    for address in ["proxy.example:5060", "[2001:db8::1]:5060", "10.0.0.1"] {
+        let message = parse(&INVITE.replace("caller.invalid:5060", address));
+        assert_eq!(message.transaction_fields().unwrap().via.sent_by, address);
+        assert_eq!(message.via_chain().unwrap().len(), 1);
+    }
+    for address in [
+        "bad..name",
+        "bad.invalid:65536",
+        "[::1",
+        "a@b",
+        "a?b=c",
+        "x y",
+        "-bad",
+    ] {
+        let message = parse(&INVITE.replace("caller.invalid:5060", address));
+        assert!(message.transaction_fields().is_err(), "{address}");
+        assert!(message.via_chain().is_err(), "{address}");
+    }
+    let multiple = parse(&INVITE.replace(
+        "z9hG4bK-in",
+        "z9hG4bK-in, SIP/2.0/UDP bad..host;branch=z9hG4bK-2",
+    ));
+    assert!(multiple.transaction_fields().is_err());
+    assert!(multiple.via_chain().is_err());
+}
+
+#[test]
 fn forwarded_via_uses_authorized_egress_transport() {
     for (transport, expected) in [
         (ViaTransport::Udp, "UDP"),

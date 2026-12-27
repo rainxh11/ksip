@@ -63,6 +63,77 @@ fn component(value: &str, extras: &[u8]) -> bool {
     true
 }
 
+// The Via grammar hands us only the host and optional port. Validate it
+// against the same rules as a SIP URI without formatting a temporary URI.
+pub(super) fn valid_sent_by(value: &str) -> bool {
+    value.len() <= MAX_URI_BYTES - 4 && value.is_ascii() && host_port(value).is_ok()
+}
+
+#[test]
+fn sent_by_matches_the_previous_uri_validation() {
+    for host in [
+        "example.org",
+        "1.2.3.4",
+        "[::1]",
+        "",
+        "non-ascii-ß",
+        "x_y",
+        "user@example.org",
+    ] {
+        for port in [
+            "", ":", ":0", ":0001", ":65535", ":65536", ":-1", "?a=b", ":xyz",
+        ] {
+            let value = format!("{host}{port}");
+            let previous = !value.contains('@')
+                && !value.contains('?')
+                && !value.chars().any(char::is_whitespace)
+                && SipUri::parse(&format!("sip:{value}")).is_ok();
+            assert_eq!(valid_sent_by(&value), previous, "{value}");
+        }
+    }
+}
+
+fn host_port(hostport: &str) -> Result<(&str, bool, Option<u16>), InvalidUri> {
+    let (host, ipv6, port_text) = if let Some(after) = hostport.strip_prefix('[') {
+        let (host, suffix) = after.split_once(']').ok_or(InvalidUri)?;
+        host.parse::<Ipv6Addr>().map_err(|_| InvalidUri)?;
+        let port = if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':').ok_or(InvalidUri)?)
+        };
+        (host, true, port)
+    } else {
+        let (host, port) = hostport
+            .split_once(':')
+            .map_or((hostport, None), |(h, p)| (h, Some(p)));
+        if host.is_empty()
+            || host.len() > 253
+            || !host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+            })
+        {
+            return Err(InvalidUri);
+        }
+        (host, false, port)
+    };
+    let port = port_text
+        .map(|p| {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(InvalidUri);
+            }
+            p.parse::<u16>().map_err(|_| InvalidUri)
+        })
+        .transpose()?;
+    Ok((host, ipv6, port))
+}
+
 impl<'a> SipUri<'a> {
     /// Parse a bounded subset of SIP URIs. Only lowercase `sip`/`sips`, DNS or
     /// bracketed IPv6 hosts, nonempty query values, and at most 32 parameters
@@ -117,43 +188,7 @@ impl<'a> SipUri<'a> {
         if user.is_some_and(|u| !component(u, b"&=+$,")) || hostport.contains('@') {
             return Err(InvalidUri);
         }
-        let (host, ipv6, port_text) = if let Some(after) = hostport.strip_prefix('[') {
-            let (host, suffix) = after.split_once(']').ok_or(InvalidUri)?;
-            host.parse::<Ipv6Addr>().map_err(|_| InvalidUri)?;
-            let port = if suffix.is_empty() {
-                None
-            } else {
-                Some(suffix.strip_prefix(':').ok_or(InvalidUri)?)
-            };
-            (host, true, port)
-        } else {
-            let (host, port) = hostport
-                .split_once(':')
-                .map_or((hostport, None), |(h, p)| (h, Some(p)));
-            if host.is_empty()
-                || host.len() > 253
-                || !host.split('.').all(|label| {
-                    !label.is_empty()
-                        && label.len() <= 63
-                        && label
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                        && !label.starts_with('-')
-                        && !label.ends_with('-')
-                })
-            {
-                return Err(InvalidUri);
-            }
-            (host, false, port)
-        };
-        let port = port_text
-            .map(|p| {
-                if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(InvalidUri);
-                }
-                p.parse::<u16>().map_err(|_| InvalidUri)
-            })
-            .transpose()?;
+        let (host, ipv6, port) = host_port(hostport)?;
         Ok(Self {
             raw,
             scheme,

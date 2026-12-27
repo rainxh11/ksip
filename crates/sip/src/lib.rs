@@ -78,6 +78,9 @@ fn safe_value(s: &str) -> bool {
     s.bytes().all(|b| b == b'\t' || (b >= 32 && b != 127))
 }
 fn canonical(name: &str) -> &str {
+    if name.len() != 1 {
+        return name;
+    }
     if name.eq_ignore_ascii_case("v") {
         "via"
     } else if name.eq_ignore_ascii_case("f") {
@@ -128,10 +131,7 @@ fn valid_via(value: &str) -> bool {
         let mut parts = rest.trim().split(';');
         let sent_by = parts.next().unwrap_or("");
         token(transport)
-            && !sent_by.contains('@')
-            && !sent_by.contains('?')
-            && !sent_by.chars().any(char::is_whitespace)
-            && valid_uri(&format!("sip:{sent_by}"), "OPTIONS")
+            && uri::valid_sent_by(sent_by)
             && parts.all(|p| {
                 let (name, value) = p.split_once('=').map_or((p, None), |(n, v)| (n, Some(v)));
                 token(name)
@@ -225,7 +225,7 @@ impl Message {
         }
         let end = data
             .windows(4)
-            .position(|x| x == b"\r\n\r\n")
+            .position(|x| matches!(x, [b'\r', b'\n', b'\r', b'\n']))
             .ok_or(ParseError::InvalidHeader)?;
         if end + 4 > limits.max_header_bytes {
             return Err(ParseError::LimitExceeded);
@@ -267,7 +267,7 @@ impl Message {
                 uri: uri.to_owned(),
             }
         };
-        let mut headers = Vec::new();
+        let mut headers = Vec::with_capacity(limits.max_headers.min(12));
         let mut length = None;
         for line in lines {
             if headers.len() >= limits.max_headers {
@@ -318,9 +318,10 @@ impl Message {
             .map(|h| (h.name.as_str(), h.value.as_str()))
     }
     pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        let name = canonical(name);
         self.headers
             .iter()
-            .filter(move |h| canonical(&h.name).eq_ignore_ascii_case(canonical(name)))
+            .filter(move |h| canonical(&h.name).eq_ignore_ascii_case(name))
             .map(|h| h.value.as_str())
     }
     pub fn max_forwards(&self) -> Result<Option<u8>, ParseError> {
