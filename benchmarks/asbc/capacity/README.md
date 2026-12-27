@@ -23,6 +23,10 @@ $limits = @{MaxTransactions=16384; PeerRequestRate=500; Seconds=70}
 & $runner -Run managedCode -Targets csharp -Rates 20,30,35,40 @limits
 & $runner -Run overload -Rates 10000 -Seconds 5 -MaxTransactions 16384 -PeerRequestRate 500
 ./benchmarks/asbc/capacity/bracket.ps1 -Run search -Steps 5 @limits
+docker build --target runtime -t ksip:benchmark-capacity .
+& $runner -Run retention -Targets rust,go -Image ksip:benchmark-capacity -MaxTransactions 32768 -PeerRequestRate 1000 -Rates 300,400,500,550 -Seconds 70
+& $runner -Run largerPool -Targets kamailio -KamailioSharedMiB 256 -Rates 500,750,875,1000 -Seconds 70
+docker run --rm --network none --entrypoint python3 -v "${PWD}/benchmarks/asbc:/asbc:ro" ksip:benchmark-driver /asbc/capacity/summary.py retention largerPool
 docker run --rm --network none --entrypoint python3 -v "${PWD}/benchmarks/asbc:/asbc:ro" ksip:benchmark-driver /asbc/capacity/summary.py short reference configured managedCode overload search
 ```
 
@@ -139,9 +143,9 @@ reference used less memory and CPU. On an earlier reference run at 200/s
 the caller reported 14,000 successes and the sink reported only 13,993.
 That trial failed. The table uses the repeat with both counts matching.
 
-## Sustained limits
+## Sustained limits with the initial memory budgets
 
-These are the highest clean offers observed for each router. The rates
+These are the highest clean offers observed with the initial budgets. The rates
 in the second column are configured loads. Wall rates include drain.
 Memory and CPU in this table were sampled at **different loads**.
 
@@ -182,6 +186,42 @@ The common profile excludes multiple behaviors from a complete access
 proxy. See [coverage and gaps](../extended/README.md#sanitized-coverage-and-gaps).
 These runs do not establish production capacity.
 
+## Increasing memory budgets
+
+We repeated the 70-second experiment with Kamailio's shared pool set to
+256 MiB via `-KamailioSharedMiB 256`. Omitting that argument keeps its
+packaged default. For KSIP we raised the optional transaction limit to
+32,768 and the configured peer budget to 1,000 new requests/s. The
+defaults remain unchanged. Each proxy still had a 1 GiB container limit.
+The same guest binaries handled the calls. These runs used a shared
+Docker Desktop host with some concurrent single-CPU build work.
+
+At **500 offered calls/s**, both SIPp endpoints recorded 35,000 of 35,000
+successful calls for each row.
+
+| Router | Wall calls/s | Estimated requests/s | Setup p95 ms | Peak MiB | Mean CPU % |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kamailio | 498.31 | 1,494.94 | <4 | 83.28 | 25.87 |
+| KSIP Rust | 498.28 | 1,494.83 | 4 | 161.30 | 59.70 |
+| KSIP Go | 498.25 | 1,494.76 | 4 | 160.90 | 59.41 |
+
+Kamailio used about half the memory and less CPU at the same offered
+rate. Rust and Go both completed every call at 300, 400 and 500/s. At
+550/s the Rust caller completed 21,451/38,500 and Go completed
+23,617/38,500. The answering endpoint counted even fewer. At 550/s,
+two requests per dialog require 1,100 new requests/s and roughly 35,200
+retained transactions over 32 seconds. Both exceed the configured limits.
+These losses cannot isolate the processing cost of the guest or parser.
+The earlier C# runs showed losses well before those limits.
+
+With the larger shared pool Kamailio also passed 52,500/52,500 at 750/s
+and 61,250/61,250 at **875/s**, the highest clean offer tested. At 875/s
+the proxy used 138.1 MiB peak and 45.08% mean CPU, with 871.41 wall
+calls/s and an estimated 2,614.24 requests/s. At 1,000/s the caller
+reported 70,000 successes, but the answering endpoint failed 15 calls.
+That trial failed the two-endpoint check. These are individual trials
+and do not establish a guaranteed rate.
+
 ## Overload at a target of 10,000 calls/s
 
 This five-second *schedule* requested 50,000 calls per router. SIPp held
@@ -204,9 +244,12 @@ one finished trial. `base1`, `sustain1` and `sustained10` used the
 original KSIP settings. `wake1` added receive wake-ups. `tune1` through
 `tune3` compare transaction changes. `final4` and `peerload` bracket the
 peer budget change. `scanload`, `edge`, `peak`, `bound`, `ceiling` and
-`burst` use the final KSIP image
+`burst` use the KSIP image
 `sha256:607e956651f2ee48b9d44902a417d3be1f011ca43d36bfed85c2bf81f7a84fdd`.
-All Kamailio rows use the same reference. Two exploratory searches were
+The `retention*` runs used
+`sha256:210a4efe7b4d877dfb78dd53365e181910b2f46281de00f35cf9df3ec198a964`.
+All Kamailio rows use the same reference image. Only `reference256`
+and `reference875` changed the shared pool to 256 MiB. Two exploratory searches were
 stopped between trials to change candidates. Their completed rows are
 included. The image and component build details are in the
 [Asterisk report](../README.md).

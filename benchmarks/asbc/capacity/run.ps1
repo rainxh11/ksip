@@ -5,6 +5,7 @@ param(
     [ValidateRange(5,600)][int]$Seconds = 10,
     [ValidateRange(0,32768)][int]$MaxTransactions = 0,
     [ValidateRange(0,1000)][int]$PeerRequestRate = 0,
+    [ValidateRange(0,512)][int]$KamailioSharedMiB = 0,
     [string]$Image = 'ksip:benchmark-local'
 )
 $ErrorActionPreference = 'Stop'
@@ -24,6 +25,9 @@ foreach ($rate in $Rates) {
         $env:BENCH_GUEST = if ($reference) { 'rust' } else { $target }
         $env:BENCH_CONFIG = if ($reference) { '/etc/kamailio/ksip-reference.cfg' } else { '/lab/server.toml' }
         $env:BENCH_COMMAND = if ($reference) { '' } else { '--config /lab/server.toml' }
+        if ($reference -and $KamailioSharedMiB) {
+            $env:BENCH_COMMAND = "-m $KamailioSharedMiB"
+        }
         $env:BENCH_PROXY_IMAGE = if ($reference) { 'ksip:benchmark-kamailio' } else { $Image }
         $env:CALLS = $rate * $Seconds
         $env:RATE = $rate
@@ -48,6 +52,7 @@ foreach ($rate in $Rates) {
             [ordered]@{ target=$target; image=$imageId; seconds=$Seconds; rate=$rate
                 max_transactions=if ($reference) { $null } else { $MaxTransactions }
                 peer_request_rate=if ($reference) { $null } else { $PeerRequestRate }
+                kamailio_shared_mib=if ($reference -and $KamailioSharedMiB) { $KamailioSharedMiB } else { $null }
                 started_utc=[DateTime]::UtcNow.ToString('o')
             } | ConvertTo-Json | Set-Content "$folder/metadata.json"
             $caller = docker @dc ps -qa caller
