@@ -1,6 +1,7 @@
 param(
     [ValidateSet('rust','go','csharp','kamailio')][string[]]$Targets = @('kamailio','rust','go','csharp'),
     [switch]$WebRTC,
+    [switch]$Integrated,
     [switch]$Translated,
     [switch]$RelayWebRTC
 )
@@ -10,6 +11,7 @@ $media = (Resolve-Path "$PSScriptRoot/..").Path
 if (!$Targets -or ($Targets | Sort-Object -Unique).Count -ne $Targets.Count) { throw 'Select distinct targets' }
 if ($RelayWebRTC -and $Translated) { throw 'The relay profile requires a directly reachable browser' }
 if ($RelayWebRTC) { $WebRTC = $true }
+if ($Integrated -and ($WebRTC -or $Translated)) { throw 'The two-tenant profile uses two independent PCMU clients' }
 $backup = @{}
 foreach ($key in 'MEDIA_TARGET','MEDIA_IMAGE','ACCESS_IMAGE') {
     $backup[$key] = [Environment]::GetEnvironmentVariable($key)
@@ -28,6 +30,7 @@ try {
         $project = 'ksip-asbc-bridge-' + [guid]::NewGuid().ToString('N')
         $dc = @('compose','-p',$project,'-f',"$media/compose.yml",'-f',"$media/$override",'-f',"$PSScriptRoot/compose.yml")
         if ($target -ne 'kamailio') { $dc += @('-f',"$PSScriptRoot/ksip.yml") }
+        if ($Integrated) { $dc += @('-f',"$PSScriptRoot/integrated.yml") }
         if ($WebRTC -or $Translated) { $dc += @('-f',"$PSScriptRoot/webrtc.yml") }
         if ($Translated) { $dc += @('-f',"$PSScriptRoot/translated.yml") }
         if ($RelayWebRTC) {

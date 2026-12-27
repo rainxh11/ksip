@@ -59,6 +59,7 @@ if ($Extended) {
     }
     & "$PSScriptRoot/serial/run.ps1" -Targets $Targets
     & "$PSScriptRoot/media/run.ps1" -Targets $Targets
+    & "$PSScriptRoot/media/bridge/run.ps1" -Targets $Targets -Integrated
     & "$PSScriptRoot/media/bridge/run.ps1" -Targets $Targets -Translated
 }
 & "$PSScriptRoot/media/bridge/run.ps1" -Targets $Targets -RelayWebRTC

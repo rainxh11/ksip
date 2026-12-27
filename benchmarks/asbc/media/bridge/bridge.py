@@ -113,9 +113,9 @@ def browser_peer():
             conn.sendall(b'{"done":true}\n')
 
 
-def call(ws):
+def call(ws, user="m-alice", token=sip.TOKEN):
     assert sessions() == []
-    invite = sip.request("INVITE", 3, target="sip:100@local.sip")
+    invite = sip.request("INVITE", 3, target="sip:100@local.sip", token=token).replace("m-alice", user)
     cid, = sip.fields(invite, "Call-ID")
     endpoint = browser_peer if os.getenv("BRIDGE_WEBRTC") == "1" else plain_peer
     with endpoint() as (offer, echo), (Trunk(cid) if RELAY_BROWSER else nullcontext()) as trunk:
@@ -124,11 +124,12 @@ def call(ws):
         if trunk:
             trunk.invite(offer)
         final = sip.receive_final(ws)
-        assert sip.fields(final, "Call-ID") == [cid] and sip.TOKEN not in final
+        assert sip.fields(final, "Call-ID") == [cid] and token not in final
         assert sip.fields(final, "CSeq") == ["3 INVITE"]
         body = final.split("\r\n\r\n")[1]
         assert body, "missing audio answer"
         contact, = sip.fields(final, "Contact")
+        assert contact == f"<sip:{user}@127.0.0.1:5060>"
         uri = contact.split("<")[1].split(">")[0]
         routes = sip.fields(final, "Record-Route")
         assert routes
@@ -162,12 +163,13 @@ def call(ws):
         print("PASS WS BYE confirmed and trunk relay released")
 
 
-def main(target):
-    if not __debug__:
-        raise RuntimeError("wire checks require assertions")
-    check_network()
-    assert target in ("rust", "go", "csharp", "kamailio")
-    relay.health()
+@contextmanager
+def registered(target):
+    if os.getenv("BRIDGE_INTEGRATED") == "1":
+        import integrated
+        with integrated.exercise(target, 30, 10, 256, media_lab=True) as ready:
+            yield ready
+        return
     store.check_scope()
     with access.router(target, True, 256, media_lab=True) as (ws, pid, path, token):
         ws.sock.settimeout(15)
@@ -176,16 +178,33 @@ def main(target):
             access.management_exchange(ws, token)
             access.feature_exchange(ws, target)
             access.outbound(ws)
-            result = access.load.measure(ws, pid, target, 30, 10, topology=True)
-            assert result["clean"], "inbound calls failed before gateway handoff"
-            print(f"PASS 30 inbound SIPp dialogs, {result['requests_s']} requests/s, "
-                  f"{result['peak_pss_mib']} MiB peak access PSS")
-            Path("/tmp/registered").touch()
-            deadline = time.monotonic() + 25
-            while not Path("/tmp/ready").exists():
-                assert time.monotonic() < deadline, "gateway startup timeout"
-                time.sleep(.1)
-            call(ws)
+            yield ws, None, access.load.measure(ws, pid, target, 30, 10, topology=True)
+
+
+def main(target):
+    if not __debug__:
+        raise RuntimeError("wire checks require assertions")
+    check_network()
+    assert target in ("rust", "go", "csharp", "kamailio")
+    relay.health()
+    with registered(target) as (ws, bob, result):
+        assert result["clean"], "inbound calls failed before gateway handoff"
+        print(f"PASS 30 inbound SIPp dialogs, {result['requests_s']} requests/s, "
+              f"{result['peak_pss_mib']} MiB peak access PSS")
+        Path("/tmp/registered").touch()
+        deadline = time.monotonic() + 25
+        while not Path("/tmp/ready").exists():
+            assert time.monotonic() < deadline, "gateway startup timeout"
+            time.sleep(.1)
+        ws.sock.settimeout(15)
+        call(ws)
+        if bob:
+            import integrated
+            integrated.tenants.quiet(bob)
+            bob.sock.settimeout(15)
+            call(bob, "m-bob", integrated.BOB_TOKEN)
+            integrated.tenants.quiet(ws)
+            print("PASS isolated tenant calls shared the live trunk")
 
 
 if __name__ == "__main__":

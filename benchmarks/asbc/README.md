@@ -16,6 +16,7 @@ to [capacity results](capacity/README.md).
 | Does encrypted audio survive address and port translation? | [Chromium and local STUN](media/bridge/README.md#translated-media) |
 | What happens when a browser account is suspended? | [PostgreSQL, Digest and recovery](access/directory/README.md) |
 | Can a registration ring a different tenant? | [Two tenants and one PBX](access/tenants/README.md) |
+| Can two tenants share a trunk after a mobile wake? | [Registration through SIPp](access/directory/README.md#two-tenants-and-offline-wake) and [two live audio calls](media/bridge/README.md#two-tenants-on-one-trunk) |
 | Can registered UDP phones follow presence and busy lamp events? | [SDK fixtures](desk/README.md) and [Kamailio comparison](desk-reference/README.md) |
 | What happens when an upstream drains or stops? | [Two Asterisk targets](dispatch/README.md) and [Kamailio comparison](dispatch-reference/README.md) |
 | When does an INVITE get a second attempt? | [Serial response and cancellation checks](serial/README.md) |
@@ -42,7 +43,7 @@ The [runner](compare.ps1) measures two call paths per target, then
 checks encrypted audio via RTPengine. Each target runs alone within the
 suite. The extended option adds busy and CANCEL, registration and
 subscriptions, offline wake, desk phones, dispatcher health, serial
-retry, media failures and translated browser calls. These extra checks
+retry, shared trunk audio, media failures and translated browser calls. These extra checks
 use fresh projects and do not contribute to the throughput figures.
 All paths use synthetic accounts. No production configuration is needed.
 
@@ -99,11 +100,12 @@ links access and trunk routing through an Asterisk gateway. It tests recovery
 from a lost SUBSCRIBE and bounded failover to a second feature notifier.
 The optional browser runs measure returned audio during mute and resume.
 [RTPengine can also terminate the encrypted leg](media/bridge/README.md#rtpengine-as-the-browser-endpoint)
-in a separate run with a fixed signaling fixture. Desk and offline
-experiments still run separately. Multiple tenants sharing the trunk,
-broader topology hiding and durable mobile delivery remain outside these
-combined runs.
-None of the tables estimates the cost of that combined deployment.
+in a separate run with a fixed signaling fixture. The
+[two-tenant profile](access/directory/README.md#two-tenants-and-offline-wake)
+keeps both registrations on one access router through disconnect, wake,
+notifier recovery and trunk handoff. Desk presence, dispatcher changes and
+encrypted browser media still have their own fixtures. The tables measure
+individual paths.
 
 ## UDP trunk scenario
 

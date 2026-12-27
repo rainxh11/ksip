@@ -35,6 +35,27 @@ uses the trunk's trusted source address. The trunk DNS alias exists only
 on the internal network. PostgreSQL has a Unix socket and no TCP listener.
 The runner removes its containers, socket volume and network on exit.
 
+## Two tenants on one trunk
+
+```powershell
+./benchmarks/asbc/media/bridge/run.ps1 -Integrated
+```
+
+The [two-tenant scenario](../../access/directory/README.md#two-tenants-and-offline-wake)
+runs first, including a cancelled wake, a successful resume, notifier
+failover and 30 SIPp calls. SIPp releases the trusted upstream port and the
+Asterisk gateway binds it. The replacement client and the second tenant
+each call extension 100 in turn. Both must receive two distinct PCMU payloads
+back through the trunk and RTPengine. The test checks the masked Contact,
+the other tenant's idle socket, BYE confirmation and zero remaining relay
+sessions after each call. The two browser media variants below use a single
+client and run separately.
+
+On 2026-12-27 the four-target run passed 120 inbound SIPp dialogs and
+eight audio calls. All eight calls returned both test payloads and released
+the relay. This is a functional check. The SIPp calls and the audio calls
+run sequentially.
+
 ## What to check
 
 1. The synthetic registrar challenges a REGISTER and checks the response

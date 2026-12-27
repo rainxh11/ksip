@@ -1,0 +1,4 @@
+services:
+  edge:
+    environment:
+      BRIDGE_INTEGRATED: "1"
