@@ -91,6 +91,27 @@ to restore both exporters. The assertion checks required event types, capture
 IDs, Call-ID and endpoint bounds; it does not prove exact signaling order or
 validate PCAP.
 
+## Disposable retention check
+
+`retention_seed.py` sends two explicitly synthetic HEP OPTIONS fixtures, one
+current and one two days old, using capture ID 9001. They are not real calls or
+KSIP observations. Verify both with HOMER search `--from 3d --event-type
+default --call-id retention-old@lab.invalid` and the corresponding
+`retention-recent` ID before maintenance. In a disposable volume only, stop
+HOMER and run the following one-off command, then restart and search both IDs:
+
+```sh
+docker compose -p ksip-homer-qualification -f lab/homer/compose.yml run --rm --no-deps --entrypoint python3 sipp /lab/retention_seed.py
+docker compose -p ksip-homer-qualification -f lab/homer/compose.yml stop homer
+docker compose -p ksip-homer-qualification -f lab/homer/compose.yml run --rm --no-deps --entrypoint /homer homer system --config-path /lab/homer.json --compaction-retention-days 1
+docker compose -p ksip-homer-qualification -f lab/homer/compose.yml start homer
+```
+
+This deletes data older than one day from the disposable lake; it is not the
+configured production retention policy. Never run it on a valuable volume.
+For an isolated receiver on another network, the synthetic sender accepts
+`HOMER_TARGET` and `FIXTURE_PREFIX` environment variables.
+
 ## Evidence and limitations
 
 On 2026-12-27, the Compose config validated; real SIPp reported 1 successful,
@@ -113,7 +134,21 @@ record. This single recovery check does not establish lossless operation. The
 callflow rendered ACK before the INVITE 200 when timestamps were near equal;
 it must not be used alone to assert signaling order.
 
+In the synthetic retention check, both fixtures were searchable before the
+one-day CLI maintenance run. It exited 0, logged one deletion from
+`hep_proto_1_default`, and after restart the old fixture returned zero rows and
+the recent one returned one. This shows logical expiry for that table only,
+not physical erasure, scheduled execution, or behavior for all table types.
+
+An isolated copy of this synthetic lake was used for a narrow upgrade rehearsal:
+11.0.393 (`linux/amd64`, commit `4ef7073`, image digest
+`sha256:7bd4b2c71e1caebd6c50683bcbdc54e45c69bb0736fade7d31aa1d84a0d32ba2`)
+read a preexisting default-event fixture; 11.0.394 then read it and ingested a
+new fixture; 11.0.393 read that new fixture after rollback. The lake was
+originally initialized by 11.0.394. This is not a full migration test or proof
+of safe rollback for other tables, versions or production datasets.
+
 Missing: an automated end-to-end runner; REGISTER/auth and negative scenarios;
-browser ladder; retention expiry, upgrade/rollback, load and security tests; RTCP; and
+browser ladder; scheduled retention, physical erasure, comprehensive upgrade and rollback, load and security tests; RTCP; and
 the remaining H0/H1/H3 gates. The Asterisk image is a prerequisite, not built by
 this Compose file. Do not interpret this control as a production readiness claim.
