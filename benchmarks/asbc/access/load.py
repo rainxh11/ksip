@@ -152,6 +152,9 @@ def respond(ws, states, counts, topology):
         vias = wire.fields(message, "Via") + wire.fields(message, "v")
         assert vias and "127.0.0.1:5090" not in " ".join(vias), "PBX Via exposed"
         assert "z9hG4bK-origin-" not in message, "PBX branch exposed"
+        if method == "INVITE":
+            assert wire.fields(message, "Contact") == ["<sip:m-alice@127.0.0.1:5060>"], "PBX Contact exposed"
+            assert not wire.fields(message, "m")
     expected = {"INVITE": None, "ACK": "INVITE", "BYE": "ACK"}
     assert method in expected and states.get(cid) == expected[method], "duplicate or out-of-order request"
     states[cid] = method
@@ -174,7 +177,16 @@ def measure(ws, pid, target, calls, rate, *, topology=False):
         template = scenario.read_text()
         assert template.count("branch=[branch]") == 3
         scenario = Path("tagged.xml")
-        scenario.write_text(template.replace("branch=[branch]", "branch=z9hG4bK-origin-[branch]"))
+        template = template.replace("branch=[branch]", "branch=z9hG4bK-origin-[branch]")
+        original = '<recv response="200" rrs="true" rtd="true" />'
+        assert template.count(original) == 1
+        checked = """<recv response="200" rrs="true" rtd="true">
+    <action>
+      <ereg regexp="&lt;sip:m-alice[.]blue@127[.]0[.]0[.]1:5060&gt;" search_in="hdr" header="Contact:" check_it="true" assign_to="1" />
+    </action>
+  </recv>"""
+        template = template.replace(original, checked)
+        scenario.write_text(template.replace("</scenario>", '<Reference variables="1" />\n</scenario>'))
     cmd = ["sipp", "127.0.0.1:5060", "-i", "127.0.0.1", "-p", "5090",
            "-sf", str(scenario), "-m", str(calls), "-r", str(rate),
            "-nostdin", "-timeout", f"{duration+8}s", "-timeout_error", "-recv_timeout", "3000",

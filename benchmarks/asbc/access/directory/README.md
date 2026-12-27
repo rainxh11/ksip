@@ -75,8 +75,14 @@ address. Both implementations support this single-hop trial. Kamailio
 substitutes a placeholder and restores the Via on replies. KSIP removes
 the lower Via and maintains its own mappings.
 
-These checks cover Via privacy on inbound call requests. They do not
-cover every header, SDP privacy, RTP, NAT traversal or replicated state.
+Both routers also substitute local Contact aliases on initial INVITEs
+and replies. The outbound test checks the URI on each leg. During inbound
+load the WS client requires the local alias and SIPp checks the
+tenant-qualified Contact in every 200 response to INVITE. Each side must
+finish ACK and BYE on its original route. See the [reference behavior](../kamailio/README.md#opt-in-via-and-contact-privacy)
+for the exact addresses and limits.
+
+These checks exclude other headers, SDP privacy, RTP, NAT traversal and replicated state.
 The timer starts after subscription and the outbound dialog. Do not use
 these measurements as the throughput of registrations or notifications.
 

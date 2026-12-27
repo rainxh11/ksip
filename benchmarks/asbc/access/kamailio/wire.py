@@ -323,7 +323,7 @@ class WireCases(unittest.TestCase):
             self.assertNotIn(original_via, forwarded)
             self.assertNotIn(original_via.split("branch=")[1].split(";")[0], forwarded)
             self.assertNotIn("127.0.0.1:5090", " ".join(sip.fields(forwarded, "Via")))
-            self.assertEqual(sip.fields(forwarded, "Contact"), sip.fields(invite, "Contact"))
+            self.assertEqual(sip.fields(forwarded, "Contact"), ["<sip:m-alice@127.0.0.1:5060>"])
             reply = response(forwarded)
             r.ws.send(reply)
             received, _ = recv_udp(pbx)
@@ -331,6 +331,7 @@ class WireCases(unittest.TestCase):
                 received, _ = recv_udp(pbx)
             self.assertTrue(received.startswith("SIP/2.0 200 "))
             self.assertEqual(sip.fields(received, "Via"), [original_via])
+            self.assertEqual(sip.fields(received, "Contact"), ["<sip:m-alice.blue@127.0.0.1:5060>"])
             routes = list(reversed(sip.fields(received, "Record-Route")))
             self.assertTrue(routes)
             common = dict(call_id=sip.fields(invite, "Call-ID")[0], from_value=sip.fields(invite, "From")[0], to_value=sip.fields(reply, "To")[0], routes=routes)
@@ -346,6 +347,20 @@ class WireCases(unittest.TestCase):
                     final, _ = recv_udp(pbx)
                     self.assertTrue(final.startswith("SIP/2.0 200 "))
                     self.assertEqual(sip.fields(final, "Via"), [via])
+
+    def test_topology_rejects_ambiguous_contact_before_publishing_dialog(self):
+        with Router(topology=True) as r, udp() as pbx:
+            reg, peer = r.register(pbx)
+            r.confirm(pbx, reg, peer)
+            original = inbound_request()
+            for extra in ("Contact: <sip:other@host.invalid>\r\n",
+                          "m: <sip:other@host.invalid>\r\n"):
+                pbx.sendto(original.replace("Content-Length:", extra + "Content-Length:").encode(), PROXY)
+                self.assertTrue(recv_udp(pbx)[0].startswith("SIP/2.0 400 "))
+                feature.quiet(r.ws.sock)
+            pbx.sendto(original.encode(), PROXY)
+            forwarded = recv_ws(r.ws, "INVITE ")
+            self.assertEqual(sip.fields(forwarded, "Contact"), ["<sip:m-alice@127.0.0.1:5060>"])
 
     def test_topology_rejects_multiple_vias(self):
         with Router(topology=True) as r, udp() as pbx:

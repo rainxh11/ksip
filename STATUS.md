@@ -22,6 +22,21 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 
 ### Evidence and limits
 
+- Access comparison · [Via and Contact privacy](benchmarks/asbc/access/kamailio/README.md#opt-in-via-and-contact-privacy).
+  The initial reference leaked the PBX Contact (focused test exit 1).
+  The corrected fixture masks the initial request and response Contacts,
+  validates the single-hop headers before publishing a dialog, and passed
+  33/33 cases with `access/kamailio/run.ps1`. In Linux Docker the
+  `media/bridge/run.ps1 -Targets kamailio,rust,go,csharp` rerun passed
+  66 checks, including four RTP echoes and teardown. With the additional
+  SIPp answer assertion, `access/directory/run.ps1 -Combined -Calls 200
+  -Rate 20 -TransactionsPerFlow 512 -RunId aliasedContacts` exited 0 with
+  800/800 calls. The directory probe checks both legs on outbound calls,
+  and the inbound workload checks 800 WS INVITE and 800 UDP reply Contacts.
+  This does not prove NAT traversal or hide every SIP header. Docker link
+  validation passed 364 links in 32 documents. The 07:01 UTC cleanup
+  reclaimed 0 bytes.
+
 - Native access and integration · [WS notifier failover](docs/adr/ws-feature-events.md#initial-subscription-failover).
   A new subscription may switch once to a configured backup on silence,
   408, 500 or 503. Existing dialogs stay bound. Linux Docker Forge 0.2.2

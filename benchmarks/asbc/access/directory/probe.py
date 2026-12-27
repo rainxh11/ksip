@@ -132,6 +132,7 @@ def outbound(ws):
 
         forwarded, peer = receive("INVITE")
         assert forwarded.startswith("INVITE sip:100@local.sip ") and forwarded.endswith(offer)
+        assert sip.fields(forwarded, "Contact") == ["<sip:m-alice@127.0.0.1:5060>"]
         routes = sip.fields(forwarded, "Record-Route")
         assert routes
         extra = "".join(f"Record-Route: {route}\r\n" for route in routes)
@@ -139,6 +140,7 @@ def outbound(ws):
         pbx.sendto(sip.pbx_reply(forwarded, 200, extra, answer), peer)
         final = sip.receive_final(ws)
         assert final.endswith(answer) and sip.fields(final, "Call-ID") == [cid + "@lab.invalid"]
+        assert sip.fields(final, "Contact") == ["<sip:m-alice@127.0.0.1:5060>"]
         route_set = list(reversed(sip.fields(final, "Record-Route")))
         assert route_set
         target = sip.fields(final, "Contact")[0].split("<")[1].split(">")[0]

@@ -182,21 +182,23 @@ and a mismatched Contact. `./benchmarks/asbc/access/kamailio/run.ps1` passed all
 in 27.275 seconds. These results are separate from benchmark measurements; this fixture is not KSIP acceptance evidence.
 
 
-## Opt-in Via topology comparison (2026-12-27)
+## Opt-in Via and Contact privacy
 
-`Router(credentials=callback, topology=True)` combines the Digest fixture with
-Via-only hiding for inbound calls. Kamailio replaces the single upstream Via
-with a synthetic Via before relay and restores the original on responses. Its
-own transaction Via remains available for matching; Contact and Record-Route
-are not topology-masked. The mode is disabled by default. It rejects multiple
-Via header fields and comma-separated Via entries for the narrow lab profile.
-This is not general topology hiding: the synthetic marker is fixed, other SIP
-headers can disclose the upstream address, and behavior across restart,
-multiple proxies, retransmission races, and all combinations with parking or
-CANCEL has not been established. Do not deploy this fixture.
+`Router(credentials=callback, topology=True)` enables the comparison for
+a single synthetic account. The default keeps it off. For inbound calls
+Kamailio masks the one upstream Via and restores the original on responses.
+It rejects multiple Via fields and comma-separated Via entries.
 
-On the existing `ksip:bench-access-kamailio` image, `run.ps1` passed 29 tests
-(exit 0, 28.672 seconds) with `--network none`. The added checks include a
-challenged REGISTER, Contact and route-set preservation, INVITE/ACK/BYE Via and
-branch concealment, response restoration, and rejection of multiple Via fields.
-This is functional comparison evidence, not KSIP acceptance or a load result.
+The initial INVITE in each direction advertises the local alias
+`sip:m-alice@127.0.0.1:5060` as Contact. The PBX receives the tenant-qualified
+alias on replies to inbound calls. The WS client sees the local alias on
+outbound call replies. The fixture rejects ambiguous Contacts before inserting
+a call into the dialog table. It still uses the stored flow and fixed trusted
+peer when routing ACK and BYE. Client-supplied Contact addresses cannot
+choose a new socket.
+
+The [combined trial](../directory/README.md#combined-signaling-trial) checks
+the packet sequence on both legs. This fixture has a fixed synthetic Via
+marker. Other fields including Record-Route and SDP may reveal addresses.
+Restart, multi-proxy routing and interactions with parking and CANCEL remain
+outside the comparison. Do not deploy the fixture.
