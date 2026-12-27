@@ -46,7 +46,7 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     healthcheck:
-      test: ["CMD-SHELL", "asterisk -rx 'pjsip show transports' | grep -q '127.0.0.1:5090'"]
+      test: ["CMD-SHELL", "asterisk -rx 'core waitfullybooted' && asterisk -rx 'pjsip show transports' | grep -q '127.0.0.1:5090' && asterisk -rx 'dialplan show 100@from-access' | grep -q 'PJSIP/trunk/'"]
       interval: 1s
       retries: 15
       timeout: 2s

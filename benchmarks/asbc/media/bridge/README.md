@@ -34,7 +34,9 @@ The runner removes its containers, socket volume and network on exit.
 ## What to check
 
 1. The synthetic registrar challenges a REGISTER and checks the response
-   against a fresh PostgreSQL credential. The event service drops the first
+   against a fresh PostgreSQL credential. A local authenticated command
+   must deliver one `check-sync` event to that registration. The browser
+   replies before the feature test. The event service drops the first
    authenticated SUBSCRIBE, checks the retransmission and sends a NOTIFY.
    The [notifier failover cases](../../access/directory/README.md#combined-signaling-trial)
    then run on that registration. A mismatched event and two forbidden
@@ -54,17 +56,27 @@ The runner removes its containers, socket volume and network on exit.
 
 ## Results
 
-On 2026-12-27 all four trials passed. Peak proportional set size (PSS)
+On 2026-12-27 the first two Kamailio attempts failed at the audio
+INVITE. The second reported SIP 500. An unchanged retry passed, so
+the underlying cause remains uncertain. The runner now checks for
+an RTPengine NG pong before starting the router and waits for the
+gateway dialplan as well as its SIP transport. With these checks
+the four-target run passed 70 assertions, including the operator
+event and all four audio calls. Three more Kamailio runs with fresh
+containers passed 48 checks in total. Each returned both audio payloads
+and released the relay after BYE.
+
+Peak proportional set size (PSS)
 covers only the access router process tree during the 30 inbound calls.
 The audio call follows those measurements. Each trial has one sample
 of the workload, so small rate differences have little significance.
 
 | Router family at both hops | Inbound calls | WS requests/s | Peak access PSS (MiB) | Echo and cleanup |
 | --- | ---: | ---: | ---: | --- |
-| Kamailio | 30/30 | 27.90 | 25.23 | Passed |
-| KSIP Rust | 30/30 | 27.77 | 18.88 | Passed |
-| KSIP Go | 30/30 | 27.78 | 18.52 | Passed |
-| KSIP C# | 30/30 | 27.52 | 30.63 | Passed |
+| Kamailio | 30/30 | 27.90 | 27.19 | Passed |
+| KSIP Rust | 30/30 | 27.82 | 18.93 | Passed |
+| KSIP Go | 30/30 | 27.77 | 18.88 | Passed |
+| KSIP C# | 30/30 | 27.50 | 30.21 | Passed |
 
 There are two Asterisk processes. The gateway originates the second leg
 and anchors the caller's RTP. The far end answers and echoes it. The

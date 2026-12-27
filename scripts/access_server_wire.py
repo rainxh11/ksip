@@ -308,7 +308,9 @@ def receive_final(ws):
         value = ws.recv()
         if value.startswith("SIP/2.0 200 "):
             return value
-        assert value.startswith("SIP/2.0 1"), "unexpected call response"
+        if not value.startswith("SIP/2.0 1"):
+            code = value[8:11] if value.startswith("SIP/2.0 ") else ""
+            raise AssertionError(f"unexpected call response {code if code.isdigit() else 'non-status'}")
     raise AssertionError("no final response")
 
 

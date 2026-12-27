@@ -26,13 +26,21 @@ try {
         docker @dc config -q
         Write-Output "Testing $target"
         try {
-            docker @dc up -d --no-build --wait --wait-timeout 45 directory rtpengine asterisk router
+            docker @dc up -d --no-build --wait --wait-timeout 45 directory rtpengine asterisk
+            # A proxy can mark the relay unavailable on its first startup ping.
+            docker @dc run --rm --no-deps --entrypoint python3 edge -Bc 'import relay; assert relay.ng("ping")["result"] == "pong"'
+            docker @dc up -d --no-build --wait --wait-timeout 45 router
             docker @dc up -d --no-build --wait --wait-timeout 55 edge
             $id = docker @dc ps -q edge
             docker @dc up -d --no-build --wait --wait-timeout 20 gateway
             docker @dc exec -T edge touch /tmp/ready
             $exit = docker wait $id
-            if ($exit -ne '0') { throw "$target call failed" }
+            if ($exit -ne '0') {
+                docker @dc logs --no-color gateway asterisk router |
+                    Select-String -Pattern 'Everyone is busy|No route to destination|Unable to create channel|Failed to negotiate|Unable to find a codec|No matching endpoint|Unable to resolve|Unable to retrieve' |
+                    ForEach-Object { Write-Output $_.Matches[0].Value }
+                throw "$target call failed"
+            }
         } finally {
             try { docker @dc logs --no-color edge } finally { docker @dc down -v }
         }

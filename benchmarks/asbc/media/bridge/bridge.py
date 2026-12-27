@@ -96,10 +96,11 @@ def main(target):
     assert target in ("rust", "go", "csharp", "kamailio")
     relay.health()
     store.check_scope()
-    with access.router(target, True, 256, media_lab=True) as (ws, pid, path):
+    with access.router(target, True, 256, media_lab=True) as (ws, pid, path, token):
         ws.sock.settimeout(15)
         access.register(ws, 1)
         with access.refresh_while_routing(path):
+            access.management_exchange(ws, token)
             access.feature_exchange(ws, target)
             access.outbound(ws)
             result = access.load.measure(ws, pid, target, 30, 10, topology=True)

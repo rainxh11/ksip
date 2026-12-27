@@ -22,6 +22,36 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 
 ### Evidence and limits
 
+- Registration commands · Integration and benchmark contributors. The
+  [opt-in operator event](docs/adr/ws-feature-events.md#local-check-sync-command)
+  accepts one fixed action for one tenant and SIP user on localhost.
+  [Kamailio](benchmarks/asbc/access/kamailio/README.md#synthetic-management-command)
+  pins the registration while relaying the internally generated NOTIFY.
+  In Linux Docker `benchmarks/asbc/access/build.ps1 -OnlyHost` and the
+  three SDK runs of `access/run.ps1 -FunctionalOnly -Target` exited 0.
+  The reference used `access/kamailio/run.ps1` (36 tests, exit 0).
+  Each KSIP target passed 76 checks including 25 subscription scenarios.
+  The Rust `subscriptions.py --timers` run passed 27 scenarios.
+  The offline locked Forge workspace with all features passed 963 tests
+  with 20 ignored, formatting and all-target Clippy with warnings denied.
+  `access/directory/run.ps1 -Combined -Calls 200 -Rate 20 -TransactionsPerFlow 512 -RunId operator1`
+  exited 0 with 800/800 calls and 2,400 correlated requests following
+  credential recovery and command delivery. The timed portion overlapped
+  other functional checks. HTTP 200 means queued. No hardware, durable
+  delivery, arbitrary command or multi-device selection claim is made.
+  `media/bridge/run.ps1 -Targets kamailio,rust,go,csharp` initially failed
+  twice at the gateway (second attempt SIP 500). A repeat passed without a
+  routing change. After adding relay and dialplan readiness checks the
+  four-target run exited 0 with 70 checks, 120 inbound calls, four linked
+  audio echoes and all relay sessions released. Three further fresh
+  Kamailio runs passed 48 checks, 90 inbound calls and three linked calls
+  with teardown. The 500 cause is unproven.
+  The locked offline Forge build with `browser-edge,dns-pin`,
+  `lab/telemetry/check.py` and `lab/telemetry/correlate.sh` exited 0.
+  The 27 passing checks included six HOMER searches matching 44 frames,
+  Tempo correlation, six Grafana time series and a forced HEP loss alert.
+  The documentation check passed 368 relative links across 32 files.
+
 - Desk signaling · [KSIP](benchmarks/asbc/desk/README.md) and
   [Kamailio](benchmarks/asbc/desk-reference/README.md). The Linux Docker
   runtime build with `KSIP_FEATURES=browser-edge` passed. The three
