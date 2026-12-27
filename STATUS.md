@@ -22,6 +22,27 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 
 ### Evidence and limits
 
+- Serial INVITE retry · Transaction, reference and integration contributors.
+  [Test commands and eight scenarios](benchmarks/asbc/serial/README.md).
+  Linux Docker `benchmarks/asbc/access/build.ps1 -OnlyHost` and
+  `benchmarks/asbc/serial/run.ps1 -Targets` for each of Kamailio, Rust,
+  Go and C# exited 0. All 32 cases passed. A received 408, 500 or 503
+  started exactly one alternate branch. Duplicate and late failures
+  received ACKs. A 403, 486, CANCEL or local timeout left the backup
+  idle. Each KSIP run verified retransmission and the 32 s timeout.
+  [The opt-in](docs/adr/serial-failure-retry.md) applies to a fixed pair.
+  Selection across tenants, transfer affinity across changing core peers,
+  browser media traversal and durable device delivery still need a
+  combined comparison. The full ASBC row remains open.
+  Linux Docker `forge fmt --all -- --check`, locked offline all-feature
+  workspace Clippy with all targets and warnings denied, and
+  `forge test --offline --locked --workspace --all-features` exited 0
+  with 967 passed and 20 ignored. The browser-edge and dns-pin build,
+  telemetry checker and live correlation runner passed again (27 checks,
+  44 messages, six HOMER searches and six Grafana series). The link check
+  passed 379 relative links in 34 documents. Scheduled local cleanup
+  reclaimed 0 bytes and left uncertain resources intact.
+
 - Registration commands · Integration and benchmark contributors. The
   [opt-in operator event](docs/adr/ws-feature-events.md#local-check-sync-command)
   accepts one fixed action for one tenant and SIP user on localhost.
