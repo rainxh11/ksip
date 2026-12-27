@@ -8,7 +8,12 @@ case "$(uname -s)" in
 esac
 project="ksip-homer-run-$$"
 file="$root/lab/homer/compose.yml"
-compose() { docker compose -p "$project" -f "$file" --profile ksip --profile test "$@"; }
+mode=${1:-}
+case "$mode" in ""|--ui) ;; *) echo "Usage: run.sh [--ui]" >&2; exit 2;; esac
+compose() {
+    if [ "$mode" = --ui ]; then set -- -f "$root/lab/homer/ui.yml" "$@"; fi
+    docker compose -p "$project" -f "$file" --profile ksip --profile test "$@"
+}
 image=ghcr.io/sipcapture/homer:11.0.394@sha256:012c98eb84cd96f44e7c95f924a8e60c469fcf6f32552652c3c0a4cb5bd49871
 volume="${project}_homer-data"
 if [ -n "$(docker ps -aq --filter "label=com.docker.compose.project=$project")" ] || docker volume inspect "$volume" >/dev/null 2>&1; then
@@ -70,6 +75,15 @@ search_check() {
 }
 call combined
 search_check combined both
+if [ "$mode" = --ui ]; then
+    compose up -d --no-deps ui >/dev/null
+    echo "Open http://127.0.0.1:18080 and sign in as admin."
+    echo "In another local terminal, inspect docker logs $container for bootstrap_password."
+    echo "Search the recent call combined-1@lab.invalid and open Call Flow."
+    echo "Press Enter to remove the disposable lab and its data."
+    read -r _ || true
+    exit 0
+fi
 docker exec "$asterisk" asterisk -rx 'module unload res_hep_pjsip.so' >/dev/null
 call ksiponly
 search_check ksiponly ksip

@@ -1,0 +1,15 @@
+# Optional manual lab only. No SIP, HEP or management port is published.
+services:
+  ui:
+    image: ksip-dev:0.2.2
+    user: "10001:10001"
+    cap_drop: [ALL]
+    read_only: true
+    pids_limit: 24
+    mem_limit: 96m
+    command: ["python3", "-B", "/lab/ui.py"]
+    volumes: ["./ui.py:/lab/ui.py:ro"]
+    networks: [lab, local]
+    ports: ["127.0.0.1:18080:8080"]
+networks:
+  local: {}

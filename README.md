@@ -168,15 +168,29 @@ separates the WIT contract from the operations each host profile grants.
 | Browser calling | Lab | [React and SIP.js](lab/browser/README.md) over WS/WSS, mute, forwarding, DND and transfers with Asterisk |
 | Media | Lab | [RTPengine](lab/media/README.md), [forks](lab/media-fork/README.md) and [late offers](lab/media-late/README.md) in bounded scenarios |
 | Policy lifecycle | Restricted lab | [Signed reload and rollback](lab/lifecycle/README.md), [precommit recovery](lab/recovery/README.md) and [in-flight lookups](lab/service-swap/README.md) |
-| External services | Restricted lab | [REST, PostgreSQL and MariaDB](lab/services/README.md) through named lookup adapters |
+| External services | Restricted lab | [Named lookups](lab/services/README.md), [WASI HTTP, managed Redis and SQL, and deferred routing](lab/external-services/sip/README.md) |
 | Distributed state | Experimental | [Two registrar processes](lab/cluster-sip/README.md) and [maintenance](lab/maintenance/README.md). No live socket migration guarantee |
-| [HOMER / HEPv3](#homer-ui) | **Planned** | Reserved for future capture and UI verification |
+| [HOMER / HEPv3](#homer-ui) | Verified in Docker | Native SIP capture, searchable call flows and [OpenTelemetry correlation in Grafana](lab/telemetry/README.md) |
 
 ### HOMER UI
 
-**Planned.** This section is reserved for a verified HEPv3 export and a
-correlated call in the HOMER UI. Setup instructions and screenshots will
-follow those checks.
+Inspect one synthetic call from SIPp through KSIP to Asterisk in HOMER 11.
+Follow the [one-time image and fixture setup](lab/homer/README.md#prepare-the-lab),
+then run this command from the repository root in a POSIX shell.
+
+```sh
+sh lab/homer/run.sh --ui
+```
+
+1. Open [HOMER on localhost](http://127.0.0.1:18080). The script prints a
+   local Docker logs command for the temporary **admin** password.
+2. Search recent SIP traffic for `combined-1@lab.invalid` and open **Call Flow**.
+   Both KSIP and Asterisk report their view of the same dialog.
+3. Press Enter in the original terminal to remove the lab and its data.
+
+Use synthetic traffic only. Asterisk can export unredacted SIP messages.
+For your own deployment start with [capture filters, credentials and privacy](docs/observation.md).
+The [load report](lab/observe-load/REPORT.md) covers overhead and overload behavior.
 
 ## Go deeper
 

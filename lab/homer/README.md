@@ -1,7 +1,8 @@
 # Isolated HOMER 11 / Asterisk control lab
 
 This is a synthetic HOMER integration lab, not full KSIP acceptance. It includes
-a direct SIPp-to-Asterisk control and a KSIP proxy path. No host ports are published. The static `172.29.198.0/24`
+a direct SIPp-to-Asterisk control and a KSIP proxy path. Only the optional
+`--ui` mode publishes a port, bound to IPv4 loopback. The static `172.29.198.0/24`
 network must be free. Run only one copy at a time. Asterisk's native HEP logger
 exports complete SIP, including bodies and credentials: never use real traffic,
 passwords or customer data here. This network does not establish tenant
@@ -30,6 +31,29 @@ tears down its disposable project. It requires the pinned HOMER image, the
 local Asterisk and `ksip:homer-lab` images, the proxy component and an unused
 lab subnet. Tests run in Linux containers. The runner does not run every manual
 check documented below. Do not run it concurrently with another copy of this lab.
+
+## Prepare the lab
+
+Run from the repository root with Linux amd64 Docker, Compose and a POSIX
+shell. The first SDK build writes fixtures under `artifacts/`. Reserve
+localhost port 18080 for interactive mode. Keep this lab off shared hosts.
+
+```sh
+docker build --target dev -t ksip-dev:0.2.2 .
+docker build -f sdks/rust/Dockerfile -t ksip-rust-sdk:0.1.0 .
+docker run --rm -v "$PWD:/workspace" -w /workspace ksip-rust-sdk:0.1.0 sh sdks/rust/build.sh
+docker build -f lab/media/p1-asterisk.Dockerfile -t ksip-p1-sip-asterisk:20.22.0 lab/media
+docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:homer-lab .
+docker compose -f lab/homer/compose.yml pull homer
+sh lab/homer/run.sh --ui
+```
+
+The script installs extensions into an empty volume, checks failed authentication,
+routes a SIPp call and verifies its records before opening the local relay.
+Follow the terminal instructions to log into http://127.0.0.1:18080, search
+for `combined-1@lab.invalid` and select **Call Flow**. The manual UI check
+showed 18 messages across three endpoints. Press Enter to tear down.
+Omit `--ui` for the unattended privacy and KSIP-only checks.
 
 ## Manual control run
 
