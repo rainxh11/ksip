@@ -14,7 +14,11 @@ From the repository root in PowerShell:
 ./benchmarks/asbc/desk-reference/run.ps1
 ```
 
-The runner executes the full suite twice, with optional failover disabled and enabled.
+The runner exercises direct delivery, failover, then failover with a different
+advertised port. The third run registers a Contact pointing at a second
+listening socket. The proxy must keep that URI in the request line, send
+NOTIFY only to the authenticated REGISTER source port and deny SUBSCRIBE
+from the advertised port. This models port translation on loopback.
 With failover enabled, the initial SUBSCRIBE can retry once on a second trusted
 loopback provider after 408, 500, 503, or the three-second transaction timeout.
 403 and in-dialog requests do not retry. The selected peer is retained for
@@ -53,9 +57,11 @@ No wire payloads or generated secrets are printed. Intermediate runs also
 exposed a Digest challenge flag error and a stale pseudo-variable check; both
 were corrected before the passing run.
 
-The expanded suite was run on 2026-12-27 with the same existing image using
-`./benchmarks/asbc/desk-reference/run.ps1` (exit 0): 29 printed checks in the
-disabled run and 31 in the enabled run. It additionally checked each eligible
+On 2026-12-27 the early NOTIFY test first reproduced an unintended retry
+after a primary 503. The corrected script retains a closed record after
+failure and rejects later notifications. The same image passed
+`./benchmarks/asbc/desk-reference/run.ps1` with exit 0 and 94 checks
+(29 direct, 32 with failover, 33 with port translation). It checked each eligible
 status, silence, disabled mode, 403, no second retry after backup failure,
 backup NOTIFY and refresh affinity, in-dialog 503, late primary final and
 NOTIFY, and unregister/re-register before a retry. These are synthetic UDP
@@ -69,8 +75,8 @@ not register Bob or Carol or provide a general registrar. It fences cached
 SUBSCRIBEs with the stored registration revision and subscription deadline,
 retains terminated records as tombstones, and uses a five-second window for
 the final NOTIFY after successful unsubscribe. The lifetime is based on the
-requested expiry rather than negotiation of the provider response; initial
-and refresh failure cleanup and expiry race behavior are not established.
+requested expiry. Refresh failure cleanup, negotiation of the provider
+response and expiry race behavior are not established.
 The subscription table also expires entries after 90 seconds of inactivity.
 A fixed 64-admission lifetime budget bounds unique subscription entries;
 a restart is required after exhausting it. This is deliberately unsuitable
@@ -81,10 +87,9 @@ timeout is 3 seconds. The probe does not check the original 32-second retry
 schedule or byte-identical original Via: Kamailio may add received/rport
 parameters. REGISTER ordering and replay protection are not equivalent to
 the native registrar. The fixture is single-worker and does not establish
-atomicity under concurrent requests. A primary early NOTIFY can already have
-been delivered before an eligible primary failure causes a retry; the fixture
-does not retract that message or establish cross-provider state equivalence.
-The failover scenarios do not exercise early NOTIFY followed by failure,
-registration expiry during a pending transaction, or concurrent retry races. Spoofed replies, CSeq ordering, quota
+atomicity under concurrent requests. A primary early NOTIFY pins the
+subscription and prevents retry on the backup. The failover scenarios omit
+registration expiry during a pending transaction and concurrent retry races.
+Spoofed replies, CSeq ordering, quota
 exhaustion, restarts, and production interop are not covered. Do not deploy
 this profile or treat its htable script as a security design.

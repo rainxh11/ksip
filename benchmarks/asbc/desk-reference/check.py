@@ -1,5 +1,6 @@
 """Real UDP transactions against the isolated reference; no wire data logged."""
 import os
+import select
 import socket
 import subprocess
 import sys
@@ -19,6 +20,9 @@ def main():
     with ExitStack() as stack:
         phone = Endpoint(stack, 'alice')
         stranger = Endpoint(stack, 'alice')
+        translated = os.environ.get('DESK_TRANSLATED') == '1'
+        if translated:
+            phone.contact = stranger.contact
         event = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         event.bind(('127.0.0.1', 0))
         backup = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
@@ -29,6 +33,7 @@ def main():
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='desk-reference-')))
         cfg = Path('/fixture/kamailio.cfg').read_text(encoding='ascii')
         cfg = cfg.replace('@PHONE@', str(phone.sock.getsockname()[1]))
+        cfg = cfg.replace('@CONTACT@', phone.contact.rsplit(':', 1)[1])
         cfg = cfg.replace('@EVENT@', str(event.getsockname()[1]))
         cfg = cfg.replace('@PASSWORD@', phone.password)
         cfg = cfg.replace('@BACKUP@', str(backup.getsockname()[1]))
@@ -70,6 +75,7 @@ def main():
                     forwarded = receive(event, server, call, '1 SUBSCRIBE')
                     assert forwarded.startswith(f'SUBSCRIBE sip:bob@{DOMAIN} SIP/2.0\r\n')
                     assert field(forwarded, 'Event') == package
+                    assert field(forwarded, 'Contact') == f'<{phone.contact}>'
                     tag = token()
                     contact = f'sip:bob@127.0.0.1:{event.getsockname()[1]}'
                     route = '<sip:127.0.0.1:5060;lr>'
@@ -101,6 +107,7 @@ def main():
                                 assert receive(phone.sock, server, call, f'{seq} SUBSCRIBE').startswith('SIP/2.0 200 ')
                         notify(event, server, phone, call, package, tag, route, number, state)
                         request = receive(phone.sock, server, call, f'{number} NOTIFY')
+                        assert request.startswith(f'NOTIFY {phone.contact} SIP/2.0\r\n')
                         assert field(request, 'Subscription-State') == state and field(request, 'Event') == package
                         phone.answer(server, request, '200 OK', call)
                         assert receive(event, server, call, f'{number} NOTIFY').startswith('SIP/2.0 200 ')
@@ -144,10 +151,10 @@ def main():
                 assert receive(phone.sock, server, call, '1 SUBSCRIBE').startswith('SIP/2.0 403 ')
                 assert_no_delivery(event, call, .2)
                 print('PASS subscription expiry fences notify and cached subscribe', flush=True)
-                def error(sock, request, code):
+                def error(sock, request, code, tag='failed'):
                     sock.sendto(encode([f'SIP/2.0 {code} Failure',
                         *[f'Via: {v}' for v in values(request, 'Via')],
-                        f'From: {field(request, "From")}', f'To: {field(request, "To")};tag=failed',
+                        f'From: {field(request, "From")}', f'To: {field(request, "To")};tag={tag}',
                         f'Call-ID: {field(request, "Call-ID")}', f'CSeq: {field(request, "CSeq")}']), server)
 
                 for code in (408, 500, 503, 403, None):
@@ -208,6 +215,25 @@ def main():
                     assert_no_delivery(event, call, .3)
                     assert_no_delivery(backup, call, .3)
                     print('PASS backup failure does not retry again', flush=True)
+
+                    # Early NOTIFY has already established the provider dialog.
+                    call, tag = token(), token()
+                    phone.sock.sendto(make_sub(phone, call, 'dialog'), server)
+                    first = receive(event, server, call, '1 SUBSCRIBE')
+                    notify(event, server, phone, call, 'dialog', tag, route, 1, 'pending;expires=30')
+                    request = receive(phone.sock, server, call, '1 NOTIFY')
+                    phone.answer(server, request, '200 OK', call)
+                    assert receive(event, server, call, '1 NOTIFY').startswith('SIP/2.0 200 ')
+                    error(event, first, 503, tag)
+                    assert_no_delivery(backup, call, .3)
+                    assert receive(phone.sock, server, call, '1 SUBSCRIBE').startswith('SIP/2.0 503 ')
+                    notify(event, server, phone, call, 'dialog', tag, route, 2, 'active;expires=30')
+                    assert_no_delivery(phone.sock, call, .2)
+                    assert receive(event, server, call, '2 NOTIFY').startswith('SIP/2.0 403 ')
+                    print('PASS early NOTIFY prevents failover and failure ends the subscription', flush=True)
+                if translated:
+                    assert not select.select([stranger.sock], [], [], .25)[0], 'traffic leaked to Contact port'
+                    print('PASS advertised port denied and received flow used for both packages', flush=True)
             finally:
                 process.terminate()
                 try:
