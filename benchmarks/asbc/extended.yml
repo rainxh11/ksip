@@ -1,0 +1,11 @@
+services:
+  upstream:
+    volumes:
+      - ./extended/extensions.conf:/etc/asterisk/extensions.conf:ro
+  capture:
+    entrypoint: ["python3", "-u", "/extended/observe.py"]
+    volumes:
+      - ./extended:/extended:ro
+  driver:
+    volumes:
+      - ./extended:/extended:ro
