@@ -33,9 +33,10 @@ impl wit::Host for State {
 }
 
 pub(super) fn operation_id() -> Result<String> {
-    let mut bytes=[0;16];
-    getrandom::fill(&mut bytes).map_err(|_|wasmtime::format_err!("operation identity unavailable"))?;
-    Ok(format!("{:032x}",u128::from_be_bytes(bytes)))
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| wasmtime::format_err!("operation identity unavailable"))?;
+    Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

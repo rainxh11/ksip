@@ -8,6 +8,9 @@ if [ "${1:-}" = "database" ]; then
   export CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS='--cfg getrandom_backend="custom"'
   name=database
   set -- --features database
+elif [ "${1:-}" = "managed" ]; then
+  name=managed
+  set -- --features managed
 fi
 forge build "$@" --locked --offline --manifest-path crates/runtime/fixtures/external-guest/Cargo.toml \
   --target wasm32-unknown-unknown --release

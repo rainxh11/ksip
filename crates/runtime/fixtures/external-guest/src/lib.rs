@@ -91,6 +91,8 @@ fn denied() {
 
 #[cfg(feature = "database")]
 mod database;
+#[cfg(feature = "managed")]
+mod managed;
 struct Fixture;
 impl Guest for Fixture {
     fn initialize(_: Initialization) -> Result<(), HostError> {
@@ -109,6 +111,9 @@ impl Guest for Fixture {
             .unwrap();
         let origin = "billing.internal:8080";
         let allowed = match user {
+            #[cfg(feature = "managed")]
+            "103" | "105" | "130" | "131" | "132" | "133" | "134" | "135" | "136" | "137"
+            | "138" | "139" | "140" | "141" | "142" => managed::check(user),
             #[cfg(feature = "database")]
             "120" => {
                 exchange("redis.internal", 6379, database::redis);

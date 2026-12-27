@@ -1,5 +1,11 @@
 use super::*;
 use futures_util::TryStreamExt;
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_postgres::{
     NoTls,
@@ -8,7 +14,46 @@ use tokio_postgres::{
 };
 use wit::Scalar;
 
+// Bound the driver before it assembles a whole row or a malformed frame.
+// No pipeline is shared across leases, so each checkout can reset the budget.
+const WIRE_LIMIT: usize = 128 * 1024;
+struct LimitedWire(Wire, Arc<AtomicUsize>);
+impl AsyncRead for LimitedWire {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let left = self.1.load(Ordering::Acquire);
+        if left == 0 {
+            return Poll::Ready(Err(io::ErrorKind::InvalidData.into()));
+        }
+        let mut part = ReadBuf::new(buf.initialize_unfilled_to(left.min(buf.remaining())));
+        std::task::ready!(Pin::new(&mut self.0).poll_read(cx, &mut part))?;
+        let n = part.filled().len();
+        self.1.fetch_sub(n, Ordering::AcqRel);
+        buf.advance(n);
+        Poll::Ready(Ok(()))
+    }
+}
+impl AsyncWrite for LimitedWire {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
 pub(super) struct Connection {
+    budget: Arc<AtomicUsize>,
     client: tokio_postgres::Client,
     task: tokio::task::JoinHandle<()>,
 }
@@ -33,13 +78,19 @@ pub(super) async fn connect(
     secret: &str,
 ) -> Result<Connection, Code> {
     // TLS, when configured, is already established against the pinned hostname.
+    let budget = Arc::new(AtomicUsize::new(WIRE_LIMIT));
+    let stream = LimitedWire(stream, budget.clone());
     let (client,conn)=tokio_postgres::Config::new().user(user).password(secret).dbname(db)
         .options("-c statement_timeout=300 -c lock_timeout=100 -c idle_in_transaction_session_timeout=500")
         .ssl_mode(SslMode::Disable).connect_raw(stream,NoTls).await.map_err(|_|Code::Unavailable)?;
     let task = tokio::spawn(async move {
         let _ = conn.await;
     });
-    Ok(Connection { client, task })
+    Ok(Connection {
+        client,
+        task,
+        budget,
+    })
 }
 
 pub(super) fn bounded(v: &Scalar) -> bool {
@@ -153,6 +204,7 @@ impl Connection {
         config: &ksip_config::external::Statement,
         params: Vec<Scalar>,
     ) -> Result<Outcome, Code> {
+        self.budget.store(WIRE_LIMIT, Ordering::Release);
         let statement = self
             .client
             .prepare(&config.sql)
@@ -213,5 +265,21 @@ impl Connection {
             rows.push(cells);
         }
         Ok(Outcome::Rows(wit::ResultSet { columns, rows }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn decimal_scale_and_bounds() {
+        let decode = |raw: &[u8]| Decimal::from_sql(&Type::NUMERIC, raw).map(|d| d.0);
+        assert_eq!(decode(&[0, 1, 0, 0, 0, 0, 0, 2, 0, 100]).unwrap(), "100.00");
+        assert_eq!(
+            decode(&[0, 1, 255, 255, 64, 0, 0, 4, 0, 7]).unwrap(),
+            "-0.0007"
+        );
+        assert!(decode(&[0, 1, 127, 255, 0, 0, 0, 0, 0, 1]).is_err());
+        assert!(decode(&[0, 0, 0, 0, 192, 0, 0, 0]).is_err());
     }
 }

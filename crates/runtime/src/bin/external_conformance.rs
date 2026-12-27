@@ -33,6 +33,7 @@ fn main() -> anyhow::Result<()> {
     let profile = config.external.expect("external profile");
     let slots = profile.stores;
     let database = !profile.guest_secrets.is_empty();
+    let managed = !profile.service.is_empty();
     let registry = Registry::new(profile, bytes, &config.domain, &[])?;
     let runtime = ExternalRuntime::compile(bytes, registry.clone())?;
     let init = Initialization {
@@ -43,14 +44,14 @@ fn main() -> anyhow::Result<()> {
     };
     runtime.validate(&init)?;
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(async {
-        for user in [100,101,110,111,112,113,114,115,116,117,118,119].into_iter().chain([120,121].into_iter().filter(|_|database)) {
+        for user in [100,101,110,111,112,113,114,115,116,117,118,119].into_iter().chain([120,121].into_iter().filter(|_|database)).chain([103,105,130,131,132,133,134,135,136,137,138,139].into_iter().filter(|_|managed)) {
             let ctl=Arc::new(Control::default());
             let result=runtime.invoke(&init,request(user),ctl.clone(),Instant::now()+Duration::from_secs(1)).await;
             println!("fixture={user} attempted={} result={result:?}",ctl.attempted());
-            assert_eq!(ctl.attempted(),!matches!(user,111|117));
+            assert_eq!(ctl.attempted(),!matches!(user,111|117|131));
             match user {
                 101=>assert!(matches!(result,Ok(Decision::Respond(r)) if r.status==403)),
-                116=>assert!(matches!(result,Err(ProxyFailure::Other))),
+                116|133=>assert!(matches!(result,Err(ProxyFailure::Other))),
                 117=>assert!(matches!(result,Err(ProxyFailure::GuestTrap))),
                 _=>assert!(matches!(result,Ok(Decision::Relay(t)) if t.uri==format!("sip:{user}@upstream.invalid"))),
             }
@@ -75,6 +76,23 @@ fn main() -> anyhow::Result<()> {
         assert!(result.is_err() && now.elapsed()<Duration::from_millis(300));
         assert_eq!(registry.available(),slots);
         println!("concurrent request, cancel and shorter native deadline passed");
+        if managed {
+            let call = |user| runtime.invoke(&init,request(user),Arc::default(),Instant::now()+Duration::from_secs(1));
+            let (a,b,())=tokio::join!(call(140),call(140),async {
+                tokio::time::timeout(Duration::from_millis(200),async {
+                    while !registry.pool_usage().iter().any(|(name,busy,_,_)|name=="billing" && *busy==2) {
+                        tokio::task::yield_now().await;
+                    }
+                }).await.unwrap();
+                assert!(matches!(call(141).await,Ok(Decision::Relay(_))));
+                let (a,b)=tokio::join!(call(142),call(142));
+                assert!(matches!(a,Ok(Decision::Relay(_))) && matches!(b,Ok(Decision::Relay(_))));
+            });
+            assert!(matches!(a,Ok(Decision::Relay(_))) && matches!(b,Ok(Decision::Relay(_))));
+            assert!(matches!(call(105).await,Ok(Decision::Relay(_))));
+            assert!(registry.pool_usage().iter().all(|(_,n,idle,_)| *n==0 && *idle<=2));
+            println!("managed pool saturation, concurrent increments and recovery passed");
+        }
     });
     Ok(())
 }

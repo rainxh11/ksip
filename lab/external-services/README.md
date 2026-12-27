@@ -68,3 +68,31 @@ one echo connection and zero requests at the denied sink. It also checked
 TLS success and hostname failure, redirect, dropped and oversized replies,
 403 policy denial, denied raw endpoints and name, pre/post-access traps,
 concurrent fast work, cancellation, shorter native deadline and Store release.
+
+## Managed service qualification
+
+Replace both occurrences of the `database` argument with `managed` and start
+with fresh lab volumes. Use the same images and isolation. The test component
+imports `ksip:services/managed@0.1.0`. The host reads private credential files,
+selects an exact HTTP path, SQL statement or Redis command, and binds arguments.
+It gives the guest a typed result and random operation ID. Raw TCP has only
+the echo grant. The direct HTTP comparison receives no service credential.
+
+The managed fixture checks authenticated GET, status and redirect handling,
+an idempotency key for a reservation, PostgreSQL exact decimal and NULL,
+row and time limits, Redis TTL, concurrency and namespace restrictions.
+One committed SQL insert survives a guest trap and a separate count observes
+one row. A fresh run recorded 20 HTTP requests, 15 connections, one reservation
+effect and zero requests at the denied target. Two held HTTP connections
+triggered the bounded acquisition failure while two Redis increments succeeded.
+The next HTTP lookup succeeded and all pool permits returned.
+
+Connections belong to one deployment registry. Each service has independent
+slots and a queue capped at twice its slot count, with a 40 ms acquisition
+limit. Cancellation discards checked-out connections. PostgreSQL accepts
+at most 16 parameters, 16 columns, 32 rows and 128 KiB of wire input per
+operation. No open transaction, connection or cursor escapes to the guest.
+Use a dedicated least-privilege database role and a separate Redis ACL
+namespace. Verify read-only statements when approving the deployment.
+Only synthetic plaintext services are used here. These runs do not qualify
+production database TLS, failover, cluster redirects or arbitrary drivers.
