@@ -365,6 +365,23 @@ impl<'a> Relay<'a> {
             packet,
         )
         .ok()?;
-        self.session?.borrow_mut().submit_delivery(request).ok()
+        let outcome = self.session?.borrow_mut().submit_delivery(request).ok();
+        if ksip_observe::trace::enabled() {
+            ksip_observe::trace::Context::from_message(&msg).emit(
+                if outcome.is_some() {
+                    "ksip.cluster.submit"
+                } else {
+                    "ksip.cluster.rejected"
+                },
+                ksip_observe::trace::Facts {
+                    owner_node: identity.owner_node(),
+                    owner_epoch: identity.owner_epoch(),
+                    flow_id: identity.flow_id(),
+                    revision: identity.revision(),
+                    ..Default::default()
+                },
+            );
+        }
+        outcome
     }
 }

@@ -3,6 +3,7 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, pem::PemObject},
 };
 use serde::Deserialize;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::{io::Read, net::SocketAddr, path::PathBuf, sync::Arc};
 
 #[derive(Deserialize, Default)]
@@ -12,6 +13,7 @@ pub struct Settings {
     pub otel: Option<Otel>,
     pub metrics: Option<SocketAddr>,
     pub operator_dir: Option<PathBuf>,
+    pub correlation_key_file: Option<PathBuf>,
 }
 #[derive(Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -87,12 +89,35 @@ pub fn private(addr: SocketAddr) -> bool {
                 std::net::IpAddr::V6(v) => v.is_unique_local(),
             })
 }
-pub fn read(path: &std::path::Path) -> Result<String, &'static str> {
-    let mut s = String::new();
-    let f = std::fs::File::open(path).map_err(|_| "cannot open observation file")?;
+fn open(path: &std::path::Path, flags: i32) -> Result<std::fs::File, &'static str> {
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | flags)
+        .open(path)
+        .map_err(|_| "cannot open observation file")?;
     if !f.metadata().is_ok_and(|m| m.is_file()) {
         return Err("expected regular observation file");
     }
+    Ok(f)
+}
+pub fn correlation_key(path: &std::path::Path) -> Result<[u8; 32], &'static str> {
+    let mut file = open(path, libc::O_NOFOLLOW)?;
+    let meta = file.metadata().map_err(|_| "cannot inspect key")?;
+    if !path.is_absolute()
+        || meta.mode() & 0o077 != 0
+        || meta.len() != 32
+        || !std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == meta.uid())
+    {
+        return Err("expected private 32-byte observation key");
+    }
+    let mut key = [0; 32];
+    file.read_exact(&mut key)
+        .map_err(|_| "cannot read observation key")?;
+    Ok(key)
+}
+pub fn read(path: &std::path::Path) -> Result<String, &'static str> {
+    let mut s = String::new();
+    let f = open(path, 0)?;
     f.take(65537)
         .read_to_string(&mut s)
         .map_err(|_| "invalid observation file")?;

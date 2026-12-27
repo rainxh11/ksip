@@ -3,6 +3,7 @@
 use crate::{Transport, config::Otel};
 use ksip_sip::Message;
 use ring::hmac;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -18,7 +19,6 @@ use std::{
 
 static ACTIVE: RwLock<Option<Sender>> = RwLock::new(None);
 static ENABLED: AtomicBool = AtomicBool::new(false);
-static SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static LOST: AtomicU64 = AtomicU64::new(0);
 static SENT: AtomicU64 = AtomicU64::new(0);
 static QUEUED: AtomicU64 = AtomicU64::new(0);
@@ -50,6 +50,9 @@ pub struct Binding<'a> {
 }
 #[derive(Clone, Copy, Default)]
 pub struct Facts {
+    pub owner_node: u64,
+    pub owner_epoch: u64,
+    pub flow_id: u64,
     pub transaction: u64,
     pub generation: u64,
     pub revision: u64,
@@ -69,6 +72,7 @@ struct Event {
     method: Option<&'static str>,
 }
 struct Sender {
+    sequence: AtomicU64,
     key: Arc<hmac::Key>,
     tx: SyncSender<Event>,
 }
@@ -137,7 +141,7 @@ impl Context {
             return;
         }
         with_sender(|s| {
-            let id = SEQUENCE.fetch_add(1, Relaxed);
+            let id = s.sequence.fetch_add(1, Relaxed);
             let at = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -226,6 +230,9 @@ impl Links {
             ("ksip.generation", f.generation),
             ("ksip.revision", f.revision),
             ("ksip.wait_id", f.wait),
+            ("ksip.owner_node", f.owner_node),
+            ("ksip.owner_epoch", f.owner_epoch),
+            ("ksip.flow_id", f.flow_id),
             ("ksip.branch_id", e.ctx.branch),
             ("ksip.dialog_id", e.ctx.dialog),
             ("sip.status", e.status.into()),
@@ -295,6 +302,12 @@ pub(crate) struct Worker {
 }
 impl Worker {
     pub fn stage(config: Otel, key: Arc<hmac::Key>) -> std::io::Result<Self> {
+        // Shared trace keys must not synchronize span sequences across processes.
+        let mut seed = [0; 8];
+        SystemRandom::new()
+            .fill(&mut seed)
+            .map_err(|_| std::io::Error::other("span seed unavailable"))?;
+        let sequence = AtomicU64::new(u64::from_be_bytes(seed).max(1));
         let (tx, rx) = mpsc::sync_channel::<Event>(config.capacity);
         let alive = Arc::new(AtomicBool::new(true));
         let valid = alive.clone();
@@ -328,7 +341,7 @@ impl Worker {
                 }
             })?;
         Ok(Self {
-            sender: Some(Sender { tx, key }),
+            sender: Some(Sender { tx, key, sequence }),
             join,
             alive,
         })

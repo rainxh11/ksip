@@ -366,9 +366,13 @@ impl Service {
         let path = std::path::PathBuf::from(path);
         let (settings, trust) = Settings::parse(&config::read(&path)?)?;
         let mut secret = [0; 32];
-        SystemRandom::new()
-            .fill(&mut secret)
-            .map_err(|_| "observation key unavailable")?;
+        if let Some(path) = &settings.correlation_key_file {
+            secret = config::correlation_key(path)?;
+        } else {
+            SystemRandom::new()
+                .fill(&mut secret)
+                .map_err(|_| "observation key unavailable")?;
+        }
         let key = Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &secret));
         let listener = settings.metrics.map(TcpListener::bind).transpose()?;
         let operator = settings
@@ -409,6 +413,7 @@ impl Service {
                             .and_then(|(cfg, t)| {
                                 if cfg.metrics != settings.metrics
                                     || cfg.operator_dir != settings.operator_dir
+                                    || cfg.correlation_key_file != settings.correlation_key_file
                                 {
                                     return Err("management endpoints require restart");
                                 }

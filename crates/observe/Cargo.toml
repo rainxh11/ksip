@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 ksip-sip = { path = "../sip" }
+libc = "=0.2.192"
 ring = "=0.17.14"
 rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
 serde = { version = "=1.0.230", features = ["derive"] }
