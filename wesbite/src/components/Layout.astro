@@ -39,6 +39,7 @@ const benchmarks = Astro.url.pathname.startsWith('/docs/benchmarks/');
           <a href={inDocs ? "/#examples" : "#examples"}>Examples</a>
           <a href="/docs/" aria-current={inDocs && !benchmarks ? 'page' : undefined}>Documentation</a>
           <a href="/docs/benchmarks/" aria-current={benchmarks ? 'page' : undefined}>Benchmarks</a>
+          <a href="/llms.txt">llms.txt</a>
         </nav>
         <a class="source" href={repo}><Icon name="github" size={21}/> GitHub <Icon name="upRight" size={16}/></a>
         <button id="menu" aria-label="Toggle navigation" aria-expanded="false" aria-controls="links"><Icon name="menu" size={24}/><Icon name="close" size={24}/></button>

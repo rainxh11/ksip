@@ -1,5 +1,18 @@
 # KSIP implementation and acceptance
 
+## 2026-12-27 · App bar link
+
+| Area | Owner | Source | Local acceptance |
+| --- | --- | ---: | ---: |
+| Shared navigation and total | Codex | 100% | 100% |
+
+The shared menu links to `/llms.txt` after Benchmarks. The footer link remains.
+`docker build -f wesbite/Dockerfile --target static --output type=local,dest=.cache/ksip-website/portable-dist .`
+exited 0 with 16/16 tests passing. All 124 exported headers contained the link.
+The Linux Docker Chromium check exited 0 on home and docs at seven widths
+from 320 to 1440 pixels. Both mobile and desktop clicks opened the KSIP index.
+The portable archive was refreshed. Public deployment remains unverified.
+
 ## 2026-12-27 · Static website and machine-readable guides
 
 | Area | Owner | Source | Local acceptance |
