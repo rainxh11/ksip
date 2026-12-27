@@ -2,10 +2,20 @@ groups:
   - name: ksip-observation
     rules:
       - alert: KSIPObservationLoss
-        expr: sum(increase({__name__=~"ksip_hep_(unavailable|uncertain|expired|quota|busy|worker_errors)|ksip_otel_dropped"}[1m])) > 0
+        expr: >-
+          increase(ksip_hep_unavailable[1m]) + increase(ksip_hep_uncertain[1m])
+          + increase(ksip_hep_expired[1m]) + increase(ksip_hep_quota[1m])
+          + increase(ksip_hep_busy[1m]) + increase(ksip_hep_worker_errors[1m])
+          + increase(ksip_hep_invalid[1m]) + increase(ksip_hep_oversize[1m])
+          + increase(ksip_otel_dropped[1m]) > 0
         for: 10s
         annotations:
           summary: "Check exporter pressure, collector availability and loss counters"
+      - alert: KSIPObservationPressure
+        expr: ksip_hep_bytes / clamp_min(ksip_hep_capacity_bytes, 1) > 0.8
+        for: 10s
+        annotations:
+          summary: "HEP queue above 80% of its effective reservation budget"
       - alert: KSIPObservationScrapeMissing
         expr: up{job="ksip"} == 0
         for: 30s

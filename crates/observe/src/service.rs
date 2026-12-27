@@ -54,6 +54,14 @@ metrics!(
     retained,
     bytes,
     send_errors,
+    capacity_bytes,
+    wire_bytes,
+    hook_ns,
+    export_ns,
+    queue_delay_ns,
+    dequeued,
+    connections,
+    connect_errors,
     reloads,
     rejected,
     worker_errors
@@ -75,6 +83,7 @@ impl Drop for Permit {
 struct Packet {
     _permit: Permit,
     frame: Vec<u8>,
+    started: Instant,
     deadline: Instant,
 }
 struct Publisher {
@@ -145,6 +154,7 @@ impl Publisher {
         let packet = Packet {
             _permit: permit,
             frame,
+            started: obs.started,
             deadline: obs.started + Duration::from_millis(h.max_queue_age_ms),
         };
         if self.tx.try_send(packet).is_ok() {
@@ -180,6 +190,10 @@ impl Worker {
             .spawn(move || {
                 let mut sink = Sink::new(trust);
                 while let Ok(p) = rx.recv() {
+                    inc(&M.dequeued);
+                    M.queue_delay_ns
+                        .fetch_add(p.started.elapsed().as_nanos() as u64, Relaxed);
+                    let start = Instant::now();
                     let result = if !alive.load(Acquire) {
                         Outcome::Revoked
                     } else if Instant::now() >= p.deadline {
@@ -187,8 +201,13 @@ impl Worker {
                     } else {
                         sink.send(&h, &p.frame, &alive, p.deadline)
                     };
+                    M.export_ns
+                        .fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
                     inc(match result {
-                        Outcome::Sent => &M.sent,
+                        Outcome::Sent => {
+                            M.wire_bytes.fetch_add(p.frame.len() as u64, Relaxed);
+                            &M.sent
+                        }
                         Outcome::Expired => &M.expired,
                         Outcome::Revoked => &M.revoked,
                         Outcome::Unavailable => &M.unavailable,
@@ -222,6 +241,13 @@ struct Observation<'a> {
 pub fn enabled() -> bool {
     ENABLED.load(Acquire) || crate::trace::enabled()
 }
+pub(crate) fn connection_attempt(success: bool) {
+    inc(if success {
+        &M.connections
+    } else {
+        &M.connect_errors
+    });
+}
 fn capture(
     incoming: bool,
     transport: Transport,
@@ -251,6 +277,7 @@ fn capture(
     let Some(publisher) = ACTIVE.try_read().ok().and_then(|p| p.clone()) else {
         return inc(&M.busy);
     };
+    let started = Instant::now();
     publisher.observe(Observation {
         incoming,
         transport,
@@ -258,8 +285,10 @@ fn capture(
         dst,
         data,
         at: SystemTime::now(),
-        started: Instant::now(),
+        started,
     });
+    M.hook_ns
+        .fetch_add(started.elapsed().as_nanos() as u64, Relaxed);
 }
 pub fn wire(
     incoming: bool,
@@ -328,6 +357,10 @@ fn publish(candidate: Option<(Arc<Publisher>, Worker)>, current: &mut Option<Wor
         old.valid.store(false, Release)
     }
     *active = publisher;
+    let limit = active.as_ref().map_or(0, |p| {
+        p.cfg.queue_capacity.min(p.cfg.queue_max_bytes / SLOT) * SLOT
+    });
+    M.capacity_bytes.store(limit as u64, Relaxed);
     ENABLED.store(active.is_some(), Release);
     drop(active);
     if let Some(old) = std::mem::replace(current, worker) {

@@ -222,6 +222,9 @@ def main():
         assert probe(client) == expected
         m = metrics()
         assert m["retained"] == m["bytes"] == 0
+        assert m["capacity_bytes"] == 0 and m["dequeued"] == m["admitted"]
+        assert m["hook_ns"] > 0 and m["export_ns"] > 0 and m["queue_delay_ns"] > 0
+        assert m["wire_bytes"] > 0 and m["connections"] >= 3 and m["connect_errors"] >= 3
         assert m["attempted"] == sum(m[k] for k in
             ("admitted", "invalid", "quota", "busy", "oversize", "filtered")), m
         assert m["admitted"] == sum(m[k] for k in

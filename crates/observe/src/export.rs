@@ -115,7 +115,9 @@ impl Sink {
             if Instant::now() < self.retry {
                 return Outcome::Unavailable;
             }
-            match self.open(h) {
+            let opened = self.open(h);
+            crate::service::connection_attempt(opened.is_ok());
+            match opened {
                 Ok(link) => self.link = Some(link),
                 Err(_) => {
                     self.backoff();

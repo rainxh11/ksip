@@ -2,6 +2,7 @@
 import base64
 import json
 import os
+import signal
 from pathlib import Path
 import socket
 import subprocess
@@ -125,6 +126,7 @@ node_id="{node}"
                     "/generations/deny.wasm"]
 
         def check(*args):
+            args_process, udp_port, pbx = args[2], args[4], args[6]
             reload_wire.legacy_scenario(*args)
             result = query(prom + "query?query=ksip_hep_sent")["data"]["result"]
             assert result and int(result[0]["value"][1]) > 0
@@ -162,6 +164,32 @@ sys.exit(1)
                     continue
                 raise AssertionError("unexpected trace lookup grant")
             print("PASS protected operator lookup, node scope and URL encoding")
+            for panel in dashboard["dashboard"]["panels"]:
+                for target in panel["targets"]:
+                    results = query(prom + "query?" + urlencode({"query": target["expr"]}))
+                    assert results["data"]["result"], panel["title"]
+            print("PASS all six Grafana time series returned samples")
+            # Force capture loss after the nominal checks without touching
+            # routing configuration. A 256-byte cap rejects the sanitized frame.
+            cfg.write_text(cfg.read_text().replace('transport="udp"',
+                           'transport="udp"\nudp_max_datagram_bytes=256'))
+            args_process.send_signal(signal.SIGUSR2)
+            def counter(name):
+                rows = query(prom + "query?query=ksip_hep_" + name)["data"]["result"]
+                return rows and int(rows[0]["value"][1])
+            eventually(lambda: counter("reloads"))
+            request = gate.pbx_invite(udp_port, "overlimit@parking.invalid", "z9hG4bK-alert")
+            pbx.sendto(request.encode(), (gate.HOST, udp_port))
+            gate.recv_pbx(pbx, gate.status_for(180, "INVITE", "overlimit@parking.invalid"))
+            pbx.sendto(gate.pbx_cancel(request).encode(), (gate.HOST, udp_port))
+            gate.recv_pbx(pbx, gate.status_for(200, "CANCEL", "overlimit@parking.invalid"))
+            final, peer = gate.recv_pbx(pbx, gate.status_for(487, "INVITE", "overlimit@parking.invalid"))
+            pbx.sendto(gate.pbx_non2xx_ack(request, final).encode(), peer)
+            eventually(lambda: counter("oversize"))
+            eventually(lambda: any(a["labels"].get("alertname") == "KSIPObservationLoss"
+                                   and a["state"] == "firing"
+                                   for a in query(prom + "alerts")["data"]["alerts"]), 30)
+            print("PASS induced HEP loss fired the alert while CANCEL and ACK succeeded")
 
         try:
             reload_wire.main(scenario=check, telemetry_lab=True)

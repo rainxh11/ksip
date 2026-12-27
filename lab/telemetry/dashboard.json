@@ -67,7 +67,13 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "rate({__name__=~\"ksip_hep_(unavailable|uncertain|quota|expired|revoked|invalid|busy|oversize)\"}[1m])"
+          "expr": "rate(ksip_hep_unavailable[1m]) + rate(ksip_hep_quota[1m]) + rate(ksip_hep_expired[1m]) + rate(ksip_hep_revoked[1m]) + rate(ksip_hep_invalid[1m]) + rate(ksip_hep_busy[1m]) + rate(ksip_hep_oversize[1m])",
+          "legendFormat": "Dropped"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(ksip_hep_uncertain[1m])",
+          "legendFormat": "Uncertain"
         }
       ]
     },
@@ -88,7 +94,13 @@
       "targets": [
         {
           "refId": "A",
-          "expr": "rate({__name__=~\"ksip_otel_(accepted|dropped)\"}[1m])"
+          "expr": "rate(ksip_otel_accepted[1m])",
+          "legendFormat": "Accepted"
+        },
+        {
+          "refId": "B",
+          "expr": "rate(ksip_otel_dropped[1m])",
+          "legendFormat": "Dropped"
         }
       ]
     }
