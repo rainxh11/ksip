@@ -1,9 +1,7 @@
 """Run the shared two-tenant wire scenario against isolated Kamailio."""
 import hashlib
-import hmac
 import os
 from pathlib import Path
-import re
 import secrets
 import socket
 import subprocess
@@ -29,7 +27,7 @@ class Http(probe.Introspection):
         assert set(body) == {'user'} and user in ('m-alice.blue', 'm-bob.green')
         digest = lambda value: hashlib.sha256(value.encode()).hexdigest()
         cnonce = secrets.token_hex(16)
-        ha1 = digest(f'{user}:pbx.invalid:{sip.PASSWORD}')
+        ha1 = digest(f'{user}:pbx.invalid:{probe.PASSWORDS[user]}')
         ha2 = digest('REGISTER:sip:local.sip')
         response = digest(f'{ha1}:synthetic-nonce:00000001:{cnonce}:auth:{ha2}')
         data = (f'Digest username="{user}", realm="pbx.invalid", nonce="synthetic-nonce", '
@@ -61,14 +59,13 @@ def main():
             cfg.write_text(config)
             check = subprocess.run(['kamailio', '-c', '-f', str(cfg)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
             if check.returncode:
-                raise AssertionError('invalid configuration: ' + check.stdout.decode(errors='replace'))
+                raise AssertionError('invalid tenant configuration')
             with (root / 'server.log').open('w+b') as log:
                 server = subprocess.Popen(['kamailio', '-DD', '-E', '-m', '32', '-M', '8', '-f', str(cfg)], stdout=log, stderr=log, start_new_session=True)
                 deadline = time.monotonic() + 5
                 while True:
                     if server.poll() is not None:
-                        log.seek(0)
-                        raise AssertionError('server exited: ' + log.read().decode(errors='replace')[-4000:])
+                        raise AssertionError('reference exited during startup')
                     try:
                         clients.append(sip.Ws(5080))
                         break
@@ -84,37 +81,27 @@ def main():
                 print('PASS cross-identity registration denied', flush=True)
                 for client, (token, (user, _, _)) in zip(clients, entries):
                     client.send(probe.registration(user, token))
-                first_users = set()
-                for _ in entries:
+                # Either retry can arrive before the other initial REGISTER.
+                pending, confirmed = {}, set()
+                for _ in range(2 * len(entries)):
                     raw, peer = sip.recv_register(pbx)
-                    first = raw.decode()
-                    assert not sip.fields(first, 'Authorization') and not sip.fields(first, 'X-authorization-jwt')
-                    contact = sip.fields(first, 'Contact')
-                    assert len(contact) == 1
-                    matches = [f'{user}.{tenant}' for user, _, tenant in probe.IDENTITIES if f'sip:{user}.{tenant}@' in contact[0]]
-                    assert len(matches) == 1 and matches[0] not in first_users
-                    first_users.add(matches[0])
-                    pbx.sendto(sip.pbx_reply(first, 401, 'WWW-Authenticate: Digest realm="pbx.invalid", nonce="synthetic-nonce", algorithm=SHA-256, qop="auth"\r\n'), peer)
-                retry_users = set()
-                for _ in entries:
-                    raw, peer = sip.recv_register(pbx)
-                    retry = raw.decode()
-                    auth = sip.fields(retry, 'Authorization')
-                    assert len(auth) == 1 and not sip.fields(retry, 'X-authorization-jwt')
-                    contact = sip.fields(retry, 'Contact')
-                    assert len(contact) == 1
-                    matches = [user for user in first_users if f'sip:{user}@' in contact[0]]
-                    assert len(matches) == 1 and matches[0] not in retry_users
-                    user = matches[0]
-                    retry_users.add(user)
-                    match = re.fullmatch(r'Digest username="([^"]+)", realm="pbx.invalid", nonce="synthetic-nonce", uri="sip:local.sip", response="([0-9a-f]{64})", algorithm=SHA-256, qop=auth, nc=00000001, cnonce="([0-9a-f]{32})"', auth[0])
-                    assert match and match[1] == user
-                    digest = lambda value: hashlib.sha256(value.encode()).hexdigest()
-                    ha1 = digest(f'{user}:pbx.invalid:{sip.PASSWORD}')
-                    ha2 = digest('REGISTER:sip:local.sip')
-                    expected = digest(f'{ha1}:synthetic-nonce:00000001:{match[3]}:auth:{ha2}')
-                    assert hmac.compare_digest(match[2], expected)
-                    pbx.sendto(sip.pbx_reply(retry, 200, 'Expires: 60\r\nContact: ' + contact[0].replace('expires=60', 'expires=59') + '\r\n'), peer)
+                    message = raw.decode()
+                    assert not sip.fields(message, 'X-authorization-jwt')
+                    contact, = sip.fields(message, 'Contact')
+                    user, = [name for name in probe.PASSWORDS if f'sip:{name}@' in contact]
+                    auth = sip.fields(message, 'Authorization')
+                    if not auth:
+                        assert user not in pending
+                        pending[user] = message
+                        challenge = 'WWW-Authenticate: Digest realm="pbx.invalid", nonce="synthetic-nonce", algorithm=SHA-256, qop="auth"\r\n'
+                        pbx.sendto(sip.pbx_reply(message, 401, challenge), peer)
+                    else:
+                        assert len(auth) == 1 and user in pending and user not in confirmed
+                        probe.verify_retry(pending[user], message, user, "synthetic-nonce")
+                        confirmed.add(user)
+                        extra = 'Expires: 60\r\nContact: ' + contact.replace('expires=60', 'expires=59') + '\r\n'
+                        pbx.sendto(sip.pbx_reply(message, 200, extra), peer)
+                assert confirmed == set(probe.PASSWORDS)
                 for client in clients:
                     assert client.recv().startswith('SIP/2.0 200 ')
                 print('PASS simultaneous tenant registrations', flush=True)
