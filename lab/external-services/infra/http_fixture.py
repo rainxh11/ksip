@@ -22,8 +22,11 @@ token = "" if denied else Path("/http/token").read_text().strip()
 
 
 class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
     def setup(self):
         self.request.settimeout(4)
+        self.counted = False
         super().setup()
 
     def log_message(self, *_):
@@ -66,6 +69,10 @@ class Handler(BaseHTTPRequestHandler):
         if self.server.server_port == 9090:
             return self.control(path)
         with lock:
+            # Ignore readiness probes, failed handshakes and control traffic.
+            if not self.counted:
+                counts["connections"] += 1
+                self.counted = True
             counts["requests"] += 1
         if denied:
             return self.reply(403)

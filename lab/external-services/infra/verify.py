@@ -33,6 +33,14 @@ def counters(server=host):
 
 for server in (host, "denied.internal"):
     assert request("/reset", "POST", target=server, port=9090)[0] == 204
+shared = HTTPConnection(host, 8080, timeout=2)
+for _ in range(3):
+    shared.request("GET", "/allow")
+    reply = shared.getresponse()
+    assert reply.version == 11 and reply.read() == b"allow"
+shared.close()
+assert counters()["connections"] == 1 and counters()["requests"] == 3
+print("PASS three HTTP/1.1 requests over one connection")
 assert request("/allow")[:2] == request("/allow", port=8443)[:2] == (200, b"allow")
 try:
     request("/allow", target="172.29.77.10", port=8443)
