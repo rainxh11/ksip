@@ -6,10 +6,10 @@ const server = profile.server;
 
 function verifyRegistrationAndInvite(events: Signal[]) {
   for (const actor of ["alice", "bob", "carol"] as const) {
-    expect(events.some((e) => e.actor === actor && e.direction === "sent" && e.type === "REGISTER" && e.sayloHeaders)).toBe(true);
+    expect(events.some((e) => e.actor === actor && e.direction === "sent" && e.type === "REGISTER" && e.accessHeaders)).toBe(true);
     expect(events.some((e) => e.actor === actor && e.direction === "received" && e.type === "200" && e.cseq === "REGISTER")).toBe(true);
   }
-  const invite = events.findIndex((e) => e.actor === "alice" && e.direction === "sent" && e.type === "INVITE" && e.sayloHeaders);
+  const invite = events.findIndex((e) => e.actor === "alice" && e.direction === "sent" && e.type === "INVITE" && e.accessHeaders);
   const ok = events.findIndex((e, i) => i > invite && e.actor === "alice" && e.direction === "received" && e.type === "200" && e.cseq === "INVITE");
   const ack = events.findIndex((e, i) => i > ok && e.actor === "alice" && e.direction === "sent" && e.type === "ACK");
   expect(invite).toBeGreaterThanOrEqual(0);

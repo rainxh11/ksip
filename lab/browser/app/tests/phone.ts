@@ -2,7 +2,7 @@ import { expect, type Browser, type BrowserContext, type Page, type WebSocket } 
 import { readFileSync, writeFileSync } from "node:fs";
 
 export type Actor = "alice" | "bob" | "carol";
-export type Signal = { actor: Actor; direction: "sent" | "received"; type: string; cseq: string; at: number; replaces?: boolean; sayloHeaders?: boolean; sipfrag?: string; frame?: "text" | "binary"; requiredHeaders?: boolean; lengthMatches?: boolean; fromHostStartsDigit?: boolean; contactHostStartsDigit?: boolean; fromHostContainerLike?: boolean; contactHostContainerLike?: boolean };
+export type Signal = { actor: Actor; direction: "sent" | "received"; type: string; cseq: string; at: number; replaces?: boolean; accessHeaders?: boolean; sipfrag?: string; frame?: "text" | "binary"; requiredHeaders?: boolean; lengthMatches?: boolean; fromHostStartsDigit?: boolean; contactHostStartsDigit?: boolean; fromHostContainerLike?: boolean; contactHostContainerLike?: boolean };
 export type AccessProfile = { server: string; domain: string; environment: string; identities: Record<Actor, { user: string; dial: string; password: string; token: string }> };
 export function accessProfile(): AccessProfile {
   const profile = JSON.parse(readFileSync("/run/access-profile/profile.json", "utf8")) as AccessProfile;
@@ -42,7 +42,7 @@ function recordSocket(actor: Actor, socket: WebSocket, events: Signal[]) {
         if (fromHost) [entry.fromHostStartsDigit, entry.fromHostContainerLike] = fromHost;
         if (contactHost) [entry.contactHostStartsDigit, entry.contactHostContainerLike] = contactHost;
       }
-      if (direction === "sent" && (request?.[1] === "REGISTER" || request?.[1] === "INVITE")) entry.sayloHeaders = /^X-authorization-jwt:\s*[^\r\n]+/im.test(packet) && /^X-environment:\s*[^\r\n]+/im.test(packet);
+      if (direction === "sent" && (request?.[1] === "REGISTER" || request?.[1] === "INVITE")) entry.accessHeaders = /^X-authorization-jwt:\s*[^\r\n]+/im.test(packet) && /^X-environment:\s*[^\r\n]+/im.test(packet);
       if (request?.[1] === "REFER") entry.replaces = /^Refer-To:.*(?:\?|%3f)Replaces=/im.test(packet);
       if (request?.[1] === "NOTIFY") entry.sipfrag = /\r\n\r\nSIP\/2\.0\s+(\d{3})/i.exec(packet)?.[1];
       events.push(entry);

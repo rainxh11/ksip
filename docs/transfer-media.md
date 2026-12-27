@@ -1,6 +1,6 @@
 # Android transfer media acceptance
 
-Use the private copied Saylo suite with both transfer scenarios. The phone
+Use the private test suite with both transfer scenarios. The phone
 hands its call to two SIP.js peers on the deployed KSIP access edge. Keep
 phone logs, credentials and host changes in the ignored test copy. These
 commands consume a read-only log in the Linux Docker development image.

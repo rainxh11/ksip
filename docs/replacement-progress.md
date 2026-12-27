@@ -18,7 +18,7 @@ P5 specialist services require a deployment-specific review before inclusion.
 | P2 access | 100% | 100% | WS and WSS flow transport, revisioned bindings, authenticated registration and NAT, persistent state and disconnect recovery |
 | P3 deferred calls | 100% | 100% | Wait index, committed registration to late branch, push and cancellation, reload and failure races |
 | P4 operations | 100% | 100% | Cluster ownership, cross-node reconciliation, durable outbox, rolling upgrades and recovery |
-| Saylo | 100% | 100% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
+| Private deployment | 100% | 100% | Fresh backend and provisioning, browser and foreground calls, wake and decline, both transfers and teardown |
 | **Total** | **100%** | **100%** | **32 source groups, 32 integrated groups** |
 
 [Strict replay](#early-cancel-migration-acceptance) remains **3/4 (75%), exit 1**.
@@ -252,7 +252,7 @@ bindings isolated from synthetic devices. The private PowerShell runner
 uses the Android test mutex and sends credentials via stdin. It starts
 three Chromium SIP.js peers inside Linux Docker and uses loopback tunnels
 to the isolated VPS services. The caller and both devices authenticate
-against the real Saylo identity service. A and B share one mobile AoR
+against the real private identity service. A and B share one mobile AoR
 and have distinct device identities and WebSocket flows.
 
 Run the private `Run.ps1 -SshTarget <lab> -Case <case>` sequentially.
@@ -332,7 +332,7 @@ integration before the full unified runner contract can be claimed.
 
 ### Headless Android bridge measurements
 
-On 2026-12-26 the orchestrator ran the private Saylo PowerShell wrapper
+On 2026-12-26 the orchestrator ran the private PowerShell wrapper
 `Invoke-KsipCalls.ps1 -Scenario all` with the bound headless emulator and
 the existing isolated VPS access edge. The image matched `ksip:ack-85625ff`.
 Terra 6.1 implemented the browser monitor and negative audit cases. Sol 6.1
@@ -407,20 +407,20 @@ review found no safe disposable resources and reclaimed zero bytes.
 Before the bridge instrumentation, the private Android call test and C#
 forwarding sources matched the upstream checkout. The six phone scenarios
 still do not assert simultaneous sibling wake or a second late registration.
-The isolated profile did not redeploy the private Saylo edge.
+The isolated profile did not redeploy the private edge.
 
-### Saylo browser forwarding and server DND
+### Private deployment browser forwarding and server DND
 
-On 2026-12-26 Terra 6.1 audited the private Saylo test copy and provisioning
+On 2026-12-26 Terra 6.1 audited the private test copy and provisioning
 API. The orchestrator adapted the copied SIP.js browser peers and exercised
 the five behaviors in `CallForwardingTests.cs` through the deployed
-`ksip:ack-85625ff` access service, Asterisk and the Saylo AGI. The browser
+`ksip:ack-85625ff` access service, Asterisk and the private AGI. The browser
 runner used Linux Docker, the existing test tenant and authorized loopback
 tunnels to the VPS. The access image digest matched the running container.
 The direct registrar profile and its local test release stayed separate.
 
 Run `Invoke-Forwarding.ps1 -SshTarget $target -Scenario $case` from the
-ignored Saylo copy as described in its private `FORWARDING.md`. The browser
+ignored private copy as described in its private `FORWARDING.md`. The browser
 captures log methods, directions and status codes. The tests require one
 initial delivery on each intended leg, real decoded audio on both ends of
 answered calls and both BYE responses. All of the following commands exited
@@ -465,7 +465,7 @@ The ten final logs contain 52 successful REGISTER responses across
 The final check found the original five PBX contacts, zero channels,
 zero calls and zero edge restarts. The three test-only forwards were closed.
 
-These were SIP.js calls over WS with production Saylo services in a test
+These were SIP.js calls over WS with production private services in a test
 deployment. The scenarios use a browser for the mobile account's desktop
 identity. They grant no credit for xUnit execution, private WSS, phone
 media, multi-device wake or fresh Android testing of this deployment.
@@ -532,7 +532,7 @@ The seven prior `lab/media-fork/run.sh` scenarios also exited 0 on the
 same release. Baseline, early, early-loser, overlap, late-200, caller-cancel
 and cancel-timeout each ran on a fresh internal network. The timeout
 case returned exactly one 408 at 32.008 seconds and released both relays.
-The local tests did not redeploy Saylo or requalify its phone clients.
+The local tests did not redeploy the private deployment or requalify its phone clients.
 
 ### Two-backend reliable provisional responses
 
@@ -567,7 +567,7 @@ both sockets. No routing or capture data was changed for this correction.
 | `KSIP_PRACK_FORK_SERVER_IMAGE=ksip:prack-fork-856433c KSIP_PRACK_FORK_WINNER=A sh lab/prack-fork/run.sh` and repeat with B | Both exit 0. Three caller checks and the independent capture audit passed per run. Both reliable 180 responses received matching PRACKs before answer. Sibling CANCEL/200/487/ACK and winner ACK/BYE/200 completed with both PBXs idle. Each audit rejected swapped files, opposite winner, truncation and a modified RAck INVITE CSeq on disposable copies, exit 1 each. |
 | [Release replay](../lab/reference/README.md) with the same release and proxy component | 61 validators, both probes, both reconstructions and after-ringing comparison passed. The strict comparison and runner exited 1 with the known early-CANCEL 180 difference only, 0.241 ms on KSIP. Cleanup exited 0. |
 
-The stock policy, guest ABI and deployed Saylo edge are unchanged.
+The stock policy, guest ABI and private edge are unchanged.
 This extends plain UDP signaling. It does not establish reliable
 provisional support on access flows, streams, or the RTPengine profile.
 This result predates [approval of the early-CANCEL difference](adr/early-cancel.md).
@@ -606,7 +606,7 @@ The corrected XML keeps a distinct ACK branch on the wire.
 
 These signaling checks exclude RTP quality, WS and TLS PRACK, forking
 and early SDP negotiation through RTPengine. No change was deployed
-to Saylo. The tests extend the existing UDP group and do not resolve
+to the private deployment. The tests extend the existing UDP group and do not resolve
 the strict reference difference.
 
 The [isolated Forge profiles](#lost-confirmation-of-a-successful-relay-delete)
@@ -697,7 +697,7 @@ calls completed BYE and cleanup. The lab verified zero remaining sessions.
 This protects relay ownership in one fixed UDP profile. SIP transaction
 and dialog recovery, automatic orphan expiry, loss of the full store
 and distributed failover remain outside this evidence. The local release
-was not deployed to the Saylo edge. Strict reference replay remains 3/4.
+was not deployed to the private edge. Strict reference replay remains 3/4.
 
 ### Signed routing reload on a live media dialog
 
@@ -737,7 +737,7 @@ after the original INVITE retention window. Capture checks found all four
 RTP legs on unchanged ports across seven phases. Generation 1 retired
 after BYE and relay cleanup. The separate controlled UDP test covers
 unconfirmed deletes. The real signed reload run used a responsive relay.
-This is a local fixed UDP release. The Saylo deployment and strict
+This is a local fixed UDP release. the private deployment and strict
 early-CANCEL comparison remain unchanged.
 
 ### Lost confirmation of a successful relay delete
@@ -816,7 +816,7 @@ forge test --locked --offline -p ksip -p ksip-ws-edge --all-features -- \
 
 The launcher now defaults to the verified release in `40a9ec8`.
 The orchestrator repeated the eight real NG checks with no environment
-overrides, exit 0. This local media profile is independent of the Saylo
+overrides, exit 0. This local media profile is independent of the private deployment
 access deployment. The VPS remains on the separately verified ACK image.
 
 ### Media session expiry and lost control replies
@@ -856,7 +856,7 @@ unit tests separately exercise queue refusal, an already waiting
 delete, and uncertainty during cleanup. An unanswered delete remains
 reserved in the bounded in-memory journal. The fixture's independent
 query does not clear that reservation. No crash recovery or automatic
-reconciliation credit is granted. The Saylo access deployment and the
+reconciliation credit is granted. the private access deployment and the
 strict early-CANCEL comparison are unchanged.
 
 ### ACK routing and rejected media refreshes
@@ -907,7 +907,7 @@ CANCEL. Kamailio 6.0.1 suppressed it. Both sides returned 200 for
 CANCEL and 487 for INVITE. The isolated diagnosis exited 0. The
 comparison, inputs and acceptance threshold are unchanged.
 
-### Saylo on the ACK release
+### Private deployment on the ACK release
 
 The orchestrator checked the test PBX was idle, verified the uploaded
 image digest and saved the previous policy. Only the KSIP edge was
@@ -985,7 +985,7 @@ four calls processed and zero active calls or channels.
 This lab uses direct media and sequential calls. Arbitrary proxy
 chains, transport migration, new connections to outbound-only route
 identities and general URI equivalence remain outside its evidence.
-The private Saylo deployment and strict early-CANCEL replay are
+The private deployment and strict early-CANCEL replay are
 unchanged. The 32-group score does not increase for additional
 checks inside already accepted groups.
 
@@ -1020,7 +1020,7 @@ The wire checks cross the former five-second limit. Rust tests use
 shorter intervals to check idle expiry. The configured clean idle
 budget is 300 seconds. This profile uses a fixed trusted peer and
 explicit synthetic Route. General mixed-transport route sets and
-closed-dialog recovery remain open. The private Saylo deployment
+closed-dialog recovery remain open. The private deployment
 and the early-CANCEL reference comparison are unchanged.
 
 ### WebSocket close replies and transfer evidence
@@ -1061,7 +1061,7 @@ run with exit 2. It checks method, direction, CSeq and order. It cannot
 recover dialog IDs, hold SDP or NOTIFY bodies from this log format.
 
 The orchestrator verified the archive checksum, the old and new image IDs
-and idle Asterisk before rolling the Saylo edge alone. The running lab
+and idle Asterisk before rolling the private edge alone. The running lab
 image ID is `sha256:b6713042252662bf2cd417fcf590362c67147b31a4663afb2c8234b423a8193b`.
 The current and rollback policies matched. All 404 journal entries present
 before the switch were retained. The previous release is
@@ -1138,13 +1138,13 @@ final in accordance with [RFC 3261 section 16.7, step 5](https://www.rfc-editor.
 Both callers received 200 for CANCEL and 487 for INVITE. The project
 owner subsequently [approved this precise difference](adr/early-cancel.md).
 
-### Saylo on the redirect release
+### Private deployment on the redirect release
 
 The orchestrator verified the transferred image digest and idle Asterisk
 before replacing only the private lab edge. The rollback image is
 `ksip:unavailable-9cbde41`. The existing policy and its backup matched.
 All 386 pre-existing journal entries survived the switch. No redirect
-grant was enabled on the Saylo access profile.
+grant was enabled on the private access profile.
 
 The first headless run exited 1 after browser audio, both transfers,
 two matched REFER/202 exchanges and three audio and mute checks passed.
@@ -1158,7 +1158,7 @@ Sol traced the secondary exception in the ignored client copy to
 `UA.stop()` calling asynchronous session termination after the transport
 had already disposed of the INVITE transaction. The connection failure
 preceded the attempted rejection. These observations do not identify
-which endpoint caused the disconnect. The source Saylo checkout and
+which endpoint caused the disconnect. The source private checkout and
 the mobile client were left unchanged.
 
 The orchestrator confirmed the runner had stopped and Asterisk was idle,
@@ -1223,7 +1223,7 @@ reported zero in all nine resource counters after churn.
 
 The orchestrator checked the image digest and idle Asterisk, preserved
 `ksip:history-6e86f04` and the matching policy, and recreated only
-the Saylo edge. All 363 existing journal IDs reopened at the same limit.
+the private edge. All 363 existing journal IDs reopened at the same limit.
 The attended-transfer trace shows the handset sending a 403 to an
 UPDATE between 180 and 200 on the consultation leg. It sent another
 403 to an incoming BYE after initiating two local BYEs. Both outgoing
@@ -1391,7 +1391,7 @@ sizes, integrated the group cache and added real peer and SIPp checks in
 | Existing wire suites with this binary and the access policy | Exit 0, 10 live forks, 10 late forks and 9 push cases. The UDP cancellation deadline script observed one 408 at 32.009 s, then ACK and late 487. |
 | [SIPp differential](../lab/reference/README.md) | Validator fixtures 23/23, Kamailio 6.0.1 and KSIP probes 5/5 each. CANCEL reconstruction and the provisional check passed with a 0.224 ms maximum relay delay. The strict comparison exited 1. Only KSIP relayed the 180 between CANCEL 200 and INVITE 487, leaving 3/4 matches. |
 
-The orchestrator verified idle Asterisk, switched only the Saylo edge and
+The orchestrator verified idle Asterisk, switched only the private edge and
 preserved `ksip:slots-d508e2b` and the identical policy for rollback.
 The unchanged private `Invoke-KsipCalls.ps1 -Scenario all` exited 0.
 Browser audio, all six headless Android cases and five bidirectional
@@ -1429,7 +1429,7 @@ in `fa8cd1e`. The orchestrator added checks and the
 | [Reference comparison](../lab/reference/README.md) | Both probes, transaction reconstruction and provisional checks exited 0. Maximum 180 relay delay was 0.228 ms. Strict comparison exited 1 with the same early-CANCEL 180 difference, 3/4 traces matching. |
 
 After checking that Asterisk was idle, the orchestrator switched only
-the Saylo edge to `ksip:slots-d508e2b`. The active and rollback policy
+the private edge to `ksip:slots-d508e2b`. The active and rollback policy
 hashes matched the previous release below. Keep `ksip:wake-4e05a8b`.
 The first private `Invoke-KsipCalls.ps1 -Scenario all` exited 1.
 Browser audio, unattended and attended transfer and push rejection
@@ -1478,7 +1478,7 @@ in `83fab57` and `b4e6939`. See the [outcome contract](adr/upstream-access.md#pu
 | `KSIP_SERVICES_IMAGE=ksip:wake-4e05a8b sh lab/services/run.sh` | Exit 0, twelve probe checks including REST and read-only PostgreSQL and MariaDB. Writes were denied. Database outages returned 503. Recovery passed. |
 | [SIPp reference lab](../lab/reference/README.md) | Validator fixtures 23/23, both probes 5/5 and both CANCEL reconstruction checks exited 0. Provisional forwarding passed at 0.290 ms maximum delay. Strict comparison exited 1, 3/4 matches. Only KSIP relayed the 180 between CANCEL 200 and INVITE 487. The [transaction decision](adr/transaction.md#downstream-cancellation-lifetime) still applies. |
 
-The orchestrator checked idle Asterisk before switching the Saylo edge.
+The orchestrator checked idle Asterisk before switching the private edge.
 Keep `ksip:eligible-ecb7735` for rollback. The deployed and rollback
 policy SHA-256 was `9d1a1a8c1e59a5c04d49aa7e9fd4ab127064dbb6337137403e202b4db41517ad`.
 The ignored private `Invoke-KsipCalls.ps1 -Scenario all` exited 0.
@@ -1516,7 +1516,7 @@ added Wasmtime and reload checks in `2eb42b3` and `c628ad4`.
 | SIPp reference lab, Kamailio 6.0.1 and KSIP | Both probes passed 5/5 and both CANCEL reconstruction checks exited 0. The provisional check passed with a maximum 0.216 ms delay. The strict comparison exited 1, matching 3/4. Only KSIP relayed the downstream 180 between CANCEL 200 and INVITE 487. See the [transaction decision](adr/transaction.md#downstream-cancellation-lifetime). |
 
 The orchestrator verified idle Asterisk, refreshed the private credentials
-and switched only the Saylo edge to the live image and guest
+and switched only the private edge to the live image and guest
 `9d1a1a8c1e59a5c04d49aa7e9fd4ab127064dbb6337137403e202b4db41517ad`.
 Rollback requires `ksip:offline-baf136b` and its matching component.
 The first private `Invoke-KsipCalls.ps1 -Scenario all` run exited 1.
@@ -1599,7 +1599,7 @@ The orchestrator repeated the workspace quality commands above, exit 0
 with 677 ordinary tests. `docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:eligible-ecb7735 .`
 exited 0. The extracted non-root Alpine binary passed 10/10 device cases
 with each of two policies, 10/10 live fork cases, 10/10 late fork cases
-and 16/16 typed policy checks, all exit 0. The isolated Saylo lab
+and 16/16 typed policy checks, all exit 0. The isolated private lab
 verified the archive digest, zero Asterisk channels and the matching
 access policy before replacing the KSIP edge only. The deployed image
 `sha256:6a03762903f7db06ced07cfd1abf0e0c6293438fcf2c38fc937299b992ac9f1e`
@@ -1653,7 +1653,7 @@ describes why a gateway and the proxy can still disagree.
 | [Reference comparison](../lab/reference/README.md) with the packaged image and the existing proxy guest | 23 fixture tests passed. Kamailio and KSIP each passed 5/5, exit 0. Both CANCEL reconstruction checks passed. The first provisional check received an incorrectly expanded path, exit 1. With the literal `/artifacts/ksip` it passed on the same captures, maximum delay 0.214 ms. Strict comparison exited 1, 3/4 matched. Only KSIP forwarded 180 after CANCEL 200 and before INVITE 487. |
 
 The orchestrator verified zero active channels, refreshed credentials
-and replaced only the isolated Saylo edge. The deployed image hash
+and replaced only the isolated private edge. The deployed image hash
 matched the local release. The policy remained
 `8f3e7dc659a2ec8dbc62c7ae36e549c0889a1c3b090b10eb603127c4a9115cee`.
 Rollback uses `ksip:late-a4962e4` with that same component.
@@ -1734,7 +1734,7 @@ and `50d4b9a`.
 | Network-disabled process gates on that executable | `typed_wire.py` passed 16/16. `late_fork_wire.py` passed 9/9 with both synthetic and loopback access authorization. In `5acbbbf` the extended synthetic gate passed 10/10 with an explicit Request-URI check and a third successful device registration that could not create another branch. Each exited 0. Initial fixture issues involved using a refresh to enroll a new handset and comparing the unqualified WS To against the qualified PBX To. Signed downgrade rejection and the old call's pinned decision after a valid upgrade both passed. |
 
 The orchestrator verified the private PBX target and archive hash and
-updated only the idle Saylo edge. The first activation check failed.
+updated only the idle private edge. The first activation check failed.
 The rollback container logged an invalid access credential snapshot.
 After running the lab's existing snapshot refresh script, the earlier
 image started normally. After another refresh the new image also
@@ -1788,7 +1788,7 @@ unchanged.
 | Isolated services Compose lab with the corrected image, prebuilt services guest and the stages of `lab/services/run.sh` | Probe exited 0 with 12 passes. Exercised routes 100–109, real PostgreSQL, MariaDB and REST, denied writes, cancellation, timeout, malformed replies and 503. Both database outage probes failed closed without a completed SELECT. Removed the temporary project and lab volumes. |
 
 The orchestrator verified the image and guest hashes and replaced only
-the idle edge in the private Saylo lab. That release was
+the idle edge in the private lab. That release was
 `ksip:typed-2a99c16`. The rollback image `ksip:typed-5dbc748` uses the
 same guest with SHA-256
 `5a4215e08d3c0d2a907d4606bc9961ec3dec720a77255ae1c498b73a9d8a9f3d`.
@@ -1872,7 +1872,7 @@ These checks address DEF-06 and part of DEF-17 for this single-device
 profile. They do not establish arbitrary fork append or load capacity.
 
 The orchestrator verified the uploaded archive, matched image IDs, checked
-for idle Asterisk channels and updated only the private Saylo edge.
+for idle Asterisk channels and updated only the private edge.
 The `3b81ddd` image remains available for rollback. During attended transfer,
 the phone received a consultation UPDATE after 180 and before the INVITE
 200. It replied 403. The copied Dart client's UPDATE handler requires
@@ -1914,7 +1914,7 @@ No generation limit or retransmission timer changed.
 
 The orchestrator verified the image archive and local and remote image ID
 `sha256:4404331a65cf07604fc3ca9613f8dd51f80b0e7dd8f706bbb1fcade7a0addd8c`,
-retained the prior image for rollback and recreated only the private Saylo
+retained the prior image for rollback and recreated only the private deployment
 edge. The policy remained unchanged. The ignored copy of
 `Invoke-KsipCalls.ps1 -Scenario all` exited 0 against that edge. Browser
 audio, both transfers and foreground and push accept and reject passed
@@ -1964,7 +1964,7 @@ The C# guest, configuration and lab owners delivered `5fec131`, `c51413d`
 and `23c0acf`. The orchestrator integrated the build, Wasmtime restrictions,
 server selection and captures in `976a0a5`, `43af689` and `6445af4`.
 This extends the SDK evidence within the existing groups. It does not change
-the score or the deployed Saylo policy.
+the score or the deployed private policy.
 
 | Linux Docker gate | Observed result |
 |---|---|
@@ -2155,11 +2155,11 @@ fixed-peer UDP calls only. The echo test uses direct media.
   Linux Docker with 0xtlt Forge 0.2.2. 637 standard tests plus 8 component,
   2 relay and 3 RTP tests passed, 650 total.
 
-- Saylo orchestrator, `6895c92`. Local and VPS image IDs matched
+- Deployment orchestrator, `6895c92`. Local and VPS image IDs matched
   `sha256:672aeccc5442cc8de1e3e20c91daac7914ea6698a977ccf241e1fa49395b120e`
   (UID/GID 10001). With zero active PBX channels or calls, refreshed
   the short-lived credential snapshot and recreated only the edge,
-  retaining the previous image for rollback. The ignored Saylo copy ran
+  retaining the previous image for rollback. The ignored private copy ran
   `Invoke-KsipCalls.ps1 -Scenario all` against the VPS with a headless
   Android emulator, exit 0. Browser audio passed. All six Android cases
   passed, covering attended and unattended transfer, wake and foreground
@@ -2273,7 +2273,7 @@ fixed-peer UDP calls only. The echo test uses direct media.
   passed 4 fixture checks and failed closed against an older server.
   Those checks simulated admission. The later live gate above supersedes
   this earlier result for the two-direct-endpoint profile.
-- Saylo orchestrator, `db4dc57`. With zero active PBX calls, replaced
+- Deployment orchestrator, `db4dc57`. With zero active PBX calls, replaced
   only the KSIP edge on the private VPS. The first startup rejected the
   expired credential snapshot. Running the existing refresh helper
   and starting the edge restored service without changing the TTL.
@@ -2340,7 +2340,7 @@ Later checks above supersede earlier limitations only where explicitly tested.
   checking for active calls. This deployment predates the later Via,
   cluster and maintenance changes.
 
-  The ignored Saylo harness ran `Invoke-KsipCalls.ps1 -Scenario all`,
+  The ignored private harness ran `Invoke-KsipCalls.ps1 -Scenario all`,
   exit 0. Browser peers exchanged audio. Headless Android passed 6/6
   covering foreground answer and decline, FCM wake answer and decline,
   and attended and unattended transfers. Both transfers passed audio
@@ -2601,7 +2601,7 @@ Later checks above supersede earlier limitations only where explicitly tested.
   Docker probe through the same tunnel upgraded 48/48 correctly encoded
   requests. In a controlled set of lowercased keys, all 16 with valid
   encoding upgraded and all 16 with invalid padding bits were closed.
-  The upstream Saylo checkout is unchanged. Subsequent Android runs use
+  The upstream private checkout is unchanged. Subsequent Android runs use
   the original case of the key in the ignored copy. Server validation
   remains strict.
 - Accounting owner, `2980fa6` and `22d9335`. Docker Forge
@@ -2733,7 +2733,7 @@ Later results supersede earlier limits only for the same tested profile.
   strict Clippy and all-feature workspace tests exited 0. Of the test cases,
   453 passed and ten were ignored. The non-root Alpine release used the
   browser-edge feature and the real Wasmtime policy component.
-- Private Saylo service and Android runner, `83d3d71`. The full `all` run
+- private service and Android runner, `83d3d71`. The full `all` run
   exited 1 with **five of six** scenarios passing. Foreground accept/reject,
   push accept/reject and unattended transfer passed. Both pushed calls
   started after the activity paused and its idle SIP socket closed.
@@ -2747,7 +2747,7 @@ Later results supersede earlier limits only for the same tested profile.
 - Fixture limits. The ignored Android copy uses the SIP peer extension
   while the initial contact placeholder is visible. The test runner reads
   full accessibility nodes to identify the caller and native controls.
-  The source Saylo repository and media thresholds are unchanged.
+  The source private repository and media thresholds are unchanged.
   The isolated gateway uses a replacement, read-only credential for the
   same Firebase project and service account. The prior key was rejected.
   The credential and captures stay outside Git. KSIP now retains the
@@ -2809,7 +2809,7 @@ Later results supersede earlier limits only for the same tested profile.
   redelivers an uncertain acknowledgment under the same event ID. No
   cross-process broker, durable fencing authority or production CDR sink
   has passed acceptance.
-- Private Saylo edge, `04dbdce`. The orchestrator's Docker Forge workspace
+- private edge, `04dbdce`. The orchestrator's Docker Forge workspace
   gate passed 426 tests, seven ignored. The permanent address now rings a
   unique authenticated foreground phone. The live trace shows 180 and
   matching CANCEL, 487 and ACK on both legs. All six scenarios in the
@@ -2878,7 +2878,7 @@ Later results supersede earlier limits only for the same tested profile.
 - Private browser bridge. The orchestrator deployed a Forge-built, non-root
   Alpine candidate with the `browser-edge` feature and the scoped policy
   fixture. Two SIP.js clients completed REGISTER after the authenticated
-  PBX challenge. A caller-only hangup probe using the Saylo peer harness
+  PBX challenge. A caller-only hangup probe using the private peer harness
   passed decoded audio in both directions and observed ACK on each leg,
   BYE at the target and 200 at the caller. The earlier harness closed both
   peers at once and could mask a missed BYE. Asterisk's target refresh still

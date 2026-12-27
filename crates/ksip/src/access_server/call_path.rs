@@ -2376,7 +2376,7 @@ mod tests {
     }
     #[test]
     fn refresh_contact_is_host_fixed_and_preserves_sdp_and_transaction() {
-        let raw = b"INVITE sip:alice@127.0.0.1:5060 SIP/2.0\r\nVia: SIP/2.0/UDP peer.invalid;branch=z9hG4bK-refresh\r\nFrom: <sip:bob@local.sip>;tag=callee\r\nTo: <sip:alice@local.sip>;tag=caller\r\nCall-ID: one\r\nCSeq: 2 INVITE\r\nContact: <sip:saylo@10.0.0.5:5060>\r\nContent-Length: 3\r\n\r\nsdp";
+        let raw = b"INVITE sip:alice@127.0.0.1:5060 SIP/2.0\r\nVia: SIP/2.0/UDP peer.invalid;branch=z9hG4bK-refresh\r\nFrom: <sip:bob@local.sip>;tag=callee\r\nTo: <sip:alice@local.sip>;tag=caller\r\nCall-ID: one\r\nCSeq: 2 INVITE\r\nContact: <sip:alice@10.0.0.5:5060>\r\nContent-Length: 3\r\n\r\nsdp";
         let original = parse(raw).unwrap();
         let mapped = rewrite_contact(&original, "sip:alice@127.0.0.1:5060").unwrap();
         assert_eq!(

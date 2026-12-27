@@ -283,13 +283,13 @@ inspection recovered 0 bytes.
 The browser suite used synthetic users from one tenant. Separate gates remain
 for the second tenant, physical phones and push delivery, presence and feature
 events, dispatcher failover, DMQ and full migration. The independent browser
-lab does not exercise the Saylo web application.
+lab does not exercise the private web application.
 
 ## Production migration
 
 **Production cutover is open.** The earlier 100% was the score for 32
 selected groups of laboratory checks across multiple releases. It did
-not measure the complete module catalog, every Saylo route or a single
+not measure the complete module catalog, every private route or a single
 deployable release. There is no defensible whole-project percentage yet.
 
 ### Routing SDK starters and local npm package, 2026-12-27
@@ -356,23 +356,23 @@ An intermediate network-disabled run failed the media crash test's
 private-interface lookup. The complete rerun passed on a Docker bridge.
 The SIP wire tests ran with networking disabled.
 
-`docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:saylo-csharp .`
+`docker build --build-arg KSIP_FEATURES=browser-edge -t ksip:private-deployment-csharp .`
 and `forge run --locked -p ksip-runtime --bin failure_conformance -- --csharp-access-deferred /out/wire.wasm`
 exited 0. The external guest tests covered 23 access checks, 18 dialog and
 cleanup checks, 10 device scenarios, seven live and six late fork scenarios,
 and four checks against synthetic identity and PBX peers with real MariaDB.
 The external C# project holds the deployment, test selection and local logs.
-The next gate is interoperability with the actual Saylo services and devices.
+The next gate is interoperability with the actual private services and devices.
 No production cutover, media or carrier acceptance is implied.
 
 ### Desk phones deferred until production server access
 
-At the operator's request, resume Saylo `kamailio-events` integration and
+At the operator's request, resume private `kamailio-events` integration and
 physical phone testing when the operator provides the production server.
 These checks remain in the [first-cutover scope](docs/adr/desk-phone-subscriptions.md).
 The deferral leaves the four route families below unaccepted.
 Source credit means the narrow direction and package are implemented
-in KSIP. Acceptance here requires the actual Saylo path on a physical
+in KSIP. Acceptance here requires the actual private path on a physical
 phone. The [synthetic gate](lab/desk-phones/README.md) is separate.
 
 | Desk phone route | Reviewed source | Physical acceptance |
@@ -448,7 +448,7 @@ including 18 tests run separately. All 54 evidence audit tests passed.
 The 19:33 and 20:04 local Docker reviews recovered zero bytes. The
 second review preserved the active suite and shared fixtures.
 
-## Module replacement and Saylo migration
+## Module replacement and private deployment migration
 
 This work is **not ready for a production cutover**. The expanded scope has
 its own ledger in [replacement progress](docs/replacement-progress.md). The
@@ -477,7 +477,7 @@ owners, commands, exit codes and previous failures.
   crossed BYE received 403 during attended teardown. All three local BYEs
   completed with 200. No UPDATE rejection appeared on this run.
 
-- The orchestrator verified [Saylo forwarding and server DND](docs/replacement-progress.md#saylo-browser-forwarding-and-server-dnd)
+- The orchestrator verified [Private deployment forwarding and server DND](docs/replacement-progress.md#private-deployment-browser-forwarding-and-server-dnd)
   on the deployed ACK release. Ten private SIP.js cases passed. The
   mute case verified silence, continued reverse audio and recovery in both
   directions. All ten ended with the original extension settings, no
@@ -498,7 +498,7 @@ owners, commands, exit codes and previous failures.
   900 workspace tests and 18 separate fixture tests. The release repeated
   the same single approved early CANCEL difference across fresh captures.
   The four supplemental checks below apply to this isolated profile only.
-  Saylo still uses its separate access deployment.
+  The private environment still uses a separate access deployment.
 
 | Supplemental area | Source | Acceptance |
 |---|---:|---:|
@@ -516,7 +516,7 @@ owners, commands, exit codes and previous failures.
 - [Reliable early media](docs/replacement-progress.md#reliable-early-media-on-both-fork-branches)
   passed with either RTPengine branch winning. Both calls released all
   relay sessions. All 889 Rust tests passed. This is a local UDP profile
-  with bodyless PRACK. The deployed Saylo edge is unchanged.
+  with bodyless PRACK. The private edge is unchanged.
 
 - Sol 6.1 and the orchestrator verified [two-backend PRACK](docs/replacement-progress.md#two-backend-reliable-provisional-responses)
   on Alpine `ksip:prack-fork-856433c`. All 883 Rust tests passed.
@@ -524,7 +524,7 @@ owners, commands, exit codes and previous failures.
   winner directions passed with independent captures and zero active
   channels. Strict comparison remains 3/4, exit 1. The early-CANCEL
   difference was subsequently approved. These results concern
-  plain UDP signaling, with no changes on the Saylo VPS.
+  plain UDP signaling, with no changes on the private VPS.
 
 - Sol 6.1 and the orchestrator verified [reliable UDP provisional
   responses](docs/replacement-progress.md#reliable-provisional-responses-and-prack)
@@ -535,7 +535,7 @@ owners, commands, exit codes and previous failures.
   [Strict replay](docs/replacement-progress.md#strict-replay-with-reusable-build-inputs)
   reproduced the early-CANCEL 180 difference on both the reused image
   and the fresh build. Each matched 3/4 and exited 1 before approval.
-  No change was deployed to Saylo.
+  No change was deployed to the private deployment.
 
 - Sol 6.1 and the orchestrator verified [durable relay ownership after
   a crash](docs/replacement-progress.md#durable-relay-ownership-after-a-crash)
@@ -570,12 +570,12 @@ owners, commands, exit codes and previous failures.
   The following release added reconciliation for confirmed independent sessions.
   The early-CANCEL comparison remains 3/4.
 
-- The private Saylo test edge runs `ksip:ack-85625ff` as 10001:10001.
+- The private test edge runs `ksip:ack-85625ff` as 10001:10001.
   The previous image `ksip:close-5d7b86d` and its policy are available
   for rollback. Preserve the 65,536-ID journal. On the first run
   the emulator's local push rejection request aborted. The unchanged
   retry passed all six Android cases and both independent audits.
-  The [Saylo evidence](docs/replacement-progress.md#saylo-on-the-ack-release)
+  The [Private deployment evidence](docs/replacement-progress.md#private-deployment-on-the-ack-release)
   records the unexplained abort and a client-side UPDATE 403.
   Asterisk finished with no active calls or channels.
 
@@ -605,7 +605,7 @@ owners, commands, exit codes and previous failures.
   covers a fixed trusted peer and synthetic route. The strict early-CANCEL
   replay still differs on one of four traces.
 
-- The previous Saylo release `ksip:close-5d7b86d` ran as 10001:10001.
+- The previous private release `ksip:close-5d7b86d` ran as 10001:10001.
   It preserved the 65,536-ID journal. This release flushes
   WebSocket Close replies and reports bounded termination categories.
   The orchestrator verified 741 regular and 12 isolated Rust tests,
@@ -615,7 +615,7 @@ owners, commands, exit codes and previous failures.
   unexplained. See [evidence and limitations](docs/replacement-progress.md#websocket-close-replies-and-transfer-evidence).
 - The earlier redirect release kept the access policy unchanged. See the
   [redirect and SIP evidence](docs/replacement-progress.md#bounded-redirection-and-sip-replay)
-  and [both phone runs](docs/replacement-progress.md#saylo-on-the-redirect-release).
+  and [both phone runs](docs/replacement-progress.md#private-deployment-on-the-redirect-release).
   Rust, TinyGo and C# guests each passed all 15 redirect cases. Sol
   verified both cancellation timings. After ringing, both systems matched
   exactly. Before ringing, the reference suppressed the 180 and KSIP
@@ -697,7 +697,7 @@ owners, commands, exit codes and previous failures.
   Two policy builds each passed ten live and nine device cases. Access,
   topology and parking passed 60/60. The services probe passed 12/12.
   Strict comparison matched 3/4. See [evidence and limits](docs/replacement-progress.md#contact-preferences-and-settled-resource-checks).
-- The previous Saylo lab ran `ksip:live-45b7cf4` with live and late two-phone
+- The previous private lab ran `ksip:live-45b7cf4` with live and late two-phone
   authorization enabled. The orchestrator passed 674 ordinary Docker Forge
   tests and 15 separate fixtures. Both guest builds passed eight live
   fork cases, including crossed answers and a three-phone limit. The
@@ -705,7 +705,7 @@ owners, commands, exit codes and previous failures.
   Push rejection timed out. A later run with timing diagnostics passed
   all six cases and five audio and mute checks. Asterisk drained to zero
   calls. The strict SIPp comparator still matches three of four traces.
-- The previous Saylo lab ran `ksip:offline-baf136b` with the unchanged access
+- The previous private lab ran `ksip:offline-baf136b` with the unchanged access
   component. The device owner and orchestrator pinned one offline phone
   by the latest confirmed registration, independent of disconnect order.
   Docker Forge checks passed 669 regular and 14 fixture tests. The
@@ -726,7 +726,7 @@ owners, commands, exit codes and previous failures.
   668 ordinary tests and 14 separate fixtures, 13 forced race cases,
   nine late-fork cases with each of two policy builds, an additional
   three-device limit check and the 16 earlier typed continuation checks.
-  The private Saylo edge ran this image with `ksip:typed-2a99c16`
+  The private edge ran this image with `ksip:typed-2a99c16`
   and the previous guest available for rollback. After credential refresh, the
   unchanged browser audio and six headless Android cases passed. The
   phone still returned 403 to an early UPDATE and logged SignalR errors.
@@ -744,7 +744,7 @@ owners, commands, exit codes and previous failures.
   MariaDB and REST probes passed. Both SIPp suites passed 5/5. Strict
   replay still matches 3/4 traces because KSIP forwards an eligible
   INVITE 180 after CANCEL 200 that the reference suppresses.
-  The previous Saylo release was `ksip:typed-2a99c16`, with
+  The previous private release was `ksip:typed-2a99c16`, with
   `ksip:typed-5dbc748` available for rollback. The first run lacked
   Android inbound audio reports before either transfer. An isolated
   repeat passed browser audio, all six Android cases and five audio
@@ -757,13 +757,13 @@ owners, commands, exit codes and previous failures.
   connects one eligible device without a push. Clean `2a6a655` passed
   670 tests, strict Clippy, format, the Alpine build and 68 release
   wire scenarios. The expanded `b6dbf44` fixture passed 5/5 three times.
-  On that earlier Saylo deployment, browser audio and all six
+  On that earlier private deployment, browser audio and all six
   headless Android scenarios passed. The phone still rejected an early
   UPDATE, and client SignalR errors remain. See the [race evidence](docs/replacement-progress.md#registration-during-offline-admission).
 - The parking owners and orchestrator added a second Wasm policy check
   before delivering a woken mobile call. Clean `3b81ddd` passed format,
   strict Clippy, 669 tests, the Alpine build, 3 Wasmtime classifications
-  and 23 real-process parking scenarios. On that earlier Saylo build,
+  and 23 real-process parking scenarios. On that earlier private build,
   browser audio and all six headless Android cases passed.
   The phone returned 403 to an early UPDATE during attended transfer.
   Both hangups succeeded and Asterisk finished with zero active channels
@@ -778,7 +778,7 @@ owners, commands, exit codes and previous failures.
   include access 22/22, topology 23/23, C# proxy 26/26 and both SIPp
   suites 5/5. Strict comparison remains 3/4, exit 1. The early-CANCEL
   180 was forwarded within 0.212 ms by KSIP and suppressed by Kamailio.
-  The private Saylo VPS was not updated for this run.
+  The private VPS was not updated for this run.
 - The C# SDK now supports a separate opt-in UDP proxy profile. The
   orchestrator verified clean `43af689` with Linux Docker and Forge
   v0.2.2. Formatting, strict Clippy, 662 tests and the multistage
@@ -822,7 +822,7 @@ owners, commands, exit codes and previous failures.
   Identical peer heartbeats now preserve the committed view. Separate
   UDP proxies passed a rolling upgrade and rollback with the same ABI.
   Neither lab transfers live calls to a new owner after a crash.
-- The earlier private Saylo run used the non-root Alpine build of `6895c92`.
+- The earlier private run used the non-root Alpine build of `6895c92`.
   Browser audio and all six headless Android cases passed. Asterisk
   finished with zero calls and channels. During attended transfer,
   both BYEs sent by the phone received 200. The 491 seen on `db4dc57`

@@ -1,11 +1,11 @@
 # First-cutover desk phone subscriptions
 
 On 2026-12-26 the operator included physical SIP phones and their
-subscription routes in the first Saylo cutover. This moves the relevant
+subscription routes in the first private deployment cutover. This moves the relevant
 P5 behaviors into the acceptance requirements for the first deployment.
 Keep the original project plan as design input.
 
-The operator subsequently deferred Saylo `kamailio-events` integration
+The operator subsequently deferred private `kamailio-events` integration
 and physical phone testing until they provide the production server.
 Retain the first-cutover requirements and the synthetic evidence while
 this work is deferred. Physical acceptance remains open.

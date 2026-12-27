@@ -45,5 +45,5 @@ rolling back to the registration-only profile.
 
 This decision excludes Path through another proxy, GRUU, STUN, mixed WS/WSS
 calls, cross-node recovery and upstream PBX routing. It grants no general
-Outbound interoperability or media acceptance. The separate Saylo access
+Outbound interoperability or media acceptance. The separate private access
 deployment keeps its own routing component and configuration.

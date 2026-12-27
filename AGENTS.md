@@ -72,10 +72,12 @@ described by the plan. Never count scaffolding as an accepted feature.
 - Use parallel implementation tasks with explicit interface owners. Limit
   hill climbing to one candidate for a plan behavior. Routine regression
   tests and acceptance runs remain mandatory.
-- Keep the private Saylo copy, local overrides, credentials, captures and
-  generated evidence under .cache/saylo-e2e, excluded from Git and Docker
-  build contexts. Never include that copy in a KSIP source distribution.
-  Run the Saylo backend stack only on the authorized VPS. Use fresh isolated
+- Keep the private deployment copy, local overrides, credentials, captures and
+  generated evidence in its existing .cache/<project>-e2e directory, where
+  <project> is the private deployment's lowercase name. Exclude this directory
+  from Git and Docker build contexts. Never include that copy in a KSIP
+  source distribution.
+  Run the private backend stack only on the authorized VPS. Use fresh isolated
   storage, synthetic accounts and loopback tunnels for test APIs. Windows
-  is permitted for the Saylo PowerShell and headless Android test harness.
+  is permitted for the private PowerShell and headless Android test harness.
   Never treat a Kamailio-backed call as KSIP acceptance.
