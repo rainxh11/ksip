@@ -45,17 +45,50 @@ Only the final SIPp window contributes to throughput and PSS. To check
 audio on both registrations, run the
 [shared trunk trial](../../media/bridge/README.md#two-tenants-on-one-trunk).
 
+### Paired runs at 10 calls per second
+
+All 800 calls completed. The two values in each cell follow the command
+order above. C# ran first in the first pass and last in the second. Each
+pass delivered 100 INVITEs, 100 ACKs and 100 BYEs per router. The rate
+includes the final drain. Peak PSS covers the router process tree alone.
+
+| Router | WS requests/s | Setup p95 (ms) | Peak PSS (MiB) |
+| --- | ---: | ---: | ---: |
+| Kamailio | 29.33 / 29.34 | <4 / 4 | 33.76 / 33.83 |
+| KSIP Rust | 29.31 / 29.31 | 12 / 12 | 22.57 / 22.57 |
+| KSIP Go | 29.30 / 29.32 | 12 / 12 | 22.11 / 21.93 |
+| KSIP C# | 29.20 / 29.21 | 48 / 48 | 33.37 / 33.29 |
+
+SIPp reports setup times in about 4 ms increments. The offered load limits
+the rates here. Rust and Go used about a third less memory than Kamailio
+on this workload. Kamailio answered faster in both passes.
+
 ### Higher load
 
-At 30 calls/s with 512 transaction slots, Kamailio, Rust and Go each
-completed 210 calls. The C# listener did not open during that sweep.
-The harness now renews the short lease during startup using fresh
-PostgreSQL reads. The cause of the startup failure was not confirmed.
-On a separate attempt C# admitted and completed 73 of 210 calls, with
-137 failures and a 2,100 ms setup p95. The run stopped on that failure.
-These attempts do not form a matched set. The
-[single-tenant results](../README.md#kamailio-and-the-three-sdks-after-migration)
-use a different profile.
+The first attempt at 30 calls/s completed 210 calls apiece on Kamailio,
+Rust and Go. The C# listener did not open during that sweep. The harness
+now renews the short lease during startup using fresh PostgreSQL reads.
+The cause of the startup failure was not confirmed. On a separate attempt
+C# completed 73 of 210 calls, with 137 failures and a 2,100 ms setup p95.
+The run stopped on that failure.
+
+After the paired 10 calls/s trials, a fresh sweep completed **840/840**
+calls. Use this command to reproduce the seven-second offer.
+
+```powershell
+./benchmarks/asbc/access/directory/run.ps1 -Integrated -RunId tenants30 -Calls 210 -Rate 30 -TransactionsPerFlow 512
+```
+
+| Router | Calls | WS requests/s | Setup p95 (ms) | Peak PSS (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Kamailio | 210/210 | 87.17 | 4 | 36.80 |
+| KSIP Rust | 210/210 | 87.13 | 12 | 24.11 |
+| KSIP Go | 210/210 | 87.09 | 12 | 23.61 |
+| KSIP C# | 210/210 | 83.78 | 280 | 83.11 |
+
+C# took longer to drain and varied across attempts. A clean retry does
+not establish repeatable capacity. Compare with the separate
+[single-tenant trials](../README.md#kamailio-and-the-three-sdks-after-migration).
 
 ## Trust and lifetime
 

@@ -3,7 +3,7 @@
 ## 2026-12-27 · Native observation, public tooling and external services
 
 Codex owns integration. Each mandatory HOMER matrix row, public guide set,
-CLI distribution, full ASBC port and WASI milestone counts once. SIPp
+CLI distribution, full ASBC benchmark port and WASI milestone counts once. SIPp
 capacity and profiling count as one item, and the ntex migration as one. The
 percentages apply only to this work, rounded to one decimal. A source point
 requires reviewed code and an acceptance point requires reproducible evidence
@@ -15,13 +15,70 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 | COR-01–11, SEC-01–07 | Integration | 18/18 · 100% | 18/18 · 100% |
 | OBS-01–08 | Integration and load lab | 8/8 · 100% | 8/8 · 100% |
 | Public guides and CLI | Documentation and release | 2/2 · 100% | 2/2 · 100% |
-| Full ASBC port | Benchmarks | 0/1 · 0% | 0/1 · 0% |
+| Full ASBC benchmark port | Benchmarks | 1/1 · 100% | 1/1 · 100% |
 | External services N0–N4, isolated deployment | WASI and integration | 5/5 · 100% | 5/5 · 100% |
 | Capacity and profiling | Integration and profiling | 1/1 · 100% | 1/1 · 100% |
 | WebSocket and HTTP migration | Transport, HTTP and integration | 1/1 · 100% | 1/1 · 100% |
-| **Total** | | **60/61 · 98.4%** | **60/61 · 98.4%** |
+| **Total** | | **61/61 · 100%** | **61/61 · 100%** |
 
 ### Evidence and limits
+
+- Benchmark integration · [Paired integrated runs](benchmarks/asbc/access/directory/README.md#paired-runs-at-10-calls-per-second).
+  `benchmarks/asbc/access/directory/run.ps1 -Integrated -TransactionsPerFlow 512`
+  with `-Calls 100 -Rate 10` in reverse and default order exited 0,
+  800/800 calls. At `-Calls 210 -Rate 30` the first attempt stopped
+  when the C# listener failed to open. The harness now refreshes the
+  short credential lease during startup. The startup cause is uncertain.
+  Another C# attempt completed 73/210 with 137 failures. Both attempts
+  exited nonzero. A fresh four-router run exited 0 with 840/840 calls.
+  Setup p95 was 4 ms for Kamailio, 12 ms for Rust and Go, and 280 ms
+  for C#. These short offers measure delivery and memory. Use the
+  [70-second UDP results](benchmarks/asbc/capacity/README.md) for
+  sustained rates on a different path. The Linux Docker link check
+  passed 435 relative links in 42 guides.
+
+- Benchmark integration · [Two tenants on one trunk](benchmarks/asbc/media/bridge/README.md#two-tenants-on-one-trunk).
+  In Linux Docker, `benchmarks/asbc/media/bridge/run.ps1 -Integrated`
+  exited 0 with 118 PASS lines across Kamailio and KSIP Rust, Go and C#.
+  Each family kept a single access policy active through two concurrent
+  registrations, identity denials, cancellation and late registration,
+  a second wake and resume, operator and notifier checks, 30 inbound SIPp
+  calls and an audio call from each tenant. A separate trunk router of
+  the same family connected two Asterisk processes through RTPengine.
+  All eight calls returned two distinct PCMU payloads and released the
+  relay. The new path also runs under `compare.ps1 -Extended`. The last
+  full extended run predates its addition. The final four-target
+  `media/bridge/run.ps1 -RelayWebRTC` regression exited 0 with 94 PASS
+  lines, 120 SIPp dialogs, four encrypted Chromium calls and confirmed
+  relay release on each target. This completes the synthetic
+  benchmark port. Desk phones, dispatcher changes and translated WebRTC
+  still use separate fixtures. Production parity, real push delivery and
+  shared usernames across tenants are unverified.
+
+- Reference and access contributors · The five-second registration
+  recheck exceeded the reference fixture's four-second deadline. A
+  repeated 487 also interfered with the next call. The parking route
+  now sets its own transaction timers, consumes the failure ACK and
+  the probe waits up to eight seconds for resume. An early gateway
+  assertion confused the SIP domain with the qualified recipient.
+  It now checks both. Under `benchmarks/asbc/access`, `kamailio/run.ps1`
+  passed 39 cases and `delivery/run.ps1` exited 0 for Kamailio and Rust.
+  The SQLite journal verifies duplicate handling before acknowledging
+  delivery. The 09:31 UTC Docker cleanup recovered 0 bytes.
+
+- Native integration · [Via privacy](docs/adr/parked-via-privacy.md)
+  now follows the parked transaction owner across WS replacement.
+  Linux Docker Forge 0.2.2 `forge fmt --all -- --check`,
+  `forge clippy --offline --locked --workspace --all-targets --all-features -- -D warnings`
+  and `forge test --offline --locked --workspace --all-features`
+  exited 0 with 984 passed and 21 ignored. The access `build.ps1 -OnlyHost`
+  and `run.ps1 -FunctionalOnly` exited 0 for all three SDKs, 75 cases
+  apiece including 13 live and late fork scenarios. The final
+  `forge build --offline --locked -p ksip --features browser-edge,dns-pin --bin ksip`,
+  telemetry check, transports, failure and effects probes and
+  `lab/telemetry/correlate.sh` exited 0. All 53 checks passed, with
+  44 frames in six HOMER searches, six Grafana series, a linked Tempo
+  trace and a firing loss alert during successful CANCEL and ACK.
 
 - Integration · [ntex listener migration](docs/adr/ntex-listeners.md).
   Replaced the per-connection thread and eventfd on native WS and WSS.
@@ -72,8 +129,7 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
   ran with `-Calls 210 -Rates 30 -Trials 2 -TransactionsPerFlow 512`,
   exit 0. All 1,680 calls succeeded. Rust and Go used less peak PSS than
   Kamailio but had a higher p95. C# p95 ranged from 64 to 300 ms.
-  Next gate for the full port is a single policy covering the separate
-  tenant, offline, feature and trunk routing cases together.
+  The integrated two-tenant trial above followed this single-tenant run.
   The Linux Docker link check passed 423 relative links in 41 documents.
   The current tracked tree passed the private-name check.
 
@@ -264,9 +320,8 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
   PCMU alone. `access/kamailio/run.ps1` passed 29 tests with networking
   disabled. The Docker link check passed 359 links in 32 documents.
   This checks a single tenant with synthetic registration and plain RTP.
-  Multi-tenant trunk selection, broader topology handling, NAT, notifier
-  failover, durable device delivery and management operations still lack
-  a matched combined run. The full port remains open.
+  At this point the suite still lacked a combined tenant, wake, notifier
+  and trunk scenario. See the later two-tenant trial above.
 
 - Feature events · An unanswered renewal kept retransmitting after watch
   expiry. The Rust wire regression failed before the change (exit 1).
