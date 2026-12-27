@@ -84,10 +84,32 @@ pending/success/failure control. Tests never need private source or accounts.
 ## Registration and scope
 
 Both timed fixtures use a trusted loopback registrar that returns 200 after
-token introspection. Timing begins after confirmation. The separate KSIP
-functional suite also checks SHA-256 Digest. The pinned Kamailio package
-failed that challenge in this fixture and a trial with MD5 reused the CSeq.
-Neither retry path contributes to the timed measurements.
+token introspection; timing begins after confirmation. The optional functional
+profile `Router(credentials=callable)` accepts a callable returning the current
+synthetic `m-alice.blue` password as a string, or `None` to deny. It is invoked
+for each valid challenge. Passwords remain in the loopback HTTP helper and are
+not put in the Kamailio config or logs. A single exact SHA-256 `auth` challenge
+for `pbx.invalid` and a 32-character lowercase hexadecimal nonce is supported.
+The helper calculates the Digest response because the pinned Kamailio uac
+module did not handle this SHA-256 challenge. Kamailio sends the retry only to
+the fixed loopback registrar, increments its CSeq and restores the original on
+the WS response. It strips the WS credentials before forwarding, and the
+upstream challenge and authentication headers from replies. A challenged 2xx
+must contain exactly the expected dynamic Contact with an explicit bounded
+expires value; the returned Contact is rewritten for the browser and its
+lifetime bounds the binding. A mismatched Contact is dropped without publishing
+a binding. Missing credentials, invalid challenges and repeated challenges fail
+closed. Direct 200 behavior is unchanged when no challenge is issued.
+
+This is a narrowly formatted lab comparison, not a general Digest implementation:
+it accepts one challenge attempt, no qop negotiation, no proxy challenge and no
+arbitrary target. A dropped malformed success may leave the browser waiting for
+a transaction timeout. The CSeq translation increments each challenged request
+only; it does not track the upstream CSeq high-water mark across subsequent
+requests in the same Call-ID series, so this profile does not establish correct
+refresh sequencing for such a series. It does not test a real PBX, nonce expiry,
+replay resistance, concurrent refreshes or production credential handling.
+This path is not included in the timed measurements.
 
 The fixture supports one synthetic account and a deliberately restricted
 Contact shape, one current binding, up to 60-second registration lifetimes,
@@ -149,3 +171,12 @@ A synchronous one-second HTTP timeout can delay processing and leave the
 effect outcome unknown.
 The mock records received HTTP requests, not actual device notifications. Do not
 use this fixture as an equivalent comparison for the complete KSIP push flow.
+
+## Digest functional checks (2026-12-27)
+
+With the existing `ksip:bench-access-kamailio` image and `--network none`,
+the focused Digest run passed 5 tests (exit 0), covering a verified SHA-256 response, per-challenge
+credential rotation, CSeq translation, header stripping, Contact confirmation,
+an inbound INVITE after confirmation, denied credentials, a second challenge
+and a mismatched Contact. `./benchmarks/asbc/access/kamailio/run.ps1` passed all 27 tests (exit 0)
+in 27.275 seconds. These results are separate from benchmark measurements; this fixture is not KSIP acceptance evidence.

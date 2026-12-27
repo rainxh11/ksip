@@ -6,6 +6,8 @@ is needed by the caller, except the mounted public synthetic helpers/config.
 """
 from contextlib import contextmanager
 import os
+import hashlib
+import re
 from pathlib import Path
 import secrets
 import signal
@@ -72,6 +74,38 @@ def assert_quiet(sock):
 
 class MockHttp(sip.Introspection):
     def do_POST(self):
+        if self.path == "/digest":
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 128:
+                self.send_error(400)
+                return
+            body = parse_qs(self.rfile.read(size).decode(), strict_parsing=True)
+            nonce = body.get("nonce", [""])[0]
+            if set(body) != {"nonce"} or not re.fullmatch(r"[0-9a-f]{32}", nonce):
+                self.send_error(400)
+                return
+            try:
+                password = self.server.credentials() if self.server.credentials else None
+            except Exception:
+                password = None
+            if not isinstance(password, str) or not 0 < len(password) <= 1024:
+                self.send_response(403)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            digest = lambda value: hashlib.sha256(value.encode()).hexdigest()
+            cnonce = secrets.token_hex(16)
+            ha1 = digest(f"m-alice.blue:pbx.invalid:{password}")
+            ha2 = digest("REGISTER:sip:local.sip")
+            result = digest(f"{ha1}:{nonce}:00000001:{cnonce}:auth:{ha2}")
+            value = (f'Digest username="m-alice.blue", realm="pbx.invalid", nonce="{nonce}", '
+                     f'uri="sip:local.sip", response="{result}", algorithm=SHA-256, '
+                     f'qop=auth, nc=00000001, cnonce="{cnonce}"').encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(value)))
+            self.end_headers()
+            self.wfile.write(value)
+            return
         if self.path in ("/recheck", "/cancelled"):
             self.rfile.read(int(self.headers["Content-Length"]))
             if self.path == "/cancelled":
@@ -105,15 +139,17 @@ class MockHttp(sip.Introspection):
 class Router:
     """Owns synthetic introspection, process group, WS clients and temp files."""
 
-    def __init__(self, *, parking=False, barrier=False):
+    def __init__(self, *, parking=False, barrier=False, credentials=None):
         self.parking = parking
         self.barrier = barrier
+        self.credentials = credentials
 
     def __enter__(self):
         assert Path("/.dockerenv").is_file() and set(os.listdir("/sys/class/net")) == {"lo"}, "run only in Linux Docker with --network none"
         self.temp = tempfile.TemporaryDirectory(prefix="ksip-kamailio-")
         self.log = open(Path(self.temp.name) / "server.log", "w+b")
         self.http = ThreadingHTTPServer((HOST, 0), MockHttp)
+        self.http.credentials = self.credentials
         self.http.wakes = []
         self.http.tokens = {}
         self.http.selected = threading.Event()
@@ -250,6 +286,104 @@ def ws_dialog_request(method, original, reply, *, reverse=False):
 
 
 class WireCases(unittest.TestCase):
+    def test_digest_challenge_register_and_invite(self):
+        password = secrets.token_hex(16)
+        calls = []
+        def credentials():
+            calls.append(1)
+            return password
+        with Router(credentials=credentials) as r, udp() as pbx:
+            request, peer = r.register(pbx, seq=7)
+            nonce = secrets.token_hex(16)
+            challenge = f'WWW-Authenticate: Digest realm="pbx.invalid", nonce="{nonce}", algorithm=SHA-256, qop="auth"\r\n'
+            pbx.sendto(sip.pbx_reply(request, 401, challenge), peer)
+            retry, peer = recv_udp(pbx, "REGISTER")
+            self.assertEqual(sip.fields(retry, "CSeq"), ["8 REGISTER"])
+            auth = sip.fields(retry, "Authorization")
+            self.assertEqual(len(auth), 1)
+            values = {m.group(1): m.group(2) or m.group(3) for m in re.finditer(r'(\w+)=(?:"([^"]*)"|([^, ]+))', auth[0])}
+            h = lambda s: hashlib.sha256(s.encode()).hexdigest()
+            expected = h(f'{h("m-alice.blue:pbx.invalid:" + password)}:{nonce}:00000001:{values["cnonce"]}:auth:{h("REGISTER:sip:local.sip")}')
+            self.assertEqual(values.get("response"), expected)
+            self.assertEqual(values.get("nonce"), nonce)
+            self.assertNotIn(password, retry)
+            self.assertNotIn(sip.TOKEN, retry)
+            self.assertFalse(sip.fields(retry, "X-authorization-jwt"))
+            self.assertFalse(sip.fields(retry, "Proxy-Authorization"))
+            self.assertEqual(len(calls), 1)
+            contact = sip.fields(retry, "Contact")[0].replace("expires=60", "expires=59")
+            pbx.sendto(sip.pbx_reply(retry, 200, f"Expires: 60\r\nContact: {contact}\r\n"), peer)
+            reply = recv_ws(r.ws, "SIP/2.0 200 ")
+            self.assertEqual(sip.fields(reply, "Contact"), ["<sip:m-alice@browser.invalid;transport=ws>;expires=59"])
+            self.assertEqual(sip.fields(reply, "CSeq"), ["7 REGISTER"])
+            self.assertNotIn(nonce, reply)
+            self.assertNotIn(password, reply)
+            self.assertFalse(sip.fields(reply, "WWW-Authenticate"))
+            pbx.sendto(inbound_request().encode(), PROXY)
+            forwarded = recv_ws(r.ws, "INVITE ")
+            self.assertNotIn(password, forwarded)
+            r.log.flush()
+            r.log.seek(0)
+            self.assertNotIn(password.encode(), r.log.read())
+
+    def test_digest_fetches_active_credentials_per_challenge(self):
+        passwords = [secrets.token_hex(16), secrets.token_hex(16)]
+        fetched = []
+        def credentials():
+            result = passwords[len(fetched)]
+            fetched.append(result)
+            return result
+        with Router(credentials=credentials) as r, udp() as pbx:
+            for password in passwords:
+                request, peer = r.register(pbx)
+                nonce = secrets.token_hex(16)
+                challenge = f'WWW-Authenticate: Digest realm="pbx.invalid", nonce="{nonce}", algorithm=SHA-256, qop="auth"\r\n'
+                pbx.sendto(sip.pbx_reply(request, 401, challenge), peer)
+                retry, peer = recv_udp(pbx, "REGISTER")
+                auth = sip.fields(retry, "Authorization")[0]
+                values = {m.group(1): m.group(2) or m.group(3) for m in re.finditer(r'(\w+)=(?:"([^"]*)"|([^, ]+))', auth)}
+                h = lambda value: hashlib.sha256(value.encode()).hexdigest()
+                expected = h(f'{h("m-alice.blue:pbx.invalid:" + password)}:{nonce}:00000001:{values["cnonce"]}:auth:{h("REGISTER:sip:local.sip")}')
+                self.assertEqual(values["response"], expected)
+                contact = sip.fields(retry, "Contact")[0]
+                pbx.sendto(sip.pbx_reply(retry, 200, f"Expires: 60\r\nContact: {contact}\r\n"), peer)
+                recv_ws(r.ws, "SIP/2.0 200 ")
+        self.assertEqual(len(fetched), 2)
+
+    def test_digest_unconfirmed_contact_cannot_bind(self):
+        with Router(credentials=lambda: "synthetic") as r, udp() as pbx:
+            request, peer = r.register(pbx)
+            nonce = secrets.token_hex(16)
+            challenge = f'WWW-Authenticate: Digest realm="pbx.invalid", nonce="{nonce}", algorithm=SHA-256, qop="auth"\r\n'
+            pbx.sendto(sip.pbx_reply(request, 401, challenge), peer)
+            retry, peer = recv_udp(pbx, "REGISTER")
+            pbx.sendto(sip.pbx_reply(retry, 200, "Expires: 60\r\nContact: <sip:wrong@invalid>;expires=60\r\n"), peer)
+            pbx.sendto(inbound_request().encode(), PROXY)
+            answer, _ = recv_udp(pbx)
+            self.assertTrue(answer.startswith("SIP/2.0 480 "))
+
+    def test_digest_rejects_second_challenge(self):
+        with Router(credentials=lambda: "synthetic") as r, udp() as pbx:
+            request, peer = r.register(pbx)
+            nonce = secrets.token_hex(16)
+            challenge = f'WWW-Authenticate: Digest realm="pbx.invalid", nonce="{nonce}", algorithm=SHA-256, qop="auth"\r\n'
+            pbx.sendto(sip.pbx_reply(request, 401, challenge), peer)
+            retry, peer = recv_udp(pbx, "REGISTER")
+            pbx.sendto(sip.pbx_reply(retry, 401, challenge), peer)
+            reply = recv_ws(r.ws, "SIP/2.0 403 ")
+            self.assertNotIn(nonce, reply)
+            assert_quiet(pbx)
+
+    def test_digest_credentials_denied(self):
+        with Router(credentials=lambda: None) as r, udp() as pbx:
+            request, peer = r.register(pbx)
+            nonce = secrets.token_hex(16)
+            challenge = f'WWW-Authenticate: Digest realm="pbx.invalid", nonce="{nonce}", algorithm=SHA-256, qop="auth"\r\n'
+            pbx.sendto(sip.pbx_reply(request, 401, challenge), peer)
+            reply = recv_ws(r.ws, "SIP/2.0 403 ")
+            self.assertNotIn(nonce, reply)
+            assert_quiet(pbx)
+
     def test_offline_park_rejected_registration_does_not_resume(self):
         self.unclaimed(403)
 
