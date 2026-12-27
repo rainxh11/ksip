@@ -1,0 +1,54 @@
+# Native observation qualification
+
+The two lab networks carry synthetic identities only. Neither Compose file
+publishes a host port. The [HOMER lab](../homer/README.md) checks storage
+and search. This lab checks the independent trace pipeline, HEP wire format,
+faults and live dashboards. See the [operator guide](../../docs/observation.md)
+for the security boundary and loss counters.
+
+## Run the stack
+
+Use PowerShell 7.3 or newer, Linux Docker and the repository's prepared
+`ksip-dev:0.2.2`, `ksip-rust-sdk:0.1.0`, `ksip-cache` and `ksip-registry`.
+The registry volume must contain the [generation guest](../parking/build-generations.sh)
+dependencies for offline builds. Prepare the production guest used by
+[the transport checks](TRANSPORTS.md). From the repository root run
+
+```powershell
+./lab/telemetry/run.ps1
+```
+
+The runner builds 18 policy components and the server with Forge, then
+uses real process probes. The TLS probe generates its own CA. The outage
+probe deliberately leaves a port unavailable. The post-commit probe
+uses a local OTLP assertion server. The final stage starts a private,
+digest-pinned [stack](compose.yml) with OpenTelemetry Collector, Tempo,
+Prometheus and Grafana. The runner checks the real Grafana API, including
+its data source proxies, and removes the disposable project. Keep the
+generated Grafana password out of logs. Never reuse this lab as a shared
+Grafana installation.
+
+| Check | Expected result |
+| --- | --- |
+| [HEP framing](check.py) | Exact tuples, immutable SIP bytes, segmented TCP, reconfiguration, wrong TLS CA and name, reset, loss, queue limits and shutdown |
+| [Transport framing](TRANSPORTS.md) | Four TCP, four mutual TLS, two WS and two WSS messages |
+| [Independent outages](failure.py) | Four pinned-generation scenarios per mode. With OTLP down the healthy HEP sink still receives records. Both down preserves routing decisions |
+| [Effect outcomes](effects.py) | No targets, lost gateway response, guest trap, safe 503 and subsequent recovery. One recorded push per wait |
+| [Live backend](live.py) | Six generation checks, a trace link from a resumed call to a different REGISTER trace, six dashboard series, denied out-of-scope lookup and a firing loss alert |
+
+## Additional process checks
+
+Run individually after the main build. The long case runs through the
+actual native timers. Keep the generation directory read-only during the run.
+
+```powershell
+docker run --rm --network none -v "${PWD}:/workspace:ro" -v ksip-cache:/cache:ro -v "${PWD}/.cache/homer/generations:/generations:ro" ksip-dev:0.2.2 python3 -Bu lab/telemetry/effects.py --churn
+```
+
+- [Live and late fork observations](FORKS.md)
+- [Serial 503 failover](../observe-failover/README.md)
+- [Cluster ownership and isolated deployments](../observe-cluster/README.md)
+- [SIPp capture load](../observe-load/README.md)
+
+A local receiver proves what left KSIP. Only authenticated search or
+independent retrieval from a real backend demonstrates stored results.

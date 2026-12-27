@@ -10,6 +10,7 @@ import threading
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "parking"))
 import push_outcome_wire as push
 import resume_wire
+import deferred_churn_wire
 
 
 def exercise(mode):
@@ -45,6 +46,9 @@ def exercise(mode):
             scenario = push.scenario(mode) if mode != "trap" else resume_wire.scenario
             if mode == "trap":
                 names += ("deny-inbound.wasm", "trap-inbound.wasm")
+            elif mode == "churn":
+                scenario = deferred_churn_wire.scenario
+                names = ("typed-fork-allow.wasm",)
             sys.argv = [__file__, "/cache/forge-target/debug/ksip", *("/generations/" + n for n in names)]
             push.shared.main(scenario, names)
         finally:
@@ -54,6 +58,19 @@ def exercise(mode):
     def attrs(span):
         return {item["key"]: item["value"]["stringValue"] for item in span["attributes"]}
 
+    if mode == "churn":
+        for name, count in (("ksip.deferred.wait", 12), ("ksip.push.submit", 12),
+                            ("ksip.deferred.cancel_received", 10),
+                            ("ksip.deferred.expired", 1), ("ksip.deferred.resume", 1)):
+            hits = [s for s in events if s["name"] == name]
+            assert len(hits) == len({s["traceId"] for s in hits}) == count, (name, len(hits))
+        expiry = next(s for s in events if s["name"] == "ksip.deferred.expired")
+        trace = [s for s in events if s["traceId"] == expiry["traceId"]]
+        assert any(s["name"] == "sip.egress" and attrs(s).get("sip.status") == "504" for s in trace)
+        assert not any(s["name"] == "ksip.deferred.resume" for s in trace)
+        assert attrs(expiry)["ksip.generation"] == "3"
+        print("PASS 12 distinct traces, 10 cancellations, one generation-3 expiry and one recovery")
+        return
     expected = {"zero": "ksip.push.no_targets", "unknown": "ksip.push.unknown",
                 "trap": "ksip.wasm.failed"}[mode]
     related = [s for s in events if s["name"] == expected]
@@ -75,5 +92,5 @@ def exercise(mode):
 
 
 if __name__ == "__main__":
-    for case in ("zero", "unknown", "trap"):
+    for case in (("churn",) if sys.argv[1:] == ["--churn"] else ("zero", "unknown", "trap")):
         exercise(case)
