@@ -1,0 +1,39 @@
+services:
+  homer:
+    image: ghcr.io/sipcapture/homer:11.0.394@sha256:012c98eb84cd96f44e7c95f924a8e60c469fcf6f32552652c3c0a4cb5bd49871
+    command: ["/homer", "--config-path", "/lab/homer.json", "--syslog-disable"]
+    volumes:
+      - ./homer.json:/lab/homer.json:ro
+      - homer-data:/data/homer
+    networks: {lab: {ipv4_address: 172.29.198.2}}
+  asterisk:
+    image: ksip-p1-sip-asterisk:20.22.0
+    volumes:
+      - ./hep.conf:/etc/asterisk/hep.conf:ro
+      - ./pjsip.conf:/etc/asterisk/pjsip.conf:ro
+      - ./extensions.conf:/etc/asterisk/extensions.conf:ro
+      - ./modules.conf:/etc/asterisk/modules.conf:ro
+    networks: {lab: {ipv4_address: 172.29.198.11}}
+  ksip:
+    image: ksip:homer-lab
+    command: ["--config", "/lab/server.toml"]
+    environment: {KSIP_OBSERVABILITY: /lab/observe.toml, NO_COLOR: "1"}
+    volumes:
+      - ./server.toml:/lab/server.toml:ro
+      - ./observe.toml:/lab/observe.toml:ro
+      - ../../artifacts/proxy.wasm:/lab/router.wasm:ro
+    networks: {lab: {ipv4_address: 172.29.198.10}}
+    profiles: [ksip]
+  sipp:
+    image: ksip-homer-sipp:3.7.3
+    build: {context: ../.., dockerfile: lab/prack-sipp/Dockerfile}
+    entrypoint: ["sipp"]
+    volumes: ["./:/lab:ro"]
+    networks: {lab: {ipv4_address: 172.29.198.20}}
+    profiles: [test]
+networks:
+  lab:
+    internal: true
+    ipam: {config: [{subnet: 172.29.198.0/24}]}
+volumes:
+  homer-data:

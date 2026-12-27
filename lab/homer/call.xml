@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<scenario name="Synthetic KSIP proxy call">
+  <send retrans="500" start_txn="invite"><![CDATA[
+INVITE sip:100@sip.lab.invalid SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bK-invite-[call_number];rport
+From: <sip:sipp@sip.lab.invalid>;tag=caller-[call_number]
+To: <sip:100@sip.lab.invalid>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:sipp@[local_ip]:[local_port]>
+Max-Forwards: 70
+Content-Type: application/sdp
+Content-Length: [len]
+
+v=0
+o=sipp 1 1 IN IP4 [local_ip]
+s=synthetic
+c=IN IP4 [local_ip]
+t=0 0
+m=audio 12000 RTP/AVP 0
+a=rtpmap:0 PCMU/8000
+]]></send>
+  <recv response="100" optional="true" response_txn="invite" />
+  <recv response="180" optional="true" response_txn="invite" />
+  <recv response="183" optional="true" response_txn="invite" />
+  <recv response="200" response_txn="invite" rrs="true" timeout="5000" />
+  <send ack_txn="invite"><![CDATA[
+ACK [next_url] SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bK-ack-[call_number];rport
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+CSeq: 1 ACK
+[routes]
+Max-Forwards: 70
+Content-Length: 0
+
+]]></send>
+  <pause milliseconds="400" />
+  <send retrans="500" start_txn="bye"><![CDATA[
+BYE [next_url] SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bK-bye-[call_number];rport
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+CSeq: 2 BYE
+[routes]
+Max-Forwards: 70
+Content-Length: 0
+
+]]></send>
+  <recv response="200" response_txn="bye" timeout="5000" />
+</scenario>

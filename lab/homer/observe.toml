@@ -1,0 +1,5 @@
+metrics = "172.29.198.10:9400"
+[hep]
+destination = "172.29.198.2:9060"
+transport = "tcp"
+capture_id = 1001
