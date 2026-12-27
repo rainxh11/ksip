@@ -1,6 +1,7 @@
 """Interleaved SIP transactions with an independent HTTP barrier and sink counts."""
 from collections import Counter
 import math
+import os
 import re
 import socket
 import time
@@ -65,17 +66,20 @@ def run():
         print("PASS burst of 12, <=8 admitted", admitted, dict(statuses))
         delay, fast = [], []
         start = time.monotonic()
-        for _ in range(120):
+        rounds = 1350 if os.environ.get("SOAK") == "1" else 120
+        for i in range(rounds):
             sample, _ = batch(sock, [102, 101, 102, 101])
             delay.extend(sample[102])
             fast.extend(sample[101])
+            if (i + 1) % 150 == 0:
+                print("Completed", (i + 1) * 4, "INVITEs")
         duration = time.monotonic() - start
         after = counts()
-        assert after["requests"] - before["requests"] == 480 + admitted
+        assert after["requests"] - before["requests"] == 4 * rounds + admitted
         assert after["effects"] == before["effects"]
         assert percentile(fast, .95) < percentile(delay, .50)
-        print("PASS 480 mixed INVITEs", round(duration, 3), "seconds",
-              round(480/duration, 2), "transactions/s")
+        print("PASS", 4 * rounds, "mixed INVITEs", round(duration, 3), "seconds",
+              round(4 * rounds/duration, 2), "transactions/s")
         for name, values in (("deny", fast), ("deadline", delay)):
             print(name, "p50/p95/p99 ms", *(percentile(values, p) for p in (.5, .95, .99)))
         print("deadline p99 deviation from 450ms", round(percentile(delay, .99)-450, 2))

@@ -2,12 +2,14 @@ param(
     [switch] $Control,
     [switch] $Outage,
     [switch] $Pressure,
+    [switch] $Soak,
     [switch] $Managed,
     [switch] $Continuation,
     [switch] $Observe
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
+if ($Soak) { $Pressure = $true }
 if (($Control -and ($Outage -or $Pressure)) -or ($Outage -and $Pressure)) { throw 'Choose a single test profile' }
 if ($Continuation -or $Observe) { $Managed = $true }
 if ($Managed -and ($Control -or $Pressure -or $Outage)) { throw 'Choose a single test profile' }
@@ -28,8 +30,9 @@ try {
     if ($Continuation) { $flags += @('-e','CONTINUATION=1') }
     if ($Pressure) {
         $flags += @('-e','PRESSURE=1')
+        if ($Soak) { $flags += @('-e','SOAK=1') }
         $router = docker @compose ps -q router
-        docker @compose exec -T -d router python3 -B /sip/drain.py
+        docker @compose exec -T -d -e "SOAK=$([int]$Soak.IsPresent)" router python3 -B /sip/drain.py
     }
     docker @compose run --rm -T --no-deps @flags caller
     if ($Managed) {

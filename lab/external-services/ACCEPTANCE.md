@@ -63,7 +63,9 @@ The managed conformance and generation run returned exit 0. It observed
 two distinct reservation effects from two writes and zero denied-target
 requests. The generation and Redis reply-loss test took 19.27 seconds.
 An earlier full workspace test was interrupted by a Docker daemon outage
-during compilation. The targeted rerun used one build worker.
+during compilation. The targeted rerun used one build worker. The subsequent
+Linux Docker workspace run passed. The [ten-minute pressure run](sip/README.md#ten-minute-pressure-run)
+also passed all 5,400 expected decisions, denied-target and shutdown checks.
 
 See the [deployment guide](../../docs/external-services.md) for remaining
 trust boundaries, deadlines, revocation and effect recovery.

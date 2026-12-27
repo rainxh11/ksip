@@ -9,7 +9,7 @@ import time
 assert Path("/proc/1/exe").resolve() == Path("/target/debug/ksip")
 with socket.socket() as listener:
     listener.bind(("172.29.78.10", 15200))
-    listener.settimeout(150)
+    listener.settimeout(900 if os.environ.get("SOAK") == "1" else 150)
     listener.listen(1)
     start = time.monotonic()
     baseline = int(Path("/sys/fs/cgroup/cpu.stat").read_text().split()[1])

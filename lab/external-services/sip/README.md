@@ -11,6 +11,7 @@ uses 172.29.77.0/24. Both are internal. No ports are published.
 ./lab/external-services/sip/run.ps1
 ./lab/external-services/sip/run.ps1 -Outage
 ./lab/external-services/sip/run.ps1 -Pressure
+./lab/external-services/sip/run.ps1 -Soak
 ./lab/external-services/sip/run.ps1 -Managed
 ```
 
@@ -53,6 +54,24 @@ accepts a single trigger from the designated synthetic peer. It checks the
 identity of PID 1 before sending SIGTERM inside this test container. The
 standalone caller waits for both the service request counter and the socket
 closure. Compose then checks the router's actual exit code.
+
+## Ten-minute pressure run
+
+`-Soak` runs the pressure profile with 1,350 batches. Each batch interleaves
+two fast denials and two deliberately slow external decisions. The test
+requires every expected SIP status and ACK, checks request and effect
+counters, and sends SIGTERM while another HTTP operation is pending.
+
+On 2026-12-27 eight requests from the initial burst of twelve reached the
+slow service. All 5,400 subsequent INVITEs had the expected outcome in
+615.955 seconds (8.77 transactions/s). Denial p50/p95/p99 was
+7.25/19.72/31.08 ms. The 450 ms deadline path measured
+454.41/459.88/466.48 ms. No request reached the prohibited service and
+the effect counter stayed unchanged. Mean cgroup CPU was 18.80% and
+process high-water RSS was 45,664 KiB. Shutdown took 75 ms, exit 0.
+This used the debug server on a shared Docker host with collectors absent.
+The workload measures isolation under repeated delays, not answered-call
+capacity or multi-tenant performance.
 
 ## Direct and pooled HTTP on the same server
 
