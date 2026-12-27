@@ -22,6 +22,24 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 
 ### Evidence and limits
 
+- Consultation affinity · Native and benchmark contributors. Linux
+  Docker `benchmarks/asbc/dispatch/run.ps1 -Build` and the extended
+  rerun without rebuilding both exited 0. The [final probe](benchmarks/asbc/dispatch/README.md)
+  completed 33 dialogs across Rust, Go and C# plus 30 rejection and
+  silent-drop checks. [Kamailio](benchmarks/asbc/dispatch-reference/README.md)
+  completed seven dialogs and ten negative checks, exit 0. Duplicate
+  final-response testing initially restored a closed dialog. The native
+  owner now remembers the accepted tag through the transaction lifetime.
+  All seven focused tests passed on rerun. Linux Docker Forge format,
+  offline locked all-target all-feature Clippy with warnings denied and
+  workspace tests passed (974 passed, 20 ignored, excluding the separate
+  focused run). The combined browser-edge and dns-pin build, telemetry
+  checker and live correlation runner exited 0 with 27 checks, 44 messages,
+  six HOMER searches and samples from six Grafana series. The
+  [decision](docs/adr/consultation-affinity.md) covers trusted UDP
+  ingress and one configured domain. End-to-end attended transfer across
+  tenants and changing cores remains outside this dispatcher test.
+
 - Serial INVITE retry · Transaction, reference and integration contributors.
   [Test commands and eight scenarios](benchmarks/asbc/serial/README.md).
   Linux Docker `benchmarks/asbc/access/build.ps1 -OnlyHost` and
