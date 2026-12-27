@@ -12,7 +12,7 @@ diagnostic output out of version control.
 | --- | --- |
 | Direct and database | Run the README commands with the database argument in both scripts. The standard runtime must refuse the component. |
 | Managed | Use the managed argument in both scripts. The second command runs a separate generation and fault test on the same isolated network. |
-| SIP | Run `./lab/external-services/sip/run.ps1` with no switch, then `-Control`, `-Outage`, `-Pressure`, `-Managed`, `-Continuation` and `-Observe` separately. |
+| SIP | Run `./lab/external-services/sip/run.ps1` with no switch, then `-Control`, `-Outage`, `-Pressure`, `-Managed` and `-Continuation` separately. Use `sh lab/telemetry/correlate.sh --continuation` with the combined stack. Run `./lab/external-services/sip/reload.ps1` after building the distinct candidate. |
 | Native | In the Linux development image run `forge test --offline --locked -p ksip-runtime --lib`. Existing transaction owner, generation and continuation tests run with the ksip and ksip-transaction suites. |
 
 ## Results and boundaries
@@ -39,15 +39,25 @@ diagnostic output out of version control.
 | EFF-02, EFF-03, EFF-05 | Passed. A TCP write followed by a trap disabled replay. The HTTP provider committed before dropping the reply. The guest observed an unknown result and confirmed it via a separate GET. Withholding a real Redis INCR reply produced an unknown journal entry and an independent GET returned one. |
 | EFF-07 | Native owner rejects replay once forwarded. No new external post-branch fallback is enabled. |
 | REL-05 | Passed. Revocation during an active deferred call suppressed the result, rejected later invocations and emptied idle pools. |
-| REL-01 through REL-04, REL-06, REL-07 | Passed in the generation manager. Generation 2 served a new request while generation 1 held an async wait and a deferred job. Both shared the registry. The original generation resumed with the expected timeout and all leases drained. An incompatible registry, unsupported ABI and a fifth retained generation were rejected. Collection allowed activation through generation 6. Credential changes require a new deployment. This test used the same approved component for each valid generation and did not send a reload signal to a live SIP server. |
+| REL-01 through REL-04, REL-06, REL-07 | Passed in the generation manager and the signed SIP lab. Generation 2 served a new request while generation 1 held an async wait and a deferred job. Both shared the registry. The original generation resumed with the expected timeout and all leases drained. An incompatible registry, unsupported ABI and a fifth retained generation were rejected. Collection allowed activation through generation 6. Credential changes require a new deployment. |
 | REL-08 | No external cluster owner, restart continuity or durable cross-system journal. |
 | OBS-IO-01, OBS-IO-03, OBS-IO-06 | Passed. Four dialogs through HOMER and OTel produced 48 searchable HEP records and 62 spans, including HTTP, Redis, SQL and defer. Marker checks passed. The separate outage test preserved routing with both collectors absent. |
-| OBS-IO-02 | TCP observation reports connection outcome only. Direct encrypted database traffic was not exercised. |
+| OBS-IO-02 | Passed for direct HTTPS. One redacted WASI HTTP span reported a five-byte response and no inferred business operation. TCP observation reports connection outcome only. Opaque encrypted database traffic was not exercised. |
 | OBS-IO-04, OBS-IO-05, OBS-IO-08, OBS-IO-09 | See the measured SIP procedure for latency, pressure, shutdown, direct versus pooled HTTP, Asterisk control and observer checks. Debug-build results under shared host load are not production targets. |
 
 The separate TLS run returned exit 0. Managed authenticated HTTPS, Redis
 with its plaintext port disabled, PostgreSQL with the backend SSL flag set,
 wrong-name rejection and lock recovery passed with disposable lab roots.
+The first signed SIP run passed its wire assertions but its log check missed
+the bootstrap activation. The corrected run checked one activation for each
+of generations 1, 2 and 3, one rejected signature and exactly one approved
+fallback. Twelve direct and twelve deferred slow calls were started during
+the signed activation. SIGUSR1 canceled both wait types and a subsequent
+invocation made no HTTP request. The corrected run returned exit 0.
+The extended rerun also returned exit 0, with eleven slow calls of each
+type during activation. After a duplicate INVITE and guest trap, both
+pg_stat_statements and the reservation table showed exactly one insert.
+The signed lab verified the direct HTTPS span separately before replacement.
 The managed conformance and generation run returned exit 0. It observed
 27 HTTP requests on 19 connections, seven slow requests, two TCP echoes,
 two distinct reservation effects from two writes and zero denied-target

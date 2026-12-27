@@ -141,3 +141,4 @@ including the earlier normal reservation, with zero denied-target effects.
 See the [operator guide](../../docs/external-services.md) for deployment,
 revocation, error handling, rotation and recovery. The [SIP lab](sip/README.md)
 checks actual Asterisk behavior independently from the runtime probes.
+The [acceptance record](ACCEPTANCE.md) maps checks and unsupported cases.

@@ -1,0 +1,22 @@
+services:
+  signer:
+    image: ksip-dev:0.2.2
+    network_mode: none
+    cap_drop: [ALL]
+    read_only: true
+    tmpfs: ["/tmp:size=8m,mode=0700"]
+    volumes:
+      - target:/target:ro
+      - ../sip:/sip:ro
+      - deploy:/deploy
+    command: ["python3", "-B", "/sip/sign-reload.py"]
+  router:
+    depends_on:
+      signer: {condition: service_completed_successfully}
+    command: ["sh", "/sip/start-reload.sh"]
+    volumes:
+      - deploy:/deploy:ro
+  caller:
+    entrypoint: ["python3", "-Bu", "/sip/reload.py"]
+volumes:
+  deploy:

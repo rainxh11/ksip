@@ -112,7 +112,7 @@ impl Guest for Fixture {
         let origin = "billing.internal:8080";
         let allowed = match user {
             #[cfg(feature = "managed")]
-            "104" | "106" => {
+            "104" | "106" | "165" => {
                 use ksip::routing::types::{HttpOperation, Suspension};
                 return Ok(Decision::Suspend(Suspension {
                     operation: HttpOperation {
@@ -130,6 +130,18 @@ impl Guest for Fixture {
                     },
                     continuation: vec![1, user.parse().unwrap()],
                 }));
+            }
+            #[cfg(feature = "managed")]
+            "160" => {
+                assert!(managed::check("105"));
+                return Ok(marker());
+            }
+            #[cfg(feature = "candidate")]
+            "161" => core::arch::wasm32::unreachable(),
+            #[cfg(feature = "candidate")]
+            "162" => {
+                assert!(get(origin, "/allow").is_some());
+                core::arch::wasm32::unreachable()
             }
             #[cfg(feature = "managed")]
             "103" | "105" | "130" | "131" | "132" | "133" | "134" | "135" | "136" | "137"
@@ -151,6 +163,13 @@ impl Guest for Fixture {
                 status == 200 && data.windows(7).any(|v| v == b"primary")
             }
             "102" => get(origin, "/slow").is_some(),
+            "166" => {
+                assert_eq!(
+                    get("billing.internal:8443", "/allow"),
+                    Some((200, b"allow".to_vec()))
+                );
+                false
+            }
             "110" => {
                 exchange("billing.internal", 9000, |i, o| {
                     let bytes = [42u8; 3072];
@@ -225,6 +244,12 @@ impl Guest for Fixture {
                     .unwrap(),
                 format!("sip:{user}")
             );
+            if user == 165 {
+                assert!(
+                    matches!(c.outcome,HttpOutcome::Failure(e) if e.code==ksip::routing::types::ErrorCode::Timeout)
+                );
+                return Ok(marker());
+            }
             if matches!(c.outcome,HttpOutcome::Success(r) if r.status==200 && r.body==b"allow") {
                 return Ok(Decision::Relay(Target {
                     uri: format!("sip:{user}@upstream.invalid"),
@@ -238,5 +263,16 @@ impl Guest for Fixture {
         }
         Ok(Decision::Drop)
     }
+}
+#[cfg(feature = "managed")]
+fn marker() -> Decision {
+    Decision::Respond(Reply {
+        status: if cfg!(feature = "candidate") {
+            486
+        } else {
+            480
+        },
+        reason: None,
+    })
 }
 export!(Fixture);

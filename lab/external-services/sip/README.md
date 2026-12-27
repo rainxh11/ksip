@@ -98,3 +98,37 @@ five invocations, three managed HTTP operations, two SQL queries, two Redis
 increments, one direct WASI HTTP request and one deferred operation.
 These are synthetic functional checks on 2026-12-27. Tokens and service
 payloads must remain outside the exported attributes.
+
+## Signed live replacement and revocation
+
+Use the same Docker mount arguments as the [runtime procedure](../README.md).
+Build the managed probe and its distinct candidate, and refresh the debug
+server. Keep the service and signaling subnets free for this project.
+
+```powershell
+docker run @mount --network none ksip-rust-sdk:0.1.0 sh lab/external-services/build-guest.sh managed
+docker run @mount --network none ksip-rust-sdk:0.1.0 sh lab/external-services/build-guest.sh candidate
+docker run @mount --network none ksip-dev:0.2.2 forge build --locked --offline -p ksip --bin ksip
+./lab/external-services/sip/reload.ps1
+```
+
+The networkless signer generates a throwaway Ed25519 key in tmpfs.
+The router sees the public key and signed manifests. A helper in the
+non-root test container accepts one fixed sequence from the designated
+synthetic peer. It signals only the verified KSIP process in its own PID
+namespace. The test stops and removes the entire project on exit.
+
+User 166 checks redacted direct HTTPS observation. User 133 is a duplicate
+INVITE followed by a trap after a committed reservation. An independent
+statement count and row count must both be one.
+
+The two probes answer marker requests with distinct 480 and 486 codes.
+After an invalid signature the old marker must persist. During valid
+activation, the test keeps one stream of slow direct HTTP and another
+of deferred GETs active. It observes the new marker while old work remains
+outstanding. The old deferred response must still return 480. User 161
+traps before any attempt, allowing exactly one signed bootstrap fallback.
+User 162 traps after direct access and receives a native failure. Rollback
+uses a signed generation 3. Finally SIGUSR1 cancels active jobs and blocks
+new attempts. The signed test uses synthetic UDP transactions. SIPp calls
+and Asterisk teardown are checked independently by the other profiles.

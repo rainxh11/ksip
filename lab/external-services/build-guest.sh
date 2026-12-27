@@ -11,6 +11,9 @@ if [ "${1:-}" = "database" ]; then
 elif [ "${1:-}" = "managed" ]; then
   name=managed
   set -- --features managed
+elif [ "${1:-}" = "candidate" ]; then
+  name=candidate
+  set -- --features candidate
 fi
 forge build "$@" --locked --offline --manifest-path crates/runtime/fixtures/external-guest/Cargo.toml \
   --target wasm32-unknown-unknown --release
