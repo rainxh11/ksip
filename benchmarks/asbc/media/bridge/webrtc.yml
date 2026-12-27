@@ -1,0 +1,21 @@
+# Compose paths resolve relative to media/compose.yml.
+services:
+  edge:
+    environment:
+      BRIDGE_WEBRTC: "1"
+  gateway:
+    volumes:
+      - ./bridge/pjsip-webrtc.conf:/etc/asterisk/pjsip.conf:ro
+      - ./bridge/pjsip.conf:/etc/asterisk/bridge-base.conf:ro
+      - ./bridge/rtp-webrtc.conf:/etc/asterisk/rtp.conf:ro
+  browser:
+    image: ksip-browser-probe:latest
+    entrypoint: ["node", "/browser.cjs"]
+    volumes: ["./bridge/browser.cjs:/browser.cjs:ro"]
+    shm_size: 512mb
+    read_only: true
+    tmpfs: ["/tmp:rw,nosuid,nodev,size=256m,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    networks:
+      lab: {ipv4_address: 172.29.92.21}

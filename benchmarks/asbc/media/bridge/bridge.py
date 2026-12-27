@@ -1,4 +1,6 @@
 """One WS call through two isolated proxies, two PBXs and one RTP relay."""
+from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import re
@@ -30,24 +32,93 @@ def sessions():
     return result["calls"]
 
 
-def call(ws):
-    assert sessions() == []
+@contextmanager
+def plain_peer():
     offer = ("v=0\r\no=client 1 1 IN IP4 127.0.0.1\r\ns=echo\r\nc=IN IP4 127.0.0.1\r\n"
              "t=0 0\r\nm=audio 40000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n")
-    invite = sip.request("INVITE", 3, target="sip:100@local.sip")
-    cid, = sip.fields(invite, "Call-ID")
     with socket.socket(type=socket.SOCK_DGRAM) as rtp:
         rtp.bind((sip.HOST, 40000))
         rtp.settimeout(.06)
+        def echo(body):
+            assert "c=IN IP4 127.0.0.1\r\n" in body
+            port = int(re.search(r"(?m)^m=audio (\d+) RTP/AVP 0\b", body)[1])
+            assert 10000 <= port <= 10100
+            for run in range(2):
+                payload = secrets.token_bytes(160)
+                for seq in range(1 + run * 64, 65 + run * 64):
+                    rtp.sendto(struct.pack("!BBHII", 128, 0, seq, seq * 160, 12345) + payload, (sip.HOST, port))
+                    try:
+                        frame, peer = rtp.recvfrom(2048)
+                    except socket.timeout:
+                        continue
+                    assert peer == (sip.HOST, port)
+                    if frame[1] & 127 == 0 and frame.endswith(payload):
+                        break
+                    time.sleep(.02)
+                else:
+                    raise AssertionError("missing PCMU echo")
+            print("PASS two distinct PCMU payloads returned to WS caller")
+        yield offer, echo
+
+
+def read_peer(stream, key):
+    line = stream.readline(16385)
+    assert len(line) <= 16384 and line.endswith(b"\n"), "invalid browser frame"
+    data = json.loads(line)
+    assert type(data) is dict and list(data) == [key], "unexpected browser event"
+    return data[key]
+
+
+@contextmanager
+def browser_peer():
+    # Only session descriptions cross this test-only channel. The existing
+    # registered WS flow still owns SIP signaling, credentials and teardown.
+    with socket.socket() as listener:
+        listener.bind(("172.29.92.20", 19555))
+        listener.listen(1)
+        listener.settimeout(35)
+        conn, peer = listener.accept()
+        with conn, conn.makefile("rb") as stream:
+            assert peer[0] == "172.29.92.21"
+            conn.settimeout(35)
+            offer = read_peer(stream, "offer")
+            assert isinstance(offer, str) and offer.isascii() and len(offer) <= 8192
+            assert offer.startswith("v=0\r\n") and offer.endswith("\r\n")
+            assert offer.count("\r\nm=") == 1 and " UDP/TLS/RTP/SAVPF 0" in offer
+            assert "a=fingerprint:" in offer and "a=ice-ufrag:" in offer
+            candidates = [line.split() for line in offer.splitlines() if line.startswith("a=candidate:")]
+            assert any(len(parts) >= 8 and parts[4] == "172.29.92.21" and parts[2].lower() == "udp"
+                       for parts in candidates), f"no approved UDP candidate among {len(candidates)} candidates"
+
+            def echo(body):
+                assert "a=fingerprint:" in body and "a=ice-ufrag:" in body, "missing WebRTC answer"
+                assert " UDP/TLS/RTP/SAVPF 0" in body and " 172.29.92.20 " in body
+                answer_candidates = [line.split() for line in body.splitlines() if line.startswith("a=candidate:")]
+                approved = [c for c in answer_candidates if len(c) >= 8 and c[4] == "172.29.92.20"
+                            and c[2].lower() == "udp" and 10000 <= int(c[5]) <= 10100]
+                assert approved, f"no approved gateway UDP candidate among {len(answer_candidates)} candidates"
+                print(f"PASS approved ICE candidates on both sides ({len(approved)} on gateway)")
+                conn.sendall(json.dumps({"answer": body}).encode() + b"\n")
+                assert read_peer(stream, "success") is True
+                print("PASS Chromium negotiated encrypted media and decoded the echo")
+
+            yield offer, echo
+            conn.sendall(b'{"done":true}\n')
+
+
+def call(ws):
+    assert sessions() == []
+    invite = sip.request("INVITE", 3, target="sip:100@local.sip")
+    cid, = sip.fields(invite, "Call-ID")
+    endpoint = browser_peer if os.getenv("BRIDGE_WEBRTC") == "1" else plain_peer
+    with endpoint() as (offer, echo):
         ws.send(invite.replace("Content-Length: 0\r\n\r\n",
                 f"Content-Type: application/sdp\r\nContent-Length: {len(offer)}\r\n\r\n{offer}"))
         final = sip.receive_final(ws)
         assert sip.fields(final, "Call-ID") == [cid] and sip.TOKEN not in final
         assert sip.fields(final, "CSeq") == ["3 INVITE"]
         body = final.split("\r\n\r\n")[1]
-        assert "c=IN IP4 127.0.0.1\r\n" in body
-        port = int(re.search(r"(?m)^m=audio (\d+) RTP/AVP 0\b", body)[1])
-        assert 10000 <= port <= 10100
+        assert body, "missing audio answer"
         contact, = sip.fields(final, "Contact")
         uri = contact.split("<")[1].split(">")[0]
         routes = sip.fields(final, "Record-Route")
@@ -64,23 +135,10 @@ def call(ws):
         trunk_id, = sessions()
         assert trunk_id != cid and relay.ng("query", **{"call-id": trunk_id})["tags"]
         print("PASS answered WS dialog and separate live trunk relay")
-        for run in range(2):
-            payload = secrets.token_bytes(160)
-            for seq in range(1 + run * 64, 65 + run * 64):
-                rtp.sendto(struct.pack("!BBHII", 128, 0, seq, seq * 160, 12345) + payload, (sip.HOST, port))
-                try:
-                    frame, peer = rtp.recvfrom(2048)
-                except socket.timeout:
-                    continue
-                assert peer == (sip.HOST, port)
-                if frame[1] & 127 == 0 and frame.endswith(payload):
-                    break
-                time.sleep(.02)
-            else:
-                raise AssertionError("missing PCMU echo")
+        echo(body)
         stats = relay.ng("query", **{"call-id": trunk_id})
         assert stats["totals"]["RTP"]["packets"] >= 4, "insufficient relayed RTP"
-        print("PASS two distinct PCMU payloads returned to WS caller with relay traffic")
+        print("PASS trunk relay counted RTP traffic")
         send("BYE", 4)
         reply = sip.receive_final(ws)
         assert sip.fields(reply, "CSeq") == ["4 BYE"] and sip.fields(reply, "Call-ID") == [cid]
