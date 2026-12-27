@@ -1,6 +1,6 @@
 # C# component feasibility
 
-C# remains experimental. Four opt-in profiles use the restricted clock linker.
+C# remains experimental. Five opt-in profiles use the restricted clock linker.
 The diagnostic profile accepts local replies only. The proxy profile also
 allows stateful UDP routing in an isolated lab.
 
@@ -33,6 +33,18 @@ Registration remains native. At most two workers and 16 queued requests are
 allowed. Edits, reload, remote services, cluster membership, persistence,
 other transports and listener or DNS overrides are excluded. For rollback,
 restore the strict profile and its compatible component together.
+
+## Pinned dispatcher
+
+Use the experimental `csharp-dispatch` profile for two private UDP members.
+It requires the dns-pin build and a validated dispatcher. The operator
+controls the member list and the host checks DNS answers against the
+configured endpoints. The guest still proposes one logical route. It
+receives no socket, DNS or operator access. The host pins established
+dialogs across drain and health changes. The fixed proxy limits on workers,
+queue size, editing, services, reload and CLI overrides apply. A static
+fork group cannot be combined with this profile. For rollback, restore
+the fixed `csharp-proxy` configuration without the dispatcher and restart.
 
 ## Stateful proxy decision
 

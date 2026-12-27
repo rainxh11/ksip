@@ -503,6 +503,7 @@ enum Profile {
     Strict,
     CsharpClock,
     CsharpProxy,
+    CsharpDispatch,
     CsharpAccess,
     CsharpDesk,
     ScopedV02,
@@ -1152,7 +1153,7 @@ impl Config {
         }
         let csharp_clock = matches!(
             raw.routing.profile,
-            Profile::CsharpClock | Profile::CsharpProxy
+            Profile::CsharpClock | Profile::CsharpProxy | Profile::CsharpDispatch
         );
         if let Some(websocket) = raw.websocket.as_ref().filter(|ws| ws.registrar_calls) {
             let registrar = raw.registrar.as_ref().ok_or(ConfigError(
@@ -1194,7 +1195,8 @@ impl Config {
         {
             return Err(ConfigError("incompatible C# clock profile configuration"));
         }
-        if matches!(raw.routing.profile, Profile::CsharpProxy)
+        let csharp_dispatch = matches!(raw.routing.profile, Profile::CsharpDispatch);
+        if (matches!(raw.routing.profile, Profile::CsharpProxy) || csharp_dispatch)
             && (raw.server.workers > 2
                 || raw.server.queue_capacity > 16
                 || raw.routing.allow_edits
@@ -1213,7 +1215,8 @@ impl Config {
                 || raw.services.is_some()
                 || raw.media.is_some()
                 || raw.media_webrtc.is_some()
-                || raw.dispatcher.is_some()
+                || raw.dispatcher.is_some() != csharp_dispatch
+                || (csharp_dispatch && raw.proxy.as_ref().is_some_and(|p| p.group.is_some()))
                 || raw.cdr.is_some()
                 || raw.maintenance.is_some())
         {
@@ -1431,7 +1434,7 @@ impl Config {
                 || raw.services.is_some()
                 || raw.media.is_some()
                 || raw.routing.allow_edits
-                || csharp_clock
+                || (csharp_clock && !csharp_dispatch)
                 || raw.proxy.is_none())
         {
             return Err(ConfigError("incompatible dispatcher configuration"));
@@ -1849,6 +1852,32 @@ mod durable_config_tests {
         assert!(Config::load(&path).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn csharp_dispatch_requires_pinned_members_and_read_only_proxy() {
+        let dir = std::env::temp_dir().join(format!("ksip-dispatch-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("router.wasm"), b"fixture").unwrap();
+        let path = dir.join("server.toml");
+        let base = include_str!("../../../lab/dispatch-asterisk/server.toml")
+            .replace("[routing]", "[routing]\nprofile='csharp-dispatch'");
+        std::fs::write(&path, &base).unwrap();
+        let config = Config::load(&path).unwrap();
+        assert!(config.csharp_clock && config.dispatcher.is_some());
+        for invalid in [
+            base.replace("csharp-dispatch", "csharp-proxy"),
+            base.split("[dispatcher]").next().unwrap().to_owned(),
+            base.replace("workers = 2", "workers = 3"),
+            base.replace("queue_capacity = 16", "queue_capacity = 17"),
+            base.replace("[routing]", "[routing]\nallow_edits=true"),
+            base.replace("172.29.95.12:5060", "172.29.95.11:5060"),
+            base.replace("172.29.95.12:5060", "203.0.113.8:5060"),
+        ] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(Config::load(&path).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn registrar_event_peer_requires_isolated_received_udp_and_private_ipv4() {
         let dir =
