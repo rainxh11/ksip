@@ -8,8 +8,10 @@
   <a href="#run-ksip">Run KSIP</a> ·
   <a href="documentations/writing-a-policy.md">Write a policy</a> ·
   <a href="documentations/routing-api.md">Routing API</a> ·
-  <a href="documentations/kamailio-comparison.md">Compare routes</a> ·
-  <a href="documentations/module-map.md">Module map</a>
+  <a href="documentations/equivalent-syntax.md">Syntax guide</a> ·
+  <a href="documentations/kamailio-comparison.md">Route examples</a> ·
+  <a href="documentations/module-map.md">Module map</a> ·
+  <a href="benchmarks/asbc/README.md">Benchmarks</a>
 </p>
 
 KSIP is a modern, independent alternative to Kamailio for people who want to
@@ -81,13 +83,13 @@ listener. To make a routed call, follow the [two-PBX walkthrough](documentations
 
 ## Write your first route
 
-With Node.js 20+ and the [generator](tools/ksip-routing/README.md)
-available locally or from your configured npm registry, run the following
-in a trusted working directory. For a checkout-only installation, use the
+With Node.js 20+ and Docker, run the published
+[ksip-routing generator](tools/ksip-routing/README.md)
+in a trusted working directory. To build the generator from this checkout, use the
 [local package instructions](documentations/writing-a-policy.md#build-the-generator-from-source).
 
 ```sh
-npx ksip-routing --sdk rust my-router
+npx ksip-routing@0.1.0 --sdk rust my-router
 cd my-router
 docker build --output type=local,dest=out .
 ```
@@ -99,8 +101,8 @@ an editable policy, tests, WIT and Docker build. The output is
 ### One route in four languages
 
 Suppose a trusted caller dials `sip:100@sip.lab.invalid`. These are the
-matching branches only. The [full comparison](documentations/kamailio-comparison.md)
-includes admission, denials, serial failover, parallel ringing and tests.
+matching branches only. See the [complete dial plan and tests](documentations/kamailio-comparison.md)
+or pick an [independent routing recipe](documentations/kamailio-comparison.md#independent-routing-recipes).
 
 **Kamailio** · inside a request route with transaction handling configured
 
@@ -182,8 +184,11 @@ follow those checks.
 | --- | --- |
 | Scaffold, edit, build and load a component | [Writing a policy](documentations/writing-a-policy.md) |
 | Inspect context fields, actions, errors and budgets | [Routing API](documentations/routing-api.md) |
-| Translate a full dial plan and compare syntax | [Kamailio, Rust, Go and C#](documentations/kamailio-comparison.md) |
+| Look up a Kamailio expression or find where its behavior belongs | [Equivalent syntax in Rust, Go and C#](documentations/equivalent-syntax.md) |
+| Compare a full dial plan, call barring, do not disturb, failover and parallel ringing | [Four-language routing examples](documentations/kamailio-comparison.md) |
+| Compare SQL, Redis Cluster, hash tables, HTTP and Firebase push | [Recipe index and adapter examples](documentations/kamailio-comparison.md#example-index) |
 | Decide which module responsibilities belong in the host | [Common module map](documentations/module-map.md) |
+| Measure memory and SIP throughput for the same isolated call path | [Kamailio and KSIP benchmarks](benchmarks/asbc/README.md) |
 
 For development, see the [SDK conformance walkthrough](documentations/writing-a-policy.md#compare-the-repository-sdk-fixtures),
 [five starter checks](docs/routing-starters.md),

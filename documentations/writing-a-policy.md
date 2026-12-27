@@ -14,16 +14,18 @@ needs network access for pinned toolchains and dependencies.
 
 ## Generate a project
 
-If the package is installed locally or available from your npm registry,
-choose **one** of these commands. To use a specific checkout, skip to the
+Choose **one** of these commands for `ksip-routing@0.1.0`.
+The [npm registry metadata](https://registry.npmjs.org/ksip-routing/0.1.0)
+lists the published package and its integrity digest.
+To use a specific checkout, skip to the
 [next section](#build-the-generator-from-source).
 
 ```sh
-npx ksip-routing --sdk rust my-router
-npx ksip-routing --sdk go my-router
-npx ksip-routing --sdk csharp my-router
-npx ksip-routing --sdk typescript my-router
-npx ksip-routing --sdk dart my-router
+npx ksip-routing@0.1.0 --sdk rust my-router
+npx ksip-routing@0.1.0 --sdk go my-router
+npx ksip-routing@0.1.0 --sdk csharp my-router
+npx ksip-routing@0.1.0 --sdk typescript my-router
+npx ksip-routing@0.1.0 --sdk dart my-router
 ```
 
 Use `--list` to check available SDKs, `--help` for options, and `--version`
