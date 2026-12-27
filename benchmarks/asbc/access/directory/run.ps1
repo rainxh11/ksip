@@ -1,4 +1,5 @@
 param(
+    [switch]$Combined,
     [ValidateSet('rust','go','csharp','kamailio')][string[]]$Targets = @('kamailio','rust','go','csharp'),
     [ValidateRange(1,5000)][int]$Calls = 100,
     [ValidateRange(1,500)][int]$Rate = 20,
@@ -30,11 +31,12 @@ try {
             $wasm = (Resolve-Path "$access/../results/access/$target.wasm").Path
             $spec = @('-v',"${wasm}:/policy.wasm:ro",'ksip:bench-access')
         }
-        $lines = @(docker @shared @spec -Bu /access/directory/probe.py $target $Calls $Rate)
+        $mode = [int]$Combined.IsPresent
+        $lines = @(docker @shared @spec -Bu /access/directory/probe.py $target $Calls $Rate $mode)
         $report = $lines[-1] | ConvertFrom-Json
         $lines | Select-Object -SkipLast 1 | ForEach-Object { Write-Output "$target $_" }
         $report | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$results/$target.json"
-        if (!$report.clean -or $report.target -ne $target -or $report.successful -ne $Calls) {
+        if (!$report.clean -or $report.target -ne $target -or $report.successful -ne $Calls -or $report.combined -ne $Combined.IsPresent) {
             throw "$target completed $($report.successful)/$Calls calls"
         }
         Write-Output "$target $($report.successful)/$Calls calls, $($report.requests_s) requests/s"

@@ -22,6 +22,15 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 
 ### Evidence and limits
 
+- Benchmark integration · [Combined signaling](benchmarks/asbc/access/directory/README.md#combined-signaling-trial)
+  passed in Linux Docker with `directory/run.ps1 -Combined -RunId combinedAccess`
+  (exit 0). Four live routers each rotated and suspended credentials, exchanged
+  SUBSCRIBE/NOTIFY, rejected a mismatched event and kept two forbidden targets
+  off the PBX. Four outbound SDP dialogs completed and all 400 inbound calls
+  passed with 1,200 Via/branch checks. The Kamailio worker passed 29/29 tests.
+  Single-hop inbound Via privacy does not establish full topology hiding or
+  RTP handling. The 06:01 UTC scheduled cleanup recovered 0 bytes.
+
 - Benchmark integration · The [directory trial](benchmarks/asbc/access/directory/README.md)
   used PostgreSQL and a synthetic challenging registrar. The first 100-call
   run crossed the six-second lease and failed. With two-second renewal,

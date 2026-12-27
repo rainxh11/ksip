@@ -39,7 +39,42 @@ time. Guests have no database credentials. This checks fresh REGISTERs with
 distinct Call-IDs. It does not measure immediate revocation, same-Call-ID
 refresh sequencing or the cost of a live PBX.
 
-## Short trial
+## Combined signaling trial
+
+```powershell
+./benchmarks/asbc/access/directory/run.ps1 -Combined -RunId combinedAccess
+```
+
+Use the same router process and WebSocket throughout. After credential
+recovery the browser asks for its feature settings. The notifier checks
+the authenticated tenant and user and the service token. A NOTIFY for a
+different event ID must stay off the WS flow. The valid notification must
+arrive and its 200 must return to the notifier.
+
+Calls to 101 and 999 must stay off the PBX socket. Calls to 100 exchange
+a PCMU offer and answer and finish with ACK, BYE and 200. The inbound
+SIPp run then tags each original Via branch and checks every INVITE, ACK
+and BYE at the WS client for disclosure of the original branch or PBX Via
+address. Both implementations support this single-hop trial. Kamailio
+substitutes a placeholder and restores the Via on replies. KSIP removes
+the lower Via and maintains its own mappings.
+
+These checks cover Via privacy on inbound call requests. They do not
+cover every header, SDP privacy, RTP, NAT traversal or notifier failover.
+The timer starts after subscription and the outbound dialog. Do not use
+these measurements as the throughput of registrations or notifications.
+
+In the 100-call run at 20 offered calls/s, each router delivered exactly
+300 requests after the successful outbound call and two denied attempts.
+
+| Target | WS requests/s | Setup p95 (ms) | Peak PSS (MiB) |
+| --- | ---: | ---: | ---: |
+| Kamailio | 57.41 | <4 | 30.50 |
+| KSIP Rust | 57.24 | 16 | 20.04 |
+| KSIP Go | 57.19 | 16 | 19.23 |
+| KSIP C# | 56.80 | 52 | 31.07 |
+
+## Directory-only trial
 
 At 20 offered calls/s, each target completed 100 calls after rotation,
 disable and recovery. Timing excludes registration. PSS covers the router

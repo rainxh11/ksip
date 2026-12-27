@@ -28,10 +28,12 @@ handling. The four targets run independently against synthetic peers.
 | Browser event and transfer signaling | Feature SUBSCRIBE and NOTIFY, restricted in-dialog re-INVITE, UPDATE and REFER | See [event coverage](access/kamailio/FEATURE_SCOPE.md) for differences in refresh, early NOTIFY and dialog state. |
 | Offline call | Wake webhook, retransmission, cancellation, timeout and registration-driven resume | [The reference](access/kamailio/README.md#opt-in-offline-parking-experiment) models one device. The SDK tests also exercise quotas, sibling branches and crossed answers. |
 
-These are separate server profiles. A single combined deployment with
-directory-backed device credentials, tenant and trunk selection, topology
+The [combined browser run](access/directory/README.md#combined-signaling-trial)
+exercises directory-backed credentials, one tenant, feature notifications,
+outbound SDP and inbound Via privacy together. The trunk, desk and offline
+experiments still run separately. Multi-tenant trunk selection, broader topology
 hiding, NAT and media handling, event-server retry, durable mobile delivery
-and management commands has not been reproduced across all four routers.
+and management commands remain outside that run.
 None of the tables estimates the cost of that combined deployment.
 
 ## UDP trunk scenario

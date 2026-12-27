@@ -74,7 +74,9 @@ report and makes the sweep exit with an error. A broken fixture stops the run.
 | --- | --- | --- |
 | Introspection, flow ownership, registration and inbound calls | [Reference fixture](kamailio/README.md) | [Access checks](../../../scripts/access_server_wire.py) |
 | Initial feature SUBSCRIBE, NOTIFY and restricted dialog control | [Limited reference](kamailio/FEATURE_SCOPE.md) | [Feature relay](../../../docs/adr/ws-feature-events.md) |
-| SHA-256 Digest retry, hold, renewal, transfer notifications | Outside the matched comparison | Access and subscription checks |
+| SHA-256 Digest retry and recovery | [Directory trial](directory/README.md) | Same trial with a short-lived snapshot |
+| Directory, subscriptions, outbound SDP and inbound Via privacy | [Combined signaling trial](directory/README.md#combined-signaling-trial) | Same scenario and assertions |
+| Hold, renewal, transfer notifications | Outside the matched comparison | Access and subscription checks |
 | Push, expiry, cancellation and registration races | [Opt-in offline parking](kamailio/README.md) | [Synthetic gateway](../../../scripts/parking_wire.py) |
 | Live and late branches, crossed answers, sibling cancellation | Outside this fixture | [13 fork cases](forks.py) |
 
@@ -87,7 +89,8 @@ deployment parity.
 
 The release build passed 69 scenarios per SDK, comprising 23 access,
 13 parking, 13 fork and 20 feature checks. The expanded reference passed
-22 wire tests including wake correlation, resume, cancellation and timeout. These counts
+29 wire tests including wake correlation, resume, cancellation, timeout,
+Digest and Via privacy. These counts
 describe different suites.
 
 The first 100-call test at 20/s filled the default 64 transaction slots

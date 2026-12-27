@@ -19,7 +19,7 @@ import access_server_wire as wire
 
 
 @contextmanager
-def access_server(target, limit, publish=None, max_age=300):
+def access_server(target, limit, publish=None, max_age=300, *, topology=False, service_token=None):
     with TemporaryDirectory() as directory, wire.ThreadingHTTPServer(
         (wire.HOST, 0), wire.Introspection
     ) as auth:
@@ -50,6 +50,7 @@ domain = "local.sip"
 ws_listen = "127.0.0.1:5080"
 allowed_origins = []
 [access]
+hide_via_topology = {str(topology).lower()}
 max_transactions_per_flow = {limit}
 dial_users = ["100"]
 ws_advertised = "127.0.0.1:5080"
@@ -76,8 +77,18 @@ audience = "ksip"
 timeout_ms = 2000
 trusted_isolated_network = true
 """)
+        env = dict(os.environ, KSIP_TEST_BASIC=wire.BASIC)
+        if service_token:
+            env["KSIP_TEST_FEATURE_TOKEN"] = service_token
+            with config.open("a") as stream:
+                stream.write("""[access.feature_events]
+listen = "127.0.0.1:5092"
+notifier = "127.0.0.1:5091"
+service_token_ref = "env:KSIP_TEST_FEATURE_TOKEN"
+trusted_isolated_network = true
+""")
         server = subprocess.Popen(["/usr/local/bin/ksip", "--config", str(config)],
-                                  env=dict(os.environ, KSIP_TEST_BASIC=wire.BASIC),
+                                  env=env,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         ws = None
         try:
@@ -128,12 +139,16 @@ def memory_kib(pid):
     return size + sum(memory_kib(int(child)) for child in children)
 
 
-def respond(ws, states, counts):
+def respond(ws, states, counts, topology):
     message = ws.recv()
     method = message.split()[0]
     cid, = wire.fields(message, "Call-ID")
     assert not wire.fields(message, "Authorization")
     assert not wire.fields(message, "X-Authorization-JWT")
+    if topology:
+        vias = wire.fields(message, "Via") + wire.fields(message, "v")
+        assert vias and "127.0.0.1:5090" not in " ".join(vias), "PBX Via exposed"
+        assert "z9hG4bK-origin-" not in message, "PBX branch exposed"
     expected = {"INVITE": None, "ACK": "INVITE", "BYE": "ACK"}
     assert method in expected and states.get(cid) == expected[method], "duplicate or out-of-order request"
     states[cid] = method
@@ -149,10 +164,16 @@ def respond(ws, states, counts):
     ws.send(wire.pbx_reply(message, 200, extra).decode())
 
 
-def measure(ws, pid, target, calls, rate):
+def measure(ws, pid, target, calls, rate, *, topology=False):
     duration = math.ceil(calls / rate)
+    scenario = Path("/access/inbound.xml")
+    if topology:
+        template = scenario.read_text()
+        assert template.count("branch=[branch]") == 3
+        scenario = Path("tagged.xml")
+        scenario.write_text(template.replace("branch=[branch]", "branch=z9hG4bK-origin-[branch]"))
     cmd = ["sipp", "127.0.0.1:5060", "-i", "127.0.0.1", "-p", "5090",
-           "-sf", "/access/inbound.xml", "-m", str(calls), "-r", str(rate),
+           "-sf", str(scenario), "-m", str(calls), "-r", str(rate),
            "-nostdin", "-timeout", f"{duration+8}s", "-timeout_error", "-recv_timeout", "3000",
            "-trace_stat", "-stf", "caller.csv", "-trace_rtt", "-rtt_freq", "1"]
     states, counts = {}, Counter()
@@ -168,7 +189,7 @@ def measure(ws, pid, target, calls, rate):
                     samples.append(memory_kib(pid))
                     next_sample += .1
                 if select.select([ws.sock], [], [], .01)[0]:
-                    respond(ws, states, counts)
+                    respond(ws, states, counts, topology)
         finally:
             if caller.poll() is None:
                 caller.kill()
