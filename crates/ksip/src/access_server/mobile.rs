@@ -96,11 +96,10 @@ pub enum CallIntent {
         call_id: String,
     },
 }
-/// One configured tenant and one exclusive journal. No data is logged here.
+/// Configured accounts and one exclusive journal. No data is logged here.
 pub struct Mobile {
-    tenant: String,
     domain: String,
-    accounts: HashMap<String, String>,
+    accounts: HashMap<String, (String, String)>,
     capacity: usize,
     registration_timeout_ms: u64,
     push_timeout: Duration,
@@ -110,8 +109,7 @@ pub struct Mobile {
     owner: push::publication::Owner<GatewayAuth>,
 }
 impl Mobile {
-    /// A private pre-existing journal directory is mandatory. Unsupported multi-
-    /// tenant push profiles are rejected instead of sharing an effect scope.
+    /// A private pre-existing journal directory is mandatory.
     pub fn new(profile: &AccessConfig, secrets: &EnvSecrets) -> Result<Option<Self>, Error> {
         let Some(config) = profile.push.as_ref() else {
             return Ok(None);
@@ -124,12 +122,7 @@ impl Mobile {
         {
             return Err(Error::Invalid);
         }
-        let tenant = tenant_scope(profile)?;
-        let accounts = profile
-            .accounts
-            .iter()
-            .map(|account| (account.sip_user.clone(), account.identity_name.clone()))
-            .collect();
+        let accounts = account_scope(profile)?;
         let key = GatewayAuth::new(secrets.push_key().ok_or(Error::Denied)?)
             .map_err(|_| Error::Denied)?;
         let client = if config.endpoint.ip().is_loopback() {
@@ -142,7 +135,6 @@ impl Mobile {
             .map_err(|_| Error::Unavailable)?;
         let worker = Worker::new(client).map_err(|_| Error::Unavailable)?;
         Ok(Some(Self {
-            tenant,
             domain: profile.allowed_sip_domain.clone(),
             accounts,
             capacity: profile.pending_capacity,
@@ -169,7 +161,7 @@ impl Mobile {
         let fields = message
             .register_fields_websocket(&self.domain, secure)
             .map_err(|_| Error::Denied)?;
-        let identity = self.accounts.get(fields.user).ok_or(Error::Denied)?;
+        let (identity, _) = self.accounts.get(fields.user).ok_or(Error::Denied)?;
         let mobile = fields
             .user
             .strip_prefix("m-")
@@ -276,15 +268,17 @@ impl Mobile {
         let Some(pending) = self.pending.remove(id) else {
             return Ok(Observation::Ignored);
         };
+        let (account_identity, account_tenant) =
+            self.accounts.get(sip_user).ok_or(Error::Denied)?;
         if pending.flow != *flow
             || pending.sip_user != *sip_user
             || *revision != 1
             || pending.deadline_ms <= now_ms
             || !live(*flow)
-            || tenant != &self.tenant
-            || identity.tenant != self.tenant
+            || tenant != account_tenant
+            || identity.tenant != *account_tenant
             || identity.expires_at <= wall
-            || self.accounts.get(sip_user) != Some(&identity.user)
+            || account_identity != &identity.user
         {
             return Err(Error::Denied);
         }
@@ -294,7 +288,10 @@ impl Mobile {
             }
             return Ok(Observation::Ignored);
         };
-        let expected_aor = format!("sip:{}.{}@{}", pending.sip_user, self.tenant, self.domain);
+        let expected_aor = format!(
+            "sip:{}.{}@{}",
+            pending.sip_user, account_tenant, self.domain
+        );
         if committed.aor != expected_aor {
             return Err(Error::Denied);
         }
@@ -309,7 +306,7 @@ impl Mobile {
         }
         let verified_device = match device.as_ref() {
             Some(event) if event.active => {
-                if event.tenant != self.tenant
+                if event.tenant != *account_tenant
                     || event.aor != committed.aor
                     || event.registration_revision != committed.revision
                 {
@@ -329,7 +326,7 @@ impl Mobile {
                 Some(event.clone())
             }
             Some(event) => {
-                if event.tenant != self.tenant
+                if event.tenant != *account_tenant
                     || event.aor != committed.aor
                     || event.registration_revision != committed.revision
                 {
@@ -356,12 +353,12 @@ impl Mobile {
         {
             p.binding.session_expiry = Some(utc_expiry(identity.expires_at)?);
         }
-        let effect_id = effect_id(&self.tenant, &pending.digest);
-        let gateway_aor = self.gateway_aor(&committed.aor)?;
+        let effect_id = effect_id(account_tenant, &pending.digest);
+        let gateway_aor = self.gateway_aor(account_tenant, &committed.aor)?;
         let result = self
             .owner
             .publish_mapped(
-                &self.tenant,
+                account_tenant,
                 &effect_id,
                 pending.intent,
                 Some(committed),
@@ -392,12 +389,14 @@ impl Mobile {
         }
         Ok(observation)
     }
-    fn gateway_aor(&self, native_aor: &str) -> Result<String, Error> {
-        for (sip_user, identity) in &self.accounts {
+    fn gateway_aor(&self, tenant: &str, native_aor: &str) -> Result<String, Error> {
+        for (sip_user, (identity, account_tenant)) in &self.accounts {
             let is_mobile = sip_user
                 .strip_prefix("m-")
                 .is_some_and(|alias| alias.eq_ignore_ascii_case(identity));
-            if is_mobile && native_aor == format!("sip:{sip_user}.{}@{}", self.tenant, self.domain)
+            if is_mobile
+                && tenant == account_tenant
+                && native_aor == format!("sip:{sip_user}.{tenant}@{}", self.domain)
             {
                 // Android compares call-event callee_aor with the qualified
                 // SIP account derived from the current login's tenant code.
@@ -418,13 +417,10 @@ impl Mobile {
         intent: CallIntent,
         timeout: Duration,
     ) -> Result<(), Error> {
-        if tenant != self.tenant {
-            return Err(Error::Denied);
-        }
         if self.authorized.len() + self.calls.len() >= self.capacity {
             return Err(Error::Full);
         }
-        let callee = self.gateway_aor(native_aor)?;
+        let callee = self.gateway_aor(tenant, native_aor)?;
         let event = match intent {
             CallIntent::Wake {
                 call_id,
@@ -495,22 +491,26 @@ impl Mobile {
         }
     }
 }
-fn tenant_scope(profile: &AccessConfig) -> Result<String, Error> {
-    let tenant = profile
-        .accounts
-        .first()
-        .ok_or(Error::Denied)?
-        .tenant_code
-        .clone();
-    if tenant.is_empty()
-        || profile
-            .accounts
-            .iter()
-            .any(|account| account.tenant_code != tenant)
-    {
+fn account_scope(profile: &AccessConfig) -> Result<HashMap<String, (String, String)>, Error> {
+    let mut accounts = HashMap::new();
+    for account in &profile.accounts {
+        if account.sip_user.is_empty()
+            || account.identity_name.is_empty()
+            || account.tenant_code.is_empty()
+            || accounts
+                .insert(
+                    account.sip_user.clone(),
+                    (account.identity_name.clone(), account.tenant_code.clone()),
+                )
+                .is_some()
+        {
+            return Err(Error::Denied);
+        }
+    }
+    if accounts.is_empty() {
         return Err(Error::Denied);
     }
-    Ok(tenant)
+    Ok(accounts)
 }
 fn effect_id(tenant: &str, request_digest: &[u8; 32]) -> String {
     let mut h = Sha256::new();
@@ -576,6 +576,7 @@ mod tests {
         AccessConfig {
             hide_via_topology: false,
             dial_users: Vec::new(),
+            tenant_dial_users: Default::default(),
             ws_advertised: None,
             wss_advertised: None,
             advertised: "127.0.0.1:5060".parse().unwrap(),
@@ -619,11 +620,10 @@ mod tests {
         )
         .unwrap();
         Mobile {
-            tenant: "customer".into(),
             domain: "example.test".into(),
             accounts: HashMap::from([
-                ("alice".into(), "alice".into()),
-                ("m-alice".into(), "alice".into()),
+                ("alice".into(), ("alice".into(), "customer".into())),
+                ("m-alice".into(), ("alice".into(), "customer".into())),
             ]),
             capacity: 8,
             registration_timeout_ms: 3000,
@@ -691,11 +691,99 @@ mod tests {
         (registrar, devices, event, device)
     }
     #[test]
-    fn scope_uses_account_tenant_not_introspection_header() {
+    fn scope_uses_each_account_tenant_not_introspection_header() {
         let mut p = fixture();
-        assert_eq!(tenant_scope(&p), Ok("customer".into()));
+        assert_eq!(account_scope(&p).unwrap()["m-alice"].1, "customer");
         p.accounts[1].tenant_code = "other".into();
-        assert_eq!(tenant_scope(&p), Err(Error::Denied));
+        assert_eq!(account_scope(&p).unwrap()["alice"].1, "other");
+        p.accounts[1].sip_user = "m-alice".into();
+        assert_eq!(account_scope(&p), Err(Error::Denied));
+    }
+    #[test]
+    fn multi_tenant_gateway_mapping_requires_exact_account_tenant() {
+        let d = dir();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut mobile = mobile(listener.local_addr().unwrap(), &d);
+        mobile
+            .accounts
+            .insert("m-bob".into(), ("bob".into(), "other".into()));
+        assert_eq!(
+            mobile.gateway_aor("customer", "sip:m-alice.customer@example.test"),
+            Ok("sip:m-alice.customer@example.test".into())
+        );
+        assert_eq!(
+            mobile.gateway_aor("other", "sip:m-bob.other@example.test"),
+            Ok("sip:m-bob.other@example.test".into())
+        );
+        assert_eq!(
+            mobile.gateway_aor("customer", "sip:m-bob.other@example.test"),
+            Err(Error::Denied)
+        );
+        assert_eq!(
+            mobile.gateway_aor("other", "sip:m-alice.customer@example.test"),
+            Err(Error::Denied)
+        );
+        assert_eq!(
+            mobile.gateway_aor("other", "sip:m-alice.other@example.test"),
+            Err(Error::Denied)
+        );
+        assert_ne!(
+            effect_id("customer", &[7; 32]),
+            effect_id("other", &[7; 32])
+        );
+        drop(mobile);
+        fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn registration_commit_with_another_tenant_cannot_publish() {
+        let d = dir();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut mobile = mobile(listener.local_addr().unwrap(), &d);
+        mobile
+            .accounts
+            .insert("m-bob".into(), ("bob".into(), "other".into()));
+        let flow = NonZeroU64::new(9).unwrap();
+        let prepared = mobile
+            .prepare(&request("m-alice", MOBILE_CONTACT, ""), false, 1000)
+            .unwrap();
+        mobile.begin(1, flow, prepared.ticket, 1000).unwrap();
+        let (mut registrar, mut devices, registration, device) = confirmed(flow, "device");
+        let mut event = Event::Committed {
+            id: 1,
+            revision: 1,
+            flow,
+            sip_user: "m-alice".into(),
+            identity: Identity {
+                subject: "s".into(),
+                tenant: "other".into(),
+                user: "alice".into(),
+                expires_at: 1_700_001_000,
+            },
+            tenant: "other".into(),
+            registration: Some(registration.clone()),
+            device: Some(device),
+            publication: Some(Publication {
+                aor: registration.aor,
+                binding: prepared.binding.unwrap(),
+                active: true,
+            }),
+        };
+        assert!(matches!(
+            mobile.observe(
+                &mut event,
+                1100,
+                1_700_000_000,
+                &mut registrar,
+                &mut devices,
+                |id| id == flow
+            ),
+            Err(Error::Denied)
+        ));
+        assert!(mobile.authorized.is_empty());
+        listener.set_nonblocking(true).unwrap();
+        assert!(listener.accept().is_err());
+        drop(mobile);
+        fs::remove_dir_all(d).unwrap();
     }
     #[test]
     fn browser_is_accepted_without_mobile_effects_and_cannot_submit_tokens() {
