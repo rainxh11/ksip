@@ -155,7 +155,7 @@ struct Leg {
 pub struct Owner {
     config: Settings,
     legs: BTreeMap<(NonZeroU64, Direction), Leg>,
-    transfer_tenant: Option<String>,
+    tenant_dial_users: Option<BTreeMap<String, Vec<String>>>,
     transfers: transfer::Guard,
     last_ms: u64,
     active_generation: u64,
@@ -271,18 +271,38 @@ impl Owner {
         Ok(Self {
             config,
             legs: BTreeMap::new(),
-            transfer_tenant: None,
+            tenant_dial_users: None,
             transfers: transfer::Guard::default(),
             last_ms: 0,
             active_generation: 1,
         })
     }
-    /// Transfers are disabled until the host grants one exact tenant scope.
+    /// Transfers are disabled until the host grants exact tenant scopes.
+    #[cfg(test)]
     pub fn enable_transfer(&mut self, tenant: &str) -> Result<(), Error> {
-        if !valid_user(tenant) || self.transfer_tenant.is_some() || !self.legs.is_empty() {
+        let mut scopes = BTreeMap::new();
+        scopes.insert(tenant.to_owned(), self.config.authorized_users.clone());
+        self.set_tenant_dial_users(scopes)
+    }
+    /// Configure host-authorized targets before any dialog is created.
+    pub fn set_tenant_dial_users(
+        &mut self,
+        scopes: BTreeMap<String, Vec<String>>,
+    ) -> Result<(), Error> {
+        if self.tenant_dial_users.is_some()
+            || !self.legs.is_empty()
+            || scopes.len() > 256
+            || scopes.iter().any(|(tenant, users)| {
+                !valid_user(tenant)
+                    || users.len() > self.config.authorized_users.len()
+                    || users.iter().enumerate().any(|(i, user)| {
+                        !self.config.authorized_users.contains(user) || users[..i].contains(user)
+                    })
+            })
+        {
             return Err(Error::Invalid);
         }
-        self.transfer_tenant = Some(tenant.to_owned());
+        self.tenant_dial_users = Some(scopes);
         Ok(())
     }
     /// Advance existing legs only for the same committed device and flow incarnation.
@@ -341,17 +361,15 @@ impl Owner {
         {
             return Ok(Some(permit));
         }
-        if self.transfer_tenant.as_deref() != Some(leg.proof.tenant.as_str()) {
-            return Err(Error::Unauthorized);
-        }
+        let allowed = self
+            .tenant_dial_users
+            .as_ref()
+            .and_then(|scopes| scopes.get(&leg.proof.tenant))
+            .ok_or(Error::Unauthorized)?;
         Self::recheck(now_seconds, &leg.flow, &leg.proof, devices, registrar)?;
         if method == "REFER" {
-            let refer = transfer::refer(
-                message,
-                &self.config.ws_domain,
-                &self.config.authorized_users,
-            )
-            .ok_or(Error::Unauthorized)?;
+            let refer = transfer::refer(message, &self.config.ws_domain, allowed)
+                .ok_or(Error::Unauthorized)?;
             if let Some(replaces) = &refer.replaces {
                 let current = message.transaction_fields().map_err(|_| Error::Invalid)?;
                 if replaces.call_id == current.call_id {
@@ -556,7 +574,7 @@ impl Owner {
             max_transactions: self.config.max_transactions_per_flow,
         });
         engine.set_active_generation(self.active_generation);
-        if self.transfer_tenant.is_some() {
+        if self.tenant_dial_users.is_some() {
             engine.enable_dialog_transfer();
         }
         if !engine.enable_access_bodyless_update(self.config.pbx) {
@@ -701,6 +719,13 @@ impl Owner {
                 .iter()
                 .any(|allowed| allowed == target_user)
             {
+                return Err(Error::Unauthorized);
+            }
+            if self.tenant_dial_users.as_ref().is_some_and(|scopes| {
+                !scopes
+                    .get(&event.tenant)
+                    .is_some_and(|users| users.iter().any(|user| user == target_user))
+            }) {
                 return Err(Error::Unauthorized);
             }
 
@@ -1650,6 +1675,7 @@ mod tests {
         let cfg = AccessConfig {
             hide_via_topology: false,
             dial_users: vec![],
+            tenant_dial_users: BTreeMap::new(),
             ws_advertised: None,
             wss_advertised: None,
             advertised: "127.0.0.1:5062".parse().unwrap(),
@@ -2498,7 +2524,31 @@ mod tests {
     fn transfer_refer_and_notify_require_a_live_authorized_dialog() {
         let (mut owner, flow, event, mut devices, mut registrar) = setup();
         owner.config.authorized_users.push("123".into());
-        owner.enable_transfer("blue").unwrap();
+        owner.config.authorized_users.push("456".into());
+        owner
+            .set_tenant_dial_users(BTreeMap::from([
+                ("blue".into(), vec!["bob".into(), "123".into()]),
+                ("red".into(), vec!["456".into()]),
+            ]))
+            .unwrap();
+        let cross_tenant_invite = String::from_utf8(ws_invite().serialize())
+            .unwrap()
+            .replace("sip:bob@ws.invalid", "sip:456@ws.invalid");
+        let cross_tenant_invite =
+            Message::parse_datagram(cross_tenant_invite.as_bytes(), &ParseLimits::default())
+                .unwrap();
+        assert!(matches!(
+            receive_ws(
+                &mut owner,
+                &flow,
+                Some(&event),
+                cross_tenant_invite,
+                &mut devices,
+                &mut registrar,
+                1
+            ),
+            Err(Error::Unauthorized)
+        ));
         let actions = receive_ws(
             &mut owner,
             &flow,
@@ -2554,6 +2604,24 @@ mod tests {
             "REFER sip:bob@pbx.invalid SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK-ref\r\nFrom: <sip:alice.blue@lab.invalid>;tag=from\r\nTo: <sip:bob@ws.invalid>;tag={tag}\r\nCall-ID: call-1\r\nCSeq: 2 REFER\r\nRoute: <sip:127.0.0.1:5062;lr>\r\nMax-Forwards: 70\r\nRefer-To: <sip:123@ws.invalid>\r\nContent-Length: 0\r\n\r\n"
         );
         let request = Message::parse_datagram(refer.as_bytes(), &ParseLimits::default()).unwrap();
+        let cross_tenant = refer
+            .replace("sip:123@ws.invalid", "sip:456@ws.invalid")
+            .replace("z9hG4bK-ref", "z9hG4bK-cross");
+        let cross_tenant =
+            Message::parse_datagram(cross_tenant.as_bytes(), &ParseLimits::default()).unwrap();
+        let denied = receive_ws(
+            &mut owner,
+            &flow,
+            None,
+            cross_tenant,
+            &mut devices,
+            &mut registrar,
+            4,
+        )
+        .unwrap();
+        assert!(denied.iter().any(
+            |a| matches!(a, Event::SendWs { bytes, .. } if bytes.starts_with(b"SIP/2.0 403"))
+        ));
         let sent = send_pbx(
             &receive_ws(
                 &mut owner,

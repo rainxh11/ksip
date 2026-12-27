@@ -487,17 +487,19 @@ impl CallPath {
         owner
             .set_generation(initial_generation)
             .map_err(|_| "invalid call generation")?;
-        if !profile.dial_users.is_empty()
+        let mut scopes = profile.tenant_dial_users.clone();
+        if scopes.is_empty()
             && let Some(first) = profile.accounts.first()
             && profile
                 .accounts
                 .iter()
                 .all(|a| a.tenant_code == first.tenant_code)
         {
-            owner
-                .enable_transfer(&first.tenant_code)
-                .map_err(|_| "invalid transfer scope")?;
+            scopes.insert(first.tenant_code.clone(), profile.dial_users.clone());
         }
+        owner
+            .set_tenant_dial_users(scopes)
+            .map_err(|_| "invalid transfer scope")?;
         Ok(Self {
             owner,
             topology: if profile.hide_via_topology {

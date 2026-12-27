@@ -3,7 +3,7 @@
 use crate::{ConfigError, valid_domain};
 use serde::Deserialize;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, SocketAddr},
     path::{Component, Path},
 };
@@ -14,6 +14,9 @@ pub struct AccessConfig {
     /// Explicitly dialable local extensions. Empty disables outbound calls.
     #[serde(default)]
     pub dial_users: Vec<String>,
+    /// Tenant-specific subsets whose union is exactly `dial_users`.
+    #[serde(default)]
+    pub tenant_dial_users: BTreeMap<String, Vec<String>>,
     /// Hide lower Via hops at this access edge; requires bounded native mappings.
     #[serde(default)]
     pub hide_via_topology: bool,
@@ -213,10 +216,11 @@ impl AccessConfig {
                     .components()
                     .any(|part| matches!(part, Component::ParentDir))
                 || !(4096..=1_048_576).contains(&p.journal_max_ids)
-                || self
-                    .accounts
-                    .windows(2)
-                    .any(|pair| pair[0].tenant_code != pair[1].tenant_code)
+                || (self.tenant_dial_users.is_empty()
+                    && self
+                        .accounts
+                        .windows(2)
+                        .any(|pair| pair[0].tenant_code != pair[1].tenant_code))
                 || !p.trusted_isolated_network
                 || !secret_reference(&p.hmac_secret_ref)
                 || !(1..=5_000).contains(&p.timeout_ms)
@@ -269,6 +273,34 @@ impl AccessConfig {
             {
                 return Err(ConfigError("invalid access account mapping"));
             }
+        }
+        let tenants: HashSet<_> = self
+            .accounts
+            .iter()
+            .map(|a| a.tenant_code.as_str())
+            .collect();
+        if !self.tenant_dial_users.is_empty() {
+            let mut union = HashSet::new();
+            if self.tenant_dial_users.len() != tenants.len() {
+                return Err(ConfigError("invalid tenant dial users"));
+            }
+            for (tenant, users) in &self.tenant_dial_users {
+                let mut local = HashSet::new();
+                if !tenants.contains(tenant.as_str()) || users.len() > 256 {
+                    return Err(ConfigError("invalid tenant dial users"));
+                }
+                for user in users {
+                    if !dial.contains(user) || !local.insert(user) {
+                        return Err(ConfigError("invalid tenant dial users"));
+                    }
+                    union.insert(user);
+                }
+            }
+            if union != dial {
+                return Err(ConfigError("invalid tenant dial users"));
+            }
+        } else if tenants.len() > 1 && !self.dial_users.is_empty() {
+            return Err(ConfigError("missing tenant dial users"));
         }
         Ok(())
     }
@@ -439,6 +471,19 @@ trusted_isolated_network = true
         );
         assert!(check(&with_mobile.replace("m-alice.tenant1", "m-alice.other")).is_err());
         assert!(check(&with_mobile.replace("sip_user='m-alice'", "sip_user='mallory'")).is_err());
+    }
+    #[test]
+    fn multi_tenant_dial_scopes_must_cover_accounts_and_union() {
+        let multi = GOOD.replace("[introspection]", "[[accounts]]\nsip_user='bob'\nidentity_name='bob'\ntenant_code='tenant2'\nupstream_username='bob.tenant2'\n[introspection]");
+        assert!(check(&multi).is_err());
+        let scoped = multi.replace(
+            "dial_users = ['11', '12', '13']",
+            "dial_users = ['11', '12', '13']\ntenant_dial_users = { tenant1 = ['11', '12'], tenant2 = ['13'] }",
+        );
+        assert!(check(&scoped).is_ok());
+        assert!(check(&scoped.replace("tenant2 = ['13']", "tenant3 = ['13']")).is_err());
+        assert!(check(&scoped.replace("tenant2 = ['13']", "tenant2 = []")).is_err());
+        assert!(check(&scoped.replace("tenant2 = ['13']", "tenant2 = ['13', '13']")).is_err());
     }
     #[test]
     fn startup_separates_local_and_upstream_registration_and_keeps_secrets_out_of_guest() {
