@@ -493,6 +493,7 @@ fn serve(
     listener: (Arc<UpgradePolicy>, Arc<HandshakeCounters>),
 ) {
     let (origins, counters) = listener;
+    let local = stream.local_addr().ok();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let mut secure = tls.is_some();
@@ -584,6 +585,11 @@ fn serve(
     }
     let mut window = Instant::now();
     let mut frames = 0u32;
+    let transport = if secure {
+        ksip_observe::Transport::Wss
+    } else {
+        ksip_observe::Transport::Ws
+    };
     let closed = loop {
         if stopping.load(Ordering::Acquire) {
             break CloseReason::Shutdown;
@@ -599,8 +605,13 @@ fn serve(
                     Ok(text) => Message::Text(text.into()),
                     Err(e) => Message::Binary(e.into_bytes().into()),
                 };
+                let observation = ksip_observe::enabled().then(|| frame.clone());
                 if let Err(error) = socket.send(frame) {
+                    ksip_observe::send_failed();
                     break CloseReason::write_error(&error);
+                }
+                if let Some(sent) = observation {
+                    ksip_observe::wire(false, transport, local, Some(peer), &sent.into_data());
                 }
             }
             Err(TryRecvError::Disconnected) => break CloseReason::OutputClosed,
@@ -631,6 +642,7 @@ fn serve(
                 else {
                     break CloseReason::InvalidSip;
                 };
+                ksip_observe::received(transport, local, Some(peer), &message);
                 if events
                     .try_send(Event::Message {
                         id,
@@ -648,6 +660,7 @@ fn serve(
                 else {
                     break CloseReason::InvalidSip;
                 };
+                ksip_observe::received(transport, local, Some(peer), &message);
                 if events
                     .try_send(Event::Message {
                         id,

@@ -203,6 +203,15 @@ fn flow(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let secure = tls.is_some();
+    let client = (
+        if secure {
+            ksip_observe::Transport::Wss
+        } else {
+            ksip_observe::Transport::Ws
+        },
+        stream.local_addr().ok(),
+        stream.peer_addr().ok(),
+    );
     let io: Box<dyn Io> = match tls {
         Some(config) => match rustls::ServerConnection::new(config) {
             Ok(conn) => Box::new(rustls::StreamOwned::new(conn, stream)),
@@ -225,6 +234,11 @@ fn flow(
         Err(_) => return,
     };
     let _ = upstream_stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let server = (
+        ksip_observe::Transport::Ws,
+        upstream_stream.local_addr().ok(),
+        upstream_stream.peer_addr().ok(),
+    );
     let _ = upstream_stream.set_write_timeout(Some(Duration::from_secs(3)));
     let mut req = match "ws://172.29.91.11:8088/ws".into_client_request() {
         Ok(req) => req,
@@ -287,6 +301,12 @@ fn flow(
                 Ok(sip) => sip,
                 Err(_) => return,
             };
+            let (origin, destination) = if client_side {
+                (client, server)
+            } else {
+                (server, client)
+            };
+            ksip_observe::received(origin.0, origin.1, origin.2, &sip);
             if client_side && flow.consume_rejected_ack(&sip) {
                 continue;
             }
@@ -326,13 +346,28 @@ fn flow(
                     }
                     if let Ok(response) = sip.local_response(403, "Forbidden")
                         && let Ok(text) = String::from_utf8(response)
-                        && downstream.send(Message::Text(text.into())).is_ok()
                     {
+                        let reply = Message::Text(text.into());
+                        let observation = ksip_observe::enabled().then(|| reply.clone());
+                        if downstream.send(reply).is_err() {
+                            ksip_observe::send_failed();
+                            return;
+                        }
+                        if let Some(sent) = observation {
+                            ksip_observe::wire(
+                                false,
+                                client.0,
+                                client.1,
+                                client.2,
+                                &sent.into_data(),
+                            )
+                        }
                         continue;
                     }
                 }
                 return;
             }
+            let observation = ksip_observe::enabled().then(|| frame.clone());
             if (if client_side {
                 upstream.send(frame)
             } else {
@@ -340,7 +375,17 @@ fn flow(
             })
             .is_err()
             {
+                ksip_observe::send_failed();
                 return;
+            }
+            if let Some(sent) = observation {
+                ksip_observe::wire(
+                    false,
+                    destination.0,
+                    destination.1,
+                    destination.2,
+                    &sent.into_data(),
+                )
             }
             report(
                 &log,

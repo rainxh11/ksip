@@ -43,6 +43,13 @@ pub fn options(pin: &StartupPin, now: u64, timeout: Duration) -> Result<Duration
     );
     let start = Instant::now();
     socket.send(request.as_bytes()).map_err(|_| Error::Io)?;
+    ksip_observe::wire(
+        false,
+        ksip_observe::Transport::Udp,
+        Some(local),
+        Some(target),
+        request.as_bytes(),
+    );
     let mut buf = [0u8; 8193];
     let n = socket.recv(&mut buf).map_err(|e| {
         if matches!(
@@ -54,6 +61,13 @@ pub fn options(pin: &StartupPin, now: u64, timeout: Duration) -> Result<Duration
             Error::Io
         }
     })?;
+    ksip_observe::wire(
+        true,
+        ksip_observe::Transport::Udp,
+        Some(local),
+        Some(target),
+        &buf[..n],
+    );
     if n > 8192 || start.elapsed() > timeout {
         return Err(Error::InvalidResponse);
     }

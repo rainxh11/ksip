@@ -418,6 +418,9 @@ impl Connection {
             self.plain_used = true;
         }
         let result = self.read_event_inner();
+        if let Ok(Some(StreamEvent::Message(message))) = &result {
+            self.observe_message(message);
+        }
         if !matches!(result, Ok(Some(_))) {
             self.fail();
         }
@@ -484,6 +487,9 @@ impl Connection {
             deadline
         };
         let result = self.poll_event_inner(deadline, quantum);
+        if let Ok(PollEvent::Event(StreamEvent::Message(message))) = &result {
+            self.observe_message(message);
+        }
         match &result {
             Ok(PollEvent::Event(_)) if self.idle_timeout.is_none() => self.poll_deadline = None,
             Ok(PollEvent::Event(_)) => {}
@@ -613,6 +619,23 @@ impl Connection {
                 .extend(self.decoder.feed(&buf[..n]).map_err(frame_error)?);
         }
     }
+    fn observe_transport(&self) -> ksip_observe::Transport {
+        if matches!(self.io, Io::Plain(_)) {
+            ksip_observe::Transport::Tcp
+        } else {
+            ksip_observe::Transport::Tls
+        }
+    }
+    fn observe_message(&self, message: &ksip_sip::Message) {
+        if ksip_observe::enabled() {
+            ksip_observe::received(
+                self.observe_transport(),
+                self.io.socket().socket.local_addr().ok(),
+                self.peer_addr().ok(),
+                message,
+            );
+        }
+    }
     /// A failed write may have sent a prefix; callers must not blindly replay it.
     /// Any I/O failure poisons and shuts down the connection.
     pub fn write_frame(&mut self, frame: &[u8]) -> io::Result<()> {
@@ -630,7 +653,16 @@ impl Connection {
         }
         let result = self.write_frame_inner(frame);
         if result.is_err() {
+            ksip_observe::send_failed();
             self.fail();
+        } else if ksip_observe::enabled() && !frame.starts_with(b"\r\n") {
+            ksip_observe::wire(
+                false,
+                self.observe_transport(),
+                self.io.socket().socket.local_addr().ok(),
+                self.peer_addr().ok(),
+                frame,
+            );
         }
         result
     }

@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+ksip-observe = { path = "../observe" }
 ksip-runtime = { path = "../runtime" }
 ksip-sip = { path = "../sip" }
 rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring", "tls12"] }

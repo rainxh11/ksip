@@ -1,4 +1,5 @@
 //! Bounded stateless request dispatch to a configured component.
+use ksip_observe::ObserveUdp;
 use ksip_runtime::{Decision, Header, Initialization, Metadata, Request, Runtime, Transport};
 use ksip_sip::{Message, ParseLimits, StartLine};
 use std::{
@@ -98,7 +99,7 @@ impl Drop for Pending {
 }
 fn send(socket: &UdpSocket, peer: SocketAddr, response: Option<Vec<u8>>, stats: &Stats) {
     if let Some(response) = response
-        && socket.send_to(&response, peer).is_err()
+        && socket.sip_send_to(&response, peer).is_err()
     {
         stats.send_errors.fetch_add(1, Ordering::Relaxed);
     }

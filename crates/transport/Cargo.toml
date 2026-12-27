@@ -9,6 +9,7 @@ publish.workspace = true
 dns-hickory = ["dep:hickory-proto"]
 
 [dependencies]
+ksip-observe = { path = "../observe" }
 ksip-sip = { path = "../sip" }
 rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
 hickory-proto = { version = "=0.26.4", default-features = false, optional = true }

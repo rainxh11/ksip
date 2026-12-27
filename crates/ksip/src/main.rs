@@ -7,6 +7,7 @@ mod server;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     logo::print();
+    let _observation = ksip_observe::Service::from_env()?;
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--ws-config")) {
         #[cfg(feature = "browser-edge")]
         {

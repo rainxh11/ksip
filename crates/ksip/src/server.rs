@@ -1,3 +1,4 @@
+use ksip_observe::ObserveUdp;
 mod cluster_owner;
 mod maintenance;
 #[cfg(feature = "browser-edge")]
@@ -870,7 +871,7 @@ fn service_durability(state: &mut LoopState) {
                 "Registrar snapshot committed",
                 &[("generation", generation.into())],
             );
-            if state.socket.send_to(&response, pending.peer).is_err() {
+            if state.socket.sip_send_to(&response, pending.peer).is_err() {
                 state.registrar_send_errors = state.registrar_send_errors.saturating_add(1);
             }
         }
@@ -1710,7 +1711,7 @@ fn service_worker_completions(state: &mut LoopState) {
                                         _ => None,
                                     };
                                     if initial.is_some_and(|bytes| {
-                                        socket.send_to(bytes, reservation.destination).is_ok()
+                                        socket.sip_send_to(bytes, reservation.destination).is_ok()
                                     }) {
                                         dispatch_reservations.insert(result.id, reservation.token);
                                         actions.clear();
@@ -2204,12 +2205,12 @@ fn ingress_loop(state: &mut LoopState) {
         service_web(state);
         if let (Some(relay), Some(registrar)) = (&mut state.subscriptions, &mut state.registrar) {
             for (dest, packet) in relay.tick(registrar, elapsed_ms(state.clock_start)) {
-                if state.socket.send_to(&packet, dest).is_err() {
+                if state.socket.sip_send_to(&packet, dest).is_err() {
                     state.proxy_send_errors = state.proxy_send_errors.saturating_add(1);
                 }
             }
         }
-        let received = state.socket.recv_from(&mut buffer);
+        let received = state.socket.sip_recv_from(&mut buffer);
         service_reload(state);
         if service_maintenance(state) {
             break;
@@ -2326,7 +2327,7 @@ fn ingress_loop(state: &mut LoopState) {
                             .is_some_and(|p| peer == p.trusted_ingress)
                         && matches!(message.start_line(), ksip_sip::StartLine::Request { method, .. } if method != "ACK")
                         && let Ok(response) = message.local_response(503, "Service Unavailable")
-                        && socket.send_to(&response, peer).is_err()
+                        && socket.sip_send_to(&response, peer).is_err()
                     {
                         *proxy_send_errors = proxy_send_errors.saturating_add(1);
                     }
@@ -2338,7 +2339,7 @@ fn ingress_loop(state: &mut LoopState) {
                 {
                     if let Some((dest, packet)) =
                         relay.receive(message, peer, registrar, elapsed_ms(*clock_start))
-                        && socket.send_to(&packet, dest).is_err()
+                        && socket.sip_send_to(&packet, dest).is_err()
                     {
                         *proxy_send_errors = proxy_send_errors.saturating_add(1);
                     }
@@ -2393,7 +2394,7 @@ fn ingress_loop(state: &mut LoopState) {
                                     );
                                     stopping.store(true, Ordering::Release);
                                 }
-                            } else if socket.send_to(&response, peer).is_err() {
+                            } else if socket.sip_send_to(&response, peer).is_err() {
                                 *registrar_send_errors = registrar_send_errors.saturating_add(1);
                             }
                         }
@@ -2410,7 +2411,7 @@ fn ingress_loop(state: &mut LoopState) {
                             {
                                 relay.registered(registrar, now);
                             }
-                            if socket.send_to(&response, peer).is_err() {
+                            if socket.sip_send_to(&response, peer).is_err() {
                                 *registrar_send_errors = registrar_send_errors.saturating_add(1);
                             }
                         }
@@ -2435,7 +2436,7 @@ fn ingress_loop(state: &mut LoopState) {
                             .is_some_and(|p| peer == p.trusted_ingress)
                             && matches!(message.start_line(), ksip_sip::StartLine::Request { method, .. } if method != "ACK")
                             && let Ok(response) = message.local_response(503, "Service Unavailable")
-                            && socket.send_to(&response, peer).is_err()
+                            && socket.sip_send_to(&response, peer).is_err()
                         {
                             *proxy_send_errors = proxy_send_errors.saturating_add(1);
                         }
@@ -2567,7 +2568,7 @@ fn ingress_loop(state: &mut LoopState) {
                             Err(ksip_sip::RegisterError::Unauthorized) => {
                                 if let Ok(response) = message.local_response(403, "Forbidden")
                                     && (!received_udp || response.len() <= size)
-                                    && socket.send_to(&response, peer).is_err()
+                                    && socket.sip_send_to(&response, peer).is_err()
                                 {
                                     *proxy_send_errors = proxy_send_errors.saturating_add(1);
                                 }
@@ -2583,7 +2584,7 @@ fn ingress_loop(state: &mut LoopState) {
                         ) {
                             if let Ok(response) = message.local_response(403, "Forbidden")
                                 && (!received_udp || response.len() <= size)
-                                && socket.send_to(&response, peer).is_err()
+                                && socket.sip_send_to(&response, peer).is_err()
                             {
                                 *proxy_send_errors = proxy_send_errors.saturating_add(1);
                             }
@@ -2608,7 +2609,7 @@ fn ingress_loop(state: &mut LoopState) {
                         if unavailable {
                             if let Ok(response) = message.local_response(404, "Not Found")
                                 && (!received_udp || response.len() <= size)
-                                && socket.send_to(&response, peer).is_err()
+                                && socket.sip_send_to(&response, peer).is_err()
                             {
                                 *proxy_send_errors = proxy_send_errors.saturating_add(1);
                             }
@@ -2705,7 +2706,7 @@ fn ingress_loop(state: &mut LoopState) {
                             }
                             Ingress::Reply(response) => {
                                 pool.stats.received.fetch_add(1, Ordering::Relaxed);
-                                if socket.send_to(&response, peer).is_err() {
+                                if socket.sip_send_to(&response, peer).is_err() {
                                     pool.stats.send_errors.fetch_add(1, Ordering::Relaxed);
                                 }
                                 continue;
@@ -2728,7 +2729,7 @@ fn ingress_loop(state: &mut LoopState) {
                     };
                 metrics.record(decision.outcome);
                 if let Some(response) = decision.response
-                    && socket.send_to(&response, peer).is_err()
+                    && socket.sip_send_to(&response, peer).is_err()
                 {
                     metrics.send_errors = metrics.send_errors.saturating_add(1);
                 }
@@ -3086,7 +3087,7 @@ fn drive_admitted(
                         {
                             relay.submit(engine, bytes).is_none()
                         } else {
-                            socket.send_to(&bytes, peer).is_err()
+                            socket.sip_send_to(&bytes, peer).is_err()
                         }
                     }
                     ksip_transaction::flow::Send::Reliable { endpoint, bytes } => flows

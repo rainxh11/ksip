@@ -858,6 +858,7 @@ dependencies = [
  "httparse",
  "ksip-config",
  "ksip-media",
+ "ksip-observe",
  "ksip-registrar",
  "ksip-runtime",
  "ksip-sip",
@@ -943,6 +944,7 @@ name = "ksip-transport"
 version = "0.1.0"
 dependencies = [
  "hickory-proto",
+ "ksip-observe",
  "ksip-sip",
  "rustls",
 ]
@@ -951,6 +953,7 @@ dependencies = [
 name = "ksip-ws-edge"
 version = "0.1.0"
 dependencies = [
+ "ksip-observe",
  "ksip-runtime",
  "ksip-sip",
  "rustls",

@@ -8,6 +8,7 @@ use crate::{
     generation::Generation,
     introspection,
 };
+use ksip_observe::ObserveUdp;
 use ksip_registrar::Registrar;
 use ksip_sip::{Message, ParseLimits, StartLine};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -444,7 +445,7 @@ impl Coordinator {
         if bytes.len() > 16_384 {
             return Err(Error::Invalid);
         }
-        if self.socket.send_to(&bytes, self.settings.upstream).ok() != Some(bytes.len()) {
+        if self.socket.sip_send_to(&bytes, self.settings.upstream).ok() != Some(bytes.len()) {
             return Err(Error::Unavailable);
         }
         Ok(())
@@ -763,7 +764,7 @@ impl Coordinator {
         {
             self.tx_policies.insert(started.id, policy);
         }
-        if self.socket.send_to(&bytes, target).ok() != Some(bytes.len()) {
+        if self.socket.sip_send_to(&bytes, target).ok() != Some(bytes.len()) {
             let _ = self.transactions.stop(started.id);
             self.note(Diagnostic::InitialSend);
             return Ok(self.failure(id, 502, "Bad Gateway", now_ms));
@@ -851,7 +852,7 @@ impl Coordinator {
         let mut events = Vec::new();
         let mut buf = [0u8; 16_385];
         for _ in 0..64 {
-            let (length, peer) = match self.socket.recv_from(&mut buf) {
+            let (length, peer) = match self.socket.sip_recv_from(&mut buf) {
                 Ok(value) => value,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(_) => return Err(Error::Unavailable),
@@ -1022,7 +1023,7 @@ impl Coordinator {
                         {
                             self.tx_policies.insert(started.id, policy);
                         }
-                        if self.socket.send_to(&bytes, target).ok() != Some(bytes.len()) {
+                        if self.socket.sip_send_to(&bytes, target).ok() != Some(bytes.len()) {
                             let _ = self.transactions.stop(started.id);
                             return Err(Diagnostic::RetrySend);
                         }
@@ -1194,7 +1195,7 @@ impl Coordinator {
                         Some(Diagnostic::RetransmitInvalid)
                     } else if target != self.settings.upstream {
                         Some(Diagnostic::RetransmitTarget)
-                    } else if self.socket.send_to(&bytes, target).ok() != Some(bytes.len()) {
+                    } else if self.socket.sip_send_to(&bytes, target).ok() != Some(bytes.len()) {
                         Some(Diagnostic::RetransmitSend)
                     } else {
                         None
