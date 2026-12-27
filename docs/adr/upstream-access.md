@@ -346,3 +346,21 @@ and parked calls. The journal prevents blind resubmission of the same
 effect ID. It cannot restore call state. Cross-node recovery, rolling
 upgrades, production capacity and complete mobile interoperation remain
 open gates in the [replacement ledger](../replacement-progress.md).
+
+## Browser access through a TLS proxy
+
+A private WS listener may name a single trusted TLS proxy using
+`websocket.trusted_wss_proxy`. The proxy must replace the incoming
+`X-Forwarded-Proto` header. Only a connection from that peer with a single
+`https` or `wss` value gains secure SIP transport semantics. Keep this
+listener isolated. The hop between the proxy and KSIP carries plaintext.
+When dialing is enabled, configure both `access.ws_advertised` and
+`access.wss_advertised` so return requests have a route for each transport.
+
+The host accepts bare SIP.js blind transfer targets and resolves a SIP.js
+attended transfer only for the registered Contact alias. The quoted
+extension or local address of record is untrusted. The host requires a
+tenant-authorized destination and an existing consultation on the same
+flow with the matching initial URI, Call-ID and both tags. A multi-tenant
+installation must supply `access.tenant_dial_users` covering all tenants.
+The PBX still owns dial plan isolation.
