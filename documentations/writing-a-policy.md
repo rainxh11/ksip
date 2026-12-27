@@ -2,10 +2,13 @@
 
 # Write, build and load a routing policy
 
-The smallest useful policy makes one promise. An INVITE for extension
-100 may go to the configured PBX. No other INVITE can use that route.
-You can test this decision without running a SIP stack, then test the
-compiled component and the actual signaling separately.
+To route a call with KSIP, generate a project with `ksip-routing`, edit
+its routing function, build `policy.wasm` with Docker and load the
+component in the Rust host. The starter sends only INVITEs for extension
+100 at the configured lab domain to the PBX.
+
+Test the routing function directly first. Then check the compiled
+component and the SIP messages it produces with the host.
 
 Use a POSIX shell with Linux/amd64 Docker and BuildKit. The commands assume
 you start at the repository root. Node.js 20+ runs the project generator.

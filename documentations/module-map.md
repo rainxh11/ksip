@@ -2,11 +2,13 @@
 
 # Map Kamailio responsibilities to KSIP
 
-Begin with a behavior that matters to the caller. “When the first PBX is
-busy, play busy. When it explicitly reports temporary service failure, try
-the backup once.” That sentence identifies a guest choice, native routing
-state and two different packet tests. A list of loaded modules alone would
-miss the distinction.
+Map each Kamailio module by the behavior it provides. Put routing
+decisions in the WebAssembly policy, leave SIP transaction state in
+the Rust host and identify any external services the policy needs.
+
+For example, a policy can keep a busy response from the first PBX but
+try the backup once after a temporary service failure. Test those two
+responses separately on the wire.
 
 KSIP has no `loadmodule`, `modparam`, KEMI runtime or native extension
 loader. These mappings describe responsibilities. They do not imply API

@@ -2,11 +2,14 @@
 
 # Routing API and component ABI
 
-Start with the [canonical WIT](../wit/router.wit). The package is
-`ksip:routing@0.1.0`, the world is `router`. WIT describes the values
-that can cross the WebAssembly Component Model boundary. A host profile
-decides which operations are legal for this invocation. A native SIP
-transaction decides whether a valid proposal can still take effect.
+The KSIP routing API passes SIP request data to a WebAssembly component
+and returns a proposed action to the Rust host. The host checks the
+policy's permissions and the current transaction before it acts.
+
+The [canonical WIT](../wit/router.wit) defines which values can cross
+that boundary. Its package is `ksip:routing@0.1.0` and its world is
+`router`. The selected host profile determines which operations the
+component can request.
 
 For example, a `relay` value can be well-formed, pass component validation
 and still be refused because the user changed or a CANCEL arrived while

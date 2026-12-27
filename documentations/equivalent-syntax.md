@@ -2,8 +2,11 @@
 
 # Kamailio syntax in KSIP Rust, Go and C# policies
 
-Use this guide with the [0.1.0 starters](writing-a-policy.md#generate-a-project).
-If you have a Kamailio route open, start with the operation you want to move.
+In a KSIP starter, read the SIP method and request URI from function
+arguments, use ordinary Rust, Go or C# control flow and return a routing
+decision. The host manages the SIP transaction. Use the
+[0.1.0 starters](writing-a-policy.md#generate-a-project) to try the
+equivalents below.
 
 | I want to… | Look here |
 | --- | --- |

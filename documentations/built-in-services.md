@@ -2,8 +2,11 @@
 
 # Query a service before routing an INVITE
 
-Suppose you want to send a call to a PBX only if a customer record or a
-routing API permits it. Pick the profile that owns the connection first.
+To check a customer record or billing decision before forwarding an
+INVITE, grant the policy access to a specific service in its host
+profile. The policy requests the lookup and uses the result to decide
+whether to relay the call. The profile determines who opens the
+connection and which operations are available.
 
 | I need to… | Component operation | Who talks to the backend? |
 | --- | --- | --- |

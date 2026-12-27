@@ -2,10 +2,14 @@
 
 # SIP routing examples in Kamailio, Rust, Go and C#
 
-Start with the [complete support desk](#the-routing-contract), or choose a
-smaller policy to try on its own. The first examples run as routing
-policies. The external service examples show where to put client libraries
-when a decision depends on a database, an API or a mobile device.
+To port a Kamailio route, express the call decision in Rust, Go or C#
+and configure the allowed destinations in the KSIP host. The
+[support desk example](#the-routing-contract) shows the same dial plan
+in all four languages, including the host settings and checks.
+
+The smaller examples isolate individual decisions. The external service
+examples show where client libraries belong when a decision depends on
+a database, an API or a mobile device.
 
 ## Example index
 
