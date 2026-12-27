@@ -35,15 +35,18 @@ def receive(sock, call, method):
             if code >= 200: return code, msg
     raise AssertionError('no final response for ' + method)
 
-def establish(sock, member):
+def establish(sock, member=None, extra='', user='caller', domain='sip.lab.invalid', expected=200, target='100'):
     token = uuid.uuid4().hex
     call = token + '@lab.invalid'
     branch = 'z9hG4bK-' + token
     sdp = 'v=0\r\no=reference 1 1 IN IP4 172.29.96.10\r\ns=lab\r\nc=IN IP4 172.29.96.10\r\nt=0 0\r\nm=audio 12000 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\na=sendrecv\r\n'
-    msg = (f'INVITE sip:100@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP {SOURCE[0]}:{SOURCE[1]};branch={branch};rport\r\nFrom: <sip:caller@sip.lab.invalid>;tag={token}\r\nTo: <sip:100@sip.lab.invalid>\r\nCall-ID: {call}\r\nCSeq: 1 INVITE\r\nContact: <sip:caller@{SOURCE[0]}:{SOURCE[1]}>\r\nMax-Forwards: 70\r\nContent-Type: application/sdp\r\nContent-Length: {len(sdp)}\r\n\r\n{sdp}')
+    msg = (f'INVITE sip:{target}@sip.lab.invalid SIP/2.0\r\nVia: SIP/2.0/UDP {SOURCE[0]}:{SOURCE[1]};branch={branch};rport\r\nFrom: <sip:{user}@{domain}>;tag={token}\r\nTo: <sip:{target}@sip.lab.invalid>\r\nCall-ID: {call}\r\nCSeq: 1 INVITE\r\nContact: <sip:caller@{SOURCE[0]}:{SOURCE[1]}>\r\nMax-Forwards: 70\r\n{extra}Content-Type: application/sdp\r\nContent-Length: {len(sdp)}\r\n\r\n{sdp}')
     sock.sendto(msg.encode(), PROXY)
     code, response = receive(sock, call, 'INVITE')
-    assert code == 200, f'INVITE {code}'
+    assert code == expected, f'INVITE expected {expected}, got {code}'
+    if expected != 200:
+        print(f'PASS INVITE rejected {code}', flush=True)
+        return
     body = response.split('\r\n\r\n', 1)[1]
     assert re.search(r'(?m)^c=IN IP4 ' + re.escape(IPS[member]) + r'\r?$', body), 'unexpected SDP endpoint'
     contact = re.search(r'<(sip:[^>]+)>', header(response, 'Contact'))
@@ -79,7 +82,25 @@ try:
         first = establish(sock, 'a')
         state('a', 'i'); state('b', 'a')
         second = establish(sock, 'b')
+        state('a', 'a')
+        bye(sock, establish(sock, 'a'))
+        marker = f'X-Consultation-Of: {second[0]}\r\n'
+        bye(sock, establish(sock, 'b', extra=marker))
+        establish(sock, extra='X-Consultation-Of: missing@lab.invalid\r\n', expected=481)
+        establish(sock, extra=marker, user='other', expected=481)
+        establish(sock, extra=marker, domain='other.invalid', expected=481)
+        establish(sock, extra=marker + marker, expected=400)
+        establish(sock, extra='X-Consultation-Of: bad value\r\n', expected=400)
+        establish(sock, extra='X-Consultation-Of: \r\n', expected=400)
+        establish(sock, extra=marker, target='101', expected=403)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as untrusted:
+            untrusted.bind((SOURCE[0], 5062))
+            establish(untrusted, extra=marker, expected=403)
+        state('b', 'i')
+        establish(sock, extra=marker, expected=503)
+        state('b', 'a')
         bye(sock, first); bye(sock, second)
+        establish(sock, extra=marker, expected=481)
         state('a', 'a'); state('b', 'i')
         bye(sock, establish(sock, 'a'))
         state('b', 'a')
