@@ -52,6 +52,16 @@ container administrators; the lab uses a disposable isolated instance. Check
 the actual Call-ID and both source and destination addresses, not merely a
 successful search command. `POST /api/v4/transactions/search` without a session
 must return 401. The CLI callflow is not a browser UI ladder smoke test.
+The search CLI caches sessions under `HOME`: a later invocation with an invalid
+password may reuse a previously valid session. Test invalid credentials with a
+fresh `HOME` (for example `docker exec -e HOME=/tmp/unused-auth ...`) and do not
+publish or retain the cached session.
+For the direct control PCAP, pipe `docker exec <homer-container> base64
+/tmp/synthetic.pcap` into `docker compose -p ksip-homer-qualification -f
+lab/homer/compose.yml run --rm -T --no-deps --entrypoint python3 sipp
+/lab/assert_pcap.py <Call-ID>`. This independent, narrowly scoped parser checks
+six complete Ethernet/IPv4/UDP packets and the expected synthetic SIP methods;
+it does not validate checksums or other link types.
 
 After recording sanitized results, remove only this disposable project and its
 volumes: `docker compose -p ksip-homer-qualification -f lab/homer/compose.yml
@@ -79,15 +89,16 @@ both-1@lab.invalid both`. For KSIP-only capture, unload
 Call-ID and pass `ksip` to the assertion. Reload the module or recreate Asterisk
 to restore both exporters. The assertion checks required event types, capture
 IDs, Call-ID and endpoint bounds; it does not prove exact signaling order or
-independently decode PCAP.
+validate PCAP.
 
 ## Evidence and limitations
 
 On 2026-12-27, the Compose config validated; real SIPp reported 1 successful,
 0 failed call, with INVITE, 100, 200, ACK, BYE and final 200. HOMER search
 returned six records, capture ID 2001 and the expected two endpoints. The
-unauthenticated search returned HTTP 401. The CLI callflow returned six messages
+unauthenticated search and fresh-HOME invalid login returned HTTP 401. The CLI callflow returned six messages
 and the PCAP exporter reported six packets (3029 bytes). The six records were
+independently checked as Ethernet/IPv4/UDP SIP by `assert_pcap.py`. They were
 still searchable after HOMER restart. A separate SIPp call succeeded with HOMER
 stopped. These are direct Asterisk controls, with no KSIP in the path. Two
 subsequent real calls through KSIP passed: combined capture returned 12 rows
@@ -103,7 +114,6 @@ callflow rendered ACK before the INVITE 200 when timestamps were near equal;
 it must not be used alone to assert signaling order.
 
 Missing: an automated end-to-end runner; REGISTER/auth and negative scenarios;
-browser ladder; independent PCAP
-decode; retention expiry, upgrade/rollback, load and security tests; RTCP; and
+browser ladder; retention expiry, upgrade/rollback, load and security tests; RTCP; and
 the remaining H0/H1/H3 gates. The Asterisk image is a prerequisite, not built by
 this Compose file. Do not interpret this control as a production readiness claim.
