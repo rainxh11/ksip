@@ -252,6 +252,7 @@ impl AccessConfig {
                     || account
                         .sip_user
                         .strip_prefix("m-")
+                        .or_else(|| account.sip_user.strip_prefix("d-"))
                         .is_some_and(|alias| alias.eq_ignore_ascii_case(&account.identity_name)))
                 || account.upstream_username
                     != format!("{}.{}", account.sip_user, account.tenant_code)
@@ -429,6 +430,10 @@ trusted_isolated_network = true
     fn permits_only_exact_named_aliases_for_same_identity() {
         let with_mobile = GOOD.replace("[introspection]", "[[accounts]]\nsip_user='m-alice'\nidentity_name='alice'\ntenant_code='tenant1'\nupstream_username='m-alice.tenant1'\n[introspection]");
         assert!(check(&with_mobile).is_ok());
+        let with_desktop = with_mobile.replace("m-alice", "d-alice");
+        assert!(check(&with_desktop).is_ok());
+        assert!(check(&with_desktop.replace("d-alice", "d-mallory")).is_err());
+        assert!(check(&with_desktop.replace("d-alice.tenant1", "d-alice.other")).is_err());
         assert!(
             check(&with_mobile.replace("identity_name='alice'", "identity_name='ALICE'")).is_err()
         );

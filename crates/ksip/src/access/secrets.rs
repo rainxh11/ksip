@@ -155,6 +155,7 @@ fn alias(sip: &str, identity: &str) -> bool {
     sip.eq_ignore_ascii_case(identity)
         || sip
             .strip_prefix("m-")
+            .or_else(|| sip.strip_prefix("d-"))
             .is_some_and(|s| s.eq_ignore_ascii_case(identity))
 }
 impl Snapshot {
@@ -553,6 +554,38 @@ mod tests {
         assert!(matches!(
             snapshot.authorize(&identity(), "alice", 999),
             Err(Error::Stale)
+        ));
+    }
+    #[test]
+    fn desktop_alias_requires_matching_account_and_attested_identity() {
+        let mut config = cfg();
+        config.accounts[1].sip_user = "d-alice".into();
+        config.accounts[1].upstream_username = "d-alice.t1".into();
+        let body = BODY.replace("m-alice.t1", "d-alice.t1");
+        let snapshot = Snapshot::parse(body.as_bytes(), &config, 1000).unwrap();
+        assert_eq!(
+            snapshot
+                .authorize(&identity(), "d-alice", 1000)
+                .unwrap()
+                .username,
+            "d-alice.t1"
+        );
+        let mut other = identity();
+        other.user = "mallory".into();
+        assert!(matches!(
+            snapshot.authorize(&other, "d-alice", 1000),
+            Err(Error::Denied)
+        ));
+        other = identity();
+        other.tenant = "other".into();
+        assert!(matches!(
+            snapshot.authorize(&other, "d-alice", 1000),
+            Err(Error::Denied)
+        ));
+        config.accounts[1].identity_name = "mallory".into();
+        assert!(matches!(
+            Snapshot::parse(body.as_bytes(), &config, 1000),
+            Err(Error::Invalid)
         ));
     }
     #[test]
