@@ -189,7 +189,8 @@ session for search after the initial authenticated readiness check.
 An authenticated browser smoke check of the combined call showed three hosts
 and 18 messages in the upstream Call Flow tab.
 
-Remaining checks include REGISTER/auth in this topology, scheduled retention,
-physical erasure, comprehensive upgrade and rollback, load and security tests, RTCP and
-the remaining H0/H1/H3 gates. The Asterisk image is a prerequisite, not built by
-this Compose file. Do not interpret this control as a production readiness claim.
+The [correlation lab](../telemetry/README.md) covers REGISTER and signed reload
+in a separate topology. The [load lab](../observe-load/REPORT.md) measures
+capture overhead and overload. Scheduled retention, physical erasure, general
+upgrade compatibility and RTCP remain outside this control. The Asterisk image
+must be built before the Compose run.

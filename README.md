@@ -203,6 +203,8 @@ The [load report](lab/observe-load/REPORT.md) covers overhead and overload behav
 | Compare SQL, Redis Cluster, hash tables, HTTP and Firebase push | [Recipe index and adapter examples](documentations/kamailio-comparison.md#example-index) |
 | Decide which module responsibilities belong in the host | [Common module map](documentations/module-map.md) |
 | Measure memory and SIP throughput for the same isolated call path | [Kamailio and KSIP benchmarks](benchmarks/asbc/README.md) |
+| Explore sustained call rates and bottlenecks | [Capacity results](benchmarks/asbc/capacity/README.md) and [profiling](benchmarks/asbc/profiling/README.md) |
+| Configure external I/O and verify its limits | [Service policy](docs/external-services.md) and [tested capabilities](lab/external-services/ACCEPTANCE.md) |
 
 For development, see the [SDK conformance walkthrough](documentations/writing-a-policy.md#compare-the-repository-sdk-fixtures),
 [five starter checks](docs/routing-starters.md),

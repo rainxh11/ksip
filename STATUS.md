@@ -3,7 +3,8 @@
 ## 2026-12-27 · Native observation, public tooling and external services
 
 Codex owns integration. Each mandatory HOMER matrix row, public guide set,
-CLI distribution, full ASBC port and WASI milestone counts once. The
+CLI distribution, full ASBC port and WASI milestone counts once. The new
+SIPp capacity and profiling request counts as one additional item. The
 percentages apply only to this work, rounded to one decimal. A source point
 requires reviewed code and an acceptance point requires reproducible evidence
 in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
@@ -12,11 +13,12 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 | --- | --- | ---: | ---: |
 | HEP-01–15, SIP-OBS-01–10 | Native and lab contributors | 25/25 · 100% | 25/25 · 100% |
 | COR-01–11, SEC-01–07 | Integration | 18/18 · 100% | 18/18 · 100% |
-| OBS-01–08 | Integration and load lab | 8/8 · 100% | 7/8 · 87.5% |
+| OBS-01–08 | Integration and load lab | 8/8 · 100% | 8/8 · 100% |
 | Public guides and CLI | Documentation and release | 2/2 · 100% | 2/2 · 100% |
 | Full ASBC port | Benchmarks | 0/1 · 0% | 0/1 · 0% |
-| External services N0–N4 | WASI and integration | 1/5 · 20% | 1/5 · 20% |
-| **Total** | | **54/59 · 91.5%** | **53/59 · 89.8%** |
+| External services N0–N4 | WASI and integration | 4/5 · 80% | 4/5 · 80% |
+| Capacity and profiling | Integration and profiling | 1/1 · 100% | 1/1 · 100% |
+| **Total** | | **58/60 · 96.7%** | **58/60 · 96.7%** |
 
 ### Evidence and limits
 
@@ -26,7 +28,9 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
   the external-services changes, `forge fmt --all -- --check`,
   `forge clippy --offline --locked --workspace --all-targets --all-features -- -D warnings`
   and `forge test --offline --locked --workspace --all-features` exited 0,
-  930 passed and 18 ignored. Five selected isolated race tests passed
+  930 passed and 18 ignored. The same three gates after external I/O
+  and the final transaction changes exited 0 with 943 passed and 19
+  ignored. Five selected isolated race tests passed
   separately, including registration admission and deferred-owner churn.
 - [HEP and access](docs/observation.md) · `python3 lab/telemetry/check.py`
   exited 0. Independent decode, invalid trust, quotas, reload and stalled
@@ -48,8 +52,13 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
   The cluster, failover and media checks exited 0 with 31, 14 and 11 records
   respectively. RTPengine rewrites were verified on both SDP directions.
 - [Load](lab/observe-load/REPORT.md) · 10/10 warmed trials passed, 6,500
-  calls, including refused and stalled receivers. OBS-04 awaits a matched
-  control. The public feature remains Planned until qualification.
+  calls, including refused and stalled receivers. The first sequential
+  comparison missed the latency threshold. Synchronized control, off
+  and capture runs at 10 calls/s passed 12/12 trials, 8,400 calls,
+  pooled p95 of 56 ms in each group and 30,800 independently decoded
+  frames. All three settings overloaded at 50/s on the earlier build.
+  The final correlation rerun exited 0 with six searchable groups,
+  six Grafana series and a triggered loss alert.
 - [Public guides](documentations/kamailio-comparison.md) · 239 links,
   10 Kamailio syntax checks, six cases per primary SDK and 24 mocked HTTP
   checks passed. Native adapter snippets are illustrative. Four CLI tests
@@ -59,12 +68,52 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 - [ASBC](benchmarks/asbc) · 24/24 restricted-policy trials, 720 calls at
   5/10/20 calls per second, exit 0. This covers a common routing subset.
   Production authentication, media, registration and distributed state are
-  outside these measurements.
+  outside these measurements. The Asterisk busy and retransmission
+  suite passed 8/8 scenarios with correlated upstream branch checks.
+  Full parity requires further guest capabilities and lifecycle fixtures
+  listed in the [gap matrix](benchmarks/asbc/extended/README.md).
 - External services · N0 runtime tests with `--include-ignored` passed 25
   cases, component validation exited 0. [Fixture checks](lab/external-services/infra)
   via Compose `test-runner` and `postgres-check` exited 0, including TLS,
-  role and key restrictions and a lost response after commit. N1 must
-  demonstrate authorized and rejected guest operations under real SIP load.
+  role and key restrictions and a lost response after commit.
+- [External services](lab/external-services/ACCEPTANCE.md) · N1–N3 direct
+  networking, managed HTTPS, PostgreSQL, Redis and deferred work passed
+  within the standalone deployment scope. The continuation run had 45
+  dialogs, 552 HEP records and 604 spans. The combined HOMER and Grafana
+  test (`correlate.sh --continuation`) exited 0 with 48 searchable frames
+  and 62 spans. Signed reload (`reload.ps1`) covered 14 direct and 14
+  deferred calls and exactly one insert after duplication and a trap.
+  The `run.ps1 -Soak` run exited 0 after 5,400 expected decisions in
+  615.955 s, with no denied-target requests and a 75 ms shutdown.
+- [N4 process isolation and replacement](lab/external-services/sip/rotation/README.md)
+  · `rotation/run.ps1` exited 0 with six checks covering hostile workloads,
+  saturation, credential and trust root rejection, canary and promotion.
+  This profile has one tenant per process. The external path does not
+  yet combine deferred registration and sibling branches (SIPIO-11/12)
+  or cluster ownership. UDP guest sockets, WASI 0.3 and unqualified
+  adapters remain disabled. The broader integration stays open.
+- [Profiling](benchmarks/asbc/profiling/README.md) · five Linux Callgrind
+  runs via `profiling/run.ps1` exited 0, 700 completed calls in all.
+  The paired Rust profiles dropped from 587,554,115 to 361,853,738
+  instructions. The C# memory conservation experiment left the hot
+  memory fill unchanged and was discarded. The intervening Docker
+  outage interrupted a Go trial and workspace tests. Docker Desktop and
+  WSL were restarted and both interrupted checks passed on repeat.
+- [Capacity](benchmarks/asbc/capacity/README.md) · `capacity/run.ps1`
+  and the Linux Docker `summary.py` cross-check recorded 68 trials,
+  33 clean and 35 failed offers. Completed sweeps returned 0 including
+  deliberate overload. The caller exited 1 for losses or 255 on timeout.
+  Two exploratory searches stopped between trials. The highest clean
+  70-second offers were 400/s for Kamailio, 250/s for KSIP Rust and Go
+  and 30/s for C#. C# lost calls on one repeat at 30/s. Every 10,000/s
+  burst failed. KSIP used increased transaction and peer limits on the
+  final sweep. At a matched 200/s the reference still used less CPU
+  and memory. No production capacity or end-to-end parity claim.
+- Final release regression · `extended.ps1` and `run.ps1` with the
+  optimized image returned 0 across Rust, Go and C#. All six busy and
+  cancellation scenarios passed. Asterisk observed 90 INVITEs, 90 ACKs
+  and 90 BYEs for 90 answered calls. The six trusted denials and three
+  untrusted drops produced no upstream branch.
 
 ## 2026-12-27 · SIP.js access interoperability
 
