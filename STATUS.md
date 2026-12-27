@@ -1,5 +1,35 @@
 # KSIP implementation and acceptance
 
+## 2026-12-27 · Managed browser edge and HOMER deployment
+
+Codex integrated release `9d42575`. Each row covers one deployment check.
+These scores describe the synthetic VPS run only.
+
+| Area | Source | Acceptance |
+| --- | ---: | ---: |
+| Browser edge and Rust policy | 100% | 100% |
+| HOMER 11 HTTPS UI and access control | 100% | 100% |
+| Redacted KSIP HEPv3 capture and search | 100% | 100% |
+| Total | 3/3 · 100% | 3/3 · 100% |
+
+- Linux Docker build with `--build-arg KSIP_FEATURES=browser-edge` and private
+  `Build.ps1` exited 0. Three guest tests passed. The deployed image and
+  component digests matched the build.
+- Coolify deployed HOMER 11.0.394 and KSIP independently. Initial offline
+  HOMER startup failed before the DuckDB extensions were installed. The
+  pinned image's `system --install-extensions` completed before isolated
+  initialization. `check.sh` exited 0 with 24 healthy services, 4 completed
+  jobs, 8 readiness endpoints, HTTPS UI and health checks, and 401 on
+  anonymous search.
+- `Verify.ps1` and `Browser.ps1` exited 0. Three registrations returned 200.
+  All three SIP.js scenarios passed, including audio, mute, blind and
+  attended transfer. The PBX reported zero active calls after teardown.
+- Authenticated `/homer search --from 30m --limit 2000 --format json` for
+  registration, call and default returned 126, 174 and 44 rows respectively.
+  KSIP reported 344 attempted and 344 sent, with no send errors. Only KSIP
+  exported to this store. Physical deletion after the configured seven days
+  and sustained ingestion under load remain unverified on this VPS.
+
 ## 2026-12-27 · Native observation, public tooling and external services
 
 Codex owns integration. Each mandatory HOMER matrix row, public guide set,
