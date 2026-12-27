@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<scenario name="Synthetic stateful call">
+  <send retrans="500" start_rtd="true"><![CDATA[
+INVITE sip:100@sip.lab.invalid SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bK-invite-[call_number];rport
+From: <sip:caller@sip.lab.invalid>;tag=[call_number]
+To: <sip:100@sip.lab.invalid>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:caller@[local_ip]:[local_port]>
+Max-Forwards: 70
+Content-Length: 0
+
+]]></send>
+  <recv response="100" optional="true" />
+  <recv response="180" optional="true" />
+  <recv response="200" rrs="true" rtd="true" />
+  <send><![CDATA[
+ACK [next_url] SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bK-ack-[call_number];rport
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+CSeq: 1 ACK
+[routes]
+Max-Forwards: 70
+Content-Length: 0
+
+]]></send>
+  <pause milliseconds="100" />
+  <send retrans="500"><![CDATA[
+BYE [next_url] SIP/2.0
+Via: SIP/2.0/UDP [local_ip]:[local_port];branch=z9hG4bK-bye-[call_number];rport
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+CSeq: 2 BYE
+[routes]
+Max-Forwards: 70
+Content-Length: 0
+
+]]></send>
+  <recv response="200" />
+  <ResponseTimeRepartition value="1,2,5,10,20,50,100,200,500,1000" />
+</scenario>

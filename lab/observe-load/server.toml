@@ -1,0 +1,14 @@
+[server]
+listen = "127.0.0.1:5060"
+workers = 2
+queue_capacity = 256
+[routing]
+component = "router.wasm"
+allow_edits = false
+[application]
+domain = "sip.lab.invalid"
+[proxy]
+advertised = "127.0.0.1:5060"
+trusted_ingress = "127.0.0.3:5061"
+upstream = "127.0.0.2:5060"
+target_domain = "asterisk-a.invalid"
