@@ -975,9 +975,30 @@ impl Engine {
         &mut self,
         id: TransactionId,
         status: u16,
+        outcome: Outcome,
+        now: u64,
+        redirect_authorized: bool,
+    ) -> Outcome {
+        self.fork_response_inner(id, status, outcome, now, redirect_authorized, false)
+    }
+    pub(super) fn fork_response_matched(
+        &mut self,
+        id: TransactionId,
+        status: u16,
+        outcome: Outcome,
+        now: u64,
+        redirect_authorized: bool,
+    ) -> Outcome {
+        self.fork_response_inner(id, status, outcome, now, redirect_authorized, true)
+    }
+    fn fork_response_inner(
+        &mut self,
+        id: TransactionId,
+        status: u16,
         mut outcome: Outcome,
         now: u64,
         redirect_authorized: bool,
+        matched_response: bool,
     ) -> Outcome {
         let Some(index) = self.forks.iter().position(|g| g.contains(id)) else {
             return outcome;
@@ -1083,7 +1104,12 @@ impl Engine {
             || (!redirect_mode
                 && !self.forks[index].parallel
                 && id == self.forks[index].primary
-                && status == 503
+                && (status == 503
+                    || (self.serial_failure_retry
+                        && matched_response
+                        && matches!(status, 408 | 500)))
+                && !self.forks[index].complete
+                && !self.forks[index].alternate_started
                 && !self.forks[index].cancelled
                 && !self.forks[index].accepted)
         {

@@ -432,6 +432,7 @@ pub struct Engine {
     active_generation: u64,
     media_enabled: bool,
     fork_media_enabled: bool,
+    serial_failure_retry: bool,
     delayed_enabled: bool,
     transfer_enabled: bool,
     access_update_pbx: Option<SocketAddr>,
@@ -706,6 +707,7 @@ impl Engine {
             active_generation: 1,
             media_enabled: false,
             fork_media_enabled: false,
+            serial_failure_retry: false,
             delayed_enabled: false,
             transfer_enabled: false,
             access_update_pbx: None,
@@ -1069,6 +1071,31 @@ impl Engine {
     pub fn set_active_generation(&mut self, id: u64) {
         self.active_generation = id;
     }
+    /// Permit a serial fork to try its fixed alternate after a matched 408 or 500.
+    /// Silent timeouts remain ineligible because the upstream outcome is ambiguous.
+    pub fn enable_serial_failure_retry(&mut self) -> bool {
+        if self.media_enabled
+            || !self.transactions.is_empty()
+            || !self.dialogs.is_empty()
+            || !self.forks.is_empty()
+            || self.config.max_transactions < 2
+            || self.config.trusted_ingress.is_none()
+            || self.config.upstream.is_none()
+            || !self.config.alternate.is_some_and(|alternate| {
+                Some(alternate) != self.config.upstream
+                    && Some(alternate) != self.config.trusted_ingress
+                    && alternate != self.config.advertised
+                    && alternate.port() != 0
+            })
+            || self.registered_web.is_some()
+            || self.cluster_hop.is_some()
+            || !self.reliable_endpoints.is_empty()
+        {
+            return false;
+        }
+        self.serial_failure_retry = true;
+        true
+    }
     /// Enable the narrow media path before any transaction or dialog exists.
     pub fn enable_media(&mut self) -> bool {
         if !self.transactions.is_empty()
@@ -1085,7 +1112,8 @@ impl Engine {
     /// Only for an operator-approved pair of direct UDP endpoints. Ordinary
     /// media admission cannot authorize a fork or a downstream proxy.
     pub fn enable_fork_media(&mut self) -> bool {
-        if self.media_enabled
+        if self.serial_failure_retry
+            || self.media_enabled
             || !self.transactions.is_empty()
             || !self.dialogs.is_empty()
             || !self.forks.is_empty()
@@ -2135,7 +2163,7 @@ impl Engine {
                 if is_cancel {
                     outcome
                 } else if let Some(id) = branch_id {
-                    self.fork_response(id, status, outcome, now, redirect_authorized)
+                    self.fork_response_matched(id, status, outcome, now, redirect_authorized)
                 } else {
                     outcome
                 }
@@ -4311,3 +4339,6 @@ impl Engine {
             .min()
     }
 }
+
+#[cfg(test)]
+mod serial_failure_retry_tests;
