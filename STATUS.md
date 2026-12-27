@@ -1,5 +1,53 @@
 # KSIP implementation and acceptance
 
+## 2026-12-27 · Native observation and public tooling
+
+Integration owner is Codex. The table uses equal weights for ten deliverables
+in this change. A source point requires reviewed implementation. An acceptance
+point requires a reproduced test for the stated scope. Full H0–H3 milestones
+are tracked separately because one passing lab does not close a milestone.
+
+| Deliverables | Source | Acceptance |
+| --- | ---: | ---: |
+| Encoder and sanitization (2) | 100% | 100% |
+| HEP transport and native boundary matrix (2) | 100% | 50% |
+| HOMER call search and retention rehearsal (2) | 100% | 100% |
+| Linked deferred traces and live dashboards (2) | 100% | 100% |
+| Public guides and CLI distribution (2) | 100% | 100% |
+| Total (10) | 100% | 90% |
+
+- Linux Docker, Forge 0.2.2. Baseline `forge test --offline --locked -p ksip-sip -p ksip-transport -p ksip-transaction`
+  exited 101 on a networkless container (two dispatcher cases). Repeating
+  on the Docker bridge exited 0 with 372 passes. The combined build needed
+  a one-time locked dependency download for the DNS feature.
+- `forge fmt --all -- --check`, `forge clippy --offline --locked --workspace --all-targets --all-features -- -D warnings`
+  and `forge test --offline --locked --workspace --all-features` exited 0
+  after HEP integration, 924 passed and 18 ignored. See the subsequent
+  integration checks below for changes after this run.
+- `python3 lab/telemetry/check.py` exited 0 with five check groups including
+  independent TCP and UDP decoding, TLS trust, redaction, outages, quotas,
+  reload rejection, conservation and shutdown. No HEP delivery guarantee.
+- The [HOMER lab](lab/homer/README.md) includes actual SIPp, Asterisk,
+  search, PCAP, retention and a limited rollback rehearsal. A separate UI
+  smoke test used a disposable loopback-only forwarding port. Authenticated
+  Call-ID and millisecond range search opened the upstream Call Flow tab
+  with 18 messages and three hosts. The port and storage were removed.
+- `docker compose -f lab/telemetry/compose.yml run --rm -T probe` exited 0
+  with six signed reload scenarios and 44 independently checked HEP records.
+  Grafana returned the dashboard, Prometheus counters and a Tempo trace
+  linking the generation-1 resume to a distinct committed REGISTER.
+- Public documentation worker verified 171 links, 20 SIPp smoke calls,
+  five starter projects, 10 Go and 12 C# policy cases. The npm worker ran
+  four CLI tests. A clean Node 22.14.0 Linux container downloaded
+  `ksip-routing@0.1.0`, compared it byte-for-byte to the reviewed tarball,
+  and generated all five starters with `npx` (exit 0).
+
+Current scope excludes full routing parity, broad production qualification
+and support for multi-tenant self-service searches. Keep the README feature
+flag Planned until the full matrix closes. Next gates include observation
+under sustained load, transport-specific negatives, correlation isolation,
+operator access and the four-target ASBC comparison.
+
 ## 2026-12-27 · SIP.js access interoperability
 
 Owner: Codex integration with Rust guest, browser, tenant and console workers.
