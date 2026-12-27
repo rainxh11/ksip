@@ -92,10 +92,10 @@ def wait_removed(callid, timeout=5):
     raise AssertionError('RTPengine session remained after teardown')
 
 
-def run_sipp(name):
+def run_sipp(name, *, scenario=None, defer_removal=False):
     trace = OUT / f'{name}-messages.log'
     cmd = ['sipp', '172.29.92.10:5060', '-i', SOURCE[0], '-p', str(SOURCE[1]),
-           '-sf', f'/fixtures/{name}.xml', '-m', '1', '-r', '1', '-timeout', '15s',
+           '-sf', scenario or f'/fixtures/{name}.xml', '-m', '1', '-r', '1', '-timeout', '15s',
            '-timeout_error', '-nostdin', '-trace_msg', '-message_file', str(trace)]
     try:
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=25)
@@ -111,6 +111,8 @@ def run_sipp(name):
     CALLS[name] = ids.pop()
     if name in ('reject', 'cancel'):
         assert ng('query', **{'call-id': CALLS[name]}).get('result') == 'ok', 'session deleted before retention'
+        if defer_removal:
+            return
     wait_removed(CALLS[name], 36 if name in ('reject', 'cancel') else 5)
 
 

@@ -1,0 +1,6 @@
+services:
+  router:
+    command: ["--config", "/lab/server.toml"]
+    volumes:
+      - ./server.toml:/lab/server.toml:ro
+      - ../results/build/${MEDIA_TARGET:?}.wasm:/lab/router.wasm:ro

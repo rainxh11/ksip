@@ -1,0 +1,6 @@
+services:
+  router:
+    entrypoint: ["kamailio"]
+    command: ["-DD", "-E", "-Y", "/tmp", "-f", "/etc/kamailio/media.cfg"]
+    volumes:
+      - ./kamailio/kamailio.cfg:/etc/kamailio/media.cfg:ro

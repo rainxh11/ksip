@@ -22,6 +22,17 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 
 ### Evidence and limits
 
+- Media integration · [Four-target PCMU run](benchmarks/asbc/media/README.md).
+  In Linux Docker, `media/run.ps1 -Targets kamailio,csharp,rust,go` exited
+  0 with 28 checks. The four SIPp answer runs, four PCMU echo dialogs,
+  four busy and four cancelled calls all passed. All eight failed-call
+  relay sessions disappeared 32.2 seconds after the respective SIPp run.
+  The initial Kamailio attempt needed a writable runtime directory. The
+  first busy probe observed an extra Call-ID until the local negative ACK
+  was passed to TM. The isolated reference smoke also passed four checks.
+  Relative link validation passed 349 links in 30 documents. This covers
+  fixed UDP routes, separate from WS registration, NAT and multi-PBX tests.
+
 - Native configuration · The original C# UDP proxy profile rejected the
   media fixture. The separate [fixed media profile](docs/adr/csharp.md#fixed-udp-media-policy)
   passed three focused C# configuration tests. Linux Docker Forge 0.2.2

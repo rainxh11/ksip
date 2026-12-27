@@ -1,0 +1,43 @@
+services:
+  rtpengine:
+    extends:
+      file: ../../../lab/media/compose.yml
+      service: rtpengine
+  asterisk:
+    extends:
+      file: ../../../lab/media/compose.yml
+      service: asterisk
+    image: ksip:bench-media-pbx
+    volumes:
+      - ./extensions.conf:/etc/asterisk/extensions.conf:ro
+  router:
+    image: ${MEDIA_IMAGE:?}
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/tmp, /run]
+    networks:
+      lab: {ipv4_address: 172.29.92.10}
+  probe:
+    image: ksip:benchmark-driver
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    entrypoint: ["python3", "-Bu", "/test.py"]
+    working_dir: /tmp
+    environment:
+      PYTHONPATH: /fixtures
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=32m,mode=1777
+      - /artifacts:rw,nosuid,nodev,size=16m,mode=0700,uid=10001,gid=10001
+    volumes:
+      - ../../../lab/media:/fixtures:ro
+      - ./test.py:/test.py:ro
+    networks:
+      lab: {ipv4_address: 172.29.92.20}
+networks:
+  lab:
+    internal: true
+    ipam:
+      config: [{subnet: 172.29.92.0/24}]

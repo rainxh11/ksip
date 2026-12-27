@@ -4,6 +4,7 @@
 | --- | --- |
 | Can each router complete or deny the same calls? | [Asterisk and packet counts](#udp-trunk-scenario) below |
 | What happens after ringing or an upstream error? | [Busy, retransmission and CANCEL](extended/README.md) |
+| Does audio survive a rejected refresh, and when does the relay release resources? | [Asterisk and RTPengine](media/README.md) |
 | How does an authenticated WebSocket endpoint receive calls? | [Registration, dialog and fork tests](access/README.md) |
 | What happens when a browser account is suspended? | [PostgreSQL, Digest and recovery](access/directory/README.md) |
 | Can registered UDP phones follow presence and busy lamp events? | [SDK fixtures](desk/README.md) and [Kamailio comparison](desk-reference/README.md) |
@@ -23,6 +24,7 @@ handling. The four targets run independently against synthetic peers.
 | Registered browser | Token introspection, upstream-confirmed registration, one UDP to WS call path, ACK and BYE | The timer starts after registration. No challenge or subscription traffic is included in the load. |
 | Directory-backed browser | Scoped PostgreSQL read, upstream SHA-256 Digest, credential rotation, suspension, recovery and the same call path | KSIP uses short leases. The reference queries on challenge. Only the calls are timed. |
 | Failed and cancelled trunk calls | Busy, duplicate INVITE, correlated CANCEL and negative ACK | Single upstream. No retry to a different member. |
+| UDP media | PCMU echo, rejected re-INVITE and UPDATE, busy, cancellation and relay deletion | Fixed Asterisk upstream and a userspace RTPengine. Signaling and media checks run separately from load. |
 | Two upstreams | Existing dialog survives selection changes, new calls use a healthy member, recovery | The reference marks a dispatcher member inactive. KSIP has a separate administrative drain. |
 | Desk phones | Digest, dialog and presence SUBSCRIBE, NOTIFY, refresh, termination and stale-registration rejection | The reference has one account and a fixed admission budget. KSIP uses the native registrar. |
 | Browser event and transfer signaling | Feature SUBSCRIBE and NOTIFY, restricted in-dialog re-INVITE, UPDATE and REFER | See [event coverage](access/kamailio/FEATURE_SCOPE.md) for differences in refresh, early NOTIFY and dialog state. |
