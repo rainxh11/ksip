@@ -22,6 +22,23 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 
 ### Evidence and limits
 
+- Desk signaling · [KSIP](benchmarks/asbc/desk/README.md) and
+  [Kamailio](benchmarks/asbc/desk-reference/README.md). The Linux Docker
+  runtime build with `KSIP_FEATURES=browser-edge` passed. The three
+  `benchmarks/asbc/desk/run.ps1 -Target` runs (Rust, Go, C#) exited 0
+  with 40 checks each. Dialog and presence notifications followed the
+  authenticated UDP source through refresh, initial provider failover and
+  revocation. A socket bound to the advertised Contact received none.
+  The first reference test after an early NOTIFY and 503 reproduced an
+  unintended retry (exit 1). The corrected `desk-reference/run.ps1` exited
+  0 with 94 checks across three modes. KSIP replaced the branch after
+  16 s of silence within the original 32 s deadline. A provisional response
+  suppressed the silence retry. The reference uses a 3 s timer.
+  Offline locked Forge workspace tests with all features passed 959 with
+  20 ignored. Formatting and Clippy with warnings denied passed. C# package
+  vulnerability feeds were unavailable. Port translation used loopback
+  sockets and synthetic peers. Physical phones remain untested.
+
 - Access comparison · [Via and Contact privacy](benchmarks/asbc/access/kamailio/README.md#opt-in-via-and-contact-privacy).
   The initial reference leaked the PBX Contact (focused test exit 1).
   The corrected fixture masks the initial request and response Contacts,

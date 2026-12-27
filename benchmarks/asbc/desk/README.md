@@ -50,6 +50,13 @@ The synthetic wire cases cover both event packages, eligible final failures,
 403, stale primary traffic, pinned refresh, early NOTIFY, registration
 revocation, provisional responses, silence failover and the original timeout.
 
+The translated-port rerun on the same image passed 40 wire checks for each
+SDK (120 total, all exit 0). It repeated dialog and presence delivery,
+provider failover and revocation with a separate socket at the advertised
+Contact. Only the authenticated source socket received notifications.
+The [reference fixture](../desk-reference/README.md) exercises the same
+port distinction with a fixed synthetic account.
+
 On 2026-12-27, against `ksip:bench-desk-native` image
 `sha256:d718df779149fdb98d23acd8f916ae72a594327dffc82f7b8f60199c14b75d1d`
 (binary SHA-256 `96f93f9a7abc95c9ec51277017175e5d1fb5d36a197c828a05db68d41e79c184`):

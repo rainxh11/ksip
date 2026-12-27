@@ -111,6 +111,7 @@ def scenario(phone, event, impostor, server, package):
     forwarded = receive(event, server, call, '1 SUBSCRIBE')
     assert forwarded.startswith(f'SUBSCRIBE sip:bob@{DOMAIN} SIP/2.0\r\n'), 'initial target changed'
     assert len(values(forwarded, 'Via')) == 2, 'missing proxy Via'
+    assert field(forwarded, 'Contact') == f'<{phone.contact}>'
     assert values(forwarded, 'Via')[-1] == field(packet.decode(), 'Via'), 'original Via changed'
     route = f'<sip:{addr(server)};lr>'
     assert values(forwarded, 'Record-Route') == [route], 'missing proxy Record-Route'
@@ -197,6 +198,8 @@ def early_failure_and_revoke(phone, event, backup, server):
         f'Call-ID: {call}', 'CSeq: 1 SUBSCRIBE']), server)
     assert receive(phone.sock, server, call, '1 SUBSCRIBE').startswith('SIP/2.0 503 ')
     assert_no_delivery(backup, call)
+    notify(event, server, phone, call, 'dialog', tag, route, 2, 'active;expires=30')
+    assert_no_delivery(phone.sock, call)
     call = token()
     phone.sock.sendto(make_sub(phone, call, 'presence'), server)
     sent = receive(event, server, call, '1 SUBSCRIBE')
@@ -363,6 +366,22 @@ backup_event_peer = "{addr(backup.getsockname())}"
                 timeout_case(alice, event, backup, server)
                 alice.register(server, expires=0)
                 negative_sub(alice, server, event, 'unregister revokes access')
+
+                # Model port translation with a live listener at the advertised
+                # Contact. No packets may be copied there, even on failover.
+                decoy = Endpoint(stack, 'alice')
+                original = alice.contact
+                alice.contact = decoy.contact
+                alice.register(server)
+                negative_sub(decoy, server, event, 'advertised port is not the registered flow')
+                negative_sub(alice, server, event, 'unregistered Contact on valid flow', contact=original)
+                for package in ('dialog', 'presence'):
+                    scenario(alice, event, impostor, server, package)
+                    failover_cases(alice, event, backup, server, package)
+                early_and_revoke(alice, event, server)
+                alice.register(server, expires=0)
+                assert not select.select([decoy.sock], [], [], .25)[0], 'traffic leaked to Contact port'
+                print('PASS received flow used for both packages and both providers', flush=True)
             finally:
                 process.terminate()
                 try:

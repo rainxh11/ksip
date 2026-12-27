@@ -73,3 +73,11 @@ revocation through unregister. It rejects forged sources, trust headers,
 wrong tags, unknown dialogs, unsupported events and denied watch targets.
 The negative forwarding window is 1.2 seconds per check. The companion
 native tests cover transaction timers and header parsing with no sleeps.
+
+The final phase registers Alice with a different advertised port. A second
+socket listens at that Contact and attempts to subscribe. Both that attempt
+and a request from the right source with the wrong Contact must fail.
+The primary and backup send NOTIFY to the registered URI. Only the socket
+that authenticated REGISTER may receive it, including after refresh. The
+test checks the second socket for leaks after revocation. This models UDP
+port translation on loopback. It exercises no external NAT or media path.

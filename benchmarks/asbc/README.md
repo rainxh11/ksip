@@ -27,7 +27,7 @@ handling. The four targets run independently against synthetic peers.
 | Failed and cancelled trunk calls | Busy, duplicate INVITE, correlated CANCEL and negative ACK | Single upstream. No retry to a different member. |
 | UDP media | PCMU echo, rejected re-INVITE and UPDATE, busy, cancellation and relay deletion | Fixed Asterisk upstream and a userspace RTPengine. Signaling and media checks run separately from load. |
 | Two upstreams | Existing dialog survives selection changes, new calls use a healthy member, recovery | The reference marks a dispatcher member inactive. KSIP has a separate administrative drain. |
-| Desk phones | Digest, dialog and presence SUBSCRIBE, NOTIFY, refresh, termination and stale-registration rejection | The reference has one account and a fixed admission budget. KSIP uses the native registrar. |
+| Desk phones | Digest, dialog and presence, NOTIFY, refresh, termination, revocation, translated Contact port and initial provider failover | The reference has one account and a 3 s timer. KSIP uses the native registrar and retries silence after 16 s within a 32 s deadline. |
 | Browser event and transfer signaling | Feature SUBSCRIBE and NOTIFY, restricted in-dialog re-INVITE, UPDATE and REFER | See [event coverage](access/kamailio/FEATURE_SCOPE.md) for differences in refresh, early NOTIFY and dialog state. |
 | Offline call | Wake webhook, retransmission, cancellation, timeout and registration-driven resume | [The reference](access/kamailio/README.md#opt-in-offline-parking-experiment) models one device. The SDK tests also exercise quotas, sibling branches and crossed answers. |
 
