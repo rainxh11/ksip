@@ -83,9 +83,12 @@ def establish(sock, member, original=None):
         return (call, uri, dialog, token)
     raise AssertionError(f'no confirmed dialog to {member}')
 
-def rejected(sock, expected, originals, caller='caller@sip.lab.invalid'):
+def rejected(sock, expected, originals, caller='caller@sip.lab.invalid', target='100'):
     token = uuid.uuid4().hex; call = token + '@lab.invalid'; branch = 'z9hG4bK-' + token
-    sock.sendto(invite_wire(call, branch, caller, originals), KSIP)
+    request = invite_wire(call, branch, caller, originals)
+    if target != '100':
+        request = request.replace(b'sip:100@', f'sip:{target}@'.encode())
+    sock.sendto(request, KSIP)
     status, response = receive(sock, call, 'INVITE', 10)
     assert status == expected, f'expected {expected}, got {status} for {originals}'
     ack_failed(sock, call, branch, response, caller)
@@ -127,6 +130,21 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         rejected(sock, 481, (b[0],), caller='other@sip.lab.invalid')
         rejected(sock, 481, (b[0],), caller='caller@other.lab.invalid')
         rejected(sock, 400, (b[0], b[0]))
+        rejected(sock, 400, ('bad value',))
+        rejected(sock, 400, ('',))
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stranger:
+            stranger.bind((SOURCE[0], 5062))
+            token = uuid.uuid4().hex
+            request = invite_wire(token + '@lab.invalid', 'z9hG4bK-' + token, extra_headers=(b[0],))
+            stranger.sendto(request.replace(b':5061', b':5062'), KSIP)
+            stranger.settimeout(.75)
+            try:
+                stranger.recvfrom(65535)
+            except TimeoutError:
+                print('PASS untrusted consultation silent', flush=True)
+            else:
+                raise AssertionError('unexpected response to an untrusted consultation')
+        rejected(sock, 403, (b[0],), target='101')
         control('drain b')
         rejected(sock, 503, (b[0],))
         control('resume b')
