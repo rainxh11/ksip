@@ -1,5 +1,44 @@
 # KSIP implementation and acceptance
 
+## 2026-12-27 · Website documentation and interface
+
+| Area | Owner | Source | Acceptance |
+| --- | --- | ---: | ---: |
+| Homepage, five examples and shared controls | Codex | 100% | 100% |
+| On-site guides, search, navigation and link checks | Codex and Terra | 100% | 100% |
+| **Local website total** | | **2/2 · 100%** | **2/2 · 100%** |
+
+The [site](wesbite/README.md) at `a055ecb` publishes 120 linked guides
+from the checked-out repository. The six primary guides matched GitHub
+at review. The overview adapts the README and illustrates an INVITE.
+Search covers 422 page and section titles. Source files and third-party
+references retain external links. Private caches, status ledgers and the
+planning tree stay outside the website build.
+
+- `docker build -f wesbite/Dockerfile --target static --output type=local,dest=.cache/ksip-website/dist .`
+  exited 0 in Linux Docker. Astro checked 20 files with zero errors,
+  warnings or hints and built 124 pages including the homepage, directory,
+  license and notices. All 10 Node tests passed, including local page,
+  fragment, search and GitHub Markdown link checks.
+- The [browser commands](wesbite/README.md#browser-checks) exited 0 with
+  the KSIP Playwright probe on isolated loopback. Chromium covered widths
+  from 320 to 1440 CSS pixels, the five SDKs, keyboard selection, shared
+  URLs, 22 homepage clipboard reads, a guide copy, mobile navigation,
+  search, section jumps and table scrolling. No page or HTTP errors.
+  An early run started before Astro was listening. A bounded readiness
+  check fixed the race and the next two cold starts passed. The temporary
+  preview container was removed.
+- `docker compose -p ksip-website -f wesbite/compose.yaml up -d --no-build`
+  exited 0 with the rebuilt dev image. Home, docs, policy, routing API
+  and search returned HTTP 200. The integrated browser showed the homepage,
+  examples and guides. After its resize operation stopped repainting,
+  the Docker browser covered the remaining screen sizes and states.
+- Terra checked local KSIP Docker resources during the scheduled pass.
+  No safe removal candidates were found. Space recovered was 0 bytes.
+
+Acceptance covers the local site. Physical devices, other browser engines
+and a public host remain future checks. SIP acceptance gates are unchanged.
+
 ## 2026-12-27 · KSIP website
 
 | Area | Owner | Source | Acceptance |
