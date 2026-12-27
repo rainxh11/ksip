@@ -1,7 +1,7 @@
 """Signed generation swaps while real access-profile calls are parked.
 
-Requires Docker network isolation and synthetic identities. The telemetry
-runner can explicitly select its dedicated internal bridge without a gateway.
+Requires Docker network isolation and synthetic identities. The telemetry and
+external-service runners can select their dedicated internal, gateway-free bridges.
 """
 import hashlib
 import os
@@ -135,14 +135,18 @@ def legacy_scenario(root, key, process, logpath, udp, ws_port, pbx, clients):
 
 def main(scenario=legacy_scenario, components=("allow.wasm", "deny.wasm"), *,
          after_crash=None, initial_records=0, initial_ids=(), journal_max_ids=None,
-         telemetry_lab=False):
+         telemetry_lab=False, fixed_component=False, external_lab=False):
     interfaces = set(os.listdir("/sys/class/net"))
     isolated = interfaces == {"lo"}
-    if telemetry_lab and interfaces == {"lo", "eth0"}:
+    if telemetry_lab and external_lab:
+        raise ValueError("choose one internal lab")
+    if (telemetry_lab or external_lab) and interfaces == {"lo", "eth0"}:
+        subnet, address = (("004D1DAC", "172.29.77.30") if external_lab else
+                           ("00C51DAC", "172.29.197.10"))
         routes = [line.split() for line in Path("/proc/net/route").read_text().splitlines()[1:]]
-        isolated = (len(routes) == 1 and routes[0][:3] == ["eth0", "00C51DAC", "00000000"]
+        isolated = (len(routes) == 1 and routes[0][:3] == ["eth0", subnet, "00000000"]
                     and routes[0][7] == "00FFFFFF"
-                    and socket.gethostbyname(socket.gethostname()) == "172.29.197.10"
+                    and socket.gethostbyname(socket.gethostname()) == address
                     and not any(line.split()[-1] != "lo" for line in
                                 Path("/proc/net/if_inet6").read_text().splitlines()))
     if not Path("/.dockerenv").is_file() or not isolated:
@@ -164,11 +168,19 @@ def main(scenario=legacy_scenario, components=("allow.wasm", "deny.wasm"), *,
         for name, path in zip(components, sys.argv[2:]):
             (root / name).write_bytes(Path(path).read_bytes())
         key = root / "test-only-key.pem"; public = root / "test-only-pub.der"
-        run("openssl", "genpkey", "-algorithm", "ED25519", "-out", str(key))
-        run("openssl", "pkey", "-in", str(key), "-pubout", "-outform", "DER", "-out", str(public))
-        der = public.read_bytes()
-        assert len(der) == 44 and der[:12] == bytes.fromhex("302a300506032b6570032100")
-        (root / "signing.pub").write_bytes(der[-32:]); public.unlink()
+        reload_config = ""
+        if fixed_component:
+            assert len(components) == 1 and isolated and interfaces == {"lo"} and after_crash is None
+        else:
+            run("openssl", "genpkey", "-algorithm", "ED25519", "-out", str(key))
+            run("openssl", "pkey", "-in", str(key), "-pubout", "-outform", "DER", "-out", str(public))
+            der = public.read_bytes()
+            assert len(der) == 44 and der[:12] == bytes.fromhex("302a300506032b6570032100")
+            (root / "signing.pub").write_bytes(der[-32:]); public.unlink()
+            reload_config = """[reload]
+public_key='signing.pub'
+manifest='candidate.toml'
+fallback_on_trap=false"""
         credentials = root / "credentials.json"
         credentials.write_text(__import__("json").dumps({"version":1,"created_at_unix":int(time.time()),"accounts":[{"username":"m-alice.blue","password":gate.PASSWORD}]}))
         credentials.chmod(0o600)
@@ -186,6 +198,7 @@ workers=1
 queue_capacity=16
 [routing]
 component='router.wasm'
+{"profile='csharp-access'" if fixed_component and os.getenv("KSIP_TEST_CSHARP_ACCESS") == "1" else ""}
 [application]
 domain='local.sip'
 [websocket]
@@ -224,10 +237,7 @@ endpoint='{gate.HOST}:{gateway.server_port}'
 hmac_secret_ref='env:KSIP_TEST_PUSH'
 timeout_ms=2000
 trusted_isolated_network=true
-[reload]
-public_key='signing.pub'
-manifest='candidate.toml'
-fallback_on_trap=false
+{reload_config}
 ''')
         logpath = root / "server.log"
         env = {**os.environ, "KSIP_TEST_BASIC":gate.BASIC, "KSIP_TEST_PUSH":gate.PUSH_SECRET,
@@ -237,7 +247,8 @@ fallback_on_trap=false
             command = [sys.argv[1], "--config", str(cfg)]
 
             def seed(start_number):
-                wait_log(logpath, "Routing generation activated", start_number, process)
+                if not fixed_component:
+                    wait_log(logpath, "Routing generation activated", start_number, process)
                 until = time.monotonic() + 20
                 while True:
                     try:

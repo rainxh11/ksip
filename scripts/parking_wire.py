@@ -243,6 +243,7 @@ workers = 1
 queue_capacity = 16
 [routing]
 component = 'policy.wasm'
+{"profile = 'csharp-access'" if os.getenv("KSIP_TEST_CSHARP_ACCESS") == "1" else ""}
 [application]
 domain = 'local.sip'
 [websocket]
