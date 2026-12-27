@@ -15,12 +15,14 @@ New-Item -ItemType Directory -Force $work | Out-Null
 $work = (Resolve-Path $work).Path.Replace('\','/')
 $base = Get-Content -Raw -LiteralPath "$lab/server.toml"
 if (($base -split '\[routing\]').Count -ne 2) { throw 'Expected one routing table' }
+if (($base -split '\[dispatcher\]').Count -ne 2) { throw 'Expected one dispatcher table' }
+if ($base -match '(?m)^\s*consultation_affinity\s*=') { throw 'Unexpected consultation_affinity in base configuration' }
 foreach ($target in $Targets) {
     $target = $target.ToLowerInvariant()
     $guest = (Resolve-Path "$PSScriptRoot/../results/build/$target.wasm").Path.Replace('\','/')
-    $config = $base
+    $config = $base.Replace('[dispatcher]', "[dispatcher]`nconsultation_affinity = true")
     if ($target -eq 'csharp') {
-        $config = $base.Replace('[routing]', "[routing]`nprofile = 'csharp-dispatch'")
+        $config = $config.Replace('[routing]', "[routing]`nprofile = 'csharp-dispatch'")
     }
     Set-Content -LiteralPath "$work/$target.toml" -Value $config -Encoding utf8NoBOM
     @"
@@ -46,12 +48,13 @@ services:
         docker @compose up -d --wait a b
         docker @compose up -d ksip
         docker @compose run --rm --no-deps probe drain
+        docker @compose run --rm --no-deps probe consultation
         docker @compose stop a
         Start-Sleep -Seconds 3
         docker @compose run --rm --no-deps probe b
         docker @compose up -d --wait a
         docker @compose run --rm --no-deps probe drain
-        Write-Output "PASS $target two Asterisk targets, drain, pinned dialogs and recovery"
+        Write-Output "PASS $target two Asterisk targets, drain, pinned dialogs, consultation affinity and recovery"
     } catch {
         docker @compose logs --tail 40 ksip
         throw
