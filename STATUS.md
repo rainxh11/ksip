@@ -16,12 +16,62 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 | OBS-01–08 | Integration and load lab | 8/8 · 100% | 8/8 · 100% |
 | Public guides and CLI | Documentation and release | 2/2 · 100% | 2/2 · 100% |
 | Full ASBC port | Benchmarks | 0/1 · 0% | 0/1 · 0% |
-| External services N0–N4 | WASI and integration | 4/5 · 80% | 4/5 · 80% |
+| External services N0–N4, isolated deployment | WASI and integration | 5/5 · 100% | 5/5 · 100% |
 | Capacity and profiling | Integration and profiling | 1/1 · 100% | 1/1 · 100% |
-| **Total** | | **58/60 · 96.7%** | **58/60 · 96.7%** |
+| **Total** | | **59/60 · 98.3%** | **59/60 · 98.3%** |
 
 ### Evidence and limits
 
+- Integration · After the desk, dispatcher and health profile changes, the Linux
+  Docker Forge 0.2.2 commands `forge fmt --all -- --check`,
+  `forge clippy --offline --locked --workspace --all-targets --all-features -- -D warnings`
+  and `forge test --offline --locked --workspace --all-features` exited 0.
+  954 passed and 20 were ignored. The dispatcher and trusted health tests
+  also passed separately. The public link check passed 321 links in 26 documents.
+- [Trusted OPTIONS](docs/adr/trusted-health-options.md) · The original
+  application-domain probe timed out. The opt-in replacement passed
+  `run.ps1 -CheckHealth -CheckOptions -Rate 5 -Calls 30` on all four
+  targets, exit 0. The observer counted 120 INVITEs, 120 ACKs, 120 BYEs
+  and no forwarded probes. The four one-call repeats with an additional
+  untrusted OPTIONS sender also exited 0 with no response to that sender.
+- [Desk phones](benchmarks/asbc/desk/README.md) · `desk/run.ps1 -Target <sdk>`
+  exited 0 with 19 UDP wire checks for each of Rust, Go and C#. The C#
+  offline restore could not reach its vulnerability feed. The independent
+  `desk-reference/run.ps1` passed Digest, presence, dialog, timeout and
+  stale revision checks in Docker. Its single-account, 64-admission fixture
+  cannot establish concurrency or general registrar parity.
+- [Two upstreams](benchmarks/asbc/dispatch/README.md) · `dispatch/run.ps1 -Build`
+  exited 0 with 21 confirmed dialogs, expected SDP address and BYE 200.
+  `dispatch-reference/run.ps1` passed five calls with inactive-member
+  selection and recovery. The probes do not check media or delivery of
+  every ACK. Only new calls move to a healthy peer.
+- Integration · After WebSocket scheduling, subscriptions and guest lifetime
+  instrumentation, the Linux Docker Forge workspace format check, all-feature
+  Clippy with warnings denied and all-feature tests exited 0. The test run
+  passed 952 with 20 ignored. The opt-in feature policy test passed separately
+  with a real Rust component. The later capacity boundary test passed 1/1.
+  The scheduled Docker checks at 05:01 and 05:31 UTC reclaimed 0 bytes.
+- [Registered access](benchmarks/asbc/access/README.md) · Linux Docker
+  `access/build.ps1 -OnlyHost`, the three SDK builds and reference build
+  exited 0. `access/run.ps1 -Target <target> -FunctionalOnly` passed
+  69 checks per KSIP release component, including 13 fork cases per SDK.
+  The expanded Kamailio runner passed 16/16. The Rust feature timer run
+  passed 21 checks including a 32-second timeout. The initial 100-call
+  trial at 20/s filled 64 transaction slots. `access/sweep.ps1 -RunId matched1
+  -Rates 20 -Trials 1` exited 0 with 400/400 calls and 1,200 WS requests
+  using 256 slots per KSIP flow. Registration setup, notification traffic
+  and media are outside this measurement. The extended reference passed
+  18 checks with opt-in offline parking. The subsequent `wsfinal` and
+  `wsisolated` sweeps at 20/s, 100 calls and two trials exited 0,
+  each with 800/800 calls and 2,400 WS requests. Only the second ran
+  entirely outside the dispatcher checks. Broader routing parity remains open.
+- Benchmark integration · `access/kamailio/run.ps1` passed 22 tests
+  after adding replacement registration and per-call wake correlation.
+  A controlled CANCEL between peer selection and resume initially lacked
+  INVITE 487. The corrected run saw CANCEL 200, INVITE 487 and no revived
+  branch. It covers that ordering and a synthetic single-device webhook.
+  The final registered-path control (`access/run.ps1 -Target kamailio
+  -LoadOnly -Rate 20 -Calls 100`) exited 0 with 100/100 successful calls.
 - Linux Docker, Forge 0.2.2. Baseline `forge test --offline --locked -p ksip-sip -p ksip-transport -p ksip-transaction`
   exited 101 on a networkless container (two dispatcher cases). The Docker
   bridge repeat exited 0 with 372 passes. After native integration, before
@@ -57,8 +107,11 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
   and capture runs at 10 calls/s passed 12/12 trials, 8,400 calls,
   pooled p95 of 56 ms in each group and 30,800 independently decoded
   frames. All three settings overloaded at 50/s on the earlier build.
-  The final correlation rerun exited 0 with six searchable groups,
-  six Grafana series and a triggered loss alert.
+  After the health path changes, `forge build --locked --offline -p ksip
+  --features browser-edge,dns-pin --bin ksip`, `lab/telemetry/check.py` and
+  `lab/telemetry/correlate.sh` exited 0. The 27 PASS lines included 44
+  matched frames across six searchable groups, six Grafana series, Tempo
+  correlation and a triggered loss alert with working CANCEL and ACK.
 - [Public guides](documentations/kamailio-comparison.md) · 239 links,
   10 Kamailio syntax checks, six cases per primary SDK and 24 mocked HTTP
   checks passed. Native adapter snippets are illustrative. Four CLI tests
@@ -71,7 +124,7 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
   outside these measurements. The Asterisk busy and retransmission
   suite passed 8/8 scenarios with correlated upstream branch checks.
   Full parity requires further guest capabilities and lifecycle fixtures
-  listed in the [gap matrix](benchmarks/asbc/extended/README.md).
+  listed in the [comparison](benchmarks/asbc/README.md).
 - External services · N0 runtime tests with `--include-ignored` passed 25
   cases, component validation exited 0. [Fixture checks](lab/external-services/infra)
   via Compose `test-runner` and `postgres-check` exited 0, including TLS,
@@ -88,10 +141,14 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 - [N4 process isolation and replacement](lab/external-services/sip/rotation/README.md)
   · `rotation/run.ps1` exited 0 with six checks covering hostile workloads,
   saturation, credential and trust root rejection, canary and promotion.
-  This profile has one tenant per process. The external path does not
-  yet combine deferred registration and sibling branches (SIPIO-11/12)
-  or cluster ownership. UDP guest sockets, WASI 0.3 and unqualified
-  adapters remain disabled. The broader integration stays open.
+  [Linked registration](lab/external-services/sip/registration/README.md)
+  via `registration/run.ps1` exited 0 in three SIPIO-11/12 cases. Each call
+  had one HTTPS request despite retransmission and released both guest
+  resource tables during parking. A synthetic PBX connects two processes.
+  N4 credit covers measured scale, fault and rotation behavior with one
+  tenant per process. Optional cluster continuity, UDP guest sockets,
+  WASI 0.3 and unqualified adapters stay disabled. No same-process
+  combination of external jobs and the registration owner is claimed.
 - [Profiling](benchmarks/asbc/profiling/README.md) · five Linux Callgrind
   runs via `profiling/run.ps1` exited 0, 700 completed calls in all.
   The paired Rust profiles dropped from 587,554,115 to 361,853,738
@@ -104,11 +161,27 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
   33 clean and 35 failed offers. Completed sweeps returned 0 including
   deliberate overload. The caller exited 1 for losses or 255 on timeout.
   Two exploratory searches stopped between trials. The highest clean
-  70-second offers were 400/s for Kamailio, 250/s for KSIP Rust and Go
+  70-second offers in that series were 400/s for Kamailio, 250/s for KSIP Rust and Go
   and 30/s for C#. C# lost calls on one repeat at 30/s. Every 10,000/s
   burst failed. KSIP used increased transaction and peer limits on the
   final sweep. At a matched 200/s the reference still used less CPU
   and memory. No production capacity or end-to-end parity claim.
+- Integration · The next 12 trials used `-Seconds 70` and
+  `-KamailioSharedMiB 256` or `-MaxTransactions 32768 -PeerRequestRate 1000`.
+  The Docker summary exited 0. Nine passed and three lost calls. The
+  reference passed 61,250/61,250 at 875/s and the receiver failed 15
+  at 1,000/s. Both Rust and Go passed 35,000/35,000 at 500/s and lost
+  calls at 550/s. At 500/s the reference sampled 83.28 MiB peak and
+  25.87% mean CPU against 161.3 MiB and 59.7% for Rust, 160.9 MiB and
+  59.41% for Go. See the [trial rows](benchmarks/asbc/capacity/trials.txt).
+- Capacity follow-up · The same KSIP build with C# and the larger limits
+  passed at 25, 30, 35, 45 and 50/s. At 50/s both endpoints completed
+  3,500 calls, p95 was 40 ms and peak memory was 99.47 MiB. It lost
+  calls at 55/s and 62/s. Both `capacity/run.ps1` and `bracket.ps1`
+  exited 0. Live and offline qualification now share the 95% steady
+  rate gate. Linux Docker `test_qualification.py` passed 4/4 and
+  `summary.py` reproduced 87 rows from raw counters, 47 clean and
+  40 failed. Recomputing earlier central rates changed no verdicts.
 - Final release regression · `extended.ps1` and `run.ps1` with the
   optimized image returned 0 across Rust, Go and C#. All six busy and
   cancellation scenarios passed. Asterisk observed 90 INVITEs, 90 ACKs
