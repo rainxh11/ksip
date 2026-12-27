@@ -8,6 +8,7 @@
   <a href="#run-ksip">Run KSIP</a> ·
   <a href="documentations/writing-a-policy.md">Write a policy</a> ·
   <a href="documentations/routing-api.md">Routing API</a> ·
+  <a href="documentations/built-in-services.md">Built-in services</a> ·
   <a href="documentations/equivalent-syntax.md">Syntax guide</a> ·
   <a href="documentations/kamailio-comparison.md">Route examples</a> ·
   <a href="documentations/module-map.md">Module map</a> ·
@@ -138,6 +139,27 @@ The KSIP versions return a logical URI. The [native proxy configuration](config/
 ties that domain to an upstream socket and restricts the caller. An exact
 source address in this isolated fixture provides no subscriber authentication.
 
+### Query a service before routing
+
+I can keep database credentials in KSIP and let the policy ask for a
+named query. For example, this Rust fragment from the managed service
+profile binds the customer name to the approved PostgreSQL statement
+`find`. The result contains typed rows.
+
+```rust
+let query = Operation::Query(Statement {
+    name: "find".into(),
+    parameters: vec![Scalar::Text("alice".into())],
+});
+let result = call("customers", &query);
+```
+
+The [built-in services guide](documentations/built-in-services.md) shows
+how to turn the result into a SIP decision, query MariaDB through a named
+adapter, read Redis, call an authenticated REST API and use a restricted
+TCP connection. These examples use service-enabled components with
+explicit host grants. The basic starters have no network access.
+
 ## SDK maturity
 
 Other WASM-compatible languages can target KSIP if their toolchain produces
@@ -200,6 +222,7 @@ The [load report](lab/observe-load/REPORT.md) covers overhead and overload behav
 | Look up a Kamailio expression or find where its behavior belongs | [Equivalent syntax in Rust, Go and C#](documentations/equivalent-syntax.md) |
 | Compare a full dial plan, call barring, do not disturb, failover and parallel ringing | [Four-language routing examples](documentations/kamailio-comparison.md) |
 | Compare SQL, Redis Cluster, hash tables, HTTP and Firebase push | [Recipe index and adapter examples](documentations/kamailio-comparison.md#example-index) |
+| Query MariaDB, PostgreSQL, Redis, a REST API or a TCP peer from a policy | [Built-in services and runnable labs](documentations/built-in-services.md) |
 | Decide which module responsibilities belong in the host | [Common module map](documentations/module-map.md) |
 | Compare memory and throughput on UDP and registered WebSocket calls | [Run the four-router comparison](benchmarks/asbc/README.md#run-the-comparison) |
 | Verify encrypted calls, mute and resume through RTPengine | [Chromium audio trial](benchmarks/asbc/media/bridge/README.md#rtpengine-as-the-browser-endpoint) |

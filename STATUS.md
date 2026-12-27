@@ -1,5 +1,33 @@
 # KSIP implementation and acceptance
 
+## 2026-12-27 · Built-in service examples
+
+| Area | Owner | Source | Acceptance |
+| --- | --- | ---: | ---: |
+| Named SQL and REST lookups | Codex | 100% | 100% |
+| Managed PostgreSQL, Redis, HTTP and WASI TCP | Codex | 100% | 100% |
+| **Total** | | **2/2 · 100%** | **2/2 · 100%** |
+
+These checks cover the [guide](documentations/built-in-services.md).
+Linux Docker Forge 0.2.2 built temporary copies of the two Rust fixtures
+with the Markdown helpers substituted. Both locked offline release builds
+and both `wasm-tools validate` checks exited 0. The first validation command
+had a trailing carriage return in the file path. The corrected rerun passed.
+
+- `MSYS_NO_PATHCONV=1 sh lab/services/run.sh` with
+  `KSIP_SERVICES_IMAGE=ksip:bench-access-native` passed 12 checks, exit 0,
+  with the stock component and again with a Compose mount override for the
+  example component. Git Bash path conversion had broken the initial run.
+- `forge run --offline --locked -p ksip-runtime --bin external_conformance -- /tmp/probe.toml`
+  using the managed lab profile passed twice, exit 0. The final run used
+  the example request handler for 103 and 105 and checked a Redis hit,
+  miss, rejected key and TCP echo in the fixture. It covered 24 numbered
+  cases plus cancellation, saturation, recovery and revocation. These
+  are Wasmtime checks against real services with synthetic SIP metadata.
+- The Linux Docker link check passed 285 relative links across the README
+  and six guides. The fixtures and runtime are unchanged. Other guest
+  languages need their own managed bindings and conformance checks.
+
 ## 2026-12-27 · Managed browser edge and HOMER deployment
 
 Codex integrated release `9d42575`. Each row covers one deployment check.

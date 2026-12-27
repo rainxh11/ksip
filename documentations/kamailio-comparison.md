@@ -17,6 +17,7 @@ when a decision depends on a database, an API or a mobile device.
 | [Backup queue](#backup-queue) | Retry only after an explicit 503 |
 | [Simultaneous ringing](#simultaneous-ringing) | Fork a shared line while keeping a private line on one PBX |
 | [Hash table lookup](#hash-table-lookup) | Compare Kamailio shared memory with invocation-local maps |
+| [Built-in services](built-in-services.md) | Query [MariaDB](built-in-services.md#mariadb-through-a-named-lookup), [PostgreSQL](built-in-services.md#postgresql-by-customer), [Redis](built-in-services.md#redis-by-extension), [REST](built-in-services.md#authenticated-rest-get) or a [TCP peer](built-in-services.md#tcp-with-a-fixed-peer) |
 | [Named services](#routing-with-external-data) | Follow a lookup from a guest to a trusted adapter and [validate the destination](#validate-the-destination-once) |
 | [SQL by destination URI](#sql-by-destination-uri) | Filter a PostgreSQL route table with SQLx, sqlc or Entity Framework Core |
 | [Redis Cluster](#redis-cluster) | Look up a scoped route decision with redis-rs, go-redis or StackExchange.Redis |
@@ -869,6 +870,12 @@ No request creates an entry. A missing key must never reuse the result
 of the previous call. For two entries a simple match is usually clearer.
 
 ## Routing with external data
+
+For guest code that calls KSIP directly, start with the
+[built-in service examples](built-in-services.md). They cover managed
+PostgreSQL, Redis and HTTP, restricted WASI TCP, and the MariaDB adapter.
+The following comparison uses the separate named-service profile so
+the backend can use ordinary Rust, Go or C# client libraries.
 
 Suppose a tenant has a database of destinations allowed on a trunk.
 A worker must decide whether `sip:101@sip.lab.invalid` can use it. The

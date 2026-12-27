@@ -154,6 +154,12 @@ See [registered calls](../lab/registrar/call-README.md).
 
 ## Named service operations
 
+See [Built-in services](built-in-services.md) for both profiles. The
+named operations below use HTTP adapters, including the MariaDB reader.
+The separate external profile exposes [typed managed operations](../wit/services/services.wit)
+for PostgreSQL, Redis and HTTP, plus [restricted TCP](built-in-services.md#tcp-with-a-fixed-peer).
+Choose one profile when configuring the host.
+
 The [service profile](../docs/adr/named-services.md) allows one bounded
 lookup for the admitted user. With the matching grants a policy could
 propose the following operation record.
