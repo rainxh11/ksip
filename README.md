@@ -14,17 +14,16 @@
   <a href="benchmarks/asbc/README.md">Benchmarks</a>
 </p>
 
-KSIP is a modern, independent alternative to Kamailio for people who want to
-write SIP routing policy in a general-purpose language. Its creator was
-frustrated by the amount of routing-language syntax, pseudo-variables and
-module-specific conventions needed to express a simple decision like
-“try the backup PBX only if the first one explicitly declines with 503.”
+I started KSIP because I got frustrated with Kamailio’s routing language.
+Even for a simple rule like “try the backup PBX only if the first one
+returns 503,” I had to learn special syntax, pseudo-variables and conventions
+that varied from one module to the next.
 
-In KSIP you can put that choice in a function, test it with your usual
-language tools and compile it to a **WebAssembly component**. Rust handles
-the SIP transaction, including what happens if a CANCEL crosses an answer.
-Speed and a small runtime footprint are design goals. Measure both with
-your own traffic, routing component and service dependencies.
+I wanted a fast, lightweight alternative to Kamailio that would let me
+write SIP routing logic in a language I already knew. With KSIP, you can
+put that rule in a function, test it with your usual tools and compile it
+to a **WebAssembly component**. The Rust host handles the SIP transaction,
+including what happens if a CANCEL crosses an answer.
 
 > **Development status** · The repository includes working components and
 > isolated interoperability labs. Profiles have different capabilities.
