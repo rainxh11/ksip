@@ -1,0 +1,10 @@
+metrics = "127.0.0.1:19400"
+
+[hep]
+destination = "172.29.78.20:9060"
+transport = "udp"
+capture_id = 1001
+
+[otel]
+node_id = "io-lab"
+destination = "172.29.78.20:4318"

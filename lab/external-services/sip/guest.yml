@@ -1,0 +1,17 @@
+services:
+  router:
+    depends_on:
+      business-http: {condition: service_healthy}
+      business-postgres: {condition: service_healthy}
+      business-redis: {condition: service_healthy}
+    networks:
+      external-io: {ipv4_address: 172.29.77.20}
+    volumes:
+      - target:/target:ro
+      - client-secrets:/run/ksip:ro
+      - ../external.toml:/external.toml:ro
+  caller:
+    networks:
+      external-io: {ipv4_address: 172.29.77.30}
+volumes:
+  target: {external: true, name: ksip-wasi-target}

@@ -1,0 +1,14 @@
+services:
+  router:
+    environment: {CONTROL: "1"}
+    volumes:
+      - type: volume
+        source: cache
+        target: /binary
+        read_only: true
+        volume: {subpath: forge-target/debug}
+      - ../../../artifacts/proxy.wasm:/control.wasm:ro
+  caller:
+    environment: {CONTROL: "1"}
+volumes:
+  cache: {external: true, name: ksip-cache}

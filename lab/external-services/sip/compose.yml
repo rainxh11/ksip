@@ -1,0 +1,48 @@
+# All relative bind paths resolve from ../infra in both test profiles.
+services:
+  upstream:
+    image: ksip-p1-sip-asterisk:20.22.0
+    volumes:
+      - ../sip/pjsip.conf:/etc/asterisk/pjsip.conf:ro
+      - ../sip/extensions.conf:/etc/asterisk/extensions.conf:ro
+    networks:
+      signaling: {ipv4_address: 172.29.78.11}
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'pjsip show endpoints' | grep -q 'from-proxy'"]
+      interval: 2s
+      retries: 20
+  router:
+    image: ksip-dev:0.2.2
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ["/tmp:size=128m,uid=10001,gid=10001,mode=0700"]
+    command: ["sh", "/sip/start.sh"]
+    environment: {NO_COLOR: "1", KSIP_OBSERVABILITY: /sip/observe.toml}
+    volumes: ["../sip:/sip:ro", "../proxy.toml:/proxy.toml:ro"]
+    networks:
+      signaling: {ipv4_address: 172.29.78.10}
+    healthcheck:
+      test: ["CMD-SHELL", "grep -qi '0A4E1DAC:13C4' /proc/net/udp"]
+      interval: 1s
+      retries: 60
+  caller:
+    image: ksip-homer-sipp:3.7.3
+    entrypoint: ["python3", "-Bu", "/sip/check_call.py"]
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    working_dir: /tmp
+    tmpfs: ["/tmp:size=16m,uid=10001,gid=10001,mode=0700"]
+    profiles: [probe]
+    volumes:
+      - ../sip:/sip:ro
+      - ../../homer/call.xml:/call.xml:ro
+      - ../../telemetry/check.py:/decoder/check.py:ro
+    networks:
+      signaling: {ipv4_address: 172.29.78.20}
+networks:
+  signaling:
+    internal: true
+    ipam: {config: [{subnet: 172.29.78.0/24}]}
