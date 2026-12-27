@@ -72,6 +72,18 @@ def assert_quiet(sock):
     raise AssertionError("unauthorized traffic reached the upstream")
 
 
+def assert_no_final_or_request(ws):
+    ws.sock.settimeout(0.2)
+    try:
+        while True:
+            message = ws.recv()
+            assert message.startswith("SIP/2.0 100 "), message.split("\r\n", 1)[0]
+    except socket.timeout:
+        pass
+    finally:
+        ws.sock.settimeout(4)
+
+
 class MockHttp(sip.Introspection):
     def do_POST(self):
         if self.path == "/digest":
@@ -139,7 +151,8 @@ class MockHttp(sip.Introspection):
 class Router:
     """Owns synthetic introspection, process group, WS clients and temp files."""
 
-    def __init__(self, *, parking=False, barrier=False, credentials=None, topology=False, media_lab=False):
+    def __init__(self, *, parking=False, barrier=False, credentials=None, topology=False, media_lab=False, failover=False):
+        self.failover = failover
         self.media_lab = media_lab
         self.parking = parking
         self.barrier = barrier
@@ -168,7 +181,7 @@ class Router:
         try:
             template = Path(__file__).with_name("kamailio.cfg").read_text()
             config = template.replace("@BASIC@", sip.BASIC).replace("@HTTP_PORT@", str(self.http.server_port)).replace("@SERVICE@", feature.SERVICE).replace("@PARKING@", "1" if self.parking else "0")
-            config = config.replace("@RECHECK_BARRIER@", "1" if self.barrier else "0").replace("@TOPOLOGY@", "1" if self.topology else "0")
+            config = config.replace("@FAILOVER@", "1" if self.failover else "0").replace("@RECHECK_BARRIER@", "1" if self.barrier else "0").replace("@TOPOLOGY@", "1" if self.topology else "0")
             path = Path(self.temp.name) / "kamailio.cfg"
             path.write_text(config)
             syntax = subprocess.run(["kamailio", "-c", "-f", str(path)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
@@ -623,6 +636,77 @@ class WireCases(unittest.TestCase):
             r.confirm(pbx, registration, peer2)
             notifier.sendto(feature.notification(sent, route, seq=2).encode(), peer)
             feature.quiet(r.ws.sock)
+
+    def test_feature_failover_status_and_timeout(self):
+        for status in (408, 500, 503, None):
+            with self.subTest(status=status), Router(failover=True) as r, udp() as pbx, \
+                    socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as primary, \
+                    socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as backup:
+                primary.bind((HOST, 5091))
+                backup.bind((HOST, 5093))
+                registration, peer = r.register(pbx)
+                r.confirm(pbx, registration, peer)
+                r.ws.send(feature.subscribe())
+                first, peer = recv_udp(primary, "SUBSCRIBE")
+                start = time.monotonic()
+                if status:
+                    primary.sendto(sip.pbx_reply(first, status), peer)
+                second, backup_peer = recv_udp(backup, "SUBSCRIBE")
+                if status is None:
+                    self.assertGreater(time.monotonic() - start, 1.8)
+                self.assertNotEqual(sip.fields(first, "Via")[0], sip.fields(second, "Via")[0])
+                for header in ("Call-ID", "CSeq", "From", "To", "X-Ksip-Service-Token", "X-Ksip-Tenant", "X-Ksip-User"):
+                    self.assertEqual(sip.fields(first, header), sip.fields(second, header), header)
+                route = sip.fields(second, "Record-Route")[0]
+                answer = sip.pbx_reply(second, 200, f"Contact: <sip:m-alice@{HOST}:5093>\r\nExpires: 60\r\nRecord-Route: {route}\r\n").replace(b";tag=pbx", b";tag=notifier")
+                primary.sendto(sip.pbx_reply(first, 200), peer)
+                primary.sendto(answer, backup_peer)
+                assert_no_final_or_request(r.ws)
+                backup.sendto(answer, backup_peer)
+                recv_ws(r.ws, "SIP/2.0 200 ")
+                note = feature.notification(second, route).replace("UDP notifier.invalid", "UDP 127.0.0.1:5093")
+                primary.sendto(note.encode(), peer)
+                feature.quiet(r.ws.sock)
+                backup.sendto(note.replace("127.0.0.1:5093", "127.0.0.1:5091", 1).encode(), backup_peer)
+                feature.quiet(r.ws.sock)
+                backup.sendto(note.encode(), backup_peer)
+                incoming = recv_ws(r.ws, "NOTIFY ")
+                r.ws.send(sip.pbx_reply(incoming, 200).decode())
+                result, _ = recv_udp(backup)
+                while result.startswith("SIP/2.0 100 "):
+                    result, _ = recv_udp(backup)
+                self.assertTrue(result.startswith("SIP/2.0 200 "))
+
+    def test_feature_denial_and_disabled_do_not_retry(self):
+        for enabled, status in ((True, 403), (False, 503)):
+            with self.subTest(enabled=enabled), Router(failover=enabled) as r, udp() as pbx, \
+                    socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as primary, \
+                    socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as backup:
+                primary.bind((HOST, 5091))
+                backup.bind((HOST, 5093))
+                registration, peer = r.register(pbx)
+                r.confirm(pbx, registration, peer)
+                r.ws.send(feature.subscribe())
+                sent, peer = recv_udp(primary, "SUBSCRIBE")
+                primary.sendto(sip.pbx_reply(sent, status), peer)
+                recv_ws(r.ws, f"SIP/2.0 {status if enabled else 500} ")
+                assert_quiet(backup)
+
+    def test_feature_failover_rechecks_registration_revision(self):
+        with Router(failover=True) as r, udp() as pbx, \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as primary, \
+                socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as backup:
+            primary.bind((HOST, 5091))
+            backup.bind((HOST, 5093))
+            registration, peer = r.register(pbx)
+            r.confirm(pbx, registration, peer)
+            r.ws.send(feature.subscribe())
+            sent, peer = recv_udp(primary, "SUBSCRIBE")
+            registration, reg_peer = r.register(pbx, seq=2)
+            r.confirm(pbx, registration, reg_peer)
+            primary.sendto(sip.pbx_reply(sent, 503), peer)
+            recv_ws(r.ws, "SIP/2.0 500 ")
+            assert_quiet(backup)
 
     def test_load_context_releases_upstream_and_has_live_master(self):
         with registered_client() as (ws, pid):
