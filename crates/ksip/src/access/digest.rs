@@ -100,6 +100,7 @@ mod tests {
         let config = AccessConfig {
             hide_via_topology: false,
             dial_users: vec![],
+            tenant_dial_users: Default::default(),
             ws_advertised: None,
             wss_advertised: None,
             advertised: "127.0.0.1:5060".parse().unwrap(),
