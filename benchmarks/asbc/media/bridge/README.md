@@ -36,7 +36,9 @@ The runner removes its containers, socket volume and network on exit.
 1. The synthetic registrar challenges a REGISTER and checks the response
    against a fresh PostgreSQL credential. The event service drops the first
    authenticated SUBSCRIBE, checks the retransmission and sends a NOTIFY.
-   A mismatched event and two forbidden call destinations stay blocked.
+   The [notifier failover cases](../../access/directory/README.md#combined-signaling-trial)
+   then run on that registration. A mismatched event and two forbidden
+   call destinations stay blocked.
 2. After a synthetic outbound dialog, SIPp takes over the registrar port
    and makes 30 inbound calls at 10 calls/s. Every INVITE, ACK and BYE
    must arrive once without the upstream Via or branch. The reported PSS

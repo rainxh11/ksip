@@ -49,6 +49,7 @@ pub struct AccessConfig {
 pub struct FeatureEventsConfig {
     pub listen: SocketAddr,
     pub notifier: SocketAddr,
+    pub backup_notifier: Option<SocketAddr>,
     pub service_token_ref: String,
     pub trusted_isolated_network: bool,
 }
@@ -229,6 +230,8 @@ impl AccessConfig {
         let mut endpoints = vec![self.upstream, self.advertised, i.endpoint];
         if let Some(f) = &self.feature_events {
             if !private_endpoint(f.notifier)
+                || f.backup_notifier
+                    .is_some_and(|peer| !private_endpoint(peer))
                 || !private_endpoint(f.listen)
                 || f.listen == f.notifier
                 || !f.trusted_isolated_network
@@ -242,6 +245,7 @@ impl AccessConfig {
                 return Err(ConfigError("invalid access feature events configuration"));
             }
             endpoints.push(f.notifier);
+            endpoints.extend(f.backup_notifier);
             endpoints.push(f.listen);
         }
         if let Some(p) = &self.push {
@@ -417,6 +421,17 @@ trusted_isolated_network = true
             "{GOOD}\n[feature_events]\nlisten='127.0.0.1:5070'\nnotifier='127.0.0.1:5071'\nservice_token_ref='env:KSIP_FEATURE_KEY'\ntrusted_isolated_network=true\n"
         );
         assert!(check(&enabled).is_ok());
+        let with_backup = |peer: &str| format!("{enabled}backup_notifier='{peer}'\n");
+        assert!(check(&with_backup("127.0.0.1:5072")).is_ok());
+        for invalid in [
+            "127.0.0.1:5070",
+            "127.0.0.1:5071",
+            "127.0.0.1:5062",
+            "127.0.0.1:0",
+            "8.8.8.8:5072",
+        ] {
+            assert!(check(&with_backup(invalid)).is_err());
+        }
         for bad in [
             enabled.replace("127.0.0.1:5070", "127.0.0.1:5060"),
             enabled.replace("127.0.0.1:5071", "127.0.0.1:5070"),

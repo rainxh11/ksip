@@ -5,7 +5,8 @@ WS/WSS clients. This advances the relevant supplementary behavior without
 changing the original blueprint or claiming provider/phone acceptance.
 
 `access.feature_events` enables a dedicated native UDP listener and a fixed
-private notifier address. Both endpoints must be distinct from the access,
+private notifier address, with one optional backup. All endpoints must
+be distinct from one another and from the access,
 introspection, push and WebSocket endpoints. `service_token_ref` resolves a
 separate environment secret at startup; `trusted_isolated_network = true` is
 required. These settings stay outside the guest application snapshot.
@@ -14,6 +15,8 @@ required. These settings stay outside the guest application snapshot.
 [access.feature_events]
 listen = '127.0.0.1:5083'
 notifier = '127.0.0.1:5093'
+# Optional. Omit for a single provider.
+backup_notifier = '127.0.0.1:5094'
 service_token_ref = 'env:KSIP_FEATURE_SERVICE_TOKEN'
 trusted_isolated_network = true
 ```
@@ -36,6 +39,28 @@ no authority. Notifier responses and notifications cannot leak those headers to
 the browser. Inbound NOTIFY requires the fixed source tuple and exact native
 dialog, tags, Event/id, route, Contact, CSeq and live registration proof. An early
 NOTIFY may establish the provider tag before the SUBSCRIBE final response.
+
+## Initial subscription failover
+
+The primary and backup must belong to the same trust domain. Both receive
+the same service assertion. A new subscription always starts on the primary.
+The host can switch once on a matched 408, 500 or 503, or after 2.5 seconds
+without a reply. A provisional reply cancels the silence timer. A refusal
+such as 403 is final. A retransmission on the same UDP branch reuses its
+bytes. Switching providers generates a new Via branch, retains the client
+transaction and sequence, and keeps the original 32-second deadline.
+
+An early NOTIFY binds the provider before the final response. The owner
+never moves a refresh or unsubscribe to another endpoint. After a switch,
+only the selected source tuple may send the final response or a NOTIFY.
+Responses must match the current Via chain and dialog. Registration expiry
+or a disconnected device removes the right to retry. The [combined wire
+trial](../../benchmarks/asbc/access/directory/README.md#combined-signaling-trial)
+covers the failure cases with two synthetic providers. A server that
+processed a request before losing its reply may retain its own remote state.
+Providers must reconcile such state or allow it to expire.
+
+## Limits and recovery
 
 Native state owns 128 watches globally, eight watches/pending requests per flow,
 512 retained transactions, 1.5-second policy deadlines, 32-second transactions,
@@ -68,6 +93,6 @@ This is a fixed single-node proxy, not a feature-state service or general event
 server. Source-tuple trust requires the configured isolated network; exposed UDP
 spoof resistance is not established. The XML envelope is bounded but feature XML
 semantics, real notifier assertion verification, WSS feature interop, DND and
-forwarding synchronization, physical phones, provider failover, process restart,
+forwarding synchronization, physical phones, shared provider state, process restart,
 load/soak and production readiness remain separate acceptance gates. Remove the
 feature configuration and drain/restart to disable; older releases reject it.

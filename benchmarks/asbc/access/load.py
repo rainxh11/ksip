@@ -19,7 +19,8 @@ import access_server_wire as wire
 
 
 @contextmanager
-def access_server(target, limit, publish=None, max_age=300, *, topology=False, service_token=None):
+def access_server(target, limit, publish=None, max_age=300, *, topology=False, service_token=None,
+                  failover=False):
     with TemporaryDirectory() as directory, wire.ThreadingHTTPServer(
         (wire.HOST, 0), wire.Introspection
     ) as auth:
@@ -87,6 +88,8 @@ notifier = "127.0.0.1:5091"
 service_token_ref = "env:KSIP_TEST_FEATURE_TOKEN"
 trusted_isolated_network = true
 """)
+                if failover:
+                    stream.write('backup_notifier = "127.0.0.1:5093"\n')
         server = subprocess.Popen(["/usr/local/bin/ksip", "--config", str(config)],
                                   env=env,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

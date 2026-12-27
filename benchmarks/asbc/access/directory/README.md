@@ -54,6 +54,19 @@ and sequence. This exercises packet loss at one fixed notifier. A NOTIFY for a
 different event ID must stay off the WS flow. The valid notification must
 arrive and its 200 must return to the notifier.
 
+The [second notifier trial](../notifier_failover.py) uses a fresh subscription
+for each outcome. It runs on the same authenticated flow before any load.
+
+| Primary response | Required outcome |
+| --- | --- |
+| 403 | Final refusal. No packet reaches the backup. |
+| 408, 503 or silence | The second notifier receives a new branch with the same Call-ID, CSeq, user and tenant. It accepts and exchanges NOTIFY. A late response and a notification from the primary cannot take over. |
+| 500 followed by backup 500 | Return failure. Neither endpoint receives another attempt. |
+
+The KSIP runs additionally check that early NOTIFY and a rejected refresh
+prevent a provider change. See the [host configuration](../../../../docs/adr/ws-feature-events.md#initial-subscription-failover)
+for timing, isolation and provider state requirements.
+
 Calls to 101 and 999 must stay off the PBX socket. Calls to 100 exchange
 a PCMU offer and answer and finish with ACK, BYE and 200. The inbound
 SIPp run then tags each original Via branch and checks every INVITE, ACK
@@ -63,7 +76,7 @@ substitutes a placeholder and restores the Via on replies. KSIP removes
 the lower Via and maintains its own mappings.
 
 These checks cover Via privacy on inbound call requests. They do not
-cover every header, SDP privacy, RTP, NAT traversal or notifier failover.
+cover every header, SDP privacy, RTP, NAT traversal or replicated state.
 The timer starts after subscription and the outbound dialog. Do not use
 these measurements as the throughput of registrations or notifications.
 

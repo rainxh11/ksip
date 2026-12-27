@@ -15,6 +15,7 @@ from urllib.request import parse_http_list, parse_keqv_list
 
 import access_server_wire as sip
 import load
+import notifier_failover
 import store
 import subscriptions as events
 
@@ -154,7 +155,7 @@ def outbound(ws):
         print("PASS outbound SDP offer and answer, ACK and BYE")
 
 
-def feature_exchange(ws):
+def feature_exchange(ws, target):
     with socket.socket(type=socket.SOCK_DGRAM) as notifier:
         notifier.bind((sip.HOST, 5091))
         notifier.settimeout(4)
@@ -197,16 +198,19 @@ def feature_exchange(ws):
         else:
             raise AssertionError("missing NOTIFY confirmation")
         print("PASS bound feature subscription, wrong-event denial and NOTIFY")
+        notifier_failover.exercise(ws, notifier, native=target != 'kamailio')
 
 
 @contextmanager
 def router(target, combined, limit, *, media_lab=False):
     if target == "kamailio":
         from kamailio.wire import Router
-        with Router(credentials=store.lookup, topology=combined, media_lab=media_lab) as proxy:
+        with Router(credentials=store.lookup, topology=combined, media_lab=media_lab,
+                    failover=combined) as proxy:
             yield proxy.ws, proxy.process.pid, None
     else:
         with load.access_server(target, limit, store.publish, LEASE, topology=combined,
+                                failover=combined,
                                 service_token=events.SERVICE if combined else None) as state:
             yield state
 
@@ -277,7 +281,7 @@ def run(target, calls, rate, combined, limit):
         print("PASS fresh credentials restored registration")
         with refresh_while_routing(path):
             if combined:
-                feature_exchange(ws)
+                feature_exchange(ws, target)
                 outbound(ws)
             result = load.measure(ws, pid, target, calls, rate, topology=combined)
             result["combined"] = combined

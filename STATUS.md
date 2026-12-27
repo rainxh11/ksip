@@ -22,6 +22,25 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 
 ### Evidence and limits
 
+- Native access and integration · [WS notifier failover](docs/adr/ws-feature-events.md#initial-subscription-failover).
+  A new subscription may switch once to a configured backup on silence,
+  408, 500 or 503. Existing dialogs stay bound. Linux Docker Forge 0.2.2
+  `fmt --all -- --check`, `clippy --offline --locked --workspace --all-targets
+  --all-features -- -D warnings` and `test --offline --locked --workspace
+  --all-features` passed (958 passed, 20 ignored). The host rebuild,
+  single-provider Rust timer test (23 cases), Kamailio suite (32 cases)
+  and `access/directory/run.ps1 -Combined -TransactionsPerFlow 512 -Calls 200
+  -Rate 20 -RunId failover1` exited 0. All four targets handled 403, 408,
+  500 twice, 503 and silence, then completed 800/800 calls. With added
+  KSIP early NOTIFY and refresh checks, `media/bridge/run.ps1 -Targets
+  rust,kamailio,csharp,go` passed 66 checks including 120 inbound calls
+  and four linked audio calls. The locked offline browser-edge and dns-pin
+  Forge build, telemetry check and correlation lab passed with 27 markers
+  including 44 captured messages and six successful searches. The link
+  check passed 362 links in 32 documents. The comparison uses synthetic
+  providers with a shared trust domain. Provider-side deduplication after
+  a lost final response is unverified.
+
 - Benchmark integration · [Linked WS and trunk audio](benchmarks/asbc/media/bridge/README.md).
   Linux Docker `./benchmarks/asbc/media/bridge/run.ps1 -Targets go,csharp,kamailio,rust`
   exited 0 with 40 checks. Each target confirmed registration from a

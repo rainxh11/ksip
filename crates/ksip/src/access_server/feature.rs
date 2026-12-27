@@ -9,7 +9,7 @@ use ksip_sip::{Message, ParseLimits, StartLine};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::{
     collections::BTreeMap,
-    net::UdpSocket,
+    net::{SocketAddr, UdpSocket},
     num::NonZeroU64,
     sync::Arc,
     time::{Duration, Instant},
@@ -24,9 +24,10 @@ const TX_TTL: u64 = 32_000;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Side {
     Browser(NonZeroU64),
-    Notifier,
+    Notifier(SocketAddr),
 }
 struct Watch {
+    notifier: SocketAddr,
     proof: FeatureProof,
     source: String,
     target: String,
@@ -57,12 +58,14 @@ struct Transaction {
     deadline: u64,
     next: u64,
     interval: u64,
+    failover_at: Option<u64>,
     final_response: Option<Vec<u8>>,
     _generation: Arc<Generation>,
 }
 pub(super) struct Feature {
     socket: UdpSocket,
-    notifier: std::net::SocketAddr,
+    notifier: SocketAddr,
+    backup: Option<SocketAddr>,
     advertised: std::net::SocketAddr,
     domain: String,
     token: Zeroizing<String>,
@@ -175,6 +178,65 @@ fn matches_reply(sent: &Message, m: &Message) -> bool {
         && address(sent, "from", a.from_tag) == address(m, "from", b.from_tag)
         && address(sent, "to", a.to_tag) == address(m, "to", b.to_tag)
 }
+fn forward(m: &Message, advertised: SocketAddr, initial: bool) -> Option<Message> {
+    let route = format!("sip:{advertised};lr");
+    let mut random = [0u8; 16];
+    SystemRandom::new().fill(&mut random).ok()?;
+    let branch = format!(
+        "z9hG4bK-{}",
+        random
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    m.forward_request(
+        &advertised.to_string(),
+        &branch,
+        None,
+        initial.then_some(route.as_str()),
+    )
+    .ok()
+}
+
+impl Transaction {
+    // Retain the browser transaction and its absolute deadline. A new UDP
+    // branch replaces the old one only before the first dialog is established.
+    fn try_backup(
+        &mut self,
+        watch: &mut Watch,
+        backup: Option<SocketAddr>,
+        advertised: SocketAddr,
+        token: &str,
+        now: u64,
+    ) -> Option<(Side, Vec<u8>)> {
+        let backup = backup?;
+        if self.dest == Side::Notifier(backup)
+            || self.dest != Side::Notifier(watch.notifier)
+            || watch.server_tag.is_some()
+            || !watch.subscribe.is_some_and(|(id, _)| id == self.id)
+            || watch.stopping
+            || watch.proof != self.proof
+            || now >= watch.deadline
+            || now >= self.deadline
+            || self.final_response.is_some()
+            || self.request.transaction_fields().ok()?.to_tag.is_some()
+        {
+            return None;
+        }
+        let sent = inject(
+            &forward(&self.request, advertised, true)?,
+            &self.proof,
+            token,
+        )?;
+        self.dest = Side::Notifier(backup);
+        self.sent = sent;
+        self.interval = 500;
+        self.next = now.saturating_add(self.interval);
+        self.failover_at = None;
+        watch.notifier = backup;
+        Some((self.dest, self.sent.serialize()))
+    }
+}
 impl Feature {
     pub fn new(
         config: &ksip_config::Config,
@@ -193,6 +255,7 @@ impl Feature {
         Ok(Some(Self {
             socket,
             notifier: feature.notifier,
+            backup: feature.backup_notifier,
             advertised: feature.listen,
             domain: config.domain.clone(),
             token: Zeroizing::new(
@@ -256,8 +319,8 @@ impl Feature {
             Side::Browser(id) => {
                 let _ = ctx.flows.send(id, bytes);
             }
-            Side::Notifier => {
-                let _ = self.socket.send_to(&bytes, self.notifier);
+            Side::Notifier(peer) => {
+                let _ = self.socket.send_to(&bytes, peer);
             }
         }
     }
@@ -289,32 +352,13 @@ impl Feature {
         if m.header_values("route").next().is_some() {
             return None;
         }
-        let mut random = [0u8; 16];
-        SystemRandom::new().fill(&mut random).ok()?;
-        let branch = format!(
-            "z9hG4bK-{}",
-            random
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>()
-        );
-        let sent = m
-            .forward_request(
-                &self.advertised.to_string(),
-                &branch,
-                None,
-                initial.then_some(route.as_str()),
-            )
-            .ok()?;
-        let dest = if source == Side::Notifier {
-            Side::Browser(watch.proof.flow)
-        } else {
-            Side::Notifier
-        };
-        let sent = if dest == Side::Notifier {
-            inject(&sent, &watch.proof, &self.token)?
-        } else {
-            sent
+        let sent = forward(&m, self.advertised, initial)?;
+        let (dest, sent) = match source {
+            Side::Notifier(_) => (Side::Browser(watch.proof.flow), sent),
+            Side::Browser(_) => (
+                Side::Notifier(watch.notifier),
+                inject(&sent, &watch.proof, &self.token)?,
+            ),
         };
         // The browser-facing Via must describe the native reliable transport.
         let sent = if let Side::Browser(id) = dest {
@@ -342,6 +386,7 @@ impl Feature {
             deadline: now.saturating_add(TX_TTL),
             next: now.saturating_add(500),
             interval: 500,
+            failover_at: (initial && self.backup.is_some()).then(|| now.saturating_add(2500)),
             final_response: None,
             _generation: watch._generation.clone(),
         });
@@ -369,7 +414,7 @@ impl Feature {
     ) {
         if let Some((dest, bytes)) = self.process(side, &m, calls, ctx, now, wall) {
             self.send(dest, bytes, ctx);
-        } else if side != Side::Notifier
+        } else if matches!(side, Side::Browser(_))
             && matches!(m.start_line(), StartLine::Request { method, .. } if method == "SUBSCRIBE")
         {
             // Pending and retransmitted requests are consumed without a second effect.
@@ -408,11 +453,12 @@ impl Feature {
         {
             return None;
         }
-        if side == Side::Notifier && !f.via.transport.eq_ignore_ascii_case("UDP") {
-            return None;
-        }
-        let Side::Browser(flow) = side else {
-            return self.notify(m, calls, ctx, now, wall);
+        let flow = match side {
+            Side::Notifier(peer) if f.via.transport.eq_ignore_ascii_case("UDP") => {
+                return self.notify(peer, m, calls, ctx, now, wall);
+            }
+            Side::Notifier(_) => return None,
+            Side::Browser(flow) => flow,
         };
         let proof = calls.feature_proof(flow, ctx, now, wall)?;
         // Match retransmissions before CSeq checks; a conflicting tuple never replays.
@@ -488,6 +534,7 @@ impl Feature {
                     deadline: now.saturating_add(1500),
                     request: sanitize(m)?,
                     watch: Watch {
+                        notifier: self.notifier,
                         proof,
                         source: source.into(),
                         target: target.into(),
@@ -518,7 +565,7 @@ impl Feature {
                 || f.to_tag != w.server_tag.as_deref()
                 || source != w.source
                 || target != w.target
-                || uri != &w.provider_contact(self.notifier)
+                || uri != &w.provider_contact()
                 || f.cseq_number <= w.subscribe_seq
                 || one(m, "route")? != format!("<sip:{};lr>", self.advertised)
             {
@@ -535,6 +582,7 @@ impl Feature {
     }
     fn notify(
         &mut self,
+        peer: SocketAddr,
         m: &Message,
         calls: &CallPath,
         ctx: &mut Context<'_>,
@@ -546,14 +594,14 @@ impl Feature {
             return None;
         }
         if let Some(tx) = self.transactions.iter().find(|t| {
-            t.source == Side::Notifier
+            t.source == Side::Notifier(peer)
                 && t.request.transaction_fields().is_ok_and(|a| {
                     a.via.same_transaction_hop(&f.via) && a.cseq_method == f.cseq_method
                 })
         }) {
             return (current(&tx.proof, calls, ctx, now, wall)
                 && sanitize(m)?.serialize() == tx.request.serialize())
-            .then(|| tx.final_response.clone().map(|b| (Side::Notifier, b)))
+            .then(|| tx.final_response.clone().map(|b| (tx.source, b)))
             .flatten();
         }
         let mut w = self.watches.remove(f.call_id)?;
@@ -563,6 +611,7 @@ impl Feature {
             };
             if now >= w.deadline
                 || !current(&w.proof, calls, ctx, now, wall)
+                || w.notifier != peer
                 || w.notify.is_some()
                 || headers::event(m)? != w.event
                 || !headers::valid_body(m, &Package::Feature)
@@ -577,7 +626,7 @@ impl Feature {
                 || w.notify_seq.is_some_and(|seq| f.cseq_number <= seq)
                 || one(m, "route")? != format!("<sip:{};lr>", self.advertised)
                 || (one(m, "contact").is_some()
-                    && address(m, "contact", None)? != w.provider_contact(self.notifier))
+                    && address(m, "contact", None)? != w.provider_contact())
             {
                 return None;
             }
@@ -586,7 +635,7 @@ impl Feature {
                 return None;
             }
             let id = self.next_id()?;
-            let packet = self.begin(m, Side::Notifier, &w, id, now)?;
+            let packet = self.begin(m, Side::Notifier(peer), &w, id, now)?;
             w.notify = Some(id);
             w.notify_seq = Some(f.cseq_number);
             w.server_tag = Some(f.from_tag?.into());
@@ -622,7 +671,7 @@ impl Feature {
                 && now < t.deadline
                 && matches_reply(&t.sent, m)
         })?;
-        let tx = &self.transactions[index];
+        let tx = &mut self.transactions[index];
         if !current(&tx.proof, calls, ctx, now, wall)
             || !m.body().is_empty()
             || m.header_values("route").next().is_some()
@@ -637,7 +686,8 @@ impl Feature {
             return None;
         }
         if *status < 200 {
-            self.transactions[index].interval = 4000;
+            tx.interval = 4000;
+            tx.failover_at = None;
             return None;
         }
         let tag = f.to_tag?;
@@ -646,10 +696,15 @@ impl Feature {
             if w.server_tag.as_deref().is_some_and(|t| t != tag) {
                 return None;
             }
+            if matches!(*status, 408 | 500 | 503)
+                && let Some(packet) =
+                    tx.try_backup(w, self.backup, self.advertised, &self.token, now)
+            {
+                return Some(packet);
+            }
             if *status < 300 {
                 let expires = headers::expires(m)?;
-                if expires > w.subscribe?.1
-                    || address(m, "contact", None)? != w.provider_contact(self.notifier)
+                if expires > w.subscribe?.1 || address(m, "contact", None)? != w.provider_contact()
                 {
                     return None;
                 }
@@ -729,6 +784,20 @@ impl Feature {
                 self.send(Side::Browser(p.watch.proof.flow), bytes, ctx);
             }
         }
+        // Give already queued replies and early NOTIFYs a chance to bind
+        // the primary before evaluating the unanswered branch timer.
+        let mut buffer = [0u8; 16_385];
+        for _ in 0..32 {
+            match self.socket.recv_from(&mut buffer) {
+                Ok((len, peer)) if peer == self.notifier || Some(peer) == self.backup => {
+                    if let Some(m) = parse(&buffer[..len]) {
+                        self.receive(Side::Notifier(peer), m, calls, ctx, now, wall);
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
         let mut out = Vec::new();
         let mut timed_out = Vec::new();
         self.transactions.retain_mut(|t| {
@@ -747,7 +816,21 @@ impl Feature {
                     timed_out.push((call.to_owned(), t.id));
                 }
                 t.deadline = now.saturating_add(TX_TTL);
-            } else if t.final_response.is_none() && t.dest == Side::Notifier && now >= t.next {
+            } else if t.final_response.is_none()
+                && t.failover_at.is_some_and(|deadline| now >= deadline)
+            {
+                t.failover_at = None;
+                if let Some(watch) =
+                    one(&t.request, "call-id").and_then(|call| self.watches.get_mut(call))
+                    && let Some(packet) =
+                        t.try_backup(watch, self.backup, self.advertised, &self.token, now)
+                {
+                    out.push(packet);
+                }
+            } else if t.final_response.is_none()
+                && matches!(t.dest, Side::Notifier(_))
+                && now >= t.next
+            {
                 // A pending renewal can outlive its watch. Keep the client
                 // timeout, but stop sending credentials once ownership ends.
                 if one(&t.request, "call-id")
@@ -771,18 +854,6 @@ impl Feature {
         for (side, bytes) in out {
             self.send(side, bytes, ctx);
         }
-        let mut buffer = [0u8; 16_385];
-        for _ in 0..32 {
-            match self.socket.recv_from(&mut buffer) {
-                Ok((len, peer)) if peer == self.notifier => {
-                    if let Some(m) = parse(&buffer[..len]) {
-                        self.receive(Side::Notifier, m, calls, ctx, now, wall);
-                    }
-                }
-                Ok(_) => {}
-                Err(_) => break,
-            }
-        }
     }
 }
 impl Watch {
@@ -790,8 +861,12 @@ impl Watch {
         self.subscribe.is_some_and(|(tx, _)| tx == id) || self.notify == Some(id)
     }
 
-    fn provider_contact(&self, notifier: std::net::SocketAddr) -> String {
-        format!("{}@{notifier}", self.target.split_once('@').unwrap().0)
+    fn provider_contact(&self) -> String {
+        format!(
+            "{}@{}",
+            self.target.split_once('@').unwrap().0,
+            self.notifier
+        )
     }
 }
 
