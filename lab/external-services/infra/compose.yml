@@ -1,0 +1,97 @@
+x-python: &python
+  image: python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  mem_limit: 128m
+  pids_limit: 64
+  depends_on:
+    initialize: {condition: service_completed_successfully}
+  healthcheck:
+    test: ["CMD", "python", "-Bc", "import socket;socket.create_connection(('127.0.0.1',8080),1).close()"]
+    interval: 2s
+    timeout: 2s
+    retries: 20
+
+services:
+  initialize:
+    image: ksip-dev:0.2.2
+    network_mode: none
+    command: ["sh", "/lab/initialize.sh"]
+    volumes:
+      - ./:/lab:ro
+      - client-secrets:/client
+      - pg-private:/pg
+      - redis-private:/redis
+      - http-private:/http
+  business-http:
+    <<: *python
+    command: ["python", "-B", "/lab/http_fixture.py"]
+    volumes: ["./:/lab:ro", "http-private:/http:ro"]
+    networks:
+      external-io: {ipv4_address: 172.29.77.10, aliases: [billing.internal]}
+  denied-target:
+    <<: *python
+    command: ["python", "-B", "/lab/http_fixture.py", "--deny"]
+    volumes: ["./:/lab:ro"]
+    networks:
+      external-io: {ipv4_address: 172.29.77.13, aliases: [denied.internal]}
+  business-postgres:
+    image: postgres:17.7-bookworm@sha256:86e0b703649d7a792bd9243ee28afc9d8f7c6b2b5638077c9d6882d4d472bbfd
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+    environment:
+      POSTGRES_USER: lab_admin
+      POSTGRES_DB: ksip_lab
+      POSTGRES_PASSWORD_FILE: /private/admin
+      POSTGRES_INITDB_ARGS: "--auth-host=scram-sha-256"
+    volumes: ["pg-private:/private:ro", "./init.sql:/docker-entrypoint-initdb.d/init.sql:ro"]
+    tmpfs: ["/var/lib/postgresql/data:size=128m"]
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "lab_admin", "-d", "ksip_lab"]
+      interval: 2s
+      retries: 25
+    networks:
+      external-io: {ipv4_address: 172.29.77.11, aliases: [postgres.internal]}
+  business-redis:
+    image: redis:7.4.7-alpine@sha256:02f2cc4882f8bf87c79a220ac958f58c700bdec0dfb9b9ea61b62fb0e8f1bfcf
+    depends_on:
+      initialize: {condition: service_completed_successfully}
+    command: ["redis-server", "--aclfile", "/private/users.acl", "--save", "", "--appendonly", "no", "--maxmemory", "32mb", "--maxmemory-policy", "noeviction"]
+    volumes: ["redis-private:/private:ro"]
+    tmpfs: ["/data:size=16m"]
+    mem_limit: 96m
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=$$(cat /private/inspect) redis-cli --no-auth-warning --user inspector ping | grep -qx PONG"]
+      interval: 2s
+      retries: 20
+    networks:
+      external-io: {ipv4_address: 172.29.77.12, aliases: [redis.internal]}
+  test-runner:
+    <<: *python
+    profiles: [verify]
+    command: ["python", "-Bu", "/lab/verify.py"]
+    healthcheck: {disable: true}
+    volumes: ["./:/lab:ro", "client-secrets:/run/ksip:ro"]
+    networks:
+      external-io: {ipv4_address: 172.29.77.30}
+  postgres-check:
+    image: postgres:17.7-bookworm@sha256:86e0b703649d7a792bd9243ee28afc9d8f7c6b2b5638077c9d6882d4d472bbfd
+    profiles: [verify]
+    user: "10001:10001"
+    entrypoint: ["sh", "/lab/verify-postgres.sh"]
+    read_only: true
+    cap_drop: [ALL]
+    volumes: ["./:/lab:ro", "client-secrets:/run/ksip:ro"]
+    networks: [external-io]
+networks:
+  external-io:
+    internal: true
+    ipam: {config: [{subnet: 172.29.77.0/24}]}
+volumes:
+  client-secrets:
+  pg-private:
+  redis-private:
+  http-private:
