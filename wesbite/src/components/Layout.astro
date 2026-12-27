@@ -1,13 +1,16 @@
 ---
 import '../styles/main.css';
 import Icon from './Icon.astro';
+import { address, structuredData, type DocumentInfo } from '../lib/metadata';
 
 interface Props {
   title: string;
   description: string;
+  article?: DocumentInfo;
 }
 
-const { title, description } = Astro.props;
+const { title, description, article } = Astro.props;
+const pagePath = article?.path ?? '/';
 const repo = 'https://github.com/rainxh11/ksip';
 const inDocs = Astro.url.pathname.startsWith('/docs/');
 const benchmarks = Astro.url.pathname.startsWith('/docs/benchmarks/');
@@ -19,6 +22,10 @@ const benchmarks = Astro.url.pathname.startsWith('/docs/benchmarks/');
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{title}</title>
     <meta name="description" content={description} />
+    {Astro.site && <link rel="canonical" href={address(pagePath, Astro.site)} />}
+    <link rel="help" type="text/plain" title="KSIP documentation for language models" href="/llms.txt" />
+    {article && <link rel="alternate" type="text/markdown" title={article.headline} href={pagePath + 'index.md'} />}
+    <script is:inline type="application/ld+json" set:html={structuredData(Astro.site, description, article)} />
     <meta name="theme-color" content="#031326" />
     <link rel="icon" type="image/png" href="/logo.png" />
   </head>
@@ -45,6 +52,7 @@ const benchmarks = Astro.url.pathname.startsWith('/docs/benchmarks/');
         <a href="/docs/#feature-maturity">Project status</a>
         <a href="/docs/routing-api/">Routing API</a>
         <a href="/docs/notices/">Notices</a>
+        <a href="/llms.txt">llms.txt</a>
         <a href="https://hub.docker.com/r/rainxh11/ksip">Docker Hub</a>
         <a href={repo} aria-label="KSIP on GitHub"><Icon name="github" size={22}/></a>
       </div>

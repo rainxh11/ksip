@@ -16,12 +16,13 @@
 #guides::-webkit-scrollbar,#outline::-webkit-scrollbar { width:7px; }
 #guides::-webkit-scrollbar-thumb,#outline::-webkit-scrollbar-thumb { border-width:2px; }
 #guides, #outline { --track:#fff; --thumb:#b2ccd2; }
-#guides h2,#outline h2 { font:750 16px/1.4 var(--ui); margin-bottom:8px; color:var(--ink); }
-#chapters h2 { padding-left:12px; margin-top:26px; }
+#guides .nav-label,#outline .nav-label { font:750 16px/1.4 var(--ui); margin-bottom:8px; color:var(--ink); }
+#chapters .nav-label { padding-left:12px; margin-top:26px; }
 #chapters a,#results a { display:block; padding:8px 12px; border-radius:7px; }
 #chapters a:hover,#results a:hover { color:var(--teal); background:#f1f8fa; }
 #chapters a[aria-current] { background:#dcf7f3; color:#00605e; font-weight:720; }
-#chapters .all-guides { display:flex; align-items:center; gap:8px; margin-top:20px; font-weight:680; }
+#chapters :is(.all-guides,.markdown-link) { display:flex; align-items:center; gap:8px; font-weight:680; }
+#chapters .all-guides { margin-top:20px; }
 #guides a:focus-visible,#outline a:focus-visible { outline-offset:-2px; }
 .search-box {
   display:flex; align-items:center; gap:10px; padding:0 10px 0 13px; height:46px;
@@ -40,7 +41,7 @@
 #results a { font-weight:680; color:var(--ink); overflow-wrap:anywhere; }
 #results small { display:block; margin-top:4px; font:500 14px/1.35 var(--ui); color:var(--muted); }
 #outline { padding:6px 0; font-size:15px; }
-#outline h2 { margin-bottom:14px; }
+#outline .nav-label { margin-bottom:14px; }
 #outline a { display:block; padding:7px 10px 7px 16px; border-left:2px solid var(--edge); overflow-wrap:anywhere; }
 #outline a:hover { color:#007370; border-color:#72cfcb; }
 #outline [aria-current] { color:var(--teal); border-color:#00a89b; }
@@ -103,7 +104,7 @@
   .docs-tools button[aria-expanded=true] .chevron { transform:rotate(180deg); }
   .docs-tools #guide-toggle,#outline { display:none; }
   .docs-layout:has(#outline-toggle[aria-expanded=true]) #outline { display:block; position:static; grid-row:2; grid-column:2; max-height:55dvh; }
-  #outline h2 { display:none; }
+  #outline .nav-label { display:none; }
   .documentation main { grid-column:2; }
 }
 @media(max-width:850px) {

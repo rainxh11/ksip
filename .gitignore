@@ -1,6 +1,7 @@
 target/
 artifacts/
 .cache/
+.vercel/
 *.pcap
 *.pcapng
 *.env

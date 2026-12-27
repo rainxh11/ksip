@@ -51,6 +51,23 @@ try {
       await delay(250);
     }
   }
+  const reader = await browser.newPage({baseURL:'http://127.0.0.1:4321', javaScriptEnabled:false});
+  for (const path of ['/docs/', '/docs/writing-a-policy/', '/docs/routing-api/']) {
+    const response = await reader.goto(path);
+    assert.equal(response.status(), 200);
+    assert.equal(await reader.locator('main article h1').count(), 1);
+    assert.ok(await reader.locator('main article > p').first().isVisible());
+    assert.ok(await reader.locator('main article #frequently-asked-questions').isVisible());
+    const schema = JSON.parse(await reader.locator('script[type="application/ld+json"]').textContent());
+    assert.ok(schema['@graph'].some(node => node['@type'] === 'FAQPage'));
+    const copy = await reader.request.get(path + 'index.md');
+    assert.equal(copy.status(), 200);
+    assert.match(await copy.text(), /^# .+[\s\S]+## Frequently asked questions/);
+  }
+  assert.ok(await reader.locator('article table th[scope=col]').first().isVisible());
+  await reader.close();
+  console.log('Core guides, FAQs, metadata, Markdown and routing table work without JavaScript');
+
   await visit('/?sdk=go#examples');
   await checkSdk('go');
   for (const size of [320, 375, 768, 901, 1080, 1152, 1440]) {

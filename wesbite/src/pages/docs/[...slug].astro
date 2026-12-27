@@ -3,19 +3,18 @@ import Layout from '../../components/Layout.astro';
 import Icon from '../../components/Icon.astro';
 import Copy from '../../components/Copy.astro';
 import CallFlow from '../../components/CallFlow.astro';
-import { directory, guides, legalPages, renderGuide, sections } from '../../lib/guides.mjs';
+import { markdownHref, pages, renderGuide, sections } from '../../lib/guides.mjs';
 import '../../styles/docs.css';
 
 export async function getStaticPaths() {
-  const pages = [...guides, directory(), ...await legalPages()];
-  return pages.map(guide => ({
+  return (await pages()).map(guide => ({
     params:{slug:guide.href.slice('/docs/'.length, -1) || undefined},
     props:{guide},
   }));
 }
 
 const {guide} = Astro.props;
-const {parts, contents} = await renderGuide(guide);
+const {parts, contents, description, faq} = await renderGuide(guide);
 const activeGroup = sections.find(group => group.links.some(link => link.href === guide.href));
 const readingOrder = sections.flatMap(group => group.links);
 const index = readingOrder.findIndex(link => link.href === guide.href);
@@ -31,7 +30,8 @@ const isDirectory = guide.href === '/docs/all/';
 const license = ['/docs/license/', '/docs/notices/'].includes(guide.href);
 ---
 <Layout title={overview ? 'KSIP documentation' : guide.title + ' · KSIP documentation'}
-  description={overview ? 'Run KSIP, write a WebAssembly routing policy and explore the SIP proxy and registrar.' : guide.title + '. Guides, examples and technical reference for KSIP.'}>
+  description={description}
+  article={{path:guide.href, headline:guide.title, questions:faq}}>
   <div class="docs-layout">
     <div class="docs-tools">
       <button id="guide-toggle" aria-controls="guides" aria-expanded="false">
@@ -52,7 +52,7 @@ const license = ['/docs/license/', '/docs/notices/'].includes(guide.href);
       <nav id="chapters" aria-label="Documentation">
         {sections.map(group =>
           <div>
-            <h2>{group.title}</h2>
+            <p class="nav-label">{group.title}</p>
             {group.links.map(link =>
               <a href={link.href} aria-current={guide.href === link.href ? 'page' : undefined}>{link.label}</a>
             )}
@@ -60,6 +60,9 @@ const license = ['/docs/license/', '/docs/notices/'].includes(guide.href);
         )}
         <a class="all-guides" href="/docs/all/" aria-current={guide.href === '/docs/all/' ? 'page' : undefined}>
           <Icon name="book" size={17}/> All documentation
+        </a>
+        <a class="markdown-link" href={markdownHref(guide.href)} type="text/markdown">
+          <Icon name="code" size={17}/> View Markdown
         </a>
       </nav>
       <nav id="results" aria-label="Search results" hidden>
@@ -94,7 +97,7 @@ const license = ['/docs/license/', '/docs/notices/'].includes(guide.href);
     </main>
     {contents.length > 0 &&
       <nav id="outline" aria-label="On this page">
-        <h2>On this page</h2>
+        <p class="nav-label">On this page</p>
         {contents.map(heading => <a href={'#' + heading.slug}>{heading.text}</a>)}
       </nav>
     }
