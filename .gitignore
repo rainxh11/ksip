@@ -4,6 +4,12 @@ artifacts/
 *.pcap
 *.pcapng
 *.env
+.env.*
+!.env.example
+!.env.sample
+*.p12
+*.pfx
+*.key
 *.ha1
 node_modules/
 __pycache__/
