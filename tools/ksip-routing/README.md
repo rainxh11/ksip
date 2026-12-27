@@ -1,9 +1,9 @@
 # ksip-routing
 
-Generate a standalone KSIP router with Node.js 20+ and build it in Linux/amd64 Docker with BuildKit. From a KSIP checkout containing the local package, run
+Generate a standalone KSIP router with Node.js 20+ and build it in Linux/amd64 Docker with BuildKit:
 
 ```sh
-npx --yes --package=./artifacts/ksip-routing/ksip-routing-0.1.0.tgz ksip-routing --sdk csharp my-router
+npx --yes ksip-routing --sdk csharp my-router
 cd my-router
 docker build --output type=local,dest=out .
 ```
