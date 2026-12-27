@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 
-// Collect the notices from the exact versions selected by package-lock.json.
+// Collect the notices from the exact versions selected by bun.lock.
 const sources = [
   '@fontsource/poppins',
   '@fontsource-variable/figtree',

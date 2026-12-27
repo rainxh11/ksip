@@ -20,7 +20,7 @@ docs/replacement-progress.md
 !wesbite/
 wesbite/*
 !wesbite/package.json
-!wesbite/package-lock.json
+!wesbite/bun.lock
 !wesbite/astro.config.mjs
 !wesbite/tsconfig.json
 !wesbite/src/

@@ -15,11 +15,21 @@ Changes under `wesbite/src` reload in the browser. The site uses the shared PNGs
 docker build -f wesbite/Dockerfile --target static --output type=local,dest=.cache/ksip-website/dist .
 ```
 
-The verification stage runs Astro diagnostics, builds the site, then checks the output with Node's test runner. Serve the exported directory at a site root. It contains the font files, images, JavaScript, map and third-party notices. No server runtime or SIP process is needed.
+Docker installs dependencies with Bun 1.4.2 and the frozen `bun.lock`. The verification stage runs Astro diagnostics, builds the site on Bun with `bun run build`, then checks the output with Node's test runner. Serve the exported directory at a site root. It contains the font files, images, JavaScript, map and third-party notices. No server runtime or SIP process is needed.
 
 ## Deploy on Vercel
 
-Import the repository with the project root set to **the repository root** and the framework preset set to **Other**. The [root configuration](../vercel.json) installs the locked dependencies with `npm ci --prefix wesbite --no-audit --no-fund`, runs `npm --prefix wesbite run build` and publishes only `wesbite/dist`. Keep the parent directories available at build time because the source guides and brand images live alongside `wesbite`. The site requires no server adapter, function, database or running SIP service.
+The production site is [ksip-tan.vercel.app](https://ksip-tan.vercel.app/). With Bun 1.4.2 and the Vercel CLI installed, run the following from the repository root. On a fresh checkout, run `bunx vercel link` inside `wesbite` once and select the existing `ksip` project.
+
+```sh
+cd wesbite
+bun run deploy --dry --json
+bun run deploy
+```
+
+Review the file list from the dry run before publishing. The deploy script uses the local link in `wesbite/.vercel/project.json` and submits the repository root so Astro can read the guides and brand images. Running `vercel --prod` directly inside `wesbite` omits those files.
+
+For Git deployments, keep the Vercel project root at the repository root. The [root configuration](../vercel.json) runs `bun install --frozen-lockfile` and `bun run build` in `wesbite` with Bun 1.4.2. Vercel serves only `wesbite/dist`.
 
 Astro generates absolute canonical URLs, the sitemap and crawler links using [Vercel's production domain](https://vercel.com/docs/environment-variables/system-environment-variables#vercel_project_production_url). If needed, set `KSIP_SITE_URL` to the public origin including `https://` and rebuild. That setting takes priority over `VERCEL_PROJECT_PRODUCTION_URL` and `VERCEL_URL`. With no domain configured, local exports use root-relative links and omit the sitemap and canonical tags. To export for another static host, pass `--build-arg KSIP_SITE_URL=https://your-domain.example` to the Docker build above, substituting the actual origin.
 
@@ -27,7 +37,7 @@ Astro generates absolute canonical URLs, the sitemap and crawler links using [Ve
 
 The [guide library](http://localhost:4321/docs/) reads the checked-out KSIP Markdown during the build. It needs no GitHub credentials or live API. The website Dockerfile reproduces the public source layout under `/repo`. Its ignore file excludes the private cache, status ledgers and planning tree.
 
-- `src/lib/guides.mjs` defines the sidebar, follows linked guides, rewrites Markdown links and builds the directory. Extend both its public path allowlist and `Dockerfile.dockerignore` when adding a guide outside the existing paths.
+- `src/lib/guides.mjs` defines the sidebar, follows linked guides, rewrites Markdown links and builds the directory. When adding guides outside the existing paths, update its public path allowlist, `Dockerfile.dockerignore` and the repository's `.vercelignore`.
 - Each article has a Markdown counterpart at its URL plus `index.md`. The [LLM index](http://localhost:4321/llms.txt) links to core guides and the complete directory. [robots.txt](http://localhost:4321/robots.txt) permits all crawlers.
 - `src/lib/questions.mjs` feeds the visible FAQs and the FAQPage schema. Only add questions specific to that guide. Each documentation page includes Article, Product and Organization JSON-LD in its static HTML.
 - The overview uses the repository README with a shorter introduction and an illustrated call flow. The other guides use their source text and omit GitHub breadcrumbs. Planning and status references outside the published set appear as file citations. Links to implementation files still point to the source repository.
@@ -47,6 +57,14 @@ docker run --rm --network container:ksip-website-static-check --shm-size=1g \
   --entrypoint node ksip-browser-probe:latest /app/website-browser.mjs
 
 docker stop ksip-website-static-check
+```
+
+To check production in Chromium, run this from the repository root.
+
+```sh
+docker run --rm --shm-size=1g -e KSIP_WEBSITE_URL=https://ksip-tan.vercel.app \
+  --mount "type=bind,source=$PWD/wesbite/tests/browser.mjs,target=/app/website-browser.mjs,readonly" \
+  --entrypoint node ksip-browser-probe:latest /app/website-browser.mjs
 ```
 
 ## Content and animation

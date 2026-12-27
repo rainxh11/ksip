@@ -2,10 +2,11 @@ import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 
-// Run inside the repository's KSIP browser probe, sharing the site's loopback.
+// Default to the isolated Docker preview. Set the URL to verify a public deployment.
+const baseURL = process.env.KSIP_WEBSITE_URL || 'http://127.0.0.1:4321';
 const browser = await chromium.launch();
 const page = await browser.newPage({
-  baseURL:'http://127.0.0.1:4321', reducedMotion:'reduce',
+  baseURL, reducedMotion:'reduce',
   permissions:['clipboard-read', 'clipboard-write'],
 });
 page.setDefaultTimeout(6000);
@@ -51,7 +52,7 @@ try {
       await delay(250);
     }
   }
-  const reader = await browser.newPage({baseURL:'http://127.0.0.1:4321', javaScriptEnabled:false});
+  const reader = await browser.newPage({baseURL, javaScriptEnabled:false});
   for (const path of ['/docs/', '/docs/writing-a-policy/', '/docs/routing-api/']) {
     const response = await reader.goto(path);
     assert.equal(response.status(), 200);

@@ -1,5 +1,43 @@
 # KSIP implementation and acceptance
 
+## 2026-12-27 · Bun and the KSIP production website
+
+| Area | Owner | Source | Acceptance |
+| --- | --- | ---: | ---: |
+| Frozen Bun install, static build and preview | Codex | 100% | 100% |
+| Vercel deployment and public route checks | Codex | 100% | 100% |
+| **Website total** | | **2/2 · 100%** | **2/2 · 100%** |
+
+The original upload from `wesbite` omitted the repository README and
+shared assets. The [deploy command](wesbite/README.md#deploy-on-vercel)
+now uses the existing project link and sends the public build inputs from
+the repository root. Production serves the static output at
+[ksip-tan.vercel.app](https://ksip-tan.vercel.app/).
+
+- `docker build -f wesbite/Dockerfile --target static --build-arg KSIP_SITE_URL=https://ksip-tan.vercel.app --output type=local,dest=.cache/ksip-website/production-bun .`
+  exited 0. Bun 1.4.2 installed the frozen lockfile. Astro reported zero
+  errors, warnings or hints across 27 files. All 16 tests passed. The
+  build without an origin also passed 16/16.
+- `bun run --cwd wesbite deploy --dry --yes --json` exited 0. The 183
+  files included all 120 linked guide sources and both logos. The upload
+  check found no unexpected files. `bun run --cwd wesbite deploy --yes --logs`
+  and `vercel inspect https://ksip-tan.vercel.app --cwd wesbite --logs`
+  exited 0. The production build ran `bun --bun astro build` and generated
+  124 pages.
+- The Linux Docker HTTP check exited 0. All 124 sitemap URLs returned 200
+  without credentials and had matching canonical links and the LLM index
+  link. All 123 Markdown copies returned 200 with the Markdown content
+  type and a heading. The [Chromium checks](wesbite/README.md#browser-checks) exited 0
+  against the local static export and production, including mobile search,
+  all five SDKs and guides without JavaScript.
+- `docker compose -p ksip-website -f wesbite/compose.yaml up --build -d`
+  exited 0. The local preview returned 200 on port 4321.
+- The scheduled Terra check of the local Docker engine exited 0. It found
+  no confirmed disposable resources and recovered 0 bytes.
+
+Future CLI releases should use the linked folder's deploy command. This
+verification covers the website only. SIP acceptance gates are unchanged.
+
 ## 2026-12-27 · App bar link
 
 | Area | Owner | Source | Local acceptance |

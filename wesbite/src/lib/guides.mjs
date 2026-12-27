@@ -3,7 +3,7 @@ import { createSatteriMarkdownProcessor } from '@astrojs/markdown-satteri';
 import { questions } from './questions.mjs';
 import { GET as notices } from '../pages/notices.txt.js';
 
-// npm runs from wesbite/ in both Docker and a repository-root Vercel build.
+// Astro runs from wesbite/ in both Docker and a repository-root Vercel build.
 // Follow only linked public guides. Never enumerate the checkout or its caches.
 const root = '../';
 function isGuide(file) {

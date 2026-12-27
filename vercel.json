@@ -1,8 +1,8 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
-  "installCommand": "npm ci --prefix wesbite --no-audit --no-fund",
-  "buildCommand": "npm --prefix wesbite run build",
+  "installCommand": "cd wesbite && bunx bun@1.4.2 install --frozen-lockfile",
+  "buildCommand": "cd wesbite && bunx bun@1.4.2 run build",
   "outputDirectory": "wesbite/dist",
   "trailingSlash": true,
   "headers": [
