@@ -2,6 +2,8 @@ param(
     [ValidateSet('rust','go','csharp')][string]$Guest = 'rust',
     [int]$Calls = 200,
     [int]$Rate = 5,
+    [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Label,
+    [string]$Component = "$PSScriptRoot/../results/build/$Guest.wasm",
     [string]$Binary = "$PSScriptRoot/output/ksip-symbols"
 )
 $ErrorActionPreference = 'Stop'
@@ -10,14 +12,15 @@ $docker = @('--context','desktop-linux')
 $project = 'ksip-asbc-profile-isolated'
 $compose = @('-p',$project,'-f',"$PSScriptRoot/compose.yml")
 $runtime = "$PSScriptRoot/output/runtime"
-$result = "$PSScriptRoot/output/$Guest"
+$directory = if ($Label) { "$Guest-$Label" } else { $Guest }
+$result = "$PSScriptRoot/output/$directory"
 if (!(Test-Path -LiteralPath $Binary -PathType Leaf)) { throw "Missing symbol-bearing Linux binary: $Binary" }
-if (!(Test-Path -LiteralPath "$PSScriptRoot/../results/build/$Guest.wasm" -PathType Leaf)) { throw 'Benchmark guest missing' }
+if (!(Test-Path -LiteralPath $Component -PathType Leaf)) { throw 'Benchmark guest missing' }
 if (docker @docker compose @compose ps -q 2>$null) { throw 'Profiling project already running' }
 New-Item -ItemType Directory -Force $runtime,$result | Out-Null
 Get-ChildItem -LiteralPath $runtime -File | Remove-Item -Force
 Copy-Item -LiteralPath $Binary -Destination "$runtime/ksip"
-Copy-Item -LiteralPath "$PSScriptRoot/../results/build/$Guest.wasm" -Destination "$runtime/router.wasm"
+Copy-Item -LiteralPath $Component -Destination "$runtime/router.wasm"
 foreach ($entry in @(@("../config/$Guest.conf",'server.toml'),@('../config/pjsip.conf','pjsip.conf'),@('../scenarios/answer.xml','answer.xml'))) {
     (Get-Content -Raw -LiteralPath "$PSScriptRoot/$($entry[0])").Replace('172.30.197.', '172.29.241.') | Set-Content -NoNewline -LiteralPath "$runtime/$($entry[1])"
 }
@@ -25,7 +28,9 @@ try {
     docker @docker compose @compose up -d --wait --wait-timeout 180
     if ($LASTEXITCODE) { throw 'Lab startup failed' }
     $ready = $false
-    for ($i = 0; $i -lt 180; $i++) {
+    # Compiling a large NativeAOT guest under instruction instrumentation can
+    # take several minutes. Keep that work outside the SIPp measurement.
+    for ($i = 0; $i -lt 420; $i++) {
         $log = docker @docker compose @compose logs --no-color proxy 2>&1 | Out-String
         if ($log -match 'listening|UDP listener|server started') { $ready = $true; break }
         if (!(docker @docker compose @compose ps -q proxy)) { break }
@@ -45,6 +50,9 @@ try {
     @{ guest=$Guest; calls=$Calls; rate=$Rate; start_utc=$start; end_utc=$end; exit_code=$code } | ConvertTo-Json | Set-Content -LiteralPath "$result/run.json"
     docker @docker compose @compose exec -T proxy callgrind_control --dump=steady
     if ($LASTEXITCODE) { throw 'Steady dump failed' }
+    docker @docker compose @compose exec -T proxy sha256sum /usr/local/bin/ksip /lab/router.wasm |
+        Set-Content -LiteralPath "$result/hashes.txt"
+    if ($LASTEXITCODE) { throw 'Profile hash collection failed' }
     if ($code -ne 0 -or $text -notmatch "Successful call\s*\|\s*\d+\s*\|\s*$Calls\b" -or $text -notmatch 'Failed call\s*\|\s*\d+\s*\|\s*0\b') { throw "SIPp failed: exit $code, see $result/sipp.log" }
 } finally {
     docker @docker compose @compose logs --no-color proxy | Set-Content -LiteralPath "$result/proxy.log"

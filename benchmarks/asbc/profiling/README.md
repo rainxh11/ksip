@@ -25,7 +25,10 @@ volume for offline use. It does not include uncommitted changes. To
 profile a patched binary, build it with Forge 0.2.2 in Linux Docker using
 `CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=1`, then pass
 `-Binary <path-to-symbol-bearing-linux-musl-ksip>` to `run.ps1`. Record the
-binary hash and source state. Never compare different binary builds as though
+binary hash and source state. Use `-Label optimized` to keep the second run in
+`output/rust-optimized/` alongside the original. The runner records both
+executable and component hashes with each new profile.
+Never compare different binary builds as though
 they were identical.
 
 The runner dumps cold startup after the listener starts, zeros counters, then
@@ -51,3 +54,62 @@ to reuse an active project and tears down its own containers and network. If
 the Docker daemon stops responding, cleanup may not finish: inspect the exact
 project and its resources after recovery, coordinate with other active labs,
 and never prune unrelated projects or dependency stores.
+
+## Measured instruction profiles · 2026-12-27
+
+All five profiles completed with zero failed SIPp calls. In each case the
+sum of self costs rendered into the flamegraph matched the Callgrind
+`summary` field. The first Go attempt interrupted by Docker was discarded.
+Both Rust profiles used the same guest and Asterisk scenario. Different
+SDKs use different components. Only the paired rows are directly comparable.
+
+| Profile | Calls | Offered/s | Instructions | Instructions/call |
+| --- | ---: | ---: | ---: | ---: |
+| Rust before | 200 | 5 | 587,554,115 | 2,937,771 |
+| Rust after | 200 | 5 | 361,853,738 | 1,809,269 |
+| Go before | 200 | 5 | 584,260,449 | 2,921,302 |
+| C# before | 50 | 1 | 475,923,105 | 9,518,462 |
+| C# with GC memory conservation | 50 | 1 | 476,610,764 | 9,532,215 |
+
+### Native processing
+
+The Rust rerun used the server through `45d85b8` and reduced user-space
+instructions by 38.4%. This comparison includes parser, receive-loop
+and transaction changes, plus concurrent project development.
+It does not attribute the whole reduction to one function. The later
+peer-rate option and endpoint correlation changes are outside this pair.
+
+| Self cost | Original Rust | Optimized Rust | Original Go |
+| --- | ---: | ---: | ---: |
+| Byte comparisons (`memcmp`) | 119,696,824 | 42,413,250 | 119,639,837 |
+| Slice search (`memchr_aligned`) | 51,124,144 | 25,526,224 | 51,124,144 |
+| Transaction timer (`Engine::tick`) | 41,427,127 | 8,744,260 | 40,139,580 |
+| Datagram parsing | 38,412,345 | 39,796,685 | 38,412,345 |
+| Via validation | 30,992,508 | 14,810,135 | 30,992,508 |
+
+Parsing still accounts for 11.0% of the optimized total. Native endpoint
+correlation and successful dialog ACK matching together cost another
+18.4 million instructions. The next change reused the compact transaction
+summary to reject unrelated candidates before accessing retained messages.
+A fingerprint can only eliminate a candidate. A match still needs the
+full key, peer and transaction checks.
+
+### C# initialization
+
+The widest stack went through Wasmtime `memory_fill` to an address that
+`nm` and `addr2line` resolved to musl `memset`. It accounted for 315,747,583
+instructions (66.34%). The experiment added `-p:KsipConserveMemory=true`
+to the NativeAOT proxy build in an isolated copy, ran the same WASI adapter
+and passed the new file with `-Component <path> -Label conserve`. The
+`memset` count was identical. The option remains disabled. These counters
+do not show that memory clearing took 66% of wall time. The server still
+isolates guest state in a fresh Store for each invocation.
+
+| Symbol-bearing Linux executable | SHA-256 |
+| --- | --- |
+| Original | `59c9d4d055ec7f21d0fffb37cbcadaaa42c73cca6b49a72a130d6b145907a4d6` |
+| Optimized | `2fdd7d0125216f92cda0f71591a7591838f35e2aafc4e191f234898bb3b413b4` |
+
+See the [uninstrumented capacity tests](../capacity/README.md) for sustained
+rates, losses and memory. The SVGs and raw counters stay under ignored
+`output/` directories.
