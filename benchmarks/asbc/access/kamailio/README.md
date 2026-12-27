@@ -180,3 +180,23 @@ credential rotation, CSeq translation, header stripping, Contact confirmation,
 an inbound INVITE after confirmation, denied credentials, a second challenge
 and a mismatched Contact. `./benchmarks/asbc/access/kamailio/run.ps1` passed all 27 tests (exit 0)
 in 27.275 seconds. These results are separate from benchmark measurements; this fixture is not KSIP acceptance evidence.
+
+
+## Opt-in Via topology comparison (2026-12-27)
+
+`Router(credentials=callback, topology=True)` combines the Digest fixture with
+Via-only hiding for inbound calls. Kamailio replaces the single upstream Via
+with a synthetic Via before relay and restores the original on responses. Its
+own transaction Via remains available for matching; Contact and Record-Route
+are not topology-masked. The mode is disabled by default. It rejects multiple
+Via header fields and comma-separated Via entries for the narrow lab profile.
+This is not general topology hiding: the synthetic marker is fixed, other SIP
+headers can disclose the upstream address, and behavior across restart,
+multiple proxies, retransmission races, and all combinations with parking or
+CANCEL has not been established. Do not deploy this fixture.
+
+On the existing `ksip:bench-access-kamailio` image, `run.ps1` passed 29 tests
+(exit 0, 28.672 seconds) with `--network none`. The added checks include a
+challenged REGISTER, Contact and route-set preservation, INVITE/ACK/BYE Via and
+branch concealment, response restoration, and rejection of multiple Via fields.
+This is functional comparison evidence, not KSIP acceptance or a load result.

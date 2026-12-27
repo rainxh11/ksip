@@ -139,10 +139,11 @@ class MockHttp(sip.Introspection):
 class Router:
     """Owns synthetic introspection, process group, WS clients and temp files."""
 
-    def __init__(self, *, parking=False, barrier=False, credentials=None):
+    def __init__(self, *, parking=False, barrier=False, credentials=None, topology=False):
         self.parking = parking
         self.barrier = barrier
         self.credentials = credentials
+        self.topology = topology
 
     def __enter__(self):
         assert Path("/.dockerenv").is_file() and set(os.listdir("/sys/class/net")) == {"lo"}, "run only in Linux Docker with --network none"
@@ -161,7 +162,7 @@ class Router:
         try:
             template = Path(__file__).with_name("kamailio.cfg").read_text()
             config = template.replace("@BASIC@", sip.BASIC).replace("@HTTP_PORT@", str(self.http.server_port)).replace("@SERVICE@", feature.SERVICE).replace("@PARKING@", "1" if self.parking else "0")
-            config = config.replace("@RECHECK_BARRIER@", "1" if self.barrier else "0")
+            config = config.replace("@RECHECK_BARRIER@", "1" if self.barrier else "0").replace("@TOPOLOGY@", "1" if self.topology else "0")
             path = Path(self.temp.name) / "kamailio.cfg"
             path.write_text(config)
             syntax = subprocess.run(["kamailio", "-c", "-f", str(path)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
@@ -286,6 +287,57 @@ def ws_dialog_request(method, original, reply, *, reverse=False):
 
 
 class WireCases(unittest.TestCase):
+    def test_topology_inbound_dialog(self):
+        with Router(credentials=lambda: "synthetic", topology=True) as r, udp() as pbx:
+            reg, peer = r.register(pbx)
+            nonce = secrets.token_hex(16)
+            challenge = f'WWW-Authenticate: Digest realm="pbx.invalid", nonce="{nonce}", algorithm=SHA-256, qop="auth"\r\n'
+            pbx.sendto(sip.pbx_reply(reg, 401, challenge), peer)
+            retry, peer = recv_udp(pbx, "REGISTER")
+            contact = sip.fields(retry, "Contact")[0]
+            pbx.sendto(sip.pbx_reply(retry, 200, f"Expires: 60\r\nContact: {contact}\r\n"), peer)
+            recv_ws(r.ws, "SIP/2.0 200 ")
+            invite = inbound_request()
+            original_via = sip.fields(invite, "Via")[0]
+            pbx.sendto(invite.encode(), PROXY)
+            forwarded = recv_ws(r.ws, "INVITE ")
+            self.assertNotIn(original_via, forwarded)
+            self.assertNotIn(original_via.split("branch=")[1].split(";")[0], forwarded)
+            self.assertNotIn("127.0.0.1:5090", " ".join(sip.fields(forwarded, "Via")))
+            self.assertEqual(sip.fields(forwarded, "Contact"), sip.fields(invite, "Contact"))
+            reply = response(forwarded)
+            r.ws.send(reply)
+            received, _ = recv_udp(pbx)
+            while received.startswith("SIP/2.0 100 "):
+                received, _ = recv_udp(pbx)
+            self.assertTrue(received.startswith("SIP/2.0 200 "))
+            self.assertEqual(sip.fields(received, "Via"), [original_via])
+            routes = list(reversed(sip.fields(received, "Record-Route")))
+            self.assertTrue(routes)
+            common = dict(call_id=sip.fields(invite, "Call-ID")[0], from_value=sip.fields(invite, "From")[0], to_value=sip.fields(reply, "To")[0], routes=routes)
+            for method in ("ACK", "BYE"):
+                sent = inbound_request(method, seq=2 if method == "BYE" else 1, **common)
+                via = sip.fields(sent, "Via")[0]
+                pbx.sendto(sent.encode(), PROXY)
+                got = recv_ws(r.ws, method + " ")
+                self.assertNotIn(via.split("branch=")[1].split(";")[0], got)
+                self.assertNotIn("127.0.0.1:5090", " ".join(sip.fields(got, "Via")))
+                if method == "BYE":
+                    r.ws.send(sip.pbx_reply(got, 200).decode())
+                    final, _ = recv_udp(pbx)
+                    self.assertTrue(final.startswith("SIP/2.0 200 "))
+                    self.assertEqual(sip.fields(final, "Via"), [via])
+
+    def test_topology_rejects_multiple_vias(self):
+        with Router(topology=True) as r, udp() as pbx:
+            reg, peer = r.register(pbx)
+            r.confirm(pbx, reg, peer)
+            invite = inbound_request().replace("\r\nFrom:", "\r\nVia: SIP/2.0/UDP other.invalid;branch=z9hG4bKother\r\nFrom:")
+            pbx.sendto(invite.encode(), PROXY)
+            answer, _ = recv_udp(pbx)
+            self.assertTrue(answer.startswith("SIP/2.0 400 "))
+            feature.quiet(r.ws.sock)
+
     def test_digest_challenge_register_and_invite(self):
         password = secrets.token_hex(16)
         calls = []
