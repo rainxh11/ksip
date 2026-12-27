@@ -78,13 +78,15 @@ async function stats(page) {
       connection: lab.pc.connectionState, ice: lab.pc.iceConnectionState, playbackFailed: !!lab.playbackFailed,
       dtls: transport?.dtlsState, srtp: !!transport?.srtpCipher,
       approvedPeer: (remote?.address || remote?.ip) === expected &&
-        (expected === '172.29.94.22' ? remote.port === 19556 : remote.port >= 10000 && remote.port <= 10100),
+        (expected === '172.29.94.22' ? remote.port === 19556 :
+          expected === '172.29.92.12' ? remote.port >= 30000 && remote.port <= 30100 :
+            remote.port >= 10000 && remote.port <= 10100),
       sent: outbound?.packetsSent || 0, received: inbound?.packetsReceived || 0,
       decoded: inbound?.totalSamplesReceived || 0, rms,
       inboundCodec: report.get(inbound?.codecId)?.mimeType,
       outboundCodec: report.get(outbound?.codecId)?.mimeType,
     };
-  }, HOST);
+  }, process.env.BRIDGE_RELAY === '1' ? '172.29.92.12' : HOST);
 }
 
 (async () => {

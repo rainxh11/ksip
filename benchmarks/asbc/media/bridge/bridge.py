@@ -1,5 +1,5 @@
 """One WS call through two isolated proxies, two PBXs and one RTP relay."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -14,6 +14,10 @@ import access_server_wire as sip
 import probe as access
 import relay
 import store
+
+RELAY_BROWSER = os.getenv("BRIDGE_RELAY") == "1"
+if RELAY_BROWSER:
+    from trunk import Trunk
 
 
 def check_network():
@@ -94,10 +98,11 @@ def browser_peer():
 
             def echo(body):
                 assert "a=fingerprint:" in body and "a=ice-ufrag:" in body, "missing WebRTC answer"
-                assert " UDP/TLS/RTP/SAVPF 0" in body and " 172.29.92.20 " in body
+                ip, low, high = (relay.RELAY[0], 30000, 30100) if RELAY_BROWSER else ("172.29.92.20", 10000, 10100)
+                assert " UDP/TLS/RTP/SAVPF 0" in body and f" {ip} " in body
                 answer_candidates = [line.split() for line in body.splitlines() if line.startswith("a=candidate:")]
-                approved = [c for c in answer_candidates if len(c) >= 8 and c[4] == "172.29.92.20"
-                            and c[2].lower() == "udp" and 10000 <= int(c[5]) <= 10100]
+                approved = [c for c in answer_candidates if len(c) >= 8 and c[4] == ip
+                            and c[2].lower() == "udp" and low <= int(c[5]) <= high]
                 assert approved, f"no approved gateway UDP candidate among {len(answer_candidates)} candidates"
                 print(f"PASS approved ICE candidates on both sides ({len(approved)} on gateway)")
                 conn.sendall(json.dumps({"answer": body}).encode() + b"\n")
@@ -113,9 +118,11 @@ def call(ws):
     invite = sip.request("INVITE", 3, target="sip:100@local.sip")
     cid, = sip.fields(invite, "Call-ID")
     endpoint = browser_peer if os.getenv("BRIDGE_WEBRTC") == "1" else plain_peer
-    with endpoint() as (offer, echo):
+    with endpoint() as (offer, echo), (Trunk(cid) if RELAY_BROWSER else nullcontext()) as trunk:
         ws.send(invite.replace("Content-Length: 0\r\n\r\n",
                 f"Content-Type: application/sdp\r\nContent-Length: {len(offer)}\r\n\r\n{offer}"))
+        if trunk:
+            trunk.invite(offer)
         final = sip.receive_final(ws)
         assert sip.fields(final, "Call-ID") == [cid] and sip.TOKEN not in final
         assert sip.fields(final, "CSeq") == ["3 INVITE"]
@@ -134,7 +141,11 @@ def call(ws):
                     f"{dialog}CSeq: {seq} {method}\r\nMax-Forwards: 70\r\nContent-Length: 0\r\n\r\n")
 
         send("ACK", 3)
+        if trunk:
+            trunk.forward("ACK")
         trunk_id, = sessions()
+        if trunk:
+            assert trunk_id == trunk.call_id
         assert trunk_id != cid and relay.ng("query", **{"call-id": trunk_id})["tags"]
         print("PASS answered WS dialog and separate live trunk relay")
         echo(body)
@@ -142,6 +153,8 @@ def call(ws):
         assert stats["totals"]["RTP"]["packets"] >= 4, "insufficient relayed RTP"
         print("PASS trunk relay counted RTP traffic")
         send("BYE", 4)
+        if trunk:
+            trunk.forward("BYE")
         reply = sip.receive_final(ws)
         assert sip.fields(reply, "CSeq") == ["4 BYE"] and sip.fields(reply, "Call-ID") == [cid]
         relay.wait_removed(trunk_id)

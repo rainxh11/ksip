@@ -1,12 +1,15 @@
 param(
     [ValidateSet('rust','go','csharp','kamailio')][string[]]$Targets = @('kamailio','rust','go','csharp'),
     [switch]$WebRTC,
-    [switch]$Translated
+    [switch]$Translated,
+    [switch]$RelayWebRTC
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $media = (Resolve-Path "$PSScriptRoot/..").Path
 if (!$Targets -or ($Targets | Sort-Object -Unique).Count -ne $Targets.Count) { throw 'Select distinct targets' }
+if ($RelayWebRTC -and $Translated) { throw 'The relay profile requires a directly reachable browser' }
+if ($RelayWebRTC) { $WebRTC = $true }
 $backup = @{}
 foreach ($key in 'MEDIA_TARGET','MEDIA_IMAGE','ACCESS_IMAGE') {
     $backup[$key] = [Environment]::GetEnvironmentVariable($key)
@@ -27,6 +30,9 @@ try {
         if ($target -ne 'kamailio') { $dc += @('-f',"$PSScriptRoot/ksip.yml") }
         if ($WebRTC -or $Translated) { $dc += @('-f',"$PSScriptRoot/webrtc.yml") }
         if ($Translated) { $dc += @('-f',"$PSScriptRoot/translated.yml") }
+        if ($RelayWebRTC) {
+            $dc += @('-f',"$PSScriptRoot/relay.yml",'-f',"$PSScriptRoot/relay-$override")
+        }
         docker @dc config -q
         Write-Output "Testing $target"
         try {
@@ -36,7 +42,7 @@ try {
             docker @dc up -d --no-build --wait --wait-timeout 45 router
             docker @dc up -d --no-build --wait --wait-timeout 55 edge
             $id = docker @dc ps -q edge
-            docker @dc up -d --no-build --wait --wait-timeout 20 gateway
+            if (!$RelayWebRTC) { docker @dc up -d --no-build --wait --wait-timeout 20 gateway }
             docker @dc exec -T edge touch /tmp/ready
             if ($Translated) { docker @dc up -d --no-build --no-deps mapper }
             if ($WebRTC -or $Translated) {

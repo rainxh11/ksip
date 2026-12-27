@@ -1,0 +1,9 @@
+services:
+  edge:
+    environment:
+      BRIDGE_RELAY: "1"
+    volumes:
+      - ./bridge/trunk.py:/bridge/trunk.py:ro
+  browser:
+    environment:
+      BRIDGE_RELAY: "1"

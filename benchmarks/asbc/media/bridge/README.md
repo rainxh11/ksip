@@ -154,3 +154,44 @@ DTLS packets each way on every run. It counted 68 media packets in each
 direction for Kamailio and Rust, 67 for Go and 66 for C#. The browser
 verified audio, mute and resume in all four calls. A fresh direct Rust
 call also passed after the translated runs.
+
+## RTPengine as the browser endpoint
+
+Use `-RelayWebRTC` to move ICE and DTLS-SRTP to RTPengine. This requires
+the [fixed media profile](../../../../docs/adr/fixed-browser-clock-profile.md)
+in the current host image and the same Playwright image as above.
+
+```powershell
+./benchmarks/asbc/access/build.ps1 -OnlyHost
+./benchmarks/asbc/media/bridge/run.ps1 -RelayWebRTC
+```
+
+```text
+SIP    registered WS → access router → signaling fixture → trunk router → Asterisk
+Media  Chromium      ←────── DTLS-SRTP ──────→ RTPengine ←── PCMU/RTP ──→ Echo()
+```
+
+The [fixture](trunk.py) replaces the gateway PBX for one call. It accepts
+the expected Call-ID and offer on loopback, originates a separate UDP
+dialog to user 100 on the fixed trunk and passes the answer back to the
+registered caller. It has no media socket. Chromium must select an ICE
+candidate at the relay address in ports 30000–30100. The driver checks
+the relay's session against the second Call-ID and waits for its removal
+after both BYEs. The two profiles exercise different paths. This one
+requires a directly reachable browser and cannot be combined with
+`-Translated`.
+
+On 2026-12-27 all four targets passed, including 120 inbound calls before
+the four encrypted calls. Each browser received the tone, silence and
+restored tone. The first accepted audio measurements were as follows.
+
+| Router | Sent | Received | Decoded samples |
+| --- | ---: | ---: | ---: |
+| Kamailio | 21 | 21 | 2,960 |
+| KSIP Rust | 21 | 21 | 3,120 |
+| KSIP Go | 20 | 20 | 2,960 |
+| KSIP C# | 20 | 20 | 2,960 |
+
+The test checks the two proxy roles on a fixed route. The signaling
+fixture has no general routing or retry logic. This is a single call
+per fresh project and gives no estimate of encrypted call capacity.

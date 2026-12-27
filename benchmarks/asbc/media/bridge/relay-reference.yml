@@ -1,0 +1,3 @@
+services:
+  router:
+    command: ["-DD", "-E", "-Y", "/tmp", "-A", "BROWSER_RELAY", "-f", "/etc/kamailio/media.cfg"]

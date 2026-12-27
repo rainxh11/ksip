@@ -40,10 +40,11 @@ outbound SDP and inbound Via privacy together. The [audio trial](media/bridge/RE
 links access and trunk routing through an Asterisk gateway. It tests recovery
 from a lost SUBSCRIBE and bounded failover to a second feature notifier.
 The optional browser runs measure returned audio during mute and resume.
-The gateway handles ICE and DTLS-SRTP. Desk and offline experiments still
-run separately. Multiple tenants sharing the trunk, broader topology hiding,
-RTPengine termination of the browser leg and durable mobile delivery remain
-outside these combined runs.
+[RTPengine can also terminate the encrypted leg](media/bridge/README.md#rtpengine-as-the-browser-endpoint)
+in a separate run with a fixed signaling fixture. Desk and offline
+experiments still run separately. Multiple tenants sharing the trunk,
+broader topology hiding and durable mobile delivery remain outside these
+combined runs.
 None of the tables estimates the cost of that combined deployment.
 
 ## UDP trunk scenario

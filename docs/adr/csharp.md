@@ -14,8 +14,9 @@ RTPengine control, SDP handling and session cleanup. The guest can propose a
 logical target and gets no raw socket, media control or new WASI imports.
 
 This profile rejects more than two workers, a queue above 16, guest edits,
-external services, group routing, dynamic dispatch, reload, WebRTC, delayed
-offer and media recovery. Keep the existing proxy profile for deployments
+external services, group routing, dynamic dispatch, reload, delayed
+offer and media recovery. The [fixed browser bridge](fixed-browser-clock-profile.md)
+can pin one browser and PBX for WebRTC. Keep the existing proxy profile for deployments
 without media. To roll back, drain active calls, restore the previous host
 and configuration together and verify the relay no longer has live sessions.
 See the [four-target PCMU test](../../benchmarks/asbc/media/README.md).

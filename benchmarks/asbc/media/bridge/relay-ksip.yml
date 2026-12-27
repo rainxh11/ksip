@@ -1,0 +1,4 @@
+services:
+  router:
+    volumes:
+      - ./bridge/relay.toml:/lab/server.toml:ro
