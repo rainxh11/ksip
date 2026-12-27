@@ -1249,7 +1249,7 @@ impl Config {
                 || raw.media.is_some() != csharp_media
                 || raw.media_recovery.is_some()
                 || raw.media.is_some_and(|media| media.delayed_offer)
-                || raw.media_webrtc.is_some()
+                || (raw.media_webrtc.is_some() && !csharp_media)
                 || raw.dispatcher.is_some() != csharp_dispatch
                 || ((csharp_dispatch || csharp_media)
                     && raw.proxy.as_ref().is_some_and(|p| p.group.is_some()))

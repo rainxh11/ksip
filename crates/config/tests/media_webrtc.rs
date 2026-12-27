@@ -55,6 +55,27 @@ fn delayed_offer_is_opt_in_and_restricted_to_plain_single_peer() {
 }
 
 #[test]
+fn clock_imports_do_not_change_the_fixed_browser_media_boundary() {
+    let lab = Lab::new();
+    let base = BASE.replace("[routing]", "[routing]\nprofile='csharp-media'");
+    let text = format!("{base}{BRIDGE}");
+    let enabled = lab.load(&text).unwrap();
+    assert!(enabled.csharp_clock && enabled.media_webrtc.is_some());
+    assert_eq!(enabled.config_json, lab.load(&base).unwrap().config_json);
+    for invalid in [
+        text.replace("csharp-media", "csharp-proxy"),
+        text.replace("csharp-media", "csharp-dispatch"),
+        text.replace("172.30.97.20", "172.30.97.12"),
+        text.replace("workers=1", "workers=3"),
+        text.replace("[media]", "[media]\ndelayed_offer=true"),
+        text.replace("[routing]", "[routing]\nallow_edits=true"),
+        format!("{text}[websocket]\nws_listen='127.0.0.1:8080'\n"),
+    ] {
+        assert!(lab.load(&invalid).is_err());
+    }
+}
+
+#[test]
 fn bridge_is_explicit_private_and_hidden_from_guest_config() {
     let lab = Lab::new();
     let baseline = lab.load(BASE).unwrap();
