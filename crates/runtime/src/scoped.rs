@@ -137,6 +137,7 @@ impl ScopedRuntime {
             &self.engine,
             ScopedState {
                 inner: State {
+                    external: None,
                     limits: Limits {
                         max_memory: MAX_MEMORY,
                         ..Limits::default()

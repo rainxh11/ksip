@@ -7,6 +7,7 @@ use wasmtime::{Config, Engine, ResourceLimiter, Store};
 use wasmtime::{Result, bail};
 
 mod deferred;
+mod external;
 pub use deferred::{Admission, Continuation, RegistrationEvent, Resolution, Trigger};
 
 mod scoped;
@@ -124,6 +125,7 @@ pub struct Request {
 }
 
 struct State {
+    external: Option<Box<external::Session>>,
     limits: Limits,
     request: Request,
     calls: u32,
@@ -639,6 +641,7 @@ impl Runtime {
         let mut store = Store::new(
             &self.engine,
             State {
+                external: None,
                 limits: Limits {
                     max_memory: if csharp {
                         128 * 1024 * 1024
@@ -917,8 +920,9 @@ impl Runtime {
 mod tests {
     use super::*;
 
-    fn state() -> State {
+    pub(super) fn state() -> State {
         State {
+            external: None,
             limits: Limits {
                 max_memory: MAX_MEMORY,
                 ..Limits::default()
