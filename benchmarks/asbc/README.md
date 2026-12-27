@@ -32,12 +32,12 @@ handling. The four targets run independently against synthetic peers.
 | Offline call | Wake webhook, retransmission, cancellation, timeout and registration-driven resume | [The reference](access/kamailio/README.md#opt-in-offline-parking-experiment) models one device. The SDK tests also exercise quotas, sibling branches and crossed answers. |
 
 The [combined browser run](access/directory/README.md#combined-signaling-trial)
-exercises directory-backed credentials, one tenant, feature notifications,
+exercises directory-backed credentials, one tenant, a local operator event, feature notifications,
 outbound SDP and inbound Via privacy together. The [audio trial](media/bridge/README.md)
 links access and trunk routing through an Asterisk gateway. It tests recovery
 from a lost SUBSCRIBE and bounded failover to a second feature notifier.
 Desk and offline experiments still run separately. Multi-tenant trunk
-selection, broader topology hiding, NAT, durable mobile delivery and management commands
+selection, broader topology hiding, media NAT traversal and durable mobile delivery
 remain outside these runs.
 None of the tables estimates the cost of that combined deployment.
 

@@ -76,6 +76,7 @@ report and makes the sweep exit with an error. A broken fixture stops the run.
 | Initial feature SUBSCRIBE, NOTIFY and restricted dialog control | [Limited reference](kamailio/FEATURE_SCOPE.md) | [Feature relay](../../../docs/adr/ws-feature-events.md) |
 | SHA-256 Digest retry and recovery | [Directory trial](directory/README.md) | Same trial with a short-lived snapshot |
 | Directory, subscriptions, outbound SDP and inbound Via privacy | [Combined signaling trial](directory/README.md#combined-signaling-trial) | Same scenario and assertions |
+| Local operator event for one confirmed registration | [Synthetic management command](kamailio/README.md#synthetic-management-command) | [Local check-sync command](../../../docs/adr/ws-feature-events.md#local-check-sync-command) |
 | Hold, renewal, transfer notifications | Outside the matched comparison | Access and subscription checks |
 | Push, expiry, cancellation and registration races | [Opt-in offline parking](kamailio/README.md) | [Synthetic gateway](../../../scripts/parking_wire.py) |
 | Live and late branches, crossed answers, sibling cancellation | Outside this fixture | [13 fork cases](forks.py) |

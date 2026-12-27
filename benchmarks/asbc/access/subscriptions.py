@@ -13,12 +13,14 @@ import tempfile
 import threading
 import time
 import json
+from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 import access_server_wire as wire
 
 HOST = wire.HOST
 CONTACT = "sip:m-alice@browser.invalid;transport=ws"
 SERVICE = secrets.token_hex(32)
+COMMAND = secrets.token_hex(32)
 
 
 def quiet(sock, seconds=0.12):
@@ -94,13 +96,66 @@ def accepted(ws, notifier, target="m-alice", expires=60, early=False, reuse_call
     return sent, peer, route, reply
 
 
-def exercise(ws, outsider, notifier, pbx, server, ws_port):
+def command(port, expected, *, method="POST", user="m-alice", event="check-sync", token=COMMAND):
+    conn = HTTPConnection(HOST, port, timeout=4)
+    try:
+        body = json.dumps({"Id": user, "CommandText": event}, separators=(",", ":"))
+        conn.request(method, "/v1/notify", body, {
+            "Content-Type": "application/json", "Authorization": "Bearer " + token})
+        response = conn.getresponse()
+        assert response.status == expected, (response.status, expected)
+        assert response.read(128) in (b"", b"Queued", b"No active contact")
+    finally:
+        conn.close()
+
+
+def operator_checks(port, ws, outsider, notifier, pbx):
+    command(port, 400, token=SERVICE)
+    command(port, 400, method="GET")
+    command(port, 400, user="m-alice.red")
+    command(port, 400, event="check-sync\r\nRoute: <sip:bad.invalid>")
+    quiet(ws.sock)
+    wire.check("command rejects reused service token, method, foreign identity and header injection")
+    command(port, 200)
+    incoming = ws.recv()
+    assert incoming.startswith(f"NOTIFY {CONTACT} SIP/2.0\r\n")
+    assert wire.fields(incoming, "Event") == ["check-sync"]
+    assert wire.fields(incoming, "To") == ["<sip:m-alice@local.sip>"]
+    assert wire.fields(incoming, "CSeq") == ["1 NOTIFY"]
+    assert all(secret not in incoming for secret in (SERVICE, COMMAND, wire.TOKEN))
+    quiet(outsider.sock)
+    quiet(notifier)
+    quiet(pbx)
+    wire.check("operator command reached only the confirmed flow")
+    reply = wire.pbx_reply(incoming, 200).decode()
+    outsider.send(reply)
+    ws.send(reply.replace("1 NOTIFY", "2 NOTIFY"))
+    time.sleep(1.05)
+    command(port, 412)
+    quiet(ws.sock)
+    ws.send(reply)
+    quiet(pbx)
+    command(port, 200)
+    second = ws.recv()
+    assert second.startswith(f"NOTIFY {CONTACT} SIP/2.0\r\n")
+    assert wire.fields(incoming, "Call-ID") != wire.fields(second, "Call-ID")
+    ws.send(wire.pbx_reply(second, 200).decode())
+    command(port, 412)
+    quiet(ws.sock)
+    wire.check("only a correlated final releases the pending command and the rate limit survives completion")
+
+
+def exercise(ws, outsider, notifier, pbx, server, ws_port, command_port):
+    command(command_port, 412)
+    quiet(ws.sock)
+    wire.check("operator command needs an active registration")
     ws.send(subscribe())
     assert ws.recv().startswith("SIP/2.0 403 ")
     quiet(notifier)
     wire.check("unauthenticated feature request denied")
     registration_call = secrets.token_hex(10)
     wire.register(ws, pbx, 1, call_id=registration_call)
+    operator_checks(command_port, ws, outsider, notifier, pbx)
     wire.call(ws, pbx, label="call, hold, refresh and REFER NOTIFY retain call owner with features enabled", hold=True)
     for bad in [subscribe(event="presence"), subscribe(target="m-other"),
                 subscribe(target="m-alice.red"), subscribe(contact="sip:other@browser.invalid"),
@@ -242,7 +297,9 @@ def exercise(ws, outsider, notifier, pbx, server, ws_port):
         quiet(replacement.sock)
         replacement.send(subscribe())
         assert replacement.recv().startswith("SIP/2.0 403 ")
-        wire.check("disconnect cannot rebind subscription to a new WS flow")
+        command(command_port, 412)
+        quiet(replacement.sock)
+        wire.check("disconnect cannot rebind subscription or operator command to a new WS flow")
     finally:
         replacement.close()
     assert server.poll() is None
@@ -268,6 +325,9 @@ def main():
         http = ThreadingHTTPServer((HOST, 0), wire.Introspection)
         threading.Thread(target=http.serve_forever, daemon=True).start()
         udp, ws_port, feature_port = wire.free_port(socket.SOCK_DGRAM), wire.free_port(), wire.free_port(socket.SOCK_DGRAM)
+        command_port = wire.free_port()
+        while command_port == ws_port:
+            command_port = wire.free_port()
         config = root / "server.toml"
         config.write_text(f"""[server]
 listen = '{HOST}:{udp}'
@@ -311,8 +371,14 @@ listen = '{HOST}:{feature_port}'
 notifier = '{HOST}:{notifier.getsockname()[1]}'
 service_token_ref = 'env:KSIP_TEST_FEATURE_TOKEN'
 trusted_isolated_network = true
+[access.feature_events.command]
+listen = '{HOST}:{command_port}'
+token_ref = 'env:KSIP_TEST_COMMAND'
+sip_user = 'm-alice'
+tenant_code = 'blue'
 """)
-        env = dict(os.environ, KSIP_TEST_BASIC=wire.BASIC, KSIP_TEST_FEATURE_TOKEN=SERVICE)
+        env = dict(os.environ, KSIP_TEST_BASIC=wire.BASIC, KSIP_TEST_FEATURE_TOKEN=SERVICE,
+                   KSIP_TEST_COMMAND=COMMAND)
         with (root / "server.log").open("w+b") as log:
             server = subprocess.Popen([binary, "--config", str(config)], env=env, stdout=log, stderr=log)
             clients = []
@@ -329,7 +395,7 @@ trusted_isolated_network = true
                     except OSError:
                         assert time.monotonic() < deadline
                         time.sleep(0.05)
-                exercise(ws, outsider, notifier, pbx, server, ws_port)
+                exercise(ws, outsider, notifier, pbx, server, ws_port, command_port)
             finally:
                 for ws in clients:
                     ws.close()
@@ -340,7 +406,7 @@ trusted_isolated_network = true
                 notifier.close()
                 log.seek(0)
                 contents = log.read()
-                assert all(v.encode() not in contents for v in (SERVICE, wire.TOKEN, wire.PASSWORD, wire.BASIC)), "secret in server log"
+                assert all(v.encode() not in contents for v in (SERVICE, COMMAND, wire.TOKEN, wire.PASSWORD, wire.BASIC)), "secret in server log"
                 wire.check("host-only service token and authentication secrets absent from server logs")
     print(json.dumps({"scenarios": len(wire.PASSED), "clean": True}))
 

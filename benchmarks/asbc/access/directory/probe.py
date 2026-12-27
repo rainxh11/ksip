@@ -208,13 +208,24 @@ def router(target, combined, limit, *, media_lab=False):
     if target == "kamailio":
         from kamailio.wire import Router
         with Router(credentials=store.lookup, topology=combined, media_lab=media_lab,
-                    failover=combined) as proxy:
-            yield proxy.ws, proxy.process.pid, None
+                    failover=combined, management=combined) as proxy:
+            yield proxy.ws, proxy.process.pid, None, proxy.management_secret
     else:
         with load.access_server(target, limit, store.publish, LEASE, topology=combined,
-                                failover=combined,
+                                failover=combined, command_token=events.COMMAND if combined else None,
                                 service_token=events.SERVICE if combined else None) as state:
-            yield state
+            yield (*state, events.COMMAND)
+
+
+def management_exchange(ws, token):
+    events.command(5081, 200, token=token)
+    message = ws.recv()
+    assert message.startswith("NOTIFY ")
+    assert sip.fields(message, "Event") == ["check-sync"]
+    assert token not in message and events.SERVICE not in message
+    assert not sip.fields(message, "X-Lab-Binding")
+    ws.send(sip.pbx_reply(message, 200).decode())
+    print("PASS management event on confirmed WS registration")
 
 
 @contextmanager
@@ -256,7 +267,9 @@ def run(target, calls, rate, combined, limit):
     assert 1 <= calls <= 5000 and 1 <= rate <= 500 and calls / rate <= 45
     store.change(True)
     store.check_scope()
-    with router(target, combined, limit) as (ws, pid, path):
+    with router(target, combined, limit) as (ws, pid, path, token):
+        if combined:
+            events.command(5081, 412, token=token)
         ws.sock.settimeout(6)
         register(ws, 1)
         initial = store.lookup()
@@ -283,6 +296,7 @@ def run(target, calls, rate, combined, limit):
         print("PASS fresh credentials restored registration")
         with refresh_while_routing(path):
             if combined:
+                management_exchange(ws, token)
                 feature_exchange(ws, target)
                 outbound(ws)
             result = load.measure(ws, pid, target, calls, rate, topology=combined)

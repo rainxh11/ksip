@@ -45,14 +45,24 @@ refresh sequencing or the cost of a live PBX.
 ./benchmarks/asbc/access/directory/run.ps1 -Combined -RunId combinedAccess
 ```
 
-Use the same router process and WebSocket throughout. After credential
-recovery the browser asks for its feature settings. The notifier checks
+Use the same router process and WebSocket throughout. Before registration,
+the local [management command](../../../../docs/adr/ws-feature-events.md#local-check-sync-command)
+must return 412. After credential recovery, the same command must queue one
+`check-sync` event on the confirmed WebSocket without forwarding the bearer
+secret or internal binding metadata. The browser acknowledges the message,
+then asks for its feature settings. The notifier checks
 the authenticated tenant and user and the service token. It discards the
 first SUBSCRIBE and requires an identical UDP retry from the same socket
 before answering. The retry must keep the original credentials, branch
 and sequence. This exercises packet loss at one fixed notifier. A NOTIFY for a
 different event ID must stay off the WS flow. The valid notification must
 arrive and its 200 must return to the notifier.
+
+On 2026-12-27, the command-enabled rerun at 20 calls/s with a 512
+transaction limit completed 200/200 calls on each router. The WebSocket
+received exactly 200 INVITEs, 200 ACKs and 200 BYEs per target after
+the command. Other functional tests ran concurrently for part of this
+check. Use it to verify signaling, not to rank throughput.
 
 The [second notifier trial](../notifier_failover.py) uses a fresh subscription
 for each outcome. It runs on the same authenticated flow before any load.
