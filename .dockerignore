@@ -19,6 +19,8 @@ hypothetical-examples
 ksip-plan
 artifacts
 **/artifacts
+benchmarks/asbc/results
+benchmarks/asbc/profiling/output
 sdks/*/gen
 sdks/csharp/**/obj
 sdks/csharp/**/bin
