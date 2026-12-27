@@ -1,0 +1,15 @@
+[package]
+name = "ksip-observe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+ksip-sip = { path = "../sip" }
+ring = "=0.17.14"
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+toml = { version = "=1.2.3", default-features = false, features = ["std", "parse", "serde"] }
+signal-hook = "=0.3.18"

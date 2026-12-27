@@ -897,6 +897,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ksip-observe"
+version = "0.1.0"
+dependencies = [
+ "ksip-sip",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "toml",
+]
+
+[[package]]
 name = "ksip-registrar"
 version = "0.1.0"
 dependencies = [
