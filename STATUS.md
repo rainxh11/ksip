@@ -1,5 +1,41 @@
 # KSIP implementation and acceptance
 
+## 2026-12-27 · KSIP website
+
+| Area | Owner | Source | Acceptance |
+| --- | --- | ---: | ---: |
+| Astro, shared branding, fonts and responsive page | Codex | 100% | 100% |
+| Three.js flight, illustrated features and cursor | Codex | 100% | 100% |
+| Five policy examples, controls and quick start | Terra and Codex | 100% | 100% |
+| **Website total** | | **3/3 · 100%** | **3/3 · 100%** |
+
+The [website](wesbite/README.md) at `85d79be` uses Astro 7.5.3, Three.js
+0.188.0 and Node 24.23.0. The original brand images remain in `assets`.
+The map and call routes are illustrations. Website acceptance covers the
+local site only. SIP behavior, release gates and deployment are unchanged.
+
+- `docker build -f wesbite/Dockerfile --target static --output type=local,dest=.cache/ksip-website/dist .`
+  exited 0 in Linux Docker. Astro checked 12 files with zero errors,
+  warnings or hints. The static build generated one page, the map and
+  dependency notices. Node passed 5/5 checks covering PNG identity,
+  internal links and controls, highlighted samples and generator commands,
+  flight assets and fonts.
+- `docker compose -p ksip-website -f wesbite/compose.yaml up --build -d`
+  exited 0. The non-root dev server responded on 127.0.0.1:4321.
+  The initial image prevented writes to Astro's cache. Installing the
+  locked dependencies as the runtime user fixed that failure.
+- The integrated browser showed no page overflow at 14 widths from 320 to
+  1920 CSS pixels. Checked menu dismissal, keyboard tab selection, both
+  directions of SDK selection, and all 15 copy actions across the five
+  choices. A clipboard stand-in verified text and denied-write handling.
+  Repeated the example checks on the exported site with `astro preview`.
+  Verified pause, offscreen suspension, re-entry and WebGL loss and
+  recovery. Simulated reduced motion and unavailable WebGL separately.
+
+Physical devices and other browser engines remain unverified. Before a
+public launch, check those targets and the chosen hosting origin. Refresh
+the image tag, generator version and policy extracts with the next release.
+
 ## 2026-12-27 · Docker Hub release 0.1.0
 
 | Area | Owner | Source | Acceptance |
