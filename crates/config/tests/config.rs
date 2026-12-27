@@ -406,6 +406,16 @@ fn proxy_group_is_strict_and_host_only() {
     let group = config.proxy.unwrap().group.unwrap();
     assert_eq!(group.alternate.to_string(), "172.29.83.13:5060");
     assert_eq!(group.serial_domain, "serial.lab.invalid");
+    assert!(!group.serial_failure_retry);
+    let retry = format!("{VALID}{PROXY}{GROUP}serial_failure_retry=true\n");
+    let enabled = lab.load(&retry).unwrap();
+    assert!(enabled.proxy.unwrap().group.unwrap().serial_failure_retry);
+    assert_eq!(enabled.config_json, base.config_json);
+    assert_eq!(enabled.config_digest, base.config_digest);
+    assert!(
+        lab.load(&format!("{retry}media_single_dialog=true\n"))
+            .is_err()
+    );
     assert_eq!(group.parallel_domain, "parallel.lab.invalid");
     assert_eq!(group.redirect_domain, None);
     let redirect = lab

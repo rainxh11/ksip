@@ -341,6 +341,11 @@ pub(crate) fn run_with_args(
                     .or_else(|| proxy.group.as_ref().map(|group| group.alternate)),
                 max_transactions: proxy.max_transactions,
             });
+            if proxy.group.as_ref().is_some_and(|g| g.serial_failure_retry)
+                && !engine.enable_serial_failure_retry()
+            {
+                return Err("serial failure retry unavailable for this engine".into());
+            }
             if (config.stream.is_some() || config.outbound.is_some())
                 && proxy.group.is_none()
                 && config.dispatcher.is_none()

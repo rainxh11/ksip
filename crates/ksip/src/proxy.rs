@@ -719,6 +719,7 @@ mod tests {
         let group = ksip_config::Group {
             alternate: "192.0.2.11:5060".parse().unwrap(),
             serial_domain: "serial.invalid".into(),
+            serial_failure_retry: false,
             parallel_domain: "parallel.invalid".into(),
             redirect_domain: Some("redirect.invalid".into()),
             media_single_dialog: false,

@@ -316,6 +316,9 @@ fn default_transaction_limit() -> usize {
 pub struct Group {
     pub alternate: SocketAddr,
     pub serial_domain: String,
+    /// Allow one alternate on a matched 408 or 500 as well as 503.
+    #[serde(default)]
+    pub serial_failure_retry: bool,
     pub parallel_domain: String,
     pub redirect_domain: Option<String>,
     /// Operator assertion: both direct peers create at most one dialog per branch.
@@ -660,6 +663,11 @@ fn validate_proxy(
     }
     if let Some(group) = &mut proxy.group {
         group.alternate = normalize_endpoint(group.alternate)?;
+        if group.serial_failure_retry && group.media_single_dialog {
+            return Err(ConfigError(
+                "serial failure retry requires a signaling-only group",
+            ));
+        }
         if [proxy.advertised, proxy.trusted_ingress, proxy.upstream].contains(&group.alternate)
             || (listen.port() == group.alternate.port()
                 && !listen_ip.is_unspecified()
