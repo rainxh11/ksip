@@ -743,19 +743,30 @@ impl Feature {
                     out.push((t.source, bytes.clone()));
                     t.final_response = Some(bytes);
                 }
-                if let Ok(fields) = t.request.transaction_fields() {
-                    timed_out.push(fields.call_id.to_owned());
+                if let Some(call) = one(&t.request, "call-id") {
+                    timed_out.push((call.to_owned(), t.id));
                 }
                 t.deadline = now.saturating_add(TX_TTL);
             } else if t.final_response.is_none() && t.dest == Side::Notifier && now >= t.next {
-                out.push((t.dest, t.sent.serialize()));
-                t.interval = (t.interval * 2).min(4000);
-                t.next = now.saturating_add(t.interval);
+                // A pending renewal can outlive its watch. Keep the client
+                // timeout, but stop sending credentials once ownership ends.
+                if one(&t.request, "call-id")
+                    .and_then(|call| self.watches.get(call))
+                    .is_some_and(|w| w.owns(t.id))
+                {
+                    out.push((t.dest, t.sent.serialize()));
+                    t.interval = (t.interval * 2).min(4000);
+                    t.next = now.saturating_add(t.interval);
+                } else {
+                    t.next = t.deadline;
+                }
             }
             true
         });
-        for call in timed_out {
-            self.watches.remove(&call);
+        for (call, id) in timed_out {
+            if self.watches.get(&call).is_some_and(|w| w.owns(id)) {
+                self.watches.remove(&call);
+            }
         }
         for (side, bytes) in out {
             self.send(side, bytes, ctx);
@@ -775,6 +786,10 @@ impl Feature {
     }
 }
 impl Watch {
+    fn owns(&self, id: u64) -> bool {
+        self.subscribe.is_some_and(|(tx, _)| tx == id) || self.notify == Some(id)
+    }
+
     fn provider_contact(&self, notifier: std::net::SocketAddr) -> String {
         format!("{}@{notifier}", self.target.split_once('@').unwrap().0)
     }

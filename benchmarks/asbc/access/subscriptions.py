@@ -56,8 +56,10 @@ def notification(sent, route, seq=1, state="active;expires=50", tag="notifier", 
             f"X-Ksip-Service-Token: {SERVICE}\r\nContent-Length: {len(body.encode())}\r\n\r\n{body}")
 
 
-def accepted(ws, notifier, target="m-alice", expires=60, early=False):
-    request = subscribe(target=target, expires=expires)
+def accepted(ws, notifier, target="m-alice", expires=60, early=False, reuse_call=None):
+    request = subscribe(target=target, expires=expires, call=reuse_call)
+    if reuse_call:
+        request = request.replace(";tag=client", ";tag=replacement")
     ws.send(request)
     sent, peer = notifier.recvfrom(16384)
     sent = sent.decode()
@@ -166,12 +168,27 @@ def exercise(ws, outsider, notifier, pbx, server, ws_port):
     notifier.sendto(notification(stale, route).encode(), peer)
     quiet(ws.sock)
     wire.check("registration revision refresh invalidates existing subscriptions")
-    short, peer, short_route, _ = accepted(ws, notifier, expires=1)
-    time.sleep(1.05)
+    short, peer, short_route, short_answer = accepted(ws, notifier, expires=1)
+    # Lose the renewal. A transaction can live longer than the watch it refreshes.
+    renewal = subscribe(target=f"sip:m-alice@{HOST}:{notifier.getsockname()[1]}", seq=2,
+                        call=wire.fields(short, "Call-ID")[0],
+                        tag=(wire.fields(short_answer, "From")[0], wire.fields(short_answer, "To")[0]),
+                        route=short_route, expires=60)
+    ws.send(renewal)
+    first, source = notifier.recvfrom(16384)
+    assert source == peer and wire.fields(first.decode(), "CSeq") == ["2 SUBSCRIBE"]
+    assert notifier.recvfrom(16384) == (first, source)
+    quiet(notifier, 1.3)
+    wire.check("lost renewal retries only while the subscription is live")
     notifier.sendto(notification(short, short_route).encode(), peer)
     quiet(ws.sock)
     wire.check("subscription lifetime expiration prevents NOTIFY delivery")
     if "--timers" in sys.argv:
+        # The expired renewal still owes its client a transaction timeout.
+        # A different dialog may reuse that Call-ID before the timeout fires.
+        fresh, fresh_peer, fresh_route, _ = accepted(
+            ws, notifier, reuse_call=wire.fields(short, "Call-ID")[0])
+        renewal_timed_out = False
         pending = subscribe()
         ws.send(pending)
         first, _ = notifier.recvfrom(16384)
@@ -188,6 +205,12 @@ def exercise(ws, outsider, notifier, pbx, server, ws_port):
                 pass
             try:
                 timeout = ws.recv()
+                assert timeout.startswith("SIP/2.0 408 ")
+                if wire.fields(timeout, "Call-ID") == wire.fields(short, "Call-ID"):
+                    assert not renewal_timed_out and wire.fields(timeout, "CSeq") == ["2 SUBSCRIBE"]
+                    renewal_timed_out = True
+                    continue
+                assert wire.fields(timeout, "Call-ID") == wire.fields(pending, "Call-ID")
                 break
             except socket.timeout:
                 pass
@@ -198,7 +221,14 @@ def exercise(ws, outsider, notifier, pbx, server, ws_port):
         assert ws.recv() == timeout
         quiet(notifier)
         wire.check("native UDP retransmission, transaction timeout and cached timeout response")
-    for _ in range(8):
+        assert renewal_timed_out
+        notifier.sendto(notification(fresh, fresh_route).encode(), fresh_peer)
+        incoming = ws.recv()
+        assert incoming.startswith("NOTIFY ") and ";tag=replacement" in incoming
+        ws.send(wire.pbx_reply(incoming, 200).decode())
+        assert notifier.recvfrom(16384)[0].startswith(b"SIP/2.0 200 ")
+        wire.check("expired renewal timeout preserves the replacement subscription")
+    for _ in range(7 if "--timers" in sys.argv else 8):
         accepted(ws, notifier)
     ws.send(subscribe())
     assert ws.recv().startswith("SIP/2.0 403 ")

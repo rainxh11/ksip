@@ -87,8 +87,8 @@ deployment parity.
 
 ## Results
 
-The release build passed 69 scenarios per SDK, comprising 23 access,
-13 parking, 13 fork and 20 feature checks. The expanded reference passed
+The release build passed 70 scenarios per SDK, comprising 23 access,
+13 parking, 13 fork and 21 feature checks. The expanded reference passed
 29 wire tests including wake correlation, resume, cancellation, timeout,
 Digest and Via privacy. These counts
 describe different suites.

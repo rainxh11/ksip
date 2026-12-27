@@ -47,7 +47,10 @@ refresh sequencing or the cost of a live PBX.
 
 Use the same router process and WebSocket throughout. After credential
 recovery the browser asks for its feature settings. The notifier checks
-the authenticated tenant and user and the service token. A NOTIFY for a
+the authenticated tenant and user and the service token. It discards the
+first SUBSCRIBE and requires an identical UDP retry from the same socket
+before answering. The retry must keep the original credentials, branch
+and sequence. This exercises packet loss at one fixed notifier. A NOTIFY for a
 different event ID must stay off the WS flow. The valid notification must
 arrive and its 200 must return to the notifier.
 

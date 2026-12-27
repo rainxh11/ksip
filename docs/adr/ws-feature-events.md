@@ -57,7 +57,11 @@ unchanged.
 `benchmarks/asbc/access/subscriptions.py` exercises actual WS and UDP sockets,
 synthetic HTTP introspection and a SHA-256-challenged upstream registration with
 the Rust, Go and C# benchmark components. `--timers` additionally checks native
-UDP retransmission and timeout. All traffic is isolated with Docker `--network
+UDP retransmission and timeout. A pending refresh stops transmitting when
+its watch expires. Its client still receives a 408 at the transaction
+deadline. The timer check reuses the Call-ID with a new client tag and
+requires that the old timeout leave the new dialog intact.
+All traffic is isolated with Docker `--network
 none`; generated credentials live only in a temporary private directory.
 
 This is a fixed single-node proxy, not a feature-state service or general event

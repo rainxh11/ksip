@@ -22,6 +22,21 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 
 ### Evidence and limits
 
+- Feature events · An unanswered renewal kept retransmitting after watch
+  expiry. The Rust wire regression failed before the change (exit 1).
+  Native retries and timeout cleanup now require the owning transaction
+  ID. Linux Docker `access/build.ps1 -OnlyHost`, each SDK's `access/run.ps1
+  -FunctionalOnly` (70 cases each) and the Rust `subscriptions.py --timers`
+  run (23 cases including Call-ID reuse after expiry) exited 0. All four
+  routers retried an identical authenticated SUBSCRIBE after a lost packet,
+  then passed 800/800 calls with `directory/run.ps1 -Combined -Calls 200
+  -Rate 20 -TransactionsPerFlow 512 -RunId eventRetry`. This covers one
+  notifier, without alternate destinations. Forge 0.2.2 format and Clippy
+  passed. The initial workspace test exited 101 on a locked CDR ledger.
+  The isolated CDR case and unchanged `forge test --offline --locked
+  --workspace --all-features` rerun exited 0 (958 passed, 20 ignored).
+  The cause of the transient ledger failure remains undetermined.
+
 - Integration · [Mobile header migration](docs/adr/push-header-namespace.md).
   The public default is now `X-Ksip-`. Existing deployments must set the
   namespace before upgrading. The current tracked tree passed the private

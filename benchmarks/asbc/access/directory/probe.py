@@ -166,6 +166,11 @@ def feature_exchange(ws):
         assert sip.fields(sent, "X-Ksip-Tenant") == ["blue"]
         assert sip.fields(sent, "X-Ksip-Service-Token") == [events.SERVICE]
         assert not any(token in sent for token in (sip.TOKEN, "forged", "mallory"))
+        # Discard the first datagram. Only the same authenticated transaction
+        # can proceed. A fresh branch would create a second server operation.
+        retry, retry_peer = notifier.recvfrom(16384)
+        assert retry_peer == peer and retry == raw, "changed SUBSCRIBE on retransmission"
+        print("PASS lost SUBSCRIBE recovered with identical authenticated datagram")
         route = sip.fields(sent, "Record-Route")[0]
         extra = f"Contact: <sip:m-alice@{sip.HOST}:5091>\r\nExpires: 60\r\nRecord-Route: {route}\r\n"
         notifier.sendto(sip.pbx_reply(sent, 200, extra).replace(b";tag=pbx", b";tag=notifier"), peer)
