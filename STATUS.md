@@ -1,5 +1,36 @@
 # KSIP implementation and acceptance
 
+## 2026-12-27 · Two-stage website image
+
+| Area | Owner | Source | Local acceptance |
+| --- | --- | ---: | ---: |
+| Bun static build | Codex | 100% | 100% |
+| Caddy Alpine and Compose | Codex | 100% | 100% |
+| **Website container total** | | **2/2 · 100%** | **2/2 · 100%** |
+
+The [website image](wesbite/Dockerfile) uses Bun 1.4.2 for checks, build
+and tests. The only filesystem layer added to Caddy 2.11.9 Alpine is the
+7.61 MB static site. Caddy ran as UID 65534 with no Bun, Node or source
+checkout in the final image.
+
+- `docker compose -p ksip-website -f wesbite/compose.yaml up --build -d`
+  and `docker build -f wesbite/Dockerfile --build-arg KSIP_SITE_URL=https://ksip-tan.vercel.app -t ksip-website:origin-check .`
+  both exited 0. Each built 124 pages, reported no Astro diagnostics and
+  passed 16/16 tests.
+- The in-container HTTP checks exited 0. Caddy responses matched the files
+  byte for byte for all 290 portable files and all 291 files with the
+  sitemap. Both builds served 123 Markdown copies. Six missing or private
+  paths returned 404 in each build.
+- The [Chromium checks](wesbite/README.md#browser-checks) against Caddy
+  exited 0. Desktop and mobile navigation, all five SDK examples, search
+  and guides with JavaScript disabled passed without page or HTTP errors.
+- The [build-stage preview](wesbite/README.md#build-and-export) exited 0
+  and served the homepage over HTTP. The scheduled Terra inspection of
+  local Docker resources found no eligible removals and recovered 0 bytes.
+
+The default Compose preview now requires a rebuild for source changes.
+Vercel deployment and SIP acceptance gates are unchanged.
+
 ## 2026-12-27 · Bun and the KSIP production website
 
 | Area | Owner | Source | Acceptance |

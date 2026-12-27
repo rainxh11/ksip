@@ -1,21 +1,30 @@
 # KSIP website
 
-Astro builds the homepage, documentation, search index and map as static files. The Docker development server binds to [localhost:4321](http://localhost:4321/). Run these commands from the KSIP repository root.
+The Dockerfile has two stages. Bun builds and tests the static Astro site. Caddy Alpine serves the generated files as a non-root user on port 80. Run these commands from the repository root to preview the site at [localhost:4321](http://localhost:4321/).
 
 ```sh
 docker compose -p ksip-website -f wesbite/compose.yaml up --build -d
 docker compose -p ksip-website -f wesbite/compose.yaml logs -f site
 ```
 
-Changes under `wesbite/src` reload in the browser. The site uses the shared PNGs in `assets`. Rebuild the image after changes to dependencies or the source documentation. Stop this preview with `docker compose -p ksip-website -f wesbite/compose.yaml down`.
+Repeat `up --build -d` after editing the site or its guides. To include a sitemap and absolute canonical links, set `KSIP_SITE_URL` to the public origin before building. Stop the preview with `docker compose -p ksip-website -f wesbite/compose.yaml down`.
 
-## Verify and export
+## Build and export
+
+The build uses Bun 1.4.2 with the frozen lockfile. It runs Astro diagnostics, generates the site and tests the output. To export just the static files from the running container, copy the web root to a fresh directory.
 
 ```sh
-docker build -f wesbite/Dockerfile --target static --output type=local,dest=.cache/ksip-website/dist .
+docker compose -p ksip-website -f wesbite/compose.yaml cp site:/usr/share/caddy/. wesbite/dist
 ```
 
-Docker installs dependencies with Bun 1.4.2 and the frozen `bun.lock`. The verification stage runs Astro diagnostics, builds the site on Bun with `bun run build`, then checks the output with Node's test runner. Serve the exported directory at a site root. It contains the font files, images, JavaScript, map and third-party notices. No server runtime or SIP process is needed.
+For live reload while editing `wesbite/src`, run Astro from the build stage on [localhost:4322](http://localhost:4322/).
+
+```sh
+docker build -f wesbite/Dockerfile --target build -t ksip-website-build:0.1.0 .
+docker run --rm -p 127.0.0.1:4322:4321 \
+  --mount "type=bind,source=$PWD/wesbite/src,target=/repo/wesbite/src,readonly" \
+  ksip-website-build:0.1.0 bun --bun run dev
+```
 
 ## Deploy on Vercel
 
@@ -31,7 +40,7 @@ Review the file list from the dry run before publishing. The deploy script uses 
 
 For Git deployments, keep the Vercel project root at the repository root. The [root configuration](../vercel.json) runs `bun install --frozen-lockfile` and `bun run build` in `wesbite` with Bun 1.4.2. Vercel serves only `wesbite/dist`.
 
-Astro generates absolute canonical URLs, the sitemap and crawler links using [Vercel's production domain](https://vercel.com/docs/environment-variables/system-environment-variables#vercel_project_production_url). If needed, set `KSIP_SITE_URL` to the public origin including `https://` and rebuild. That setting takes priority over `VERCEL_PROJECT_PRODUCTION_URL` and `VERCEL_URL`. With no domain configured, local exports use root-relative links and omit the sitemap and canonical tags. To export for another static host, pass `--build-arg KSIP_SITE_URL=https://your-domain.example` to the Docker build above, substituting the actual origin.
+Astro generates absolute canonical URLs, the sitemap and crawler links using [Vercel's production domain](https://vercel.com/docs/environment-variables/system-environment-variables#vercel_project_production_url). If needed, set `KSIP_SITE_URL` to the public origin including `https://` and rebuild. That setting takes priority over `VERCEL_PROJECT_PRODUCTION_URL` and `VERCEL_URL`. With no domain configured, local exports use root-relative links and omit the sitemap and canonical tags.
 
 ## Documentation
 
@@ -45,18 +54,13 @@ The [guide library](http://localhost:4321/docs/) reads the checked-out KSIP Mark
 
 ## Browser checks
 
-Run the static build above into an empty output directory first. Use the existing KSIP browser probe to serve the static files and check them in Chromium. If the probe image is missing, build it with `docker build -t ksip-browser-probe:latest -f lab/browser/app/Dockerfile .`. The probe shares the preview container's isolated loopback and needs no lab services or credentials.
+Start the Caddy preview above, then run Chromium against the same container. If the probe image is missing, build it with `docker build -t ksip-browser-probe:latest -f lab/browser/app/Dockerfile .`. The probe needs no lab services or credentials.
 
 ```sh
-docker run --rm -d --network none --name ksip-website-static-check \
-  --mount "type=bind,source=$PWD/.cache/ksip-website/dist,target=/site,readonly" \
-  --entrypoint python3 ksip-browser-probe:latest -m http.server 4321 --bind 127.0.0.1 --directory /site
-
-docker run --rm --network container:ksip-website-static-check --shm-size=1g \
+docker run --rm --shm-size=1g -e KSIP_WEBSITE_URL=http://127.0.0.1 \
+  --network "container:$(docker compose -p ksip-website -f wesbite/compose.yaml ps -q site)" \
   --mount "type=bind,source=$PWD/wesbite/tests/browser.mjs,target=/app/website-browser.mjs,readonly" \
   --entrypoint node ksip-browser-probe:latest /app/website-browser.mjs
-
-docker stop ksip-website-static-check
 ```
 
 To check production in Chromium, run this from the repository root.
