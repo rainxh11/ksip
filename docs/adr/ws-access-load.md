@@ -2,13 +2,10 @@
 
 A registered user can receive calls while its socket is idle. Waiting on
 a 30 ms read between every pair of writes delayed queued SIP messages.
-On Linux each native WS or WSS connection now has one nonblocking eventfd.
-A successful enqueue signals the connection owner. The owner waits on the
-socket and eventfd below the TLS layer so the TLS and WebSocket decoders
-can drain buffered input first. A wake drains at most 16 messages before
-the owner checks input again. Queue size, read and write timeouts, per-flow
-frame limits, handshake deadline and transport ownership stay unchanged.
-The idle read timeout also bounds delay if a wake is missed.
+The first fix paired a Linux eventfd with each socket. The
+[ntex listener](ntex-listeners.md) now wakes the connection task directly
+when the bounded output queue becomes readable. The transaction limits
+below still apply.
 
 ## Sizing an authenticated flow
 

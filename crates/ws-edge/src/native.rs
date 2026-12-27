@@ -390,13 +390,8 @@ impl Listener {
                     };
                     increment(&self.counters.accepted);
                     let owner = self.clone();
-                    let mut shutdown = stop.subscribe();
-                    workers.spawn_local(async move {
-                        tokio::select! {
-                            _ = shutdown.changed() => (),
-                            _ = owner.serve(socket, peer) => (),
-                        }
-                    });
+                    let shutdown = stop.subscribe();
+                    workers.spawn_local(async move { owner.serve(socket, peer, shutdown).await });
                 }
             }
         }
@@ -404,11 +399,18 @@ impl Listener {
         while workers.join_next().await.is_some() {}
     }
 
-    async fn serve(&self, socket: tokio::net::TcpStream, peer: SocketAddr) {
+    async fn serve(
+        &self,
+        socket: tokio::net::TcpStream,
+        peer: SocketAddr,
+        mut shutdown: tokio::sync::watch::Receiver<()>,
+    ) {
         let local = socket.local_addr().ok();
         let counters = &self.counters;
-        let upgraded =
-            tokio::time::timeout(Duration::from_secs(3), self.upgrade(socket, peer)).await;
+        let upgraded = tokio::select! {
+            _ = shutdown.changed() => return increment(&counters.timeout_or_interrupted),
+            result = tokio::time::timeout(Duration::from_secs(3), self.upgrade(socket, peer)) => result,
+        };
         let (io, secure) = match upgraded {
             Err(_) => return increment(&counters.timeout_or_interrupted),
             Ok(Err(error)) => {
@@ -456,7 +458,10 @@ impl Listener {
             owner: self,
             reason: CloseReason::Shutdown,
         };
-        flow.reason = flow.pump(io, writes).await;
+        flow.reason = tokio::select! {
+            _ = shutdown.changed() => CloseReason::Shutdown,
+            reason = flow.pump(io, writes) => reason,
+        };
     }
 
     async fn upgrade(
@@ -1268,6 +1273,32 @@ mod tests {
         assert_eq!(counters.timeout_or_interrupted, 0);
         stop.store(true, Ordering::Release);
         server.join();
+    }
+
+    #[test]
+    fn shutdown_accounts_for_every_pending_upgrade_without_waiting_for_the_deadline() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let server = Server::start(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            Arc::new(AtomicU64::new(1)),
+            tx,
+            stop.clone(),
+        )
+        .unwrap();
+        let clients: Vec<_> = (0..8)
+            .map(|_| TcpStream::connect(server.local_addr()).unwrap())
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while server.handshake_snapshot().accepted != clients.len() as u64 {
+            assert!(Instant::now() < deadline);
+            thread::yield_now();
+        }
+        stop.store(true, Ordering::Release);
+        let snapshot = server.join_with_snapshot().unwrap();
+        assert_eq!(snapshot.timeout_or_interrupted, clients.len() as u64);
+        assert_eq!(snapshot.closed, CloseSnapshot::default());
     }
 
     #[test]
