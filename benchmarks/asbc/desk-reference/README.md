@@ -14,6 +14,13 @@ From the repository root in PowerShell:
 ./benchmarks/asbc/desk-reference/run.ps1
 ```
 
+The runner executes the full suite twice, with optional failover disabled and enabled.
+With failover enabled, the initial SUBSCRIBE can retry once on a second trusted
+loopback provider after 408, 500, 503, or the three-second transaction timeout.
+403 and in-dialog requests do not retry. The selected peer is retained for
+NOTIFY and refresh, and registration expiry and revision are rechecked before
+retry. This is a test fixture switch, not a production configuration surface.
+
 The script requires the existing `ksip:bench-access-kamailio` image, built by
 the adjacent access fixture. It mounts these files and the public `lab` wire
 helpers read-only, runs without networking other than loopback, and uses a
@@ -46,10 +53,18 @@ No wire payloads or generated secrets are printed. Intermediate runs also
 exposed a Digest challenge flag error and a stale pseudo-variable check; both
 were corrected before the passing run.
 
+The expanded suite was run on 2026-12-27 with the same existing image using
+`./benchmarks/asbc/desk-reference/run.ps1` (exit 0): 29 printed checks in the
+disabled run and 31 in the enabled run. It additionally checked each eligible
+status, silence, disabled mode, 403, no second retry after backup failure,
+backup NOTIFY and refresh affinity, in-dialog 503, late primary final and
+NOTIFY, and unregister/re-register before a retry. These are synthetic UDP
+transactions, not a native KSIP or live interop acceptance result.
+
 ## Differences and limitations
 
 This is not a complete match for `lab/desk-phones/probe.py`. The test binds a
-single fixed source port for one account and pins one event-peer port. It does
+single fixed source port for one account and pins one of two event-peer ports. It does
 not register Bob or Carol or provide a general registrar. It fences cached
 SUBSCRIBEs with the stored registration revision and subscription deadline,
 retains terminated records as tombstones, and uses a five-second window for
@@ -66,6 +81,10 @@ timeout is 3 seconds. The probe does not check the original 32-second retry
 schedule or byte-identical original Via: Kamailio may add received/rport
 parameters. REGISTER ordering and replay protection are not equivalent to
 the native registrar. The fixture is single-worker and does not establish
-atomicity under concurrent requests. Spoofed replies, CSeq ordering, quota
+atomicity under concurrent requests. A primary early NOTIFY can already have
+been delivered before an eligible primary failure causes a retry; the fixture
+does not retract that message or establish cross-provider state equivalence.
+The failover scenarios do not exercise early NOTIFY followed by failure,
+registration expiry during a pending transaction, or concurrent retry races. Spoofed replies, CSeq ordering, quota
 exhaustion, restarts, and production interop are not covered. Do not deploy
 this profile or treat its htable script as a security design.

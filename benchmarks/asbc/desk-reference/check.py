@@ -9,7 +9,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 sys.path.insert(0, '/lab/desk-phones')
-from probe import Endpoint, DOMAIN, assert_no_delivery, field, make_sub, notify, receive, respond, token
+from probe import Endpoint, DOMAIN, assert_no_delivery, field, make_sub, notify, receive, respond, token, encode, values
 
 
 def main():
@@ -21,6 +21,9 @@ def main():
         stranger = Endpoint(stack, 'alice')
         event = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         event.bind(('127.0.0.1', 0))
+        backup = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        backup.bind(('127.0.0.1', 0))
+        failover = os.environ.get('DESK_FAILOVER') == '1'
         impostor = stack.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
         impostor.bind(('127.0.0.1', 0))
         root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='desk-reference-')))
@@ -28,6 +31,8 @@ def main():
         cfg = cfg.replace('@PHONE@', str(phone.sock.getsockname()[1]))
         cfg = cfg.replace('@EVENT@', str(event.getsockname()[1]))
         cfg = cfg.replace('@PASSWORD@', phone.password)
+        cfg = cfg.replace('@BACKUP@', str(backup.getsockname()[1]))
+        cfg = cfg.replace('@FAILOVER@', '1' if failover else '0')
         config = root / 'kamailio.cfg'
         config.write_text(cfg, encoding='ascii')
         with subprocess.Popen(['kamailio', '-DD', '-E', '-f', str(config)],
@@ -139,12 +144,70 @@ def main():
                 assert receive(phone.sock, server, call, '1 SUBSCRIBE').startswith('SIP/2.0 403 ')
                 assert_no_delivery(event, call, .2)
                 print('PASS subscription expiry fences notify and cached subscribe', flush=True)
-                call = token()
-                packet = make_sub(phone, call, 'presence')
-                phone.sock.sendto(packet, server)
-                receive(event, server, call, '1 SUBSCRIBE')
-                assert receive(phone.sock, server, call, '1 SUBSCRIBE', timeout=6).startswith('SIP/2.0 408 ')
-                print('PASS event peer timeout', flush=True)
+                def error(sock, request, code):
+                    sock.sendto(encode([f'SIP/2.0 {code} Failure',
+                        *[f'Via: {v}' for v in values(request, 'Via')],
+                        f'From: {field(request, "From")}', f'To: {field(request, "To")};tag=failed',
+                        f'Call-ID: {field(request, "Call-ID")}', f'CSeq: {field(request, "CSeq")}']), server)
+
+                for code in (408, 500, 503, 403, None):
+                    call, tag = token(), token()
+                    package = 'presence' if code in (500, None) else 'dialog'
+                    phone.sock.sendto(make_sub(phone, call, package), server)
+                    first = receive(event, server, call, '1 SUBSCRIBE')
+                    if code is not None:
+                        error(event, first, code)
+                    eligible = failover and code != 403
+                    if eligible:
+                        second = receive(backup, server, call, '1 SUBSCRIBE', timeout=6)
+                        # A late primary final and NOTIFY must not reach the phone.
+                        respond(event, server, first, token(), f'sip:bob@127.0.0.1:{event.getsockname()[1]}', 60)
+                        assert_no_delivery(phone.sock, call, .2)
+                        notify(event, server, phone, call, package, token(), route, 1, 'active;expires=30')
+                        assert receive(event, server, call, '1 NOTIFY').startswith('SIP/2.0 403 ')
+                        assert_no_delivery(phone.sock, call, .1)
+                        contact2 = f'sip:bob@127.0.0.1:{backup.getsockname()[1]}'
+                        respond(backup, server, second, tag, contact2, 60)
+                        assert receive(phone.sock, server, call, '1 SUBSCRIBE').startswith('SIP/2.0 200 ')
+                        notify(backup, server, phone, call, package, tag, route, 1, 'active;expires=30')
+                        request = receive(phone.sock, server, call, '1 NOTIFY')
+                        phone.answer(server, request, '200 OK', call)
+                        receive(backup, server, call, '1 NOTIFY')
+                        update = make_sub(phone, call, package, seq=2, target=contact2,
+                                          to=f'<sip:bob@{DOMAIN}>;tag={tag}', extra=(f'Route: {route}',))
+                        phone.sock.sendto(update, server)
+                        forwarded = receive(backup, server, call, '2 SUBSCRIBE')
+                        error(backup, forwarded, 503)
+                        assert receive(phone.sock, server, call, '2 SUBSCRIBE').startswith('SIP/2.0 503 ')
+                        assert_no_delivery(event, call, .2)
+                        assert_no_delivery(backup, call, .2)
+                    else:
+                        expected = code or 408
+                        assert receive(phone.sock, server, call, '1 SUBSCRIBE', timeout=6).startswith(f'SIP/2.0 {expected} ')
+                        assert_no_delivery(backup, call, .2)
+                    print(f'PASS failover={failover} initial={code} and dialog affinity', flush=True)
+
+                if failover:
+                    call = token()
+                    phone.sock.sendto(make_sub(phone, call, 'dialog'), server)
+                    first = receive(event, server, call, '1 SUBSCRIBE')
+                    phone.register(server, expires=0)
+                    phone.register(server)
+                    error(event, first, 503)
+                    assert receive(phone.sock, server, call, '1 SUBSCRIBE').startswith('SIP/2.0 503 ')
+                    assert_no_delivery(backup, call, .3)
+                    phone.register(server)
+                    print('PASS registration revision prevents retry', flush=True)
+                    call = token()
+                    phone.sock.sendto(make_sub(phone, call, 'dialog'), server)
+                    first = receive(event, server, call, '1 SUBSCRIBE')
+                    error(event, first, 500)
+                    second = receive(backup, server, call, '1 SUBSCRIBE')
+                    error(backup, second, 503)
+                    assert receive(phone.sock, server, call, '1 SUBSCRIBE').startswith('SIP/2.0 503 ')
+                    assert_no_delivery(event, call, .3)
+                    assert_no_delivery(backup, call, .3)
+                    print('PASS backup failure does not retry again', flush=True)
             finally:
                 process.terminate()
                 try:
