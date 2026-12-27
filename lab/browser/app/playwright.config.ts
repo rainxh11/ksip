@@ -12,7 +12,8 @@ const suites: Record<string, string> = {
 if (!(phase in suites)) throw new Error("Unsupported browser test phase");
 const origin = phase === "access" ? (process.env.KSIP_BROWSER_ORIGIN ?? "http://127.0.0.1:18766") : "http://localhost:3000";
 const parsedOrigin = new URL(origin);
-if (parsedOrigin.origin !== origin || (parsedOrigin.protocol !== "https:" && origin !== "http://127.0.0.1:18766")) throw new Error("Invalid browser origin");
+const localOrigin = phase === "access" ? "http://127.0.0.1:18766" : "http://localhost:3000";
+if (parsedOrigin.origin !== origin || (parsedOrigin.protocol !== "https:" && origin !== localOrigin)) throw new Error("Invalid browser origin");
 
 export default defineConfig({
   testDir: "./tests",
