@@ -323,13 +323,14 @@ impl WebSocketServers {
                 .map(|(wss, tls)| (ListenerKind::Wss, wss.listen, Some(tls))),
         ];
         for (kind, address, tls) in listeners.into_iter().flatten() {
-            match native::Server::start_with_origins(
+            match native::Server::start_with_proxy(
                 address,
                 tls,
                 ids.clone(),
                 sender.clone(),
                 stopping.clone(),
                 settings.allowed_origins.clone(),
+                settings.trusted_wss_proxy,
             ) {
                 Ok(server) => servers.push((kind, server)),
                 Err(error) => {
@@ -394,6 +395,7 @@ mod tests {
         let stopping = Arc::new(AtomicBool::new(false));
         let settings = WebSocketConfig {
             registrar_calls: false,
+            trusted_wss_proxy: None,
             ws_listen: None,
             wss: Some(ksip_config::WebSocketTls {
                 listen: "127.0.0.1:0".parse().unwrap(),
@@ -440,6 +442,7 @@ mod tests {
         let stopping = Arc::new(AtomicBool::new(false));
         let settings = WebSocketConfig {
             registrar_calls: false,
+            trusted_wss_proxy: None,
             ws_listen: Some("127.0.0.1:0".parse().unwrap()),
             wss: Some(ksip_config::WebSocketTls {
                 listen: "127.0.0.1:0".parse().unwrap(),
@@ -500,6 +503,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let config = WebSocketConfig {
             registrar_calls: false,
+            trusted_wss_proxy: None,
             ws_listen: Some("127.0.0.1:0".parse().unwrap()),
             wss: None,
             allowed_origins: vec![],

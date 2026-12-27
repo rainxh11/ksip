@@ -182,6 +182,8 @@ pub struct OutboundTls {
 
 pub struct WebSocketConfig {
     pub ws_listen: Option<SocketAddr>,
+    /// Private TLS terminator that overwrites X-Forwarded-Proto on upgrade.
+    pub trusted_wss_proxy: Option<IpAddr>,
     pub wss: Option<WebSocketTls>,
     pub allowed_origins: Vec<String>,
     /// Opt in to direct calls between locally registered WebSocket flows.
@@ -440,6 +442,7 @@ struct RawOutbound {
 #[serde(deny_unknown_fields)]
 struct RawWebSocket {
     ws_listen: Option<SocketAddr>,
+    trusted_wss_proxy: Option<IpAddr>,
     wss_listen: Option<SocketAddr>,
     certificate: Option<String>,
     private_key: Option<String>,
@@ -931,6 +934,16 @@ fn load_websocket(
     raw: RawWebSocket,
     stream: Option<&StreamConfig>,
 ) -> Result<WebSocketConfig, ConfigError> {
+    if let Some(proxy) = raw.trusted_wss_proxy
+        && (!private_endpoint(SocketAddr::new(proxy, 1))
+            || raw
+                .ws_listen
+                .is_none_or(|listen| !private_endpoint(listen) || listen.ip() == proxy))
+    {
+        return Err(ConfigError(
+            "WSS proxy requires distinct private IPv4 endpoints",
+        ));
+    }
     let endpoints = [raw.ws_listen, raw.wss_listen];
     if endpoints.iter().all(Option::is_none) || endpoints.iter().flatten().any(|a| a.port() == 0) {
         return Err(ConfigError("websocket requires a nonzero listener"));
@@ -980,6 +993,7 @@ fn load_websocket(
     };
     Ok(WebSocketConfig {
         ws_listen: raw.ws_listen,
+        trusted_wss_proxy: raw.trusted_wss_proxy,
         wss,
         allowed_origins: raw.allowed_origins,
         registrar_calls: raw.registrar_calls,

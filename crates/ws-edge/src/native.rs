@@ -5,7 +5,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::{
     cell::Cell,
     io::{self, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -262,6 +262,24 @@ impl HandshakeCounters {
         }
     }
 }
+struct UpgradePolicy {
+    origins: Vec<String>,
+    trusted_wss_proxy: Option<IpAddr>,
+}
+
+impl UpgradePolicy {
+    // A browser Via is not a transport credential. Only the configured peer
+    // may attest to the outer TLS hop, and only on this exact upgrade.
+    fn forwarded_tls(&self, peer: IpAddr, request: &Request) -> bool {
+        let mut values = request.headers().get_all("x-forwarded-proto").iter();
+        self.trusted_wss_proxy == Some(peer)
+            && values
+                .next()
+                .is_some_and(|value| value == "https" || value == "wss")
+            && values.next().is_none()
+    }
+}
+
 impl Server {
     /// Supply one shared, initially nonzero ID allocator across reliable transports.
     pub fn start(
@@ -282,6 +300,19 @@ impl Server {
         events: SyncSender<Event>,
         stopping: Arc<AtomicBool>,
         origins: Vec<String>,
+    ) -> io::Result<Self> {
+        Self::start_with_proxy(address, tls, ids, events, stopping, origins, None)
+    }
+
+    /// A trusted TLS terminator may attest WSS on a private WS listener.
+    pub fn start_with_proxy(
+        address: SocketAddr,
+        tls: Option<Arc<ServerConfig>>,
+        ids: Arc<AtomicU64>,
+        events: SyncSender<Event>,
+        stopping: Arc<AtomicBool>,
+        origins: Vec<String>,
+        trusted_wss_proxy: Option<IpAddr>,
     ) -> io::Result<Self> {
         if origins.len() > 16
             || origins
@@ -307,7 +338,10 @@ impl Server {
                     ids,
                     events,
                     stopping,
-                    Arc::new(origins),
+                    Arc::new(UpgradePolicy {
+                        origins,
+                        trusted_wss_proxy,
+                    }),
                     thread_counters,
                 )
             })?;
@@ -345,7 +379,7 @@ fn accept_loop(
     ids: Arc<AtomicU64>,
     events: SyncSender<Event>,
     stopping: Arc<AtomicBool>,
-    origins: Arc<Vec<String>>,
+    origins: Arc<UpgradePolicy>,
     counters: Arc<HandshakeCounters>,
 ) {
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
@@ -456,12 +490,12 @@ fn serve(
     ids: Arc<AtomicU64>,
     events: SyncSender<Event>,
     stopping: Arc<AtomicBool>,
-    listener: (Arc<Vec<String>>, Arc<HandshakeCounters>),
+    listener: (Arc<UpgradePolicy>, Arc<HandshakeCounters>),
 ) {
     let (origins, counters) = listener;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let secure = tls.is_some();
+    let mut secure = tls.is_some();
     let io: Box<dyn Io> = match tls {
         Some(tls) => match rustls::ServerConnection::new(tls) {
             Ok(conn) => Box::new(rustls::StreamOwned::new(conn, stream)),
@@ -480,7 +514,8 @@ fn serve(
     let result = accept_hdr_with_config(
         bounded_io,
         |req: &Request, response: Response| {
-            let result = handshake(req, response, &origins);
+            let result = handshake(req, response, &origins.origins);
+            secure |= origins.forwarded_tls(peer.ip(), req);
             rejected.set(result.is_err());
             result
         },
@@ -656,6 +691,34 @@ mod tests {
     use tungstenite::{client, client::IntoClientRequest, http::HeaderValue};
 
     const REQUEST: &str = "OPTIONS sip:test@example.invalid SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK1\r\nFrom: <sip:a@example.invalid>;tag=1\r\nTo: <sip:b@example.invalid>\r\nCall-ID: one\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n";
+    #[test]
+    fn forwarded_tls_requires_the_pinned_peer_and_one_secure_scheme() {
+        let peer = "10.77.6.2".parse().unwrap();
+        let mut policy = UpgradePolicy {
+            origins: vec![],
+            trusted_wss_proxy: Some(peer),
+        };
+        let mut req = Request::default();
+        assert!(!policy.forwarded_tls(peer, &req));
+        req.headers_mut()
+            .insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        assert!(policy.forwarded_tls(peer, &req));
+        // Traefik sends the WebSocket scheme for an upgraded request.
+        req.headers_mut()
+            .insert("x-forwarded-proto", HeaderValue::from_static("wss"));
+        assert!(policy.forwarded_tls(peer, &req));
+        assert!(!policy.forwarded_tls("10.77.6.3".parse().unwrap(), &req));
+        policy.trusted_wss_proxy = None;
+        assert!(!policy.forwarded_tls(peer, &req));
+        policy.trusted_wss_proxy = Some(peer);
+        req.headers_mut()
+            .append("x-forwarded-proto", HeaderValue::from_static("http"));
+        assert!(!policy.forwarded_tls(peer, &req));
+        req.headers_mut()
+            .insert("x-forwarded-proto", HeaderValue::from_static("http"));
+        assert!(!policy.forwarded_tls(peer, &req));
+    }
+
     #[test]
     fn browser_origins_require_explicit_exact_allowlist() {
         let request = Request::builder()
