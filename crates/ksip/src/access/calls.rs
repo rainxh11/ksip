@@ -272,7 +272,7 @@ impl Owner {
             || config.max_flows == 0
             || config.max_flows > 4096
             || config.max_transactions_per_flow == 0
-            || config.max_transactions_per_flow > 128
+            || config.max_transactions_per_flow > 256
         {
             return Err(Error::Invalid);
         }
@@ -1694,6 +1694,7 @@ mod tests {
             credential_snapshot: "secrets.json".into(),
             credential_max_age_seconds: 60,
             pending_capacity: 8,
+            max_transactions_per_flow: 64,
             registration_timeout_ms: 1000,
             accounts: vec![AccessAccount {
                 sip_user: "alice".into(),

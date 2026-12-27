@@ -98,6 +98,7 @@ fn fixture(requests: usize) -> Fixture {
         credential_snapshot: "secrets.json".into(),
         credential_max_age_seconds: 300,
         pending_capacity: 8,
+        max_transactions_per_flow: 64,
         registration_timeout_ms: 32000,
         accounts: vec![AccessAccount {
             sip_user: "m-alice".into(),

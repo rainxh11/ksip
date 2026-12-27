@@ -479,7 +479,7 @@ impl CallPath {
             upstream_realm: profile.upstream_realm.clone(),
             authorized_users: profile.dial_users.clone(),
             max_flows: MAX_PROOFS,
-            max_transactions_per_flow: 64,
+            max_transactions_per_flow: profile.max_transactions_per_flow,
         };
         let initial_generation = initialization.generation;
         let worker = policy::PolicyWorker::new(policy::Config {

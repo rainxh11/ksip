@@ -495,6 +495,7 @@ mod tests {
             credential_snapshot: "snapshot.json".into(),
             credential_max_age_seconds: 60,
             pending_capacity: 8,
+            max_transactions_per_flow: 64,
             registration_timeout_ms: 1000,
             accounts: ["alice", "m-alice"]
                 .iter()

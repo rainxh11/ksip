@@ -587,6 +587,7 @@ mod tests {
             credential_snapshot: "auth.json".into(),
             credential_max_age_seconds: 60,
             pending_capacity: 8,
+            max_transactions_per_flow: 64,
             registration_timeout_ms: 3000,
             accounts: vec![
                 AccessAccount {

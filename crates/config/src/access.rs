@@ -8,6 +8,10 @@ use std::{
     path::{Component, Path},
 };
 
+fn default_transactions_per_flow() -> usize {
+    64
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessConfig {
@@ -30,6 +34,9 @@ pub struct AccessConfig {
     pub credential_snapshot: String,
     pub credential_max_age_seconds: u64,
     pub pending_capacity: usize,
+    /// Active and retained transactions sharing one authenticated WS flow.
+    #[serde(default = "default_transactions_per_flow")]
+    pub max_transactions_per_flow: usize,
     pub registration_timeout_ms: u64,
     pub accounts: Vec<AccessAccount>,
     pub introspection: IntrospectionConfig,
@@ -169,6 +176,7 @@ impl AccessConfig {
             || wss.is_some_and(|a| a.port() == 0)
             || self.advertised != udp
             || !(1..=256).contains(&self.pending_capacity)
+            || !(1..=256).contains(&self.max_transactions_per_flow)
             || !(1_000..=32_000).contains(&self.registration_timeout_ms)
             || !(1..=300).contains(&self.credential_max_age_seconds)
             || !sibling_file(&self.credential_snapshot)
@@ -384,6 +392,15 @@ trusted_isolated_network = true
     fn accepts_scoped_synthetic_profile() {
         assert!(check(GOOD).is_ok());
     }
+    #[test]
+    fn transaction_budget_is_bounded_per_flow() {
+        assert_eq!(parse(GOOD).max_transactions_per_flow, 64);
+        for (size, allowed) in [(0, false), (1, true), (256, true), (257, false)] {
+            let text = format!("max_transactions_per_flow = {size}\n{GOOD}");
+            assert_eq!(check(&text).is_ok(), allowed);
+        }
+    }
+
     #[test]
     fn feature_events_are_opt_in_host_only_and_endpoints_cannot_overlap() {
         assert!(parse(GOOD).feature_events.is_none());
