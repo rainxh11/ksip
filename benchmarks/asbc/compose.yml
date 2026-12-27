@@ -1,0 +1,50 @@
+services:
+  proxy:
+    image: ${BENCH_PROXY_IMAGE}
+    command: ${BENCH_COMMAND}
+    volumes:
+      - ./config/${BENCH_TARGET}.conf:${BENCH_CONFIG}:ro
+      - ${BENCH_COMPONENT}:/lab/router.wasm:ro
+    networks:
+      lab: {ipv4_address: 172.30.197.10}
+  upstream:
+    image: andrius/asterisk:20.22.0_debian-trixie-amd64@sha256:f7a56d5fb95f5b3438654e538c975eac4228a58c95bc5195eda0970b01e2106d
+    environment: {ASTERISK_TERMINAL_OPTS: "-n"}
+    volumes:
+      - ./config/pjsip.conf:/etc/asterisk/pjsip.conf:ro
+      - ../../lab/asterisk/extensions.conf:/etc/asterisk/extensions-common.conf:ro
+      - ../../lab/asterisk/extensions-a.conf:/etc/asterisk/extensions.conf:ro
+      - ../../lab/asterisk/rtp.conf:/etc/asterisk/rtp.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'core show uptime' | grep -q 'System uptime'"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks:
+      lab: {ipv4_address: 172.30.197.11}
+  driver:
+    image: ksip:benchmark-driver
+    entrypoint: ["sleep", "infinity"]
+    volumes:
+      - ./scenarios:/scenarios:ro
+    networks:
+      lab: {ipv4_address: 172.30.197.20}
+  untrusted:
+    image: ksip:benchmark-driver
+    entrypoint: ["sleep", "infinity"]
+    volumes:
+      - ./scenarios:/scenarios:ro
+    networks:
+      lab: {ipv4_address: 172.30.197.21}
+  capture:
+    image: ksip:benchmark-driver
+    entrypoint: ["python3", "-u", "/scenarios/capture.py"]
+    cap_add: [NET_RAW]
+    network_mode: service:upstream
+    volumes:
+      - ./scenarios:/scenarios:ro
+networks:
+  lab:
+    internal: true
+    ipam:
+      config: [{subnet: 172.30.197.0/24}]
