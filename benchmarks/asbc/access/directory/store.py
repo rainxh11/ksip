@@ -88,14 +88,17 @@ def check_scope():
     print("PASS PostgreSQL tenant, URI, device and role boundaries")
 
 
-def publish(path):
+def publish(path, second_password=None):
     """A failed refresh must never renew the previous credential lease."""
     password = lookup()
     if password is None:
         return False
+    accounts = [{"username": "m-alice.blue", "password": password}]
+    if second_password:
+        accounts.append({"username": "m-bob.green", "password": second_password})
     staged = path.with_suffix(".next")
     snapshot = {"version": 1, "created_at_unix": int(time.time()),
-                "accounts": [{"username": "m-alice.blue", "password": password}]}
+                "accounts": accounts}
     with os.fdopen(os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as stream:
         json.dump(snapshot, stream)
     staged.replace(path)

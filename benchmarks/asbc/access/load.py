@@ -20,9 +20,9 @@ import access_server_wire as wire
 
 @contextmanager
 def access_server(target, limit, publish=None, max_age=300, *, topology=False, service_token=None,
-                  failover=False, command_token=None):
+                  failover=False, command_token=None, tenant_auth=None, push=None):
     with TemporaryDirectory() as directory, wire.ThreadingHTTPServer(
-        (wire.HOST, 0), wire.Introspection
+        (wire.HOST, 0), tenant_auth or wire.Introspection
     ) as auth:
         base = Path(directory)
         thread = threading.Thread(target=auth.serve_forever, daemon=True)
@@ -37,6 +37,12 @@ def access_server(target, limit, publish=None, max_age=300, *, topology=False, s
             snapshot.chmod(0o600)
         elif not publish(snapshot):
             raise RuntimeError("no current upstream credentials")
+        second = """[[access.accounts]]
+sip_user = "m-bob"
+identity_name = "bob"
+tenant_code = "green"
+upstream_username = "m-bob.green"
+""" if tenant_auth else ""
         config = base / "server.toml"
         config.write_text(f"""[server]
 listen = "127.0.0.1:5060"
@@ -54,6 +60,7 @@ allowed_origins = []
 hide_via_topology = {str(topology).lower()}
 max_transactions_per_flow = {limit}
 dial_users = ["100"]
+{"tenant_dial_users = { blue = ['100'], green = ['100'] }" if tenant_auth else ""}
 ws_advertised = "127.0.0.1:5080"
 advertised = "127.0.0.1:5060"
 upstream = "127.0.0.1:5090"
@@ -68,7 +75,7 @@ sip_user = "m-alice"
 identity_name = "alice"
 tenant_code = "blue"
 upstream_username = "m-alice.blue"
-[access.introspection]
+{second}[access.introspection]
 endpoint = "127.0.0.1:{auth.server_port}"
 path = "/introspect"
 tenant_header = "X-Tenant-Id"
@@ -79,6 +86,18 @@ timeout_ms = 2000
 trusted_isolated_network = true
 """)
         env = dict(os.environ, KSIP_TEST_BASIC=wire.BASIC)
+        if push:
+            port, secret = push
+            env["KSIP_TEST_PUSH"] = secret
+            with config.open("a") as stream:
+                stream.write(f"""[access.push]
+parking_host = "park.invalid"
+journal_path = "{base / 'push.journal'}"
+endpoint = "127.0.0.1:{port}"
+hmac_secret_ref = "env:KSIP_TEST_PUSH"
+timeout_ms = 2000
+trusted_isolated_network = true
+""")
         if service_token:
             env["KSIP_TEST_FEATURE_TOKEN"] = service_token
             with config.open("a") as stream:
@@ -98,6 +117,7 @@ token_ref = "env:KSIP_TEST_COMMAND"
 sip_user = "m-alice"
 tenant_code = "blue"
 """)
+        refresh_at = time.monotonic() + max_age / 3
         server = subprocess.Popen(["/usr/local/bin/ksip", "--config", str(config)],
                                   env=env,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -105,12 +125,18 @@ tenant_code = "blue"
         try:
             deadline = time.monotonic() + 45
             while server.poll() is None and time.monotonic() < deadline:
+                # A cold component can take longer to compile than the lab's
+                # short credential lease. Renew only from a fresh DB read.
+                if publish and time.monotonic() >= refresh_at:
+                    if not publish(snapshot):
+                        raise RuntimeError("directory unavailable during startup")
+                    refresh_at = time.monotonic() + max_age / 3
                 try:
                     ws = wire.Ws(5080)
                     break
                 except ConnectionRefusedError:
                     time.sleep(.05)
-            assert ws, "WS listener unavailable"
+            assert ws, f"WS listener unavailable (server exit {server.poll()})"
             yield ws, server.pid, snapshot
         finally:
             if ws:

@@ -42,6 +42,7 @@ def verify_retry(first, retry, username, nonce):
 
 
 class Introspection(BaseHTTPRequestHandler):
+    tokens = TOKENS
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *_):
@@ -52,7 +53,7 @@ class Introspection(BaseHTTPRequestHandler):
         size = int(self.headers.get("Content-Length", "0"))
         assert 0 < size <= 4096
         form = parse_qs(self.rfile.read(size).decode())
-        identity = TOKENS.get(form.get("token", [""])[0])
+        identity = self.tokens.get(form.get("token", [""])[0])
         name, tenant = (identity[1], identity[2]) if identity else ("", "")
         data = json.dumps({"active": bool(identity), "sub": name, "name": name,
                            "tenant_code": tenant, "exp": int(time.time()) + 300,
@@ -79,12 +80,21 @@ def quiet(ws):
         ws.sock.settimeout(4)
 
 
-def invite(pbx, port, user, client, other):
+def invite(pbx, port, user, client, other, *, topology=False):
     call_id = secrets.token_hex(8) + "@tenant.invalid"
     message = parking.pbx_invite(port, call_id, "z9hG4bK" + secrets.token_hex(8)).replace("m-alice.blue", user)
     pbx.sendto(message.encode(), (sip.HOST, port))
+    finish(pbx, port, user, client, other, call_id, topology=topology)
+
+
+def finish(pbx, port, user, client, other, call_id, *, topology, resumed_ws=False):
     branch = client.recv()
     assert branch.startswith("INVITE ") and sip.fields(branch, "Call-ID") == [call_id]
+    if topology:
+        face = "127.0.0.1:5080;transport=ws" if resumed_ws else "127.0.0.1:5060"
+        assert sip.fields(branch, "Contact") == [f"<sip:{user.split('.')[0]}@{face}>"]
+        assert "127.0.0.1:5090" not in " ".join(sip.fields(branch, "Via") + sip.fields(branch, "v"))
+        assert not sip.fields(branch, "m")
     quiet(other)
     route = sip.fields(branch, "Record-Route")
     assert len(route) == 1

@@ -1,5 +1,6 @@
 param(
     [switch]$Combined,
+    [switch]$Integrated,
     [switch]$CheckTeardownLimit,
     [ValidateRange(1,512)][int]$TransactionsPerFlow = 256,
     [ValidateSet('rust','go','csharp','kamailio')][string[]]$Targets = @('kamailio','rust','go','csharp'),
@@ -8,6 +9,9 @@ param(
     [ValidatePattern('^[A-Za-z0-9_-]+$')][string]$RunId = 'directory'
 )
 $ErrorActionPreference = 'Stop'
+if ($Integrated -and $CheckTeardownLimit) { throw 'The teardown limit check requires the single-tenant profile' }
+if ($Integrated) { $Combined = $true }
+$driver = if ($Integrated) { 'integrated' } else { 'probe' }
 $PSNativeCommandUseErrorActionPreference = $true
 if (!$Targets -or ($Targets | Sort-Object -Unique).Count -ne $Targets.Count) { throw 'Select distinct targets' }
 if ($CheckTeardownLimit -and (!$Combined -or $TransactionsPerFlow -ne 256 -or
@@ -38,11 +42,12 @@ try {
             $spec = @('-v',"${wasm}:/policy.wasm:ro",'ksip:bench-access')
         }
         $mode = [int]$Combined.IsPresent
-        $lines = @(docker @shared @spec -Bu /access/directory/probe.py $target $Calls $Rate $mode $TransactionsPerFlow)
+        $lines = @(docker @shared @spec -Bu "/access/directory/$driver.py" $target $Calls $Rate $mode $TransactionsPerFlow)
         $report = $lines[-1] | ConvertFrom-Json
         $lines | Select-Object -SkipLast 1 | ForEach-Object { Write-Output "$target $_" }
         $report | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$results/$target.json"
-        if ($report.target -ne $target -or $report.combined -ne $Combined.IsPresent) {
+        if ($report.target -ne $target -or $report.combined -ne $Combined.IsPresent -or
+            ($Integrated -and !$report.integrated)) {
             throw 'Invalid trial identity'
         }
         if ($CheckTeardownLimit) {

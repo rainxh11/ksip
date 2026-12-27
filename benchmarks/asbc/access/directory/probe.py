@@ -23,7 +23,7 @@ LEASE = 6
 REALM = "pbx.invalid"
 
 
-def verify_retry(first, retry, nonce, password):
+def verify_retry(first, retry, nonce, password, username="m-alice.blue"):
     # Independent PBX verification of the Digest response on the wire.
     def hashed(text):
         return hashlib.sha256(text.encode()).hexdigest()
@@ -41,11 +41,11 @@ def verify_retry(first, retry, nonce, password):
     parts = parse_http_list(fields)
     auth = parse_keqv_list(parts)
     assert len(parts) == len(auth)
-    assert auth["realm"] == REALM and auth["username"] == "m-alice.blue"
+    assert auth["realm"] == REALM and auth["username"] == username
     assert auth["nonce"] == nonce and auth["algorithm"].upper() == "SHA-256"
     assert auth["qop"] == "auth" and auth["nc"] == "00000001" and auth["cnonce"]
     assert auth["uri"] == first.split()[1] == retry.split()[1]
-    ha1 = hashed(f"m-alice.blue:{REALM}:{password}")
+    ha1 = hashed(f"{username}:{REALM}:{password}")
     ha2 = hashed("REGISTER:" + auth["uri"])
     expected = hashed(f"{ha1}:{nonce}:00000001:{auth['cnonce']}:auth:{ha2}")
     assert hmac.compare_digest(expected, auth["response"]), "PBX rejected Digest response"
@@ -231,7 +231,7 @@ def management_exchange(ws, token):
 
 
 @contextmanager
-def refresh_while_routing(path):
+def refresh_while_routing(path, publish=store.publish):
     # A confirmed registration still needs a current upstream credential.
     if not path:
         yield
@@ -242,12 +242,12 @@ def refresh_while_routing(path):
     def refresh():
         try:
             while not stop.wait(LEASE / 3):
-                if not store.publish(path):
+                if not publish(path):
                     raise RuntimeError("credential no longer available")
         except Exception as error:
             failures.append(error)
 
-    assert store.publish(path)
+    assert publish(path)
     worker = threading.Thread(target=refresh, daemon=True)
     worker.start()
     try:

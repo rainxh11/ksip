@@ -10,6 +10,53 @@ Use a fresh run ID. To select a subset, append `-Targets rust,go`. Results go to
 `benchmarks/asbc/results/directory/<RunId>/`. Each target runs alone. A failed
 call count stops the suite and leaves the failed trial's JSON for diagnosis.
 
+## Two tenants and offline wake
+
+Use this profile to check whether a call survives a disconnect while another
+tenant stays registered on the same router. It also measures calls on the
+replacement connection after a successful wake.
+
+```powershell
+$driver = './benchmarks/asbc/access/directory/run.ps1'
+& $driver -Integrated -RunId tenants1 -Calls 100 -Rate 10 -TransactionsPerFlow 512 -Targets csharp,go,rust,kamailio
+& $driver -Integrated -RunId tenants2 -Calls 100 -Rate 10 -TransactionsPerFlow 512
+```
+
+| Step | Required result |
+| --- | --- |
+| Register two WebSocket clients | Swapped tokens get 403. Each correct identity answers its own SHA-256 Digest challenge. |
+| Call both tenants | Both dialogs complete. Mixing the user and tenant sends no INVITE or wake to either device. |
+| Disconnect the first client | Its registration lookup returns 412 even while the other tenant is online. |
+| Cancel the first offline call | The PBX receives 200 for CANCEL and 487 for INVITE. A late authenticated registration cannot resume it. |
+| Repeat without cancellation | A new confirmed registration receives the original call. The second tenant receives no branch. Duplicate INVITEs produce one wake per call in the SQLite journal. |
+| Use the replacement | Management, notifier failure and recovery, SDP, denied destinations and SIPp run against the same process and policy. |
+
+The first account uses the scoped PostgreSQL reader. The second uses an
+independent, random credential so the reader's grant stays narrow. Only the
+first account is a push and command target. The signed KSIP gateway uses the
+SIP domain as its tenant and the qualified address as the recipient. The
+reference has one synthetic device and a five-second registration recheck.
+Its local wake token and KSIP's signed callback use different wire formats.
+The receiver commits to temporary SQLite storage before replying. No mobile
+provider is contacted. The [delivery test](../delivery/README.md) also
+replays HTTP submissions.
+
+Only the final SIPp window contributes to throughput and PSS. To check
+audio on both registrations, run the
+[shared trunk trial](../../media/bridge/README.md#two-tenants-on-one-trunk).
+
+### Higher load
+
+At 30 calls/s with 512 transaction slots, Kamailio, Rust and Go each
+completed 210 calls. The C# listener did not open during that sweep.
+The harness now renews the short lease during startup using fresh
+PostgreSQL reads. The cause of the startup failure was not confirmed.
+On a separate attempt C# admitted and completed 73 of 210 calls, with
+137 failures and a 2,100 ms setup p95. The run stopped on that failure.
+These attempts do not form a matched set. The
+[single-tenant results](../README.md#kamailio-and-the-three-sdks-after-migration)
+use a different profile.
+
 ## Trust and lifetime
 
 A disposable PostgreSQL 17.7 instance listens only on a Unix socket. The
@@ -33,7 +80,7 @@ credentials on startup and each change. Data and credentials live in tmpfs.
 
 KSIP consumes mode-0600 snapshots published by the driver. The six-second
 lease limits stale use. Disabling an account stops publication and the test
-waits for expiry. During load the driver renews every two seconds. The
+waits for expiry. During startup and load the driver renews every two seconds. The
 [Kamailio helper](../kamailio/README.md) queries the reader at challenge
 time. Guests have no database credentials. This checks fresh REGISTERs with
 distinct Call-IDs. It does not measure immediate revocation, same-Call-ID

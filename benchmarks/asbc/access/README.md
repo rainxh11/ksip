@@ -10,6 +10,8 @@ UDP load and the 10,000 calls/s overload test see the
 
 For calls after a password change, account suspension and recovery, use the
 [PostgreSQL and Digest trial](directory/README.md).
+To keep a second tenant online through cancellation, wake and notifier
+failover, run the [integrated profile](directory/README.md#two-tenants-and-offline-wake).
 
 ## Build
 
