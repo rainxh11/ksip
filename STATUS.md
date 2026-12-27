@@ -1,5 +1,37 @@
 # KSIP implementation and acceptance
 
+## 2026-12-27 · SIP.js access interoperability
+
+Owner: Codex integration with Rust guest, browser, tenant and console workers.
+The following percentages count only the three listed browser scenarios.
+Each has a reviewed implementation and a passing real browser run.
+
+| Scenario | Source | Acceptance |
+|---|---:|---:|
+| WSS registration, call, two-way audio, mute and teardown | 100% | 100% |
+| Blind REFER, completion and transferred audio | 100% | 100% |
+| Hold, consultation, attended REFER with Replaces and transferred audio | 100% | 100% |
+| Total (3 scenarios) | 100% | 100% |
+
+Linux Docker with Forge 0.2.2, both commands exited 0, 382 passed and 9 ignored.
+
+- `forge test --offline --locked -p ksip-config -p ksip-ws-edge -p ksip --features browser-edge --lib --bins`
+- `forge test --offline --locked -p ksip --features browser-edge --test ws_upstream --test console`
+
+The private Build.ps1 compiled the Rust SDK guest for loopback and deployment
+with 3 policy tests per build and component validation (exit 0). The release
+binary passed 23 access_server_wire.py scenarios and 6 live/late fork
+scenarios with the loopback guest. On the managed VPS, Verify.ps1 received
+three REGISTER 200 responses. Browser.ps1 ran the Linux Docker access phase
+from lab/browser/app/ACCESS.md using SIP.js 0.21.2, with 3/3 passing (exit 0).
+Readiness passed for 23 services, 4 jobs and 8 HTTP endpoints. Local cleanup
+inspection recovered 0 bytes.
+
+The browser suite used synthetic users from one tenant. Separate gates remain
+for the second tenant, physical phones and push delivery, presence and feature
+events, dispatcher failover, DMQ and full migration. The independent browser
+lab does not exercise the Saylo web application.
+
 ## Production migration
 
 **Production cutover is open.** The earlier 100% was the score for 32
