@@ -20,6 +20,7 @@ ksip-plan
 artifacts
 **/artifacts
 benchmarks/asbc/results
+benchmarks/asbc/access/kamailio/.packages
 benchmarks/asbc/profiling/output
 sdks/*/gen
 sdks/csharp/**/obj
