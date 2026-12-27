@@ -23,6 +23,14 @@ Its HEP modules exist but its default module config disables them; this lab
 requires `res_hep` and `res_hep_pjsip`, capture ID 2001. SIPp 3.7.3 is built
 from the existing pinned `lab/prack-sipp/Dockerfile`. RTCP is not tested.
 
+`sh lab/homer/run.sh` runs a fresh-volume automated proxy control, including
+invalid login and both-exporter and KSIP-only SIPp calls with search assertions.
+It builds the SIPp container, downloads DuckDB extensions during bootstrap and
+tears down its disposable project. It requires the pinned HOMER image, the
+local Asterisk and `ksip:homer-lab` images, the proxy component and an unused
+lab subnet. Tests run in Linux containers. The runner does not run every manual
+check documented below. Do not run it concurrently with another copy of this lab.
+
 ## Manual control run
 
 Run from the repository root with Docker Compose. Use a fresh disposable project
@@ -65,7 +73,7 @@ it does not validate checksums or other link types.
 
 After recording sanitized results, remove only this disposable project and its
 volumes: `docker compose -p ksip-homer-qualification -f lab/homer/compose.yml
-down --volumes --remove-orphans`. Do not use that command against another
+--profile ksip --profile test down --volumes --remove-orphans`. Do not use that command against another
 project or data volume.
 
 ## KSIP proxy path
@@ -148,7 +156,7 @@ new fixture; 11.0.393 read that new fixture after rollback. The lake was
 originally initialized by 11.0.394. This is not a full migration test or proof
 of safe rollback for other tables, versions or production datasets.
 
-Missing: an automated end-to-end runner; REGISTER/auth and negative scenarios;
+Missing: automation of the remaining checks; REGISTER/auth and negative scenarios;
 browser ladder; scheduled retention, physical erasure, comprehensive upgrade and rollback, load and security tests; RTCP; and
 the remaining H0/H1/H3 gates. The Asterisk image is a prerequisite, not built by
 this Compose file. Do not interpret this control as a production readiness claim.
