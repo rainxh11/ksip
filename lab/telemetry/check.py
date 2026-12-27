@@ -100,7 +100,7 @@ def config(port, transport="tcp", extra=""):
 
 
 @contextlib.contextmanager
-def server(directory):
+def server(directory, *, require_revocation=True):
     path = Path(directory) / "observer.toml"
     def write(settings):
         path.write_text('metrics="127.0.0.1:19400"\n' + settings)
@@ -124,6 +124,7 @@ def server(directory):
                     break
                 except OSError:
                     time.sleep(.03)
+            reload.pid = proc.pid
             yield reload
         finally:
             start = time.monotonic()
@@ -141,7 +142,9 @@ def server(directory):
             stopped = re.search(rb"observation stopped admitted=(\d+) settled=(\d+) retained=(\d+) revoked=(\d+)", data)
             assert stopped, "shutdown accounting unavailable"
             admitted, settled, retained, revoked = map(int, stopped.groups())
-            assert admitted == settled and retained == 0 and revoked > 0
+            assert admitted == settled and retained == 0
+            if require_revocation:
+                assert revoked > 0
 
 
 def probe(client):

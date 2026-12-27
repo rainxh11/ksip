@@ -63,8 +63,24 @@ docker run --rm --network none -v "${PWD}:/workspace:ro" -v ksip-cache:/cache:ro
 
 - [Live and late fork observations](FORKS.md)
 - [Serial 503 failover](../observe-failover/README.md)
+- [RTPengine SDP rewrites](../observe-media/README.md)
 - [Cluster ownership and isolated deployments](../observe-cluster/README.md)
 - [SIPp capture load](../observe-load/README.md)
 
 A local receiver proves what left KSIP. Only authenticated search or
 independent retrieval from a real backend demonstrates stored results.
+
+## Repeated collector loss
+
+```powershell
+docker run --rm --network none -v "${PWD}:/workspace:ro" -v ksip-cache:/cache:ro ksip-dev:0.2.2 sh -ec 'cp /cache/forge-target/debug/ksip /tmp/ksip; timeout 700 python3 -Bu lab/telemetry/soak.py /tmp/ksip'
+```
+
+On 2026-12-27 the 600-second run exited 0. Sixty cycles restarted the
+receiver, switched to a refused address and disabled capture. All 3,000
+OPTIONS received the same response, with 3,000 frames decoded and 3,000
+accounted unavailable. All 180 reloads completed. At each cycle boundary
+the server returned to two threads, five open descriptors and zero reserved
+slots. Resident pages started at 3,672, peaked at 4,255 and ended at 4,014.
+The test covers exporter lifecycle at low rates. The separate deferred
+churn and SIPp suites exercise native generation retirement and call load.
