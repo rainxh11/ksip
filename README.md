@@ -204,6 +204,7 @@ The [load report](lab/observe-load/REPORT.md) covers overhead and overload behav
 | Decide which module responsibilities belong in the host | [Common module map](documentations/module-map.md) |
 | Measure memory and SIP throughput for the same isolated call path | [Kamailio and KSIP benchmarks](benchmarks/asbc/README.md) |
 | Test inbound calls to a registered WebSocket endpoint | [Access routing, push and fork tests](benchmarks/asbc/access/README.md) |
+| Configure a mobile client and its gateway | [Push headers and upgrade notes](docs/adr/push-header-namespace.md) |
 | Exercise presence, busy lamps and upstream recovery | [Desk phones](benchmarks/asbc/desk/README.md) and [two Asterisk targets](benchmarks/asbc/dispatch/README.md) |
 | Explore sustained call rates and bottlenecks | [Capacity results](benchmarks/asbc/capacity/README.md) and [profiling](benchmarks/asbc/profiling/README.md) |
 | Configure external I/O and verify its limits | [Service policy](docs/external-services.md) and [tested capabilities](lab/external-services/ACCEPTANCE.md) |

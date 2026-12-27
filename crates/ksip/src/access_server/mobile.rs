@@ -171,7 +171,7 @@ impl Mobile {
             && (parsed.binding.is_some()
                 || parsed.wake.is_some()
                 || message
-                    .header_values("x-saylo-push-revoke")
+                    .header_values(&push::headers::configured().ok_or(Error::Invalid)?.revoke)
                     .next()
                     .is_some())
         {
@@ -879,7 +879,7 @@ mod tests {
         let raw = request(
             "m-alice",
             MOBILE_CONTACT,
-            &format!("X-Saylo-Push-Wake: {wake}\r\n"),
+            &format!("X-Ksip-Push-Wake: {wake}\r\n"),
         );
         let prepared = mobile.prepare(&raw, false, 1000).unwrap();
         assert!(prepared.has_wake());
@@ -964,7 +964,7 @@ mod tests {
         let raw = request(
             "m-alice",
             MOBILE_CONTACT,
-            &format!("X-Saylo-Push-Wake: {}\r\n", "a".repeat(64)),
+            &format!("X-Ksip-Push-Wake: {}\r\n", "a".repeat(64)),
         );
         let prepared = mobile.prepare(&raw, false, 1000).unwrap();
         mobile.begin(1, flow, prepared.ticket, 1000).unwrap();
@@ -1048,7 +1048,7 @@ mod tests {
                 &request(
                     "m-alice",
                     contact,
-                    &format!("X-Saylo-Push-Wake: {}\r\n", "a".repeat(64)),
+                    &format!("X-Ksip-Push-Wake: {}\r\n", "a".repeat(64)),
                 ),
                 false,
                 1000,

@@ -53,7 +53,7 @@ fn stripped(name: &str) -> bool {
             | "proxy-authenticate"
             | "x-authorization-jwt"
             | "x-environment"
-    ) || lower.starts_with("x-saylo-")
+    ) || crate::push::headers::private(&lower)
 }
 fn name_addr_uri(value: &str) -> Result<&str, Error> {
     let begin = value.find('<').ok_or(Error::Invalid)?;

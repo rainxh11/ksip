@@ -287,7 +287,7 @@ pub(super) fn sanitize_for(message: &Message, browser: Option<(&str, &str)>) -> 
                 | "b"
                 | "p-asserted-identity"
                 | "p-preferred-identity"
-        ) || lower.starts_with("x-saylo-")
+        ) || crate::push::headers::private(&lower)
         {
             continue;
         }

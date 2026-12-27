@@ -29,7 +29,7 @@ def register_other(ws, pbx, seq, *, device=DEVICE_B, contact=CONTACT_B,
         assert preferences in base.fields(request, "Contact")[0]
     if decline:
         assert wake
-        request = request.replace("Content-Length: 0\r\n", "X-Saylo-Push-Decline: 1\r\nContent-Length: 0\r\n")
+        request = request.replace("Content-Length: 0\r\n", "X-Ksip-Push-Decline: 1\r\nContent-Length: 0\r\n")
     request = request.replace(gate.PUSH_TOKEN, gate.PUSH_TOKEN + "-" + device)
     assert contact in base.fields(request, "Contact")[0]
     assert device in base.fields(request, "Contact")[0]
@@ -43,7 +43,7 @@ def register_other(ws, pbx, seq, *, device=DEVICE_B, contact=CONTACT_B,
     retry = raw.decode()
     assert retry_peer == peer and retry.startswith("REGISTER ")
     for packet in (first, retry):
-        assert "x-saylo-push-" not in packet.lower() and gate.PUSH_TOKEN not in packet
+        assert "x-ksip-push-" not in packet.lower() and gate.PUSH_TOKEN not in packet
         for value in base.fields(packet, "Contact"):
             assert ";q=" not in value.lower() and ";methods=" not in value.lower()
     authorization = base.fields(retry, "Authorization")

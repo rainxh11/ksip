@@ -421,8 +421,8 @@ mod tests {
         let path = parts.next().unwrap();
         let signed = format!(
             "{}\n{}\n{method}\n{path}\n{}",
-            field("X-Saylo-Timestamp: "),
-            field("X-Saylo-Nonce: "),
+            field("X-Ksip-Timestamp: "),
+            field("X-Ksip-Nonce: "),
             std::str::from_utf8(&buf[end + 4..]).unwrap()
         );
         let tag = ring::hmac::sign(
@@ -430,7 +430,7 @@ mod tests {
             signed.as_bytes(),
         );
         let expected: String = tag.as_ref().iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(field("X-Saylo-Signature: "), expected);
+        assert_eq!(field("X-Ksip-Signature: "), expected);
         (
             line.to_owned(),
             serde_json::from_slice(&buf[end + 4..]).unwrap(),

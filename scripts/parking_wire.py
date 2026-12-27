@@ -16,6 +16,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import access_server_wire as fixture
 
+PUSH_PREFIX = "X-" + os.environ.get("KSIP_TEST_PUSH_NAMESPACE", "Ksip") + "-"
+
 HOST = fixture.HOST
 TOKEN = fixture.TOKEN
 PASSWORD = fixture.PASSWORD
@@ -47,9 +49,9 @@ class Gateway(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", "0"))
             assert 0 < size <= 4096
             raw = self.rfile.read(size)
-            timestamp = self.headers["X-Saylo-Timestamp"]
-            nonce = self.headers["X-Saylo-Nonce"]
-            signature = self.headers["X-Saylo-Signature"]
+            timestamp = self.headers[PUSH_PREFIX + "Timestamp"]
+            nonce = self.headers[PUSH_PREFIX + "Nonce"]
+            signature = self.headers[PUSH_PREFIX + "Signature"]
             signed = f"{timestamp}\n{nonce}\n{self.command}\n{self.path}\n".encode() + raw
             assert hmac.compare_digest(hmac.new(PUSH_SECRET.encode(), signed, hashlib.sha256).hexdigest(), signature)
             payload = json.loads(raw)
@@ -119,7 +121,7 @@ def mobile_register(seq, *, wake=None, full=False, call_id=None, device=DEVICE):
     contact += f'>;+sip.instance="<urn:uuid:{device}>";expires=60\r\n'
     request = request.replace("Contact: <sip:m-alice@browser.invalid;transport=ws>;expires=60\r\n", contact)
     if wake:
-        request = request.replace("Content-Length: 0\r\n", f"X-Saylo-Push-Wake: {wake}\r\nContent-Length: 0\r\n")
+        request = request.replace("Content-Length: 0\r\n", f"{PUSH_PREFIX}Push-Wake: {wake}\r\nContent-Length: 0\r\n")
     return request
 
 
@@ -129,7 +131,7 @@ def register(ws, pbx, seq, *, wake=None, full=False, before_ok=None, device=DEVI
     first, peer = pbx.recvfrom(65535)
     first = first.decode()
     assert first.startswith("REGISTER ")
-    assert TOKEN not in first and PUSH_TOKEN not in first and not fixture.fields(first, "X-Saylo-Push-Wake")
+    assert TOKEN not in first and PUSH_TOKEN not in first and not fixture.fields(first, PUSH_PREFIX + "Push-Wake")
     pbx.sendto(fixture.pbx_reply(first, 401, 'WWW-Authenticate: Digest realm="pbx.invalid", nonce="synthetic-nonce", algorithm=SHA-256, qop="auth"\r\n'), peer)
     retry, second = pbx.recvfrom(65535)
     retry = retry.decode()

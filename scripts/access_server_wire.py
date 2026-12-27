@@ -157,11 +157,11 @@ class PushGateway(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", "0"))
             assert 0 < size <= 4096
             raw = self.rfile.read(size)
-            timestamp = self.headers["X-Saylo-Timestamp"]
-            nonce = self.headers["X-Saylo-Nonce"]
+            timestamp = self.headers["X-Ksip-Timestamp"]
+            nonce = self.headers["X-Ksip-Nonce"]
             signed = f"{timestamp}\n{nonce}\n{self.command}\n{self.path}\n".encode() + raw
             expected = hmac.new(PUSH_SECRET.encode(), signed, hashlib.sha256).hexdigest()
-            assert hmac.compare_digest(expected, self.headers["X-Saylo-Signature"])
+            assert hmac.compare_digest(expected, self.headers["X-Ksip-Signature"])
             assert self.path in ("/internal/v1/push-bindings", "/internal/v1/push-bindings/refresh", "/internal/v1/push-bindings/remove")
             assert b"park.invalid" not in raw, "static contact reached the push gateway"
             payload = json.loads(raw)

@@ -52,14 +52,7 @@ pub fn prepare(message: &Message) -> Result<Prepared, Error> {
     };
     let mut bytes = format!("{method} {uri} SIP/2.0\r\n").into_bytes();
     for (name, value) in message.headers() {
-        if [
-            "x-saylo-push-wake",
-            "x-saylo-push-decline",
-            "x-saylo-push-revoke",
-        ]
-        .iter()
-        .any(|n| name.eq_ignore_ascii_case(n))
-        {
+        if super::headers::control(name) {
             continue;
         }
         let value = if name.eq_ignore_ascii_case("contact") || name.eq_ignore_ascii_case("m") {
@@ -408,7 +401,7 @@ mod tests {
     };
     static NEXT: AtomicU64 = AtomicU64::new(1);
     fn message() -> Message {
-        let text = "REGISTER sip:example.test SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK-test\r\nFrom: <sip:a@example.test>;tag=a\r\nTo: <sip:a@example.test>\r\nCall-ID: test\r\nCSeq: 1 REGISTER\r\nContact: <sip:a@client.invalid;transport=ws;pn-provider=fcm;pn-prid=synthetic-token;pn-param=project>;+sip.instance=\"<urn:uuid:device>\";expires=120\r\nX-Saylo-Push-Wake: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nX-authorization-jwt: synthetic-jwt\r\nContent-Length: 0\r\n\r\n";
+        let text = "REGISTER sip:example.test SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK-test\r\nFrom: <sip:a@example.test>;tag=a\r\nTo: <sip:a@example.test>\r\nCall-ID: test\r\nCSeq: 1 REGISTER\r\nContact: <sip:a@client.invalid;transport=ws;pn-provider=fcm;pn-prid=synthetic-token;pn-param=project>;+sip.instance=\"<urn:uuid:device>\";expires=120\r\nX-Ksip-Push-Wake: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nX-authorization-jwt: synthetic-jwt\r\nContent-Length: 0\r\n\r\n";
         Message::parse_datagram(text.as_bytes(), &ParseLimits::default()).unwrap()
     }
     fn directory() -> std::path::PathBuf {
@@ -437,7 +430,7 @@ mod tests {
         let text = String::from_utf8(prepared.message.serialize()).unwrap();
         assert!(!text.contains("synthetic-token"));
         assert!(!text.contains("pn-prid"));
-        assert!(!text.contains("X-Saylo-Push-Wake"));
+        assert!(!text.contains("X-Ksip-Push-Wake"));
         assert!(prepared.wake.is_some());
         let dir = directory();
         let path = dir.join("effects");

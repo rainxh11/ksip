@@ -135,7 +135,7 @@ pub fn initial(
                     | "authorization"
                     | "proxy-authorization"
                     | "x-correlation-id"
-            ) || lower.starts_with("x-saylo-")
+            ) || crate::push::headers::private(&lower)
             {
                 continue;
             }

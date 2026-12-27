@@ -22,6 +22,22 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 
 ### Evidence and limits
 
+- Integration · [Mobile header migration](docs/adr/push-header-namespace.md).
+  The public default is now `X-Ksip-`. Existing deployments must set the
+  namespace before upgrading. The current tracked tree passed the private
+  identifier check. Linux Docker Forge 0.2.2 `fmt --all -- --check`,
+  `clippy --offline --locked --workspace --all-targets --all-features -- -D warnings`
+  and `test --offline --locked --workspace --all-features` exited 0 with
+  958 passed and 20 ignored. Browser `tsc --noEmit` and the relative link
+  check (351 links, 31 documents) passed. After `access/build.ps1 -OnlyHost`,
+  the custom namespace passed 13 parking cases. At defaults, `access/run.ps1
+  -Target <sdk> -FunctionalOnly` passed 69 cases per SDK. The four-router
+  `directory/run.ps1 -Combined -TransactionsPerFlow 512 -Calls 200 -Rate 20
+  -RunId publicHeaders` exited 0 with 800 calls and 2,400 requests. The
+  browser-edge and dns-pin Forge build, telemetry check and correlation
+  runner exited 0 with 27 PASS lines including 44 messages, six HOMER
+  searches and six Grafana series. The 06:31 UTC cleanup reclaimed 0 bytes.
+
 - Media integration · [Four-target PCMU run](benchmarks/asbc/media/README.md).
   In Linux Docker, `media/run.ps1 -Targets kamailio,csharp,rust,go` exited
   0 with 28 checks. The four SIPp answer runs, four PCMU echo dialogs,

@@ -199,7 +199,7 @@ fn sanitize_register(request: &Message, parsed: &push::contact::Parsed) -> Resul
             || name.eq_ignore_ascii_case("x-environment")
             || name.eq_ignore_ascii_case("authorization")
             || name.eq_ignore_ascii_case("proxy-authorization")
-            || name.to_ascii_lowercase().starts_with("x-saylo-")
+            || crate::push::headers::private(&name.to_ascii_lowercase())
         {
             continue;
         } else {
@@ -1757,7 +1757,7 @@ mod tests {
         let contact = "<sip:alice@client.invalid;transport=ws;pn-provider=fcm;pn-prid=private-token;pn-param=private-project>;+sip.instance=\"<urn:uuid:private-device>\";reg-id=1;expires=60";
         let raw = String::from_utf8(initial.request.serialize()).unwrap()
             .replace("<sip:alice@client.invalid;transport=ws>;expires=60", contact)
-            .replace("Content-Length: 0", "X-authorization-jwt: private-jwt\r\nX-Saylo-Push-Wake: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nContent-Length: 0");
+            .replace("Content-Length: 0", "X-authorization-jwt: private-jwt\r\nX-Ksip-Push-Wake: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\nContent-Length: 0");
         initial.request = Message::parse_datagram(raw.as_bytes(), &ParseLimits::default()).unwrap();
         let id = owner
             .begin(1, initial, "private-jwt".into(), |_, _, _, _, _| Ok(()))
@@ -1768,7 +1768,7 @@ mod tests {
             "private-project",
             "private-device",
             "private-jwt",
-            "X-Saylo-Push-Wake",
+            "X-Ksip-Push-Wake",
             "+sip.instance",
             "reg-id",
         ] {
@@ -1838,7 +1838,7 @@ mod tests {
         let provisional = response(
             &sent,
             100,
-            "WWW-Authenticate: Digest realm=\"private-realm\", nonce=\"private-nonce\"\r\nX-Saylo-Secret: private-marker\r\nContact: <sip:other@host;pn-prid=private-token>\r\n",
+            "WWW-Authenticate: Digest realm=\"private-realm\", nonce=\"private-nonce\"\r\nX-Ksip-Secret: private-marker\r\nContact: <sip:other@host;pn-prid=private-token>\r\n",
         );
         let peer = "127.0.0.1:5060".parse().unwrap();
         let ctx = Context {

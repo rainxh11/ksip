@@ -2,6 +2,7 @@
 //! the transaction owner has committed the corresponding effect. This client
 //! provides process-local duplicate suppression, not durable exactly-once delivery.
 pub mod contact;
+pub mod headers;
 pub mod journal;
 pub mod publication;
 pub mod worker;
@@ -45,7 +46,7 @@ pub struct GatewayAuth {
 }
 impl GatewayAuth {
     pub fn new(secret: &[u8]) -> Result<Self, PushError> {
-        if secret.len() < 32 || secret.len() > 4096 {
+        if secret.len() < 32 || secret.len() > 4096 || headers::configured().is_none() {
             return Err(PushError::Invalid);
         }
         Ok(Self {
@@ -78,10 +79,11 @@ impl Authenticator for GatewayAuth {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
+        let names = headers::configured().ok_or(AuthenticationError)?;
         Ok(vec![
-            ("X-Saylo-Timestamp".into(), timestamp),
-            ("X-Saylo-Nonce".into(), nonce),
-            ("X-Saylo-Signature".into(), signature),
+            (names.timestamp.clone(), timestamp),
+            (names.nonce.clone(), nonce),
+            (names.signature.clone(), signature),
         ])
     }
 }
@@ -517,9 +519,9 @@ mod tests {
                     .find_map(|line| line.strip_prefix(name))
                     .unwrap()
             };
-            let timestamp = header("X-Saylo-Timestamp: ");
-            let nonce = header("X-Saylo-Nonce: ");
-            let signature = header("X-Saylo-Signature: ");
+            let timestamp = header("X-Ksip-Timestamp: ");
+            let nonce = header("X-Ksip-Nonce: ");
+            let signature = header("X-Ksip-Signature: ");
             let mut signed =
                 format!("{timestamp}\n{nonce}\nPOST\n/internal/v1/call-events\n").into_bytes();
             signed.extend_from_slice(&bytes[end + 4..]);

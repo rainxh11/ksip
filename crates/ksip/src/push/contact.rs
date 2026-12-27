@@ -121,9 +121,16 @@ pub fn parse(message: &Message) -> Result<Parsed, Error> {
         return Err(Error::Invalid);
     }
     let global_expiry = single(message, "expires")?.map(decimal).transpose()?;
-    let revoke = flag(message, "x-saylo-push-revoke")?;
-    let decline = flag(message, "x-saylo-push-decline")?;
-    let wake = single(message, "x-saylo-push-wake")?;
+    let names = super::headers::configured().ok_or(Error::Invalid)?;
+    if message
+        .headers()
+        .any(|(name, _)| super::headers::control(name) && !names.accepts_control(name))
+    {
+        return Err(Error::Invalid);
+    }
+    let revoke = flag(message, &names.revoke)?;
+    let decline = flag(message, &names.decline)?;
+    let wake = single(message, &names.wake)?;
     if wake.is_some_and(|v| {
         v.len() != 64
             || !v
@@ -341,7 +348,7 @@ mod tests {
     fn active_wake_decline_and_refresh_are_distinct() {
         let contact = "<sip:mobile@client.invalid;transport=ws>;+sip.instance=\"<urn:uuid:device-1>\";expires=90";
         let wake = "a1".repeat(32);
-        let extra = format!("X-Saylo-Push-Wake: {wake}\r\nX-Saylo-Push-Decline: 1\r\n");
+        let extra = format!("X-Ksip-Push-Wake: {wake}\r\nX-Ksip-Push-Decline: 1\r\n");
         let result = parse(&request(contact, &extra)).unwrap();
         assert_eq!(result.action, BindingAction::Refresh);
         assert!(result.binding.is_none());
@@ -357,7 +364,7 @@ mod tests {
         assert!(routine.binding.is_none());
         let logout = parse(&request(
             &contact,
-            "Expires: 0\r\nX-Saylo-Push-Revoke: 1\r\n",
+            "Expires: 0\r\nX-Ksip-Push-Revoke: 1\r\n",
         ))
         .unwrap();
         assert_eq!(logout.action, BindingAction::RevokeDevice);
@@ -385,17 +392,21 @@ mod tests {
                 CONTACT.replace(";+sip.ice", ";+sip.ice;+sip.ice"),
                 String::new(),
             ),
-            (CONTACT.to_owned(), "X-Saylo-Push-Decline: 1\r\n".into()),
+            (CONTACT.to_owned(), "X-Ksip-Push-Decline: 1\r\n".into()),
+            (
+                CONTACT.to_owned(),
+                format!("X-Other-Push-Wake: {}\r\n", "a".repeat(64)),
+            ),
             (
                 CONTACT.to_owned(),
                 format!(
-                    "X-Saylo-Push-Wake: {}\r\nX-Saylo-Push-Wake: {}\r\n",
+                    "X-Ksip-Push-Wake: {}\r\nX-Ksip-Push-Wake: {}\r\n",
                     "a".repeat(64),
                     "a".repeat(64)
                 ),
             ),
-            (CONTACT.to_owned(), "X-Saylo-Push-Wake: BAD\r\n".into()),
-            (CONTACT.to_owned(), "X-Saylo-Push-Revoke: 1\r\n".into()),
+            (CONTACT.to_owned(), "X-Ksip-Push-Wake: BAD\r\n".into()),
+            (CONTACT.to_owned(), "X-Ksip-Push-Revoke: 1\r\n".into()),
             (
                 CONTACT.replace("synthetic%2Dtoken", "synthetic%xx"),
                 String::new(),
@@ -468,7 +479,7 @@ mod tests {
         assert!(
             parse(&request(
                 &contact,
-                &format!("X-Saylo-Push-Wake: {}\r\n", "a".repeat(64))
+                &format!("X-Ksip-Push-Wake: {}\r\n", "a".repeat(64))
             ))
             .is_err()
         );
