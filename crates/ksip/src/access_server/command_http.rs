@@ -1,11 +1,12 @@
 //! Bounded loopback-only ingress for the optional notification trigger.
+use ntex::codec::Decoder;
 use serde::Deserialize;
 use std::{
-    io::{self, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    io,
+    net::{SocketAddr, TcpListener},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -18,6 +19,7 @@ const BODY_LIMIT: usize = 1024;
 const IO_BUDGET: Duration = Duration::from_secs(2);
 const HANDOFF_BUDGET: Duration = Duration::from_secs(2);
 const TICK: Duration = Duration::from_millis(20);
+const MAX_CONNECTIONS: usize = 32;
 
 pub(super) struct Listener {
     requests: Receiver<Request>,
@@ -34,7 +36,7 @@ pub(super) enum Operation {
 pub(super) struct Request {
     pub(super) operation: Operation,
     deadline: Instant,
-    response: SyncSender<bool>,
+    response: tokio::sync::oneshot::Sender<bool>,
 }
 
 impl Request {
@@ -43,7 +45,8 @@ impl Request {
     }
 
     pub(super) fn respond(self, queued: bool) {
-        let _ = self.response.try_send(queued && !self.expired());
+        let queued = queued && !self.expired();
+        let _ = self.response.send(queued);
     }
 }
 
@@ -70,18 +73,43 @@ impl Listener {
         let worker = thread::Builder::new()
             .name("ksip-command-http".into())
             .spawn(move || {
-                while !worker_stop.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((stream, peer)) if peer.ip().is_loopback() => {
-                            serve(stream, &token, &user, &tx, &worker_stop);
+                let system = ntex::rt::System::new("ksip-command-http", ntex::rt::DefaultRuntime);
+                system.block_on(async move {
+                    let Ok(listener) = tokio::net::TcpListener::from_std(listener) else {
+                        return;
+                    };
+                    let active = Arc::new(AtomicUsize::new(0));
+                    let token = Arc::new(token);
+                    let user = Arc::new(user);
+                    while !worker_stop.load(Ordering::Acquire) {
+                        match tokio::time::timeout(TICK, listener.accept()).await {
+                            Ok(Ok((stream, peer))) if peer.ip().is_loopback() => {
+                                if active.load(Ordering::Relaxed) >= MAX_CONNECTIONS {
+                                    continue;
+                                }
+                                let Ok(stream) = stream.into_std() else {
+                                    continue;
+                                };
+                                let Ok(io) = ntex::rt::from_tcp_stream(stream, Default::default())
+                                else {
+                                    continue;
+                                };
+                                active.fetch_add(1, Ordering::Relaxed);
+                                let active = Arc::clone(&active);
+                                let token = Arc::clone(&token);
+                                let user = Arc::clone(&user);
+                                let tx = tx.clone();
+                                let stop = Arc::clone(&worker_stop);
+                                ntex::rt::spawn(async move {
+                                    serve(io, &token, &user, &tx, &stop).await;
+                                    active.fetch_sub(1, Ordering::Relaxed);
+                                });
+                            }
+                            Ok(Ok(_)) | Err(_) => {}
+                            Ok(Err(_)) => break,
                         }
-                        Ok(_) => {}
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(TICK)
-                        }
-                        Err(_) => break,
                     }
-                }
+                });
             })?;
         Ok(Self {
             requests,
@@ -113,59 +141,53 @@ struct Command {
     command: String,
 }
 
-// The request buffer is zeroized because it contains the bearer credential.
-fn read_request(stream: &mut TcpStream, stop: &AtomicBool) -> io::Result<Zeroizing<Vec<u8>>> {
-    let deadline = Instant::now() + IO_BUDGET;
-    stream.set_read_timeout(Some(TICK))?;
-    let mut bytes = Zeroizing::new(Vec::with_capacity(HEADER_LIMIT + BODY_LIMIT));
-    let mut expected = None;
-    loop {
-        if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
-            return Err(io::ErrorKind::TimedOut.into());
+// Buffer the complete first message before HTTP decoding so duplicate framing and
+// coalesced pipelined bytes cannot be hidden by the HTTP parser.
+struct StrictRequest;
+
+impl ntex::codec::Decoder for StrictRequest {
+    type Item = Zeroizing<Vec<u8>>;
+    type Error = io::Error;
+
+    fn decode(&self, bytes: &mut ntex::util::BytesMut) -> io::Result<Option<Self::Item>> {
+        if bytes.len() > HEADER_LIMIT + BODY_LIMIT {
+            return Err(io::ErrorKind::InvalidData.into());
         }
-        let mut buf = Zeroizing::new([0u8; 1024]);
-        match stream.read(&mut *buf) {
-            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
-            Ok(n) if bytes.len() + n <= HEADER_LIMIT + BODY_LIMIT => {
-                bytes.extend_from_slice(&buf[..n])
-            }
-            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
-            Err(e) => return Err(e),
+        let Some(end) = bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|i| i + 4)
+        else {
+            return if bytes.len() > HEADER_LIMIT {
+                Err(io::ErrorKind::InvalidData.into())
+            } else {
+                Ok(None)
+            };
+        };
+        if end > HEADER_LIMIT {
+            return Err(io::ErrorKind::InvalidData.into());
         }
-        if expected.is_none() {
-            if let Some(end) = bytes
-                .windows(4)
-                .position(|w| w == b"\r\n\r\n")
-                .map(|i| i + 4)
-            {
-                if end > HEADER_LIMIT {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-                let length = content_length(&bytes[..end]).ok_or(io::ErrorKind::InvalidData)?;
-                expected = Some(end + length);
-            } else if bytes.len() > HEADER_LIMIT {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-        }
-        if let Some(end) = expected {
-            if bytes.len() == end {
-                return Ok(bytes);
-            }
-            if bytes.len() > end {
-                return Err(io::ErrorKind::InvalidData.into());
+        let length = content_length(&bytes[..end]).ok_or(io::ErrorKind::InvalidData)?;
+        match bytes.len().cmp(&(end + length)) {
+            std::cmp::Ordering::Less => Ok(None),
+            std::cmp::Ordering::Greater => Err(io::ErrorKind::InvalidData.into()),
+            std::cmp::Ordering::Equal => {
+                let result = Zeroizing::new(bytes.to_vec());
+                bytes.clear();
+                Ok(Some(result))
             }
         }
     }
+}
+
+fn ntex_validates(bytes: &[u8]) -> bool {
+    let config = ntex::http::HttpServiceConfig::new().set_max_buf_size(HEADER_LIMIT);
+    let codec = ntex::http::h1::Codec::new(0, config.into());
+    let mut input = ntex::util::BytesMut::from(bytes);
+    matches!(
+        codec.decode(&mut input),
+        Ok(Some(ntex::http::h1::CodecMessage::Request(_, _)))
+    ) && input.is_empty()
 }
 
 fn content_length(head: &[u8]) -> Option<usize> {
@@ -260,22 +282,30 @@ fn operation(bytes: &[u8], token: &str, user: &str) -> Option<Operation> {
     }
 }
 
-fn serve(
-    mut stream: TcpStream,
+async fn serve(
+    io: ntex::io::Io,
     token: &str,
     user: &str,
     tx: &SyncSender<Request>,
     stop: &AtomicBool,
 ) {
-    let Some(operation) = read_request(&mut stream, stop)
+    let received = ntex::time::timeout(
+        ntex::time::Millis(IO_BUDGET.as_millis() as u32),
+        io.recv(&StrictRequest),
+    )
+    .await;
+    let Some(operation) = received
         .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .filter(|bytes| ntex_validates(bytes))
         .and_then(|bytes| operation(&bytes, token, user))
     else {
-        reply(&mut stream, false, true);
+        reply(&io, false, true).await;
         return;
     };
     let deadline = Instant::now() + HANDOFF_BUDGET;
-    let (response, rx) = mpsc::sync_channel(1);
+    let (response, rx) = tokio::sync::oneshot::channel();
     if tx
         .try_send(Request {
             operation,
@@ -284,26 +314,21 @@ fn serve(
         })
         .is_err()
     {
-        reply(&mut stream, false, false);
+        reply(&io, false, false).await;
         return;
     }
-    let queued = loop {
-        if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
-            // An effect might already have started. Never report rejection
-            // when the owner has not confirmed the outcome.
-            return;
-        }
-        match rx.recv_timeout(TICK.min(deadline.saturating_duration_since(Instant::now()))) {
-            Ok(value) if Instant::now() < deadline => break value,
-            Ok(_) => return,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
-        }
-    };
-    reply(&mut stream, queued, false);
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+    if let Ok(Ok(value)) = tokio::time::timeout(HANDOFF_BUDGET, rx).await
+        && !stop.load(Ordering::Acquire)
+        && Instant::now() < deadline
+    {
+        reply(&io, value, false).await;
+    }
 }
 
-fn reply(stream: &mut TcpStream, queued: bool, invalid: bool) {
+async fn reply(io: &ntex::io::Io, queued: bool, invalid: bool) {
     let status = if invalid {
         "400 Bad Request"
     } else if queued {
@@ -311,11 +336,12 @@ fn reply(stream: &mut TcpStream, queued: bool, invalid: bool) {
     } else {
         "412 Precondition Failed"
     };
-    let _ = stream.set_write_timeout(Some(TICK));
-    let _ = write!(
-        stream,
-        "HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-    );
+    let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    let _ = ntex::time::timeout(
+        ntex::time::Millis(20),
+        io.send(ntex::util::Bytes::from(response), &ntex::codec::BytesCodec),
+    )
+    .await;
 }
 
 #[cfg(test)]
@@ -324,6 +350,131 @@ mod tests {
     const TOKEN: &str = "abcdefghijklmnopqrstuvwxyzABCDEF";
     fn valid_request(bytes: &[u8], token: &str, user: &str) -> bool {
         operation(bytes, token, user) == Some(Operation::Notify)
+    }
+
+    #[test]
+    fn network_handoff_and_strict_framing() {
+        use std::io::{Read, Write};
+        let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = reservation.local_addr().unwrap();
+        drop(reservation);
+        let listener = Listener::bind(addr, Zeroizing::new(TOKEN.into()), "alice".into()).unwrap();
+        let client = thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            let query = String::from_utf8(request(r#"{"Id":"alice"}"#, ""))
+                .unwrap()
+                .replace("/v1/notify", "/v1/registration");
+            stream.write_all(query.as_bytes()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 "), "{response:?}");
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(request) = listener.poll() {
+                assert_eq!(request.operation, Operation::Registration);
+                request.respond(true);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(TICK);
+        }
+        client.join().unwrap();
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .write_all(&request(
+                r#"{"Id":"alice","CommandText":"check-sync"}"#,
+                "Content-Length: 0\r\n",
+            ))
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 400 "), "{response:?}");
+        assert!(listener.poll().is_none());
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut pipelined = request(r#"{"Id":"alice","CommandText":"check-sync"}"#, "");
+        pipelined.extend_from_slice(b"GET / HTTP/1.1\r\n\r\n");
+        stream.write_all(&pipelined).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 400 "), "{response:?}");
+        assert!(listener.poll().is_none());
+    }
+
+    #[test]
+    fn slow_connection_does_not_block_another_and_shutdown_is_bounded() {
+        use std::io::{Read, Write};
+        let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = reservation.local_addr().unwrap();
+        drop(reservation);
+        let listener = Listener::bind(addr, Zeroizing::new(TOKEN.into()), "alice".into()).unwrap();
+        let mut slow = std::net::TcpStream::connect(addr).unwrap();
+        slow.write_all(b"POST /v1/notify HTTP/1.1\r\n").unwrap();
+        let client = thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .write_all(&request(r#"{"Id":"alice","CommandText":"check-sync"}"#, ""))
+                .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with("HTTP/1.1 412 "), "{response:?}");
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(request) = listener.poll() {
+                assert_eq!(request.operation, Operation::Notify);
+                request.respond(false);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(TICK);
+        }
+        client.join().unwrap();
+        let start = Instant::now();
+        drop(listener);
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn unconfirmed_handoff_closes_without_success_or_rejection() {
+        use std::io::{Read, Write};
+        let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = reservation.local_addr().unwrap();
+        drop(reservation);
+        let listener = Listener::bind(addr, Zeroizing::new(TOKEN.into()), "alice".into()).unwrap();
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        stream
+            .write_all(&request(r#"{"Id":"alice","CommandText":"check-sync"}"#, ""))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let request = loop {
+            if let Some(request) = listener.poll() {
+                break request;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(TICK);
+        };
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        assert!(response.is_empty());
+        assert!(request.expired());
+        request.respond(true);
+        assert!(listener.poll().is_none());
     }
 
     #[test]
@@ -413,7 +564,7 @@ mod tests {
     }
     #[test]
     fn expiration_prevents_success_response() {
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
         let request = Request {
             operation: Operation::Notify,
             deadline: Instant::now(),
