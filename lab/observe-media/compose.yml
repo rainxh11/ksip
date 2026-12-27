@@ -1,0 +1,34 @@
+services:
+  relay:
+    image: ksip-rtpengine:mr26.1.1.9
+    command: ["--foreground", "--log-stderr", "--table=-1", "--interface=172.29.217.12", "--listen-ng=172.29.217.12:2223", "--port-min=30000", "--port-max=30100", "--delete-delay=0", "--num-threads=2", "--media-num-threads=2"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: [/tmp]
+    networks: {lab: {ipv4_address: 172.29.217.12}}
+  ksip:
+    image: ksip:homer-lab
+    command: ["--config", "/lab/server.toml"]
+    environment: {KSIP_OBSERVABILITY: /lab/observe.toml, NO_COLOR: "1"}
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ./server.toml:/lab/server.toml:ro
+      - ./observe.toml:/lab/observe.toml:ro
+      - ../../artifacts/proxy.wasm:/lab/router.wasm:ro
+    networks: {lab: {ipv4_address: 172.29.217.10}}
+  probe:
+    image: ksip-dev:0.2.2
+    user: "10001:10001"
+    entrypoint: ["python3", "/lab/probe.py"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes: [".:/lab:ro"]
+    networks: {lab: {ipv4_address: 172.29.217.20}}
+networks:
+  lab:
+    internal: true
+    ipam: {config: [{subnet: 172.29.217.0/24}]}
