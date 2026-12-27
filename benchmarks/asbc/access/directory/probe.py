@@ -218,6 +218,8 @@ def router(target, combined, limit, *, media_lab=False):
 
 
 def management_exchange(ws, token):
+    events.command(5081, 200, token=token, event=None)
+    events.quiet(ws.sock)
     events.command(5081, 200, token=token)
     message = ws.recv()
     assert message.startswith("NOTIFY ")
@@ -269,6 +271,7 @@ def run(target, calls, rate, combined, limit):
     store.check_scope()
     with router(target, combined, limit) as (ws, pid, path, token):
         if combined:
+            events.command(5081, 412, token=token, event=None)
             events.command(5081, 412, token=token)
         ws.sock.settimeout(6)
         register(ws, 1)

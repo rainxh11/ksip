@@ -99,17 +99,26 @@ def accepted(ws, notifier, target="m-alice", expires=60, early=False, reuse_call
 def command(port, expected, *, method="POST", user="m-alice", event="check-sync", token=COMMAND):
     conn = HTTPConnection(HOST, port, timeout=4)
     try:
-        body = json.dumps({"Id": user, "CommandText": event}, separators=(",", ":"))
-        conn.request(method, "/v1/notify", body, {
+        payload = {"Id": user}
+        if event is not None:
+            payload["CommandText"] = event
+        body = json.dumps(payload, separators=(",", ":"))
+        conn.request(method, "/v1/registration" if event is None else "/v1/notify", body, {
             "Content-Type": "application/json", "Authorization": "Bearer " + token})
         response = conn.getresponse()
         assert response.status == expected, (response.status, expected)
-        assert response.read(128) in (b"", b"Queued", b"No active contact")
+        assert response.read(128) in (b"", b"Queued", b"No active contact", b"Registered")
     finally:
         conn.close()
 
 
 def operator_checks(port, ws, outsider, notifier, pbx):
+    command(port, 400, token=SERVICE, event=None)
+    command(port, 400, user="m-alice.red", event=None)
+    command(port, 200, event=None)
+    quiet(ws.sock)
+    quiet(pbx)
+    wire.check("registration lookup checked the account without sending SIP")
     command(port, 400, token=SERVICE)
     command(port, 400, method="GET")
     command(port, 400, user="m-alice.red")
@@ -131,6 +140,7 @@ def operator_checks(port, ws, outsider, notifier, pbx):
     outsider.send(reply)
     ws.send(reply.replace("1 NOTIFY", "2 NOTIFY"))
     time.sleep(1.05)
+    command(port, 200, event=None)
     command(port, 412)
     quiet(ws.sock)
     ws.send(reply)
@@ -146,9 +156,10 @@ def operator_checks(port, ws, outsider, notifier, pbx):
 
 
 def exercise(ws, outsider, notifier, pbx, server, ws_port, command_port):
+    command(command_port, 412, event=None)
     command(command_port, 412)
     quiet(ws.sock)
-    wire.check("operator command needs an active registration")
+    wire.check("operator command and lookup need an active registration")
     ws.send(subscribe())
     assert ws.recv().startswith("SIP/2.0 403 ")
     quiet(notifier)

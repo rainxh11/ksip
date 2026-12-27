@@ -25,7 +25,14 @@ pub(super) struct Listener {
     worker: Option<JoinHandle<()>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Operation {
+    Notify,
+    Registration,
+}
+
 pub(super) struct Request {
+    pub(super) operation: Operation,
     deadline: Instant,
     response: SyncSender<bool>,
 }
@@ -192,25 +199,28 @@ fn content_length(head: &[u8]) -> Option<usize> {
     length
 }
 
-fn valid_request(bytes: &[u8], token: &str, user: &str) -> bool {
-    let Some(end) = bytes
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registration {
+    #[serde(rename = "Id")]
+    id: String,
+}
+
+fn operation(bytes: &[u8], token: &str, user: &str) -> Option<Operation> {
+    let end = bytes
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .map(|i| i + 4)
-    else {
-        return false;
-    };
+        .map(|i| i + 4)?;
     if end > HEADER_LIMIT || content_length(&bytes[..end]) != Some(bytes.len() - end) {
-        return false;
+        return None;
     }
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut req = httparse::Request::new(&mut headers);
     if !matches!(req.parse(&bytes[..end]), Ok(httparse::Status::Complete(_)))
         || req.method != Some("POST")
-        || req.path != Some("/v1/notify")
         || req.version != Some(1)
     {
-        return false;
+        return None;
     }
     let (mut authorization, mut content_type, mut host) = (None, None, None);
     for header in req.headers.iter() {
@@ -224,22 +234,30 @@ fn valid_request(bytes: &[u8], token: &str, user: &str) -> bool {
             continue;
         };
         if slot.replace(header.value).is_some() {
-            return false;
+            return None;
         }
     }
     if host.is_none_or(|h| h.is_empty()) || content_type != Some(b"application/json".as_slice()) {
-        return false;
+        return None;
     }
-    let Some(candidate) = authorization.and_then(|v| v.strip_prefix(b"Bearer ")) else {
-        return false;
-    };
+    let candidate = authorization?.strip_prefix(b"Bearer ")?;
     // HMAC verification provides a constant-time comparison of the fixed-size tags.
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, b"ksip-command-token-comparison");
     let expected = ring::hmac::sign(&key, token.as_bytes());
     if ring::hmac::verify(&key, candidate, expected.as_ref()).is_err() {
-        return false;
+        return None;
     }
-    matches!(serde_json::from_slice::<Command>(&bytes[end..]), Ok(command) if command.id == user && command.command == "check-sync")
+    match req.path? {
+        "/v1/notify" => {
+            let cmd: Command = serde_json::from_slice(&bytes[end..]).ok()?;
+            (cmd.id == user && cmd.command == "check-sync").then_some(Operation::Notify)
+        }
+        "/v1/registration" => {
+            let query: Registration = serde_json::from_slice(&bytes[end..]).ok()?;
+            (query.id == user).then_some(Operation::Registration)
+        }
+        _ => None,
+    }
 }
 
 fn serve(
@@ -249,15 +267,23 @@ fn serve(
     tx: &SyncSender<Request>,
     stop: &AtomicBool,
 ) {
-    let valid =
-        read_request(&mut stream, stop).is_ok_and(|bytes| valid_request(&bytes, token, user));
-    if !valid {
+    let Some(operation) = read_request(&mut stream, stop)
+        .ok()
+        .and_then(|bytes| operation(&bytes, token, user))
+    else {
         reply(&mut stream, false, true);
         return;
-    }
+    };
     let deadline = Instant::now() + HANDOFF_BUDGET;
     let (response, rx) = mpsc::sync_channel(1);
-    if tx.try_send(Request { deadline, response }).is_err() {
+    if tx
+        .try_send(Request {
+            operation,
+            deadline,
+            response,
+        })
+        .is_err()
+    {
         reply(&mut stream, false, false);
         return;
     }
@@ -296,6 +322,32 @@ fn reply(stream: &mut TcpStream, queued: bool, invalid: bool) {
 mod tests {
     use super::*;
     const TOKEN: &str = "abcdefghijklmnopqrstuvwxyzABCDEF";
+    fn valid_request(bytes: &[u8], token: &str, user: &str) -> bool {
+        operation(bytes, token, user) == Some(Operation::Notify)
+    }
+
+    #[test]
+    fn registration_query_is_authenticated_and_cannot_trigger_a_notification() {
+        let query = |body| {
+            String::from_utf8(request(body, ""))
+                .unwrap()
+                .replace("/v1/notify", "/v1/registration")
+        };
+        let req = query(r#"{"Id":"alice"}"#);
+        assert_eq!(
+            operation(req.as_bytes(), TOKEN, "alice"),
+            Some(Operation::Registration)
+        );
+        assert_eq!(operation(req.as_bytes(), TOKEN, "bob"), None);
+        assert_eq!(operation(req.as_bytes(), "wrong", "alice"), None);
+        let command = query(r#"{"Id":"alice","CommandText":"check-sync"}"#);
+        assert_eq!(operation(command.as_bytes(), TOKEN, "alice"), None);
+        assert_eq!(
+            operation(&request(r#"{"Id":"alice"}"#, ""), TOKEN, "alice"),
+            None
+        );
+    }
+
     fn request(body: &str, headers: &str) -> Vec<u8> {
         format!("POST /v1/notify HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n{body}", body.len()).into_bytes()
     }
@@ -363,6 +415,7 @@ mod tests {
     fn expiration_prevents_success_response() {
         let (tx, rx) = mpsc::sync_channel(1);
         let request = Request {
+            operation: Operation::Notify,
             deadline: Instant::now(),
             response: tx,
         };

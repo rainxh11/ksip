@@ -1,5 +1,5 @@
 //! One-shot, registration-scoped operator event. No arbitrary SIP origination.
-use super::super::command_http::Listener;
+use super::super::command_http::{Listener, Operation};
 use super::{
     CallPath, Context, Message, NonZeroU64, SecureRandom, StartLine, SystemRandom, TX_TTL,
     matches_reply, parse,
@@ -96,8 +96,16 @@ impl Trigger {
         let Some(request) = self.http.poll() else {
             return;
         };
-        let queued = self.queue(&request, calls, ctx, now, wall).is_some();
-        request.respond(queued);
+        let success = match request.operation {
+            Operation::Notify => self.queue(&request, calls, ctx, now, wall).is_some(),
+            Operation::Registration => {
+                !request.expired()
+                    && calls
+                        .command_proof(&self.user, &self.tenant, ctx, now, wall)
+                        .is_some()
+            }
+        };
+        request.respond(success);
     }
 
     fn queue(

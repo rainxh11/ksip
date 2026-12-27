@@ -80,6 +80,28 @@ startup. Keep it out of command arguments, configuration and logs. The
 listener accepts IPv4 localhost only. Do not publish it through a proxy.
 Remove the table and restart to disable it.
 
+### Check registration without contacting the device
+
+From the same network namespace, send HTTP/1.1 `POST /v1/registration`
+with the same bearer token and JSON headers as the notification request.
+The body contains only the configured SIP username.
+
+```json
+{"Id":"m-alice"}
+```
+
+HTTP 200 means the native owner found one eligible registration for the
+configured tenant and user at the time of the check. The response contains
+no address, identity or device details. HTTP 412 means the owner could
+not confirm a unique live registration or accept the query. HTTP 400
+covers malformed and unauthorized requests. A timeout gives no result.
+
+A lookup emits no SIP request, consumes no notification slot and works
+while a previous command awaits its reply. It does not reserve a flow.
+The next notification makes its own checks.
+
+### Notify a registered device
+
 From the same network namespace, send HTTP/1.1 `POST /v1/notify` with
 `Authorization: Bearer <token>`, `Content-Type: application/json`, one
 Content-Length and this JSON body.

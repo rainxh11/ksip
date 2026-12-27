@@ -93,7 +93,14 @@ synthetic SIP user. No alternate JSON encoding,
 extra field, caller-selected destination or event is accepted. The request is
 limited to 2048 bytes and one accepted command per wall-clock second.
 
-With a live upstream-confirmed registration, HTTP 200 means an internal SIP
+For a read-only check, use `POST /v1/registration` with the same
+authorization header and the exact body `{"Id":"m-alice"}`. The reference
+returns 200 for a live confirmed binding and 412 for a missing, pending,
+rejected or disconnected one. The lookup does not issue a NOTIFY or
+consume the command rate allowance. The [KSIP listener](../../../../docs/adr/ws-feature-events.md#check-registration-without-contacting-the-device)
+additionally checks credential revision and refuses ambiguous flows.
+
+For `/v1/notify` with a live registration, HTTP 200 means an internal SIP
 request was queued; the subsequent relay rechecks the pinned binding and sends a
 fixed `Event: check-sync` NOTIFY over that WS connection. HTTP 412 means
 no active contact at the initial check, 403 denies authentication, method or

@@ -313,23 +313,33 @@ class WireCases(unittest.TestCase):
     def test_management_notify_and_denials(self):
         body = '{"Id":"m-alice","CommandText":"check-sync"}'
         with Router(management=True) as r, udp() as pbx:
-            def command(payload=body, *, method="POST", token=None):
+            def command(payload=body, *, method="POST", token=None, path="/v1/notify"):
                 conn = http.client.HTTPConnection(HOST, 5081, timeout=3)
                 try:
-                    conn.request(method, "/v1/notify", payload, {"Authorization": "Bearer " + (token if token is not None else r.management_secret)})
+                    conn.request(method, path, payload, {"Authorization": "Bearer " + (token if token is not None else r.management_secret)})
                     reply = conn.getresponse()
                     reply.read()
                     return reply.status
                 finally:
                     conn.close()
 
+            def lookup(payload='{"Id":"m-alice"}', **kwargs):
+                return command(payload, path="/v1/registration", **kwargs)
+
             self.assertEqual(command(), 412)
+            self.assertEqual(lookup(), 412)
             registration, peer = r.register(pbx)
             self.assertEqual(command(), 412)
+            self.assertEqual(lookup(), 412)
             r.confirm(pbx, registration, peer, status=403)
             self.assertEqual(command(), 412)
+            self.assertEqual(lookup(), 412)
             registration, peer = r.register(pbx, seq=2)
             r.confirm(pbx, registration, peer)
+            self.assertEqual(lookup(), 200)
+            self.assertEqual(lookup(token="wrong"), 403)
+            self.assertEqual(lookup(body), 400)
+            self.assertEqual(lookup('{"Id":"bob"}'), 400)
             for payload, method, token, expected in (
                 (body, "POST", "wrong", 403),
                 (body, "GET", None, 403),
@@ -355,9 +365,11 @@ class WireCases(unittest.TestCase):
                     self.assertEqual(status, 200)
                     r.ws.send(response(recv_ws(r.ws, "NOTIFY ")))
             self.assertGreater(limited, 0)
+            self.assertEqual(lookup(), 200)
             assert_no_final_or_request(r.ws)
             r.ws.close()
             self.assertEqual(command(), 412)
+            self.assertEqual(lookup(), 412)
             r.log.flush()
             r.log.seek(0)
             self.assertNotIn(r.management_secret.encode(), r.log.read())
