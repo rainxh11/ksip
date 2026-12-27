@@ -368,6 +368,11 @@ impl WebSocketServers {
     pub fn try_recv(&self) -> Option<Event> {
         self.receiver.try_recv().ok()
     }
+
+    /// Wake the SIP owner on the next event or its next non-WS service deadline.
+    pub fn recv_timeout(&self, timeout: std::time::Duration) -> Option<Event> {
+        self.receiver.recv_timeout(timeout).ok()
+    }
     /// The shared stop flag must be set before joining.
     pub fn join(self) {
         for (_, server) in self.servers {
@@ -490,14 +495,9 @@ mod tests {
         socket.write_all(&bytes).unwrap();
     }
     fn next(servers: &WebSocketServers) -> Event {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if let Some(event) = servers.try_recv() {
-                return event;
-            }
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        servers
+            .recv_timeout(Duration::from_secs(2))
+            .expect("expected the next ordered WS event")
     }
     #[test]
     fn loopback_registry_limits_methods_and_reaps_disconnected_id() {

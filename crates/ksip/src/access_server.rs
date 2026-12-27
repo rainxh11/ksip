@@ -907,6 +907,7 @@ impl Owner {
     fn service(
         &mut self,
         listeners: &WebSocketServers,
+        mut first: Option<ksip_ws_edge::native::Event>,
         start: Instant,
         logger: &Logger,
     ) -> Result<(), Failure> {
@@ -917,7 +918,7 @@ impl Owner {
             self.disconnected(flow, now)?;
         }
         for _ in 0..32 {
-            let Some(event) = listeners.try_recv() else {
+            let Some(event) = first.take().or_else(|| listeners.try_recv()) else {
                 break;
             };
             match self.flows.ingest_access(event) {
@@ -1290,6 +1291,7 @@ pub fn run(
     let mut handshakes = HandshakeReporter::default();
     let mut flow_closes = FlowCloseReporter::default();
     let mut journal_peak = None;
+    let mut first = None;
     let result = loop {
         if stopping.load(Ordering::Acquire) {
             break Ok(());
@@ -1297,14 +1299,16 @@ pub fn run(
         if let Some(mobile) = &owner.mobile {
             JournalPressure::report(logger, &mut journal_peak, mobile.journal_usage());
         }
-        if let Err(error) = owner.service(&listeners, start, logger) {
+        if let Err(error) = owner.service(&listeners, first, start, logger) {
             break Err(error);
         }
         for (kind, snapshot) in listeners.handshake_snapshots() {
             handshakes.report(logger, kind, snapshot, start.elapsed(), false);
             flow_closes.report(logger, kind, snapshot.closed, start.elapsed(), false);
         }
-        std::thread::sleep(Duration::from_millis(5));
+        // Preserve the timer and UDP poll bound, but wake promptly on a
+        // browser response. The event counts towards the next 32-item batch.
+        first = listeners.recv_timeout(Duration::from_millis(5));
     };
     stopping.store(true, Ordering::Release);
     for (kind, snapshot) in listeners.join_with_snapshots() {
