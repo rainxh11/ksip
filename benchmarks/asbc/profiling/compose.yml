@@ -1,0 +1,38 @@
+services:
+  proxy:
+    image: ksip:asbc-profile
+    command: ["--config", "/lab/server.toml"]
+    volumes:
+      - ./output/runtime/server.toml:/lab/server.toml:ro
+      - ./output/runtime/router.wasm:/lab/router.wasm:ro
+      - ./output/runtime/ksip:/usr/local/bin/ksip:ro
+      - ./output/runtime:/out
+    networks:
+      lab: {ipv4_address: 172.29.241.10}
+  upstream:
+    image: andrius/asterisk:20.22.0_debian-trixie-amd64@sha256:f7a56d5fb95f5b3438654e538c975eac4228a58c95bc5195eda0970b01e2106d
+    environment: {ASTERISK_TERMINAL_OPTS: "-n"}
+    volumes:
+      - ./output/runtime/pjsip.conf:/etc/asterisk/pjsip.conf:ro
+      - ../../../lab/asterisk/extensions.conf:/etc/asterisk/extensions-common.conf:ro
+      - ../../../lab/asterisk/extensions-a.conf:/etc/asterisk/extensions.conf:ro
+      - ../../../lab/asterisk/rtp.conf:/etc/asterisk/rtp.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'core show uptime' | grep -q 'System uptime'"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks:
+      lab: {ipv4_address: 172.29.241.11}
+  driver:
+    image: ksip:benchmark-driver
+    entrypoint: ["sleep", "infinity"]
+    volumes:
+      - ./output/runtime/answer.xml:/answer.xml:ro
+    networks:
+      lab: {ipv4_address: 172.29.241.20}
+networks:
+  lab:
+    internal: true
+    ipam:
+      config: [{subnet: 172.29.241.0/24}]
