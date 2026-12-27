@@ -311,10 +311,32 @@ impl ExternalRuntime {
         control: Arc<Control>,
         native_deadline: Instant,
     ) -> Result<Decision, ProxyFailure> {
+        self.invoke_event(init, request, control, native_deadline, None)
+            .await
+    }
+
+    pub async fn invoke_event(
+        &self,
+        init: &Initialization,
+        request: Request,
+        control: Arc<Control>,
+        native_deadline: Instant,
+        mut completion: Option<Completion>,
+    ) -> Result<Decision, ProxyFailure> {
+        let initial = completion.is_none();
+        let extra = completion
+            .as_mut()
+            .map(validate_completion)
+            .transpose()
+            .map_err(|_| ProxyFailure::Other)?
+            .unwrap_or_default();
         let deadline = native_deadline
             .min(Instant::now() + Duration::from_millis(self.registry.profile.timeout_ms));
         if request.headers.len() > 256
-            || request_size(&request).saturating_add(init_size(init)) > MAX_INPUT
+            || request_size(&request)
+                .saturating_add(init_size(init))
+                .saturating_add(extra)
+                > MAX_INPUT
             || self.registry.revoked()
             || control.cancelled.load(Ordering::Acquire)
             || Instant::now() >= deadline
@@ -342,11 +364,29 @@ impl ExternalRuntime {
                 .0
                 .active
                 .store(true, Ordering::Release);
-            let proposal = router
-                .call_on_request(&mut store, Resource::new_borrow(0))
-                .await;
+            let proposal = match completion {
+                Some(value) => {
+                    router
+                        .call_on_event(
+                            &mut store,
+                            Resource::new_borrow(0),
+                            &Event::IoComplete(value),
+                        )
+                        .await
+                }
+                None => {
+                    router
+                        .call_on_request(&mut store, Resource::new_borrow(0))
+                        .await
+                }
+            };
             match proposal {
-                Err(e) if is_guest_unreachable(&e) && !control.attempted() => {
+                Ok(Ok(Decision::Suspend(job)))
+                    if initial && !control.attempted() && self.registry.permits_defer(&job) =>
+                {
+                    Ok(Ok(Decision::Suspend(job)))
+                }
+                Err(e) if initial && is_guest_unreachable(&e) && !control.attempted() => {
                     Ok(Err(ProxyFailure::GuestTrap))
                 }
                 Ok(Ok(Decision::Relay(target))) if valid_relay(&target) => {

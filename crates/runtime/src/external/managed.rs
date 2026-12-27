@@ -87,6 +87,89 @@ impl Drop for Intent<'_> {
 }
 
 impl Registry {
+    pub fn permits_defer(&self, job: &Suspension) -> bool {
+        let op = &job.operation;
+        !self.revoked()
+            && job.continuation.first() == Some(&1)
+            && job.continuation.len() <= 256
+            && op.method == "GET"
+            && op.body.is_empty()
+            && op.headers.is_empty()
+            && (1..=2000).contains(&op.timeout_ms)
+            && self.pools.iter().any(|p| {
+                p.config.name == op.service
+                    && matches!(&p.config.kind,Kind::Http{get,..} if get.contains(&op.path))
+            })
+    }
+
+    pub fn prepare_defer(&self, job: &Suspension) -> Option<String> {
+        self.permits_defer(job).then(operation_id)?.ok()
+    }
+
+    /// The ingress owner commits its revision before dispatch. No Store or
+    /// guest resources are captured here, including while waiting for a slot.
+    pub async fn deferred(
+        self: &Arc<Self>,
+        control: Arc<Control>,
+        id: String,
+        job: Suspension,
+        deadline: Instant,
+    ) -> Option<Completion> {
+        if !self.permits_defer(&job) {
+            return None;
+        }
+        let scope = Scope {
+            registry: self.clone(),
+            control,
+            deadline,
+            active: AtomicBool::new(true),
+            attempts: AtomicUsize::new(0),
+            remaining: AtomicUsize::new(self.profile.bytes),
+        };
+        if !scope.live() {
+            return None;
+        }
+        let op = Operation::Http(wit::HttpRequest {
+            path: job.operation.path,
+            body: None,
+            idempotency_key: None,
+        });
+        let cancel = async {
+            while scope.live() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            _=cancel=>return None,
+            result=dispatch(&scope,id.clone(),&job.operation.service,op)=>result,
+        };
+        if !scope.live() {
+            return None;
+        }
+        let outcome = match result {
+            Ok(Success {
+                data: Outcome::Response(r),
+                ..
+            }) if r.body.len() <= 1024 => HttpOutcome::Success(HttpResponse {
+                status: r.status,
+                body: r.body,
+            }),
+            Ok(_) => HttpOutcome::Failure(host_error(ErrorCode::LimitExceeded)),
+            Err(e) => HttpOutcome::Failure(host_error(match e.code {
+                Code::DeadlineExceeded => ErrorCode::Timeout,
+                Code::QuotaExceeded | Code::ResponseTooLarge => ErrorCode::LimitExceeded,
+                Code::Denied => ErrorCode::Unauthorized,
+                _ => ErrorCode::Unavailable,
+            })),
+        };
+        Some(Completion {
+            operation_id: id,
+            continuation: job.continuation,
+            outcome,
+        })
+    }
+
     pub fn operation_records(&self) -> Vec<Record> {
         self.journal
             .lock()

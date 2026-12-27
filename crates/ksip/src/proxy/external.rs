@@ -3,6 +3,8 @@ use super::*;
 use ksip_runtime::external::Control;
 use ksip_transaction::Engine;
 use std::cell::RefCell;
+mod defer;
+pub use defer::DeferredRequest;
 
 struct Active {
     id: TransactionId,
@@ -16,6 +18,8 @@ pub(super) struct Lane {
     tasks: Arc<tokio::sync::Semaphore>,
     max: usize,
     active: RefCell<Vec<Active>>,
+    deferred: RefCell<Vec<defer::Deferred>>,
+    jobs: Arc<tokio::sync::Semaphore>,
 }
 
 impl Lane {
@@ -60,12 +64,15 @@ impl Workers {
                 .build()?,
             max,
             active: RefCell::default(),
+            deferred: RefCell::default(),
+            jobs: Arc::new(tokio::sync::Semaphore::new(max)),
         });
         Ok(())
     }
 
     pub fn cancel_stale(&self, engine: &Engine, now: u64) {
         if let Some(lane) = &self.external {
+            lane.cancel_deferred(engine);
             lane.active.borrow_mut().retain(|a| {
                 let current = engine
                     .external_route_remaining(a.id, a.revision, a.generation, now)
@@ -102,7 +109,11 @@ impl Workers {
         if job.executor.external().is_none()
             || job.web.is_some()
             || job.admission.is_some()
-            || job.resume.is_some()
+            || job.resume.as_ref().is_some_and(|r| {
+                r.user != user
+                    || job.fallback.is_some()
+                    || !Arc::ptr_eq(&job.generation, &job.executor)
+            })
             || self.policy.trusted != Some(job.peer)
             || method != "INVITE"
             || deadline <= Instant::now()
@@ -126,6 +137,7 @@ impl Workers {
         });
         let policy = self.policy.clone();
         let results = self.results.clone();
+        let notify = self.notify.clone();
         let stats = self.stats.clone();
         lane.executor.spawn(async move {
             let _permit = permit;
@@ -133,9 +145,20 @@ impl Workers {
             let trace = ksip_observe::trace::Context::from_message(&job.message);
             let started = Instant::now();
             let result = runtime
-                .invoke(&job.executor.init, request, control.clone(), deadline)
+                .invoke_event(
+                    &job.executor.init,
+                    request,
+                    control.clone(),
+                    deadline,
+                    job.resume.map(|r| r.completion),
+                )
                 .await;
             let decision = match result {
+                Ok(Decision::Suspend(suspension)) => WorkDecision::Suspend {
+                    user,
+                    suspension,
+                    trace,
+                },
                 Ok(decision) => {
                     WorkDecision::Native(translate(decision, &user, &policy.target_domain, None))
                 }
@@ -174,6 +197,8 @@ impl Workers {
             {
                 stats.pending.fetch_sub(1, Ordering::AcqRel);
                 stats.lost_completions.fetch_add(1, Ordering::Relaxed);
+            } else {
+                notify.signal();
             }
         });
         Ok(())

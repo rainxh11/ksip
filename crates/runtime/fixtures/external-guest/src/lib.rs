@@ -112,6 +112,26 @@ impl Guest for Fixture {
         let origin = "billing.internal:8080";
         let allowed = match user {
             #[cfg(feature = "managed")]
+            "104" | "106" => {
+                use ksip::routing::types::{HttpOperation, Suspension};
+                return Ok(Decision::Suspend(Suspension {
+                    operation: HttpOperation {
+                        service: "billing".into(),
+                        method: "GET".into(),
+                        path: if user == "104" {
+                            "/authenticated"
+                        } else {
+                            "/slow"
+                        }
+                        .into(),
+                        headers: vec![],
+                        body: vec![],
+                        timeout_ms: 1000,
+                    },
+                    continuation: vec![1, user.parse().unwrap()],
+                }));
+            }
+            #[cfg(feature = "managed")]
             "103" | "105" | "130" | "131" | "132" | "133" | "134" | "135" | "136" | "137"
             | "138" | "139" | "140" | "141" | "142" => managed::check(user),
             #[cfg(feature = "database")]
@@ -172,7 +192,34 @@ impl Guest for Fixture {
         }
     }
 
-    fn on_event(_: &Context, _: Event) -> Result<Decision, HostError> {
+    fn on_event(_ctx: &Context, _event: Event) -> Result<Decision, HostError> {
+        #[cfg(feature = "managed")]
+        if let Event::IoComplete(c) = _event {
+            use ksip::routing::types::HttpOutcome;
+            assert!(
+                c.operation_id.len() == 32 && c.operation_id.bytes().all(|b| b.is_ascii_hexdigit())
+            );
+            assert_eq!(c.continuation[0], 1);
+            let user = c.continuation[1];
+            assert_eq!(
+                _ctx.request_metadata()?
+                    .request_uri
+                    .split('@')
+                    .next()
+                    .unwrap(),
+                format!("sip:{user}")
+            );
+            if matches!(c.outcome,HttpOutcome::Success(r) if r.status==200 && r.body==b"allow") {
+                return Ok(Decision::Relay(Target {
+                    uri: format!("sip:{user}@upstream.invalid"),
+                    listener: None,
+                }));
+            }
+            return Ok(Decision::Respond(Reply {
+                status: 503,
+                reason: None,
+            }));
+        }
         Ok(Decision::Drop)
     }
 }

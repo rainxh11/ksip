@@ -92,6 +92,41 @@ fn main() -> anyhow::Result<()> {
             assert!(matches!(call(105).await,Ok(Decision::Relay(_))));
             assert!(registry.pool_usage().iter().all(|(_,n,idle,_)| *n==0 && *idle<=2));
             println!("managed pool saturation, concurrent increments and recovery passed");
+            let Ok(Decision::Suspend(job))=call(104).await else {panic!("defer rejected")};
+            assert_eq!(registry.available(),slots);
+            let mut invalid=job.clone();
+            invalid.continuation[0]=2;
+            assert!(registry.prepare_defer(&invalid).is_none());
+            invalid=job.clone();
+            invalid.operation.path="/foreign".into();
+            assert!(registry.prepare_defer(&invalid).is_none());
+            let id=registry.prepare_defer(&job).unwrap();
+            let canceled=Arc::new(Control::default());
+            canceled.cancel();
+            let deadline=Instant::now()+Duration::from_secs(1);
+            assert!(registry.deferred(canceled.clone(),id.clone(),job.clone(),deadline).await.is_none());
+            assert!(!canceled.attempted());
+            let outcome=registry.deferred(Arc::default(),id.clone(),job,deadline).await.unwrap();
+            assert_eq!(outcome.operation_id,id);
+            assert_eq!(registry.available(),slots);
+            let result=runtime.invoke_event(&init,request(104),Arc::default(),deadline,Some(outcome)).await;
+            assert!(matches!(result,Ok(Decision::Relay(t)) if t.uri=="sip:104@upstream.invalid"));
+            let Ok(Decision::Suspend(job))=call(106).await else {panic!("slow defer rejected")};
+            let id=registry.prepare_defer(&job).unwrap();
+            let ctl=Arc::new(Control::default());
+            let slow=registry.deferred(ctl.clone(),id,job,deadline);
+            let (reply,())=tokio::join!(slow,async {
+                tokio::time::timeout(Duration::from_millis(200),async {
+                    while !ctl.attempted() {tokio::task::yield_now().await;}
+                }).await.unwrap();
+                assert_eq!(registry.available(),slots);
+                registry.revoked.store(true,std::sync::atomic::Ordering::Release);
+                registry.drain_revoked();
+            });
+            assert!(reply.is_none());
+            assert!(call(105).await.is_err());
+            assert!(registry.pool_usage().iter().all(|(_,n,idle,_)| *n==0 && *idle==0));
+            println!("defer, Store release, fresh resume, revocation and pool drain passed");
         }
     });
     Ok(())
