@@ -1,0 +1,113 @@
+x-setup: &setup
+  image: ksip-dev:0.2.2
+  network_mode: none
+  command: ["sh", "/lab/initialize.sh"]
+  tmpfs: [/redis, /pg, /tmp]
+x-http: &http
+  image: python:3.12-alpine@sha256:3ed2b2d6f92e4b4fce1ae0ea0e6759f05799626387ec288962e947565ab7d3dc
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  command: ["python", "-B", "/lab/http_fixture.py"]
+  healthcheck:
+    test: ["CMD", "python", "-Bc", "import socket;socket.create_connection(('127.0.0.1',8443),1).close()"]
+    interval: 1s
+    retries: 20
+x-router: &router
+  image: ksip-dev:0.2.2
+  mem_limit: 384m
+  pids_limit: 128
+  user: "10001:10001"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: ["/tmp:size=32m,uid=10001,gid=10001,mode=0700"]
+  command: ["sh", "/lab/start.sh"]
+  healthcheck:
+    test: ["CMD-SHELL", "grep -qi ':13C4 ' /proc/net/udp"]
+    interval: 1s
+    retries: 30
+services:
+  init-a:
+    <<: *setup
+    volumes: ["../../infra:/lab:ro", "client-a:/client", "http-a:/http"]
+  init-b:
+    <<: *setup
+    volumes: ["../../infra:/lab:ro", "client-b:/client", "http-b:/http"]
+  first:
+    <<: *http
+    depends_on:
+      init-a: {condition: service_completed_successfully}
+    volumes: ["../../infra:/lab:ro", "http-a:/http:ro"]
+    networks:
+      lab: {ipv4_address: 172.29.77.10}
+  second:
+    <<: *http
+    depends_on:
+      init-b: {condition: service_completed_successfully}
+    volumes: ["../../infra:/lab:ro", "http-b:/http:ro"]
+    networks:
+      lab: {ipv4_address: 172.29.77.14}
+  blue:
+    <<: *router
+    environment: {NODE: "21", TENANT: "a.invalid", PROVIDER: "10"}
+    depends_on:
+      first: {condition: service_healthy}
+    volumes:
+      - &binary
+        type: volume
+        source: cache
+        target: /binary
+        read_only: true
+        volume: {subpath: forge-target/debug}
+      - "guest:/guest:ro"
+      - "./:/lab:ro"
+      - "client-a:/run/ksip:ro"
+    networks:
+      lab: {ipv4_address: 172.29.77.21}
+  green:
+    <<: *router
+    environment: {NODE: "22", TENANT: "${CANARY_DOMAIN:-b.invalid}", PROVIDER: "14"}
+    depends_on:
+      second: {condition: service_healthy}
+    volumes:
+      - *binary
+      - "guest:/guest:ro"
+      - "./:/lab:ro"
+      - "${CANARY_SECRETS:-client-b}:/run/ksip:ro"
+    networks:
+      lab: {ipv4_address: 172.29.77.22}
+  stale:
+    image: ksip-dev:0.2.2
+    network_mode: none
+    profiles: [test]
+    volumes: ["client-a:/a:ro", "client-b:/b:ro", "mixed:/mixed"]
+    command:
+      - sh
+      - -ec
+      - |
+        if cmp -s /a/http-token /b/http-token || cmp -s /a/ca.pem /b/ca.pem; then exit 1; fi
+        cp /a/http-token /b/ca.pem /mixed/
+        chown -R 10001 /mixed
+  probe:
+    image: ksip-homer-sipp:3.7.3
+    user: "10001:10001"
+    profiles: [test]
+    read_only: true
+    cap_drop: [ALL]
+    entrypoint: ["python3", "-Bu", "/sip/rotation/probe.py"]
+    volumes: ["../:/sip:ro", "../../../telemetry/check.py:/decoder/check.py:ro"]
+    networks:
+      lab: {ipv4_address: 172.29.77.30}
+networks:
+  lab:
+    internal: true
+    ipam: {config: [{subnet: 172.29.77.0/24}]}
+volumes:
+  cache: {external: true, name: ksip-cache}
+  guest: {external: true, name: ksip-io-rotation-target}
+  client-a:
+  client-b:
+  http-a:
+  http-b:
+  mixed:

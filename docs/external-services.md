@@ -10,6 +10,15 @@ profile cannot be combined with those adapters, registration, browser edge,
 stream listeners, dispatcher groups, message edits or media control.
 Native transaction, source, destination and generation checks still apply.
 
+For [credential rotation](../lab/external-services/sip/rotation/README.md),
+stage a second process with new grant epochs, trust roots and provider
+credentials. Verify a synthetic call and check provider counters. Shift
+new dialogs gradually while keeping existing transactions on their original
+owner. If the canary fails, send new calls back to the previous deployment.
+Drain the old owner before retiring its credentials. For an emergency
+revocation, invalidate the provider credential immediately and revoke the
+old process grants. Reconcile unknown write outcomes before retrying.
+
 The [conformance lab](../lab/external-services/README.md) has complete
 [data-only grants](../lab/external-services/managed.toml) to append to
 [the proxy settings](../lab/external-services/proxy.toml). These examples use

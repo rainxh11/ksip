@@ -26,7 +26,7 @@ diagnostic output out of version control.
 | NET-11 | The HTTP policy admits only a host header and GET. No proxy environment is inherited. CONNECT, upgrade, altered host and extra headers have native policy tests. |
 | NET-12, NET-16 | Unsupported imports are absent. UDP, server sockets and public-address profiles are disabled. No UDP qualification. |
 | NET-13, NET-14 | Passed. TLS with the configured CA succeeded, mismatched hostname failed, oversized and delayed responses respected limits. |
-| NET-15, OBS-IO-07 | Partial. Single-deployment pressure admitted eight slow operations out of twelve and recovered. Tenant mismatch is refused during configuration. Shared-process multi-tenant traffic is unsupported. |
+| NET-15, OBS-IO-07 | Single-deployment pressure admitted eight slow operations out of twelve and recovered. [Two isolated deployments](sip/rotation/README.md) passed CPU and handle exhaustion, parallel saturation and recovery. Tenant mismatch is refused during configuration. Shared-process multi-tenant traffic is unsupported. |
 | SVC-01 through SVC-04 | Passed. Authenticated HTTP, redirect, 503 and timeout, named query with exact decimal and NULL, injection-shaped bound input, denied statement and guest role control. |
 | SVC-05, SVC-06 | Slow statements and excess rows rejected. The TLS overlay observed a held advisory lock, required a competing query to wait for the configured 100 ms lock timeout and verified a clean query after release. No transaction handle or multi-statement operation is exposed. |
 | SVC-08, SVC-09 | Passed. Concurrent increments, host key rejection, remote ACL and independent Redis values. |
@@ -66,6 +66,10 @@ An earlier full workspace test was interrupted by a Docker daemon outage
 during compilation. The targeted rerun used one build worker. The subsequent
 Linux Docker workspace run passed. The [ten-minute pressure run](sip/README.md#ten-minute-pressure-run)
 also passed all 5,400 expected decisions, denied-target and shutdown checks.
+
+The [rotation lab](sip/rotation/README.md) also verified process replacement
+with a new TLS root and HTTP credential, stale credential rejection, canary
+routing and promotion after removing the original provider.
 
 See the [deployment guide](../../docs/external-services.md) for remaining
 trust boundaries, deadlines, revocation and effect recovery.
