@@ -133,5 +133,12 @@ an increment or charge based on a timeout alone. Direct socket traffic
 provides no host-visible business commit semantics. Process loss also loses
 live transactions, Stores, sockets and pending callbacks.
 
+The metrics endpoint exposes `ksip_io_stores_created_total` and
+`ksip_io_stores` for external guest sessions, including validation.
+The live count drops after the guest's resource table is destroyed.
+A managed provider connection may remain in the native pool. During
+the [registration and fork test](../lab/external-services/sip/registration/README.md),
+the initial and resumed sessions both ended before the registration wait.
+
 See the [architecture decision](adr/external-io.md) and
 [SIPp interoperability record](../lab/external-services/sip/README.md).

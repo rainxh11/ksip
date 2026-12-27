@@ -32,10 +32,13 @@ valid 2xx dialogs with separate ACK and BYE. Each saw one managed HTTPS request
 with a duplicate INVITE during the registration wait, followed by a 486 and
 ACK on the original leg. All accounts and network traffic were synthetic.
 
-This proves the two processes were connected by a synthetic PBX and does not
-claim production or media interoperability. The test does not instrument
-Wasmtime's resource table, and therefore does not directly establish that no
-guest socket is retained during the wait. The user 104 guest takes the managed
-suspension path; provider connection pooling is host-owned and its socket count
-alone cannot prove guest resource destruction. That SIPIO-11 assertion remains
-an open gate.
+The instrumented repeat exited 0. During each registration wait the proxy
+reported exactly two new guest sessions (initial and resumed), zero live
+sessions and zero active operations. The duplicate INVITE did not change
+these counts. The runtime drops each session's resource table before
+releasing its gauge. Guest TCP handles live in that table. The managed
+HTTPS pool belongs to the host and may stay open between calls.
+
+The two profiles run in separate processes. This exercise covers the
+signaling handoff through a synthetic PBX. It does not establish media
+interop, shared-process access to external services or cluster failover.

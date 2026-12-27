@@ -147,6 +147,9 @@ pub(super) struct Session {
     table: ResourceTable,
     http: WasiHttpCtx,
     hooks: Hooks,
+    // Fields drop in declaration order. Keep the gauge live until all
+    // guest-owned resources (including any TCP sockets) are destroyed.
+    _lease: StoreLease,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -271,6 +274,7 @@ impl ExternalRuntime {
                 table,
                 http,
                 hooks: Hooks(scope),
+                _lease: StoreLease::acquire(),
             })),
             limits: Limits {
                 max_memory: MAX_MEMORY,
@@ -357,7 +361,6 @@ impl ExternalRuntime {
             .stores
             .try_acquire()
             .map_err(|_| ProxyFailure::Other)?;
-        let _lease = StoreLease::acquire();
         let run = async {
             let mut store = self.store(request, control.clone(), deadline)?;
             let router = self.pre.instantiate_async(&mut store).await?;

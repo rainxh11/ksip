@@ -1,5 +1,6 @@
 """Link the managed HTTPS SIP proxy to the native access registration lab."""
-import os
+import re
+import urllib.request
 from pathlib import Path
 import socket
 import sys
@@ -19,6 +20,14 @@ GEN = Path('/work/.cache/homer/generations')
 KSIP = '/cache/forge-target/debug/ksip'
 
 
+def released():
+    with urllib.request.urlopen('http://172.29.77.21:19400/metrics', timeout=2) as response:
+        metrics = dict(re.findall(rb'(?m)^(ksip_io_\w+) (\d+)$', response.read(1048576)))
+    assert int(metrics[b'ksip_io_stores']) == 0, 'guest resource table still live'
+    assert int(metrics[b'ksip_io_active']) == 0, 'external operation still active'
+    return int(metrics[b'ksip_io_stores_created_total'])
+
+
 def main():
     for mode in ('pinned', 'after-success', 'two-successes'):
         with late.gate.Gateway.lock:
@@ -26,6 +35,7 @@ def main():
             late.gate.Gateway.error = None
         call_id = uuid4().hex + '@lab.invalid'
         before = sip.counts()
+        baseline = released()
         with socket.socket(type=socket.SOCK_DGRAM) as caller, socket.socket(type=socket.SOCK_DGRAM) as upstream:
             caller.bind((sip.CALLER, 5061))
             upstream.bind((sip.CALLER, 5070))
@@ -38,6 +48,7 @@ def main():
 
             def parked(current_id):
                 assert current_id == call_id
+                assert released() == baseline + 2, 'expected initial and resumed guest sessions'
                 # Same transaction retransmission while the re-originated call is parked.
                 sip.request(caller, 104, call_id, 'INVITE')
                 time.sleep(.2)
@@ -50,7 +61,8 @@ def main():
                 except socket.timeout:
                     pass
                 upstream.settimeout(5)
-                print('PASS managed request deduplicated during native registration wait', flush=True)
+                assert released() == baseline + 2, 'duplicate started another guest session'
+                print('PASS both guest tables dropped, no duplicate operation during native wait', flush=True)
 
             names = ('typed-fork-allow.wasm', 'typed-allow.wasm', 'typed-fork-deny.wasm') if mode == 'pinned' else ('typed-fork-allow.wasm',)
             sys.argv = [__file__, KSIP, *(str(GEN / name) for name in names)]
@@ -73,7 +85,6 @@ def main():
                     assert source == BLUE and call_id.encode() in packet
                     break
                 assert time.monotonic() < deadline and packet.startswith(b'SIP/2.0 1')
-            import re
             tag = re.search(rb'(?im)^to:.*?(;tag=[^;\s]+)', packet).group(1).decode()
             sip.request(caller, 104, call_id, 'ACK', tag)
             assert sip.counts()['requests'] == before['requests'] + 1

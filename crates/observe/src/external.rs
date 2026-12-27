@@ -11,12 +11,14 @@ static UNKNOWN: AtomicU64 = AtomicU64::new(0);
 static DEADLINES: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static STORES: AtomicU64 = AtomicU64::new(0);
+static STORES_CREATED: AtomicU64 = AtomicU64::new(0);
 static PEAK: AtomicU64 = AtomicU64::new(0);
 
 pub struct StoreLease;
 impl StoreLease {
     pub fn acquire() -> Self {
         let active = STORES.fetch_add(1, Relaxed) + 1;
+        STORES_CREATED.fetch_add(1, Relaxed);
         PEAK.fetch_max(active, Relaxed);
         Self
     }
@@ -101,6 +103,7 @@ pub(crate) fn metrics() -> String {
         ("deadlines_total", &DEADLINES),
         ("failed_total", &FAILED),
         ("stores", &STORES),
+        ("stores_created_total", &STORES_CREATED),
         ("stores_peak", &PEAK),
     ] {
         use std::fmt::Write;
