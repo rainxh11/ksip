@@ -46,7 +46,7 @@ for profile in profiles:
     for path in overload:
         d = json.loads(path.read_text())
         assert d["measured_metrics"]["retained"] == d["measured_metrics"]["bytes"] == 0
-        print(path.name, "success RTT count", d["rtt_count"], "seconds", d["seconds"],
+        print(path.name, "response RTT count", d["rtt_count"], "seconds", d["seconds"],
               "sampled peak bytes", d["peak_queue_bytes"])
 print("Disabled p95 <=105% control", p95["disabled"] <= p95["control"] * 1.05)
 print("Healthy p95 <=110% disabled", p95["healthy"] <= p95["disabled"] * 1.10)

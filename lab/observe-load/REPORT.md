@@ -1,5 +1,74 @@
 # Synthetic capture load results — 2026-12-27
 
+## Matched control and overload qualification
+
+The follow-up used committed source `cd8c39fd662cb089429790ec1925c0bcb72340ba`
+before the later SIP worker changes. Both Linux/amd64 musl releases came from
+the same Dockerfile and browser-edge profile. In a disposable copy only,
+the control replaced the two observation enable predicates with inline
+constant false. This measures the runtime switches with the same metrics
+listener and compiled sources. It cannot estimate the entire cost of adding
+observability to an unrelated server version.
+
+The initial sequential run passed six 700-call trials. The two control p95s
+were 72 and 56 ms, producing a pooled 60 ms against 72 ms for disabled
+and healthy. That comparison missed the provisional disabled threshold.
+At 50 calls/s the first control overloaded with 1,237 successes and 2,263
+failures. SIPp recorded 503 and the sequential ramp stopped.
+
+The repeat synchronized the workloads in three isolated network namespaces
+on the same Docker host. Each trial warmed up for 50 calls, offered 700 more
+at 10 calls/s, and measured completions in the central 60 seconds using
+SIPp RTT timestamps. The four trials per group all passed. The common rise in
+third-trial latency illustrates why measurements taken at different times
+on a shared host are a poor control.
+
+| Release and configuration | Trial p95s ms | Pooled p50 / p95 / p99 ms | Central CPS | Mean CPU % | Largest sampled RSS MiB |
+| --- | --- | --- | ---: | ---: | ---: |
+| Constant-false control | 52, 52, 76, 56 | 48 / 56 / 76 | 10 | 2.82 | 16.41 |
+| Capture off | 52, 52, 72, 56 | 48 / 56 / 80 | 10 | 2.73 | 17.01 |
+| Full TCP capture | 52, 56, 72, 56 | 48 / 56 / 80 | 10 | 3.80 | 16.88 |
+
+All 8,400 measured calls completed. Both relative p95 thresholds (5% and
+10%) and the 90% throughput floor passed at this load. The independent
+receiver decoded all 30,800 measured frames with three reloads per trial.
+Mean producer time ranged from 41.65 to 63.73 µs and mean queue delay from
+58.69 to 168.03 µs. Local encoded throughput was 39,608–39,754 B/s.
+
+### Saturation at 50 offered calls/s
+
+Each trial warmed up for 250 calls then offered 3,500. All six overloaded.
+Every run generated 503 responses and ended with zero outstanding HEP
+records and bytes. RTTs cover received responses, including calls that
+subsequently failed. Completion rates below use wall time including drain.
+
+| Mode | Completed by trial | Completed/s | p95 / p99 ms by trial | Mean CPU % by trial | Largest sampled RSS MiB |
+| --- | --- | --- | --- | --- | ---: |
+| Control | 1,233, 1,230 | 17.50, 17.45 | 424 / 604, 424 / 604 | 6.07, 5.90 | 18.30 |
+| Disabled | 1,221, 1,234 | 17.33, 17.50 | 416 / 604, 428 / 604 | 6.05, 5.84 | 18.62 |
+| Healthy | 1,235, 1,230 | 17.52, 17.44 | 412 / 588, 416 / 608 | 8.87, 8.87 | 18.44 |
+
+Both healthy overload runs had zero exporter drops. The receiver decoded
+20,744 and 20,704 observations, including failed transactions. Passing the
+overload accounting check means the failures were observed and accounted
+for. It does not make 50 CPS a supported rate. No test here identifies
+production capacity or isolates parser cost from transaction processing.
+
+Reproduce on a fresh output directory with PowerShell 7 and the guest and
+SIPp prerequisites in the [lab instructions](README.md).
+
+```powershell
+./lab/observe-load/build-pair.ps1
+./lab/observe-load/matched.ps1 -BinaryDirectory ".cache/homer/paired-$(git rev-parse HEAD)"
+```
+
+The matched run exited 0. The candidate SHA-256 was
+`982341ae954e8d43c7dc03a1d66238ef72b6ac0deb4db9c8b761b185f7707936`.
+The control was `213ca9c127177554c8ef56d106d10da9b264633578de088ecc88f108a7b37b62`.
+The build script intentionally refuses to reuse an existing extracted tree.
+
+## Earlier single-process trials
+
 This is a bounded single-host lab result, not H1/H3 acceptance or a production
 capacity claim. Ten sequential runs offered 650 stateful SIPp calls at 10 CPS;
 all 6,500 calls completed with no SIPp failures. The total duration per run was
