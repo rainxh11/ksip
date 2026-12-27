@@ -171,7 +171,9 @@ function App() {
         else if (call.session instanceof Invitation) await call.session.reject();
         else if (call.session instanceof Inviter) await call.session.cancel();
       }
-      await registerer.current?.unregister();
+      // SIP.js does not carry the initial REGISTER headers into unregister.
+      const extraHeaders = token ? [`X-authorization-jwt: ${token}`, `X-environment: ${environment}`] : [];
+      await registerer.current?.unregister({ requestOptions: { extraHeaders } });
       await agent.current?.stop();
     } catch {
       setMessage("Disconnect incomplete");
