@@ -532,6 +532,14 @@ class WireCases(unittest.TestCase):
             recv_ws(bob, "SIP/2.0 403 ")
             probe.invite(pbx, 5060, "m-alice.blue", r.ws, bob)
             probe.invite(pbx, 5060, "m-bob.green", bob, r.ws)
+            for ws, user in ((r.ws, "m-alice"), (bob, "m-bob")):
+                invite = sip.request("INVITE", 2, target="sip:100@local.sip").replace("m-alice", user)
+                ws.send(invite)
+                forwarded, peer = recv_udp(pbx, "INVITE")
+                self.assertEqual(sip.fields(forwarded, "Contact"), [f"<sip:{user}@127.0.0.1:5060>"])
+                pbx.sendto(response(forwarded).encode(), peer)
+                received = recv_ws(ws, "SIP/2.0 200 ")
+                self.assertEqual(sip.fields(received, "Contact"), [f"<sip:{user}@127.0.0.1:5060>"])
             for target in ("m-alice.green", "m-bob.blue"):
                 pbx.sendto(inbound_request().replace("m-alice.blue", target).encode(), PROXY)
                 reply, _ = recv_udp(pbx)
@@ -672,8 +680,15 @@ class WireCases(unittest.TestCase):
     def test_topology_park_resumes_on_confirmed_replacement_flow(self):
         self.park_resumes(True)
 
-    def park_resumes(self, topology):
-        with Router(parking=True, topology=topology) as r, udp() as pbx:
+    def test_two_tenant_topology_park_resumes_after_digest(self):
+        self.park_resumes(True, digest=True)
+
+    def park_resumes(self, topology, digest=False):
+        from tenants import probe
+        password = secrets.token_hex(16)
+        probe.PASSWORDS["m-alice.blue"] = password
+        second = (sip.synthetic_token(), secrets.token_hex(16)) if digest else None
+        with Router(parking=True, topology=topology, credentials=lambda: password, second=second) as r, udp() as pbx:
             reg, peer = r.register(pbx)
             r.confirm(pbx, reg, peer)
             r.ws.close()
@@ -689,8 +704,17 @@ class WireCases(unittest.TestCase):
             self.assertEqual(r.http.wakes, [("alice-blue-browser", call_id)])
             replacement = r.client()
             reg, peer = r.register(pbx, ws=replacement, seq=2, wake=r.http.tokens[call_id])
-            r.confirm(pbx, reg, peer, ws=replacement)
-            replacement.sock.settimeout(8)
+            if digest:
+                nonce = secrets.token_hex(16)
+                challenge = f'WWW-Authenticate: Digest realm="pbx.invalid", nonce="{nonce}", algorithm=SHA-256, qop="auth"\r\n'
+                pbx.sendto(sip.pbx_reply(reg, 401, challenge), peer)
+                retry, peer = recv_udp(pbx, "REGISTER")
+                probe.verify_retry(reg, retry, "m-alice.blue", nonce)
+                contact = sip.fields(retry, "Contact")[0]
+                pbx.sendto(sip.pbx_reply(retry, 200, f"Expires: 60\r\nContact: {contact}\r\n"), peer)
+                recv_ws(replacement, "SIP/2.0 200 ")
+            else:
+                r.confirm(pbx, reg, peer, ws=replacement)
             forwarded = recv_ws(replacement, "INVITE ")
             self.assertEqual(sip.fields(forwarded, "Call-ID"), [call_id])
             if topology:
