@@ -1,5 +1,47 @@
 # KSIP implementation and acceptance
 
+## 2026-12-27 · Static website and machine-readable guides
+
+| Area | Owner | Source | Local acceptance |
+| --- | --- | ---: | ---: |
+| Guide introductions, headings, tables and FAQs | Codex | 100% | 100% |
+| Crawler policy, JSON-LD, Markdown and discovery checks | Codex and Terra | 100% | 100% |
+| Static export and Vercel build commands | Codex | 100% | 100% |
+| **Website changes** | | **3/3 · 100%** | **3/3 · 100%** |
+
+The six primary guide introductions changed in `c61fb27`. The [static
+build](wesbite/README.md) in `f35257b` reads the linked, public Markdown
+from a repository checkout. Article, Organization and Product data appear
+on all 123 documentation pages. The 16 primary guides also expose 22
+visible questions and answers as FAQPage data. The export includes 105
+semantic tables, a 460-entry search index and 123 Markdown copies.
+
+- `docker build -f wesbite/Dockerfile --target static --output type=local,dest=.cache/ksip-website/dist .`
+  exited 0. Repeating with `--build-arg VERCEL_PROJECT_PRODUCTION_URL=ksip-static.example.org`
+  and a separate destination also exited 0. Both runs checked 27 files
+  with zero errors, warnings or hints, built 124 HTML pages and passed
+  16/16 tests. Checks cover the sitemap and canonical URLs when configured,
+  the relative-link fallback, every Markdown destination and heading order.
+  Four links with multiline labels failed an earlier inspection and now
+  resolve. All 545 internal Markdown links passed.
+- `npm ci --prefix wesbite --no-audit --no-fund` and
+  `npm --prefix wesbite run build` exited 0 from the repository root
+  inside the Linux KSIP website image. Only the static output is published
+  by [the Vercel configuration](vercel.json).
+- The [browser checks](wesbite/README.md#browser-checks) exited 0 against
+  a plain file server on isolated loopback. Chromium read the overview,
+  policy guide, routing API, FAQ data and tables with JavaScript disabled.
+  The interactive desktop and mobile checks passed. The temporary host
+  was removed. The portable archive passed integrity checks for 290 files.
+- `docker compose -p ksip-website -f wesbite/compose.yaml up -d --no-build`
+  exited 0 after the image rebuild. Seven development routes returned
+  HTTP 200. The scheduled Terra cleanup found no safe removal candidates
+  and recovered 0 bytes.
+
+Public deployment, crawler visits and search inclusion remain unverified.
+After deployment, check the public origin and crawler access. The static
+website requires no runtime application server. SIP gates are unchanged.
+
 ## 2026-12-27 · Website documentation and interface
 
 | Area | Owner | Source | Acceptance |
