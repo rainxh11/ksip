@@ -1019,6 +1019,7 @@ dependencies = [
  "sha2 0.10.9",
  "signal-hook",
  "time",
+ "tokio",
  "zeroize",
 ]
 
@@ -1074,7 +1075,10 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ksip-config",
  "ksip-sip",
+ "libc",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "wasmtime",
@@ -1082,6 +1086,7 @@ dependencies = [
  "wasmtime-wasi-http",
  "wasmtime-wasi-io",
  "wat",
+ "zeroize",
 ]
 
 [[package]]

@@ -1,0 +1,13 @@
+[server]
+listen = "172.29.78.10:5060"
+workers = 2
+queue_capacity = 16
+[routing]
+component = "guest.wasm"
+[application]
+domain = "lab.invalid"
+[proxy]
+advertised = "172.29.78.10:5060"
+trusted_ingress = "172.29.78.20:5061"
+upstream = "172.29.78.11:5060"
+target_domain = "upstream.invalid"

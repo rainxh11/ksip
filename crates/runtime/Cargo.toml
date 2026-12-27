@@ -7,6 +7,10 @@ publish.workspace = true
 
 [dependencies]
 ksip-sip = { path = "../sip" }
+ksip-config = { path = "../config" }
+socket2 = "=0.6.7"
+zeroize = "=1.9.2"
+libc = "=0.2.192"
 anyhow = "=1.0.103"
 wasmtime = { version = "=48.0.12", default-features = false, features = ["anyhow", "async", "component-model", "cranelift", "runtime", "std"] }
 wasmtime-wasi = { version = "=48.0.12", default-features = false, features = ["p2"] }

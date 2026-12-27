@@ -1130,6 +1130,36 @@ impl Engine {
             .map(|t| t.generation)
     }
 
+    /// Time still authorized for this revision's trusted initial INVITE policy.
+    /// Both active calls and queued work lose authority at a native transition.
+    pub fn external_route_remaining(
+        &self,
+        id: TransactionId,
+        revision: u64,
+        generation: u64,
+        now: u64,
+    ) -> Option<u64> {
+        self.transactions
+            .iter()
+            .find(|t| {
+                t.id == id
+                    && t.revision == revision
+                    && t.generation == generation
+                    && Some(t.source) == self.config.trusted_ingress
+                    && t.key.method == "INVITE"
+                    && t.admission.is_none()
+                    && t.refresh.is_none()
+                    && !t.reserved
+                    && t.forwarded.is_none()
+                    && t.last_status.is_none()
+                    && !t.cancel_pending
+                    && t.operation_deadline.is_none()
+                    && !t.relay_attempted
+                    && now < t.deadline
+            })
+            .map(|t| t.deadline - now)
+    }
+
     /// Check one native transaction and the dialogs it originated. Callers
     /// must select the owning engine/flow and advance its timers first.
     pub fn transaction_or_dialog_live(&self, id: TransactionId, generation: u64, now: u64) -> bool {

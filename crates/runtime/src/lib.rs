@@ -7,7 +7,7 @@ use wasmtime::{Config, Engine, ResourceLimiter, Store};
 use wasmtime::{Result, bail};
 
 mod deferred;
-mod external;
+pub mod external;
 pub use deferred::{Admission, Continuation, RegistrationEvent, Resolution, Trigger};
 
 mod scoped;
@@ -920,7 +920,7 @@ impl Runtime {
 mod tests {
     use super::*;
 
-    pub(super) fn state() -> State {
+    fn state() -> State {
         State {
             external: None,
             limits: Limits {

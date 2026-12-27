@@ -1,0 +1,31 @@
+[external]
+application = "probe"
+tenant = "lab.invalid"
+components = ["@SHA256@"]
+timeout_ms = 450
+stores = 8
+bytes = 65536
+lab_plaintext = true
+tcp = ["172.29.77.10:9000", "172.29.77.11:5432", "172.29.77.12:6379"]
+dns = [
+  { name = "billing.internal", address = "172.29.77.10" },
+  { name = "postgres.internal", address = "172.29.77.11" },
+  { name = "redis.internal", address = "172.29.77.12" },
+]
+
+[[external.http]]
+host = "billing.internal"
+address = "172.29.77.10:8080"
+paths = ["/allow", "/slow", "/large", "/drop", "/redirect", "/v1/customers/blocked", "/v1/error"]
+
+[[external.http]]
+host = "billing.internal"
+address = "172.29.77.10:8443"
+ca_file = "/run/ksip/ca.pem"
+paths = ["/allow"]
+
+[[external.http]]
+host = "wrong.internal"
+address = "172.29.77.10:8443"
+ca_file = "/run/ksip/ca.pem"
+paths = ["/allow"]

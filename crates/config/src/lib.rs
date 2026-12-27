@@ -1,5 +1,6 @@
 //! Strict, bounded configuration for the local routing fixture.
 mod access;
+pub mod external;
 mod media_webrtc;
 mod reload;
 pub use access::{AccessAccount, AccessConfig, IntrospectionConfig, PushConfig};
@@ -21,6 +22,7 @@ const COMPONENT_LIMIT: u64 = 8 * 1024 * 1024;
 
 /// A validated configuration and guest-only snapshot.
 pub struct Config {
+    pub external: Option<external::Profile>,
     /// Host-only upstream-confirmed access profile, isolated from guest configuration.
     pub access: Option<AccessConfig>,
     pub listen: SocketAddr,
@@ -323,6 +325,7 @@ impl std::error::Error for ConfigError {}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
+    external: Option<external::Profile>,
     access: Option<AccessConfig>,
     server: Server,
     routing: Routing,
@@ -1434,6 +1437,23 @@ impl Config {
                 return Err(ConfigError("invalid media recovery directory"));
             }
         }
+        if raw.external.is_some()
+            && (raw.registrar.is_some()
+                || raw.services.is_some()
+                || raw.stream.is_some()
+                || raw.media.is_some()
+                || raw.access.is_some()
+                || raw.websocket.is_some()
+                || raw.outbound.is_some()
+                || raw.dispatcher.is_some()
+                || raw.routing.allow_edits
+                || !matches!(raw.routing.profile, Profile::Strict)
+                || raw.proxy.as_ref().is_none_or(|p| p.group.is_some()))
+        {
+            return Err(ConfigError(
+                "external profile requires a trusted standalone proxy",
+            ));
+        }
         if raw.services.is_some()
             && (raw.registrar.is_some()
                 || raw
@@ -1593,6 +1613,21 @@ impl Config {
                 COMPONENT_LIMIT,
                 "cannot read component or size limit exceeded",
             )?;
+            if let Some(profile) = &raw.external {
+                let proxy = proxy
+                    .as_ref()
+                    .ok_or(ConfigError("external proxy missing"))?;
+                profile.validate(
+                    &component,
+                    &raw.application.domain,
+                    &[
+                        raw.server.listen,
+                        proxy.advertised,
+                        proxy.trusted_ingress,
+                        proxy.upstream,
+                    ],
+                )?;
+            }
             let reload = raw
                 .reload
                 .map(|setting| {
@@ -1610,6 +1645,7 @@ impl Config {
                 .map_err(|_| ConfigError("cannot serialize application"))?;
             let config_digest = format!("{:x}", Sha256::digest(&config_json));
             Ok(Self {
+                external: raw.external,
                 access: raw.access,
                 listen: raw.server.listen,
                 workers: raw.server.workers,

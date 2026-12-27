@@ -21,6 +21,7 @@ pub enum GenerationError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoutingProfile {
     Legacy,
+    External,
     Scoped(ScopedGrants),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +31,7 @@ pub enum TypedInvocationError {
 }
 enum GenerationRuntime {
     Legacy(Arc<Runtime>),
+    External(ksip_runtime::external::ExternalRuntime),
     Scoped {
         runtime: Arc<ScopedRuntime>,
         grants: ScopedGrants,
@@ -42,6 +44,32 @@ pub struct Generation {
 }
 
 impl Generation {
+    pub fn external(&self) -> Option<&ksip_runtime::external::ExternalRuntime> {
+        match &self.runtime {
+            GenerationRuntime::External(runtime) => Some(runtime),
+            _ => None,
+        }
+    }
+
+    pub fn stage_external(
+        component: &[u8],
+        initial: &Initialization,
+        id: u64,
+        registry: Arc<ksip_runtime::external::Registry>,
+    ) -> Result<Arc<Self>, GenerationError> {
+        let runtime = ksip_runtime::external::ExternalRuntime::compile(component, registry)
+            .map_err(|_| GenerationError::CompileOrInstantiate)?;
+        let mut init = initial.clone();
+        init.generation = id;
+        runtime
+            .validate(&init)
+            .map_err(|_| GenerationError::InitializationRejected)?;
+        Ok(Arc::new(Self {
+            id,
+            runtime: GenerationRuntime::External(runtime),
+            init: Arc::new(init),
+        }))
+    }
     /// Construct the initial generation from a runtime already validated by the host.
     pub fn new(runtime: Arc<Runtime>, init: Arc<Initialization>) -> Arc<Self> {
         Arc::new(Self {
@@ -77,6 +105,7 @@ impl Generation {
     pub fn profile(&self) -> RoutingProfile {
         match &self.runtime {
             GenerationRuntime::Legacy(_) => RoutingProfile::Legacy,
+            GenerationRuntime::External(_) => RoutingProfile::External,
             GenerationRuntime::Scoped { grants, .. } => RoutingProfile::Scoped(*grants),
         }
     }
@@ -113,7 +142,7 @@ impl Generation {
             GenerationRuntime::Scoped { runtime, grants } => runtime
                 .propose_relay_with_grants(request, *grants, authorize)
                 .map_err(|_| TypedInvocationError::Runtime),
-            GenerationRuntime::Legacy(_) => Err(TypedInvocationError::WrongProfile),
+            _ => Err(TypedInvocationError::WrongProfile),
         }
     }
 
@@ -228,6 +257,11 @@ impl Manager {
         }
         let active = &self.versions.entries[&self.versions.current];
         if active.profile() != candidate.profile()
+            || active.external().is_some_and(|a| {
+                candidate
+                    .external()
+                    .is_none_or(|b| !Arc::ptr_eq(&a.registry, &b.registry) || b.registry.revoked())
+            })
             || (active.has_deferred_policy() && !candidate.has_deferred_policy())
             || (active.has_late_fork_policy() && !candidate.has_late_fork_policy())
             || (active.has_live_fork_policy() && !candidate.has_live_fork_policy())

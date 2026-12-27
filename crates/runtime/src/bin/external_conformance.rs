@@ -1,0 +1,80 @@
+//! Isolated network checks. Requires the synthetic Compose lab and ABI probe.
+use ksip_runtime::{
+    Decision, Initialization, Metadata, ProxyFailure, Request, Runtime, Transport,
+    external::{Control, ExternalRuntime, Registry},
+};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+fn request(user: u32) -> Request {
+    Request {
+        metadata: Metadata {
+            method: "INVITE".into(),
+            request_uri: format!("sip:{user}@lab.invalid"),
+            source_address: "172.29.78.20:5061".into(),
+            listener: "172.29.78.10:5060".into(),
+            protocol: Transport::Udp,
+            transaction_id: Some(user.to_string()),
+            revision: 1,
+        },
+        headers: vec![],
+        body: vec![],
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let config = ksip_config::Config::load(std::path::Path::new(
+        &std::env::args().nth(1).expect("probe config"),
+    ))?;
+    let bytes = &config.component;
+    assert!(Runtime::compile(bytes).is_err());
+    let profile = config.external.expect("external profile");
+    let slots = profile.stores;
+    let database = !profile.guest_secrets.is_empty();
+    let registry = Registry::new(profile, bytes, &config.domain, &[])?;
+    let runtime = ExternalRuntime::compile(bytes, registry.clone())?;
+    let init = Initialization {
+        generation: 1,
+        config_json: config.config_json,
+        config_digest: config.config_digest,
+        state_schema: 1,
+    };
+    runtime.validate(&init)?;
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(async {
+        for user in [100,101,110,111,112,113,114,115,116,117,118,119].into_iter().chain([120,121].into_iter().filter(|_|database)) {
+            let ctl=Arc::new(Control::default());
+            let result=runtime.invoke(&init,request(user),ctl.clone(),Instant::now()+Duration::from_secs(1)).await;
+            println!("fixture={user} attempted={} result={result:?}",ctl.attempted());
+            assert_eq!(ctl.attempted(),!matches!(user,111|117));
+            match user {
+                101=>assert!(matches!(result,Ok(Decision::Respond(r)) if r.status==403)),
+                116=>assert!(matches!(result,Err(ProxyFailure::Other))),
+                117=>assert!(matches!(result,Err(ProxyFailure::GuestTrap))),
+                _=>assert!(matches!(result,Ok(Decision::Relay(t)) if t.uri==format!("sip:{user}@upstream.invalid"))),
+            }
+            assert_eq!(registry.available(),slots);
+        }
+        let ctl=Arc::new(Control::default());
+        let deadline=Instant::now()+Duration::from_secs(1);
+        let slow=runtime.invoke(&init,request(102),ctl.clone(),deadline);
+        let (result,())=tokio::join!(slow,async {
+            tokio::time::timeout(Duration::from_millis(250),async {
+                while !ctl.attempted() {tokio::task::yield_now().await;}
+            }).await.unwrap();
+            assert_eq!(registry.available(),slots-1);
+            let fast=runtime.invoke(&init,request(100),Arc::default(),deadline).await;
+            assert!(matches!(fast,Ok(Decision::Relay(_))));
+            ctl.cancel();
+        });
+        assert!(result.is_err());
+        assert_eq!(registry.available(),slots);
+        let now=Instant::now();
+        let result=runtime.invoke(&init,request(102),Arc::default(),now+Duration::from_millis(80)).await;
+        assert!(result.is_err() && now.elapsed()<Duration::from_millis(300));
+        assert_eq!(registry.available(),slots);
+        println!("concurrent request, cancel and shorter native deadline passed");
+    });
+    Ok(())
+}

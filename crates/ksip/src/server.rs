@@ -72,6 +72,15 @@ pub(crate) fn run_with_args(
     let csharp_proxy = config
         .as_ref()
         .is_some_and(|c| c.csharp_clock && c.proxy.is_some());
+    if config.as_ref().is_some_and(|c| c.external.is_some()) {
+        if listen.is_some() {
+            return Err("external proxy forbids listener overrides".into());
+        }
+        #[cfg(feature = "dns-pin")]
+        if dns_pin.is_some() {
+            return Err("external proxy requires a fixed upstream".into());
+        }
+    }
     if csharp_proxy && listen.is_some() {
         return Err("C# proxy forbids listener overrides".into());
     }
@@ -158,7 +167,30 @@ pub(crate) fn run_with_args(
             config_digest: config.config_digest.clone(),
             state_schema: 1,
         };
-        if let Some(grants) = config.scoped_grants {
+        if let Some(profile) = &config.external {
+            let proxy = config.proxy.as_ref().ok_or("external proxy missing")?;
+            let registry = ksip_runtime::external::Registry::new(
+                profile.clone(),
+                component,
+                &config.domain,
+                &[
+                    address,
+                    proxy.advertised,
+                    proxy.trusted_ingress,
+                    proxy.upstream,
+                ],
+            )
+            .map_err(|_| "invalid external destination or trust material")?;
+            signal_hook::flag::register(signal_hook::consts::SIGUSR1, registry.revoked.clone())?;
+            let generation = Generation::stage_external(
+                component,
+                &initialization,
+                startup_generation,
+                registry,
+            )
+            .map_err(|_| "external component validation failed")?;
+            (None, Some(generation))
+        } else if let Some(grants) = config.scoped_grants {
             let grants = ksip_runtime::ScopedGrants {
                 read_request_uri: grants.read_request_uri,
                 rewrite_request_uri: grants.rewrite_request_uri,
@@ -319,7 +351,7 @@ pub(crate) fn run_with_args(
                     return Err("stream route configuration failed".into());
                 }
             }
-            let workers = proxy::Workers::new(proxy::WorkerConfig {
+            let mut workers = proxy::Workers::new(proxy::WorkerConfig {
                 listener: socket.local_addr()?,
                 trusted: Some(proxy.trusted_ingress),
                 domain: config.domain.clone(),
@@ -330,6 +362,9 @@ pub(crate) fn run_with_args(
                 workers: config.workers,
                 capacity: config.queue_capacity,
             });
+            if let Some(profile) = &config.external {
+                workers.enable_external(profile.stores)?;
+            }
             (Some(engine), Some(workers))
         }
         (true, Some(config)) if config.registrar.is_some() => {
@@ -2984,7 +3019,7 @@ fn recover_or_fail(
         fallback: None,
         resume: None,
     };
-    if let Err((id, revision)) = dispatch.workers.submit(job) {
+    if let Err((id, revision)) = dispatch.workers.submit_route(job, engine, now) {
         return engine.complete_route(id, revision, ksip_transaction::RouteDecision::Failed, now);
     }
     logger.emit(
@@ -3027,6 +3062,7 @@ fn drive_admitted(
     mut web: Option<(Box<registration::WebProof>, SocketAddr)>,
 ) {
     let mut actions = VecDeque::from(actions);
+    dispatch.workers.cancel_stale(engine, now);
     while let Some(action) = actions.pop_front() {
         match action {
             ksip_transaction::Action::Media(work) => {
@@ -3139,7 +3175,7 @@ fn drive_admitted(
                     fallback,
                     resume: None,
                 };
-                if let Err((id, revision)) = dispatch.workers.submit(job) {
+                if let Err((id, revision)) = dispatch.workers.submit_route(job, engine, now) {
                     actions.extend(engine.complete_route(
                         id,
                         revision,

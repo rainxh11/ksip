@@ -72,7 +72,11 @@ pub struct WorkerConfig {
     pub workers: usize,
     pub capacity: usize,
 }
+mod external;
 pub struct Workers {
+    external: Option<external::Lane>,
+    results: SyncSender<Completion>,
+    policy: Arc<Policy>,
     pub stats: Arc<Stats>,
     tx: Option<SyncSender<Job>>,
     rx: Receiver<Completion>,
@@ -180,6 +184,9 @@ impl Workers {
             }));
         }
         Self {
+            external: None,
+            results,
+            policy,
             tx: Some(tx),
             rx,
             threads,
@@ -204,7 +211,10 @@ impl Workers {
         self.stats.pending.load(Ordering::Acquire) != 0
     }
     pub fn try_recv(&self) -> Option<Completion> {
-        let result = self.rx.try_recv().ok()?;
+        let mut result = self.rx.try_recv().ok()?;
+        if let Some(lane) = &self.external {
+            lane.complete(&mut result);
+        }
         self.stats.pending.fetch_sub(1, Ordering::AcqRel);
         Some(result)
     }
@@ -225,6 +235,49 @@ struct Policy {
     group: Option<ksip_config::Group>,
     services: bool,
     allow_edits: bool,
+}
+fn snapshot(policy: &Policy, job: &Job, method: &str, uri: &str) -> Request {
+    Request {
+        metadata: Metadata {
+            method: method.to_owned(),
+            request_uri: uri.to_owned(),
+            source_address: job.peer.to_string(),
+            listener: job
+                .web
+                .as_ref()
+                .map_or(policy.listener, |(_, addr)| *addr)
+                .to_string(),
+            protocol: if let Some((proof, _)) = &job.web {
+                if proof.source().secure {
+                    Transport::Wss
+                } else {
+                    Transport::Ws
+                }
+            } else {
+                match job
+                    .message
+                    .transaction_fields()
+                    .ok()
+                    .map(|fields| fields.via.transport.to_ascii_uppercase())
+                {
+                    Some(transport) if transport == "TCP" => Transport::Tcp,
+                    Some(transport) if transport == "TLS" => Transport::Tls,
+                    _ => Transport::Udp,
+                }
+            },
+            transaction_id: Some(job.id.to_string()),
+            revision: job.revision,
+        },
+        headers: job
+            .message
+            .headers()
+            .map(|(name, value)| Header {
+                name: name.to_owned(),
+                value: value.as_bytes().to_vec(),
+            })
+            .collect(),
+        body: job.message.body().to_vec(),
+    }
 }
 fn evaluate(policy: &Policy, job: &Job) -> WorkDecision {
     let failed = || WorkDecision::Native(RouteDecision::Failed);
@@ -265,47 +318,7 @@ fn evaluate(policy: &Policy, job: &Job) -> WorkDecision {
         }
         _ => return failed(),
     };
-    let request = Request {
-        metadata: Metadata {
-            method: method.clone(),
-            request_uri: uri.clone(),
-            source_address: job.peer.to_string(),
-            listener: job
-                .web
-                .as_ref()
-                .map_or(policy.listener, |(_, addr)| *addr)
-                .to_string(),
-            protocol: if let Some((proof, _)) = &job.web {
-                if proof.source().secure {
-                    Transport::Wss
-                } else {
-                    Transport::Ws
-                }
-            } else {
-                match job
-                    .message
-                    .transaction_fields()
-                    .ok()
-                    .map(|fields| fields.via.transport.to_ascii_uppercase())
-                {
-                    Some(transport) if transport == "TCP" => Transport::Tcp,
-                    Some(transport) if transport == "TLS" => Transport::Tls,
-                    _ => Transport::Udp,
-                }
-            },
-            transaction_id: Some(job.id.to_string()),
-            revision: job.revision,
-        },
-        headers: job
-            .message
-            .headers()
-            .map(|(name, value)| Header {
-                name: name.to_owned(),
-                value: value.as_bytes().to_vec(),
-            })
-            .collect(),
-        body: job.message.body().to_vec(),
-    };
+    let request = snapshot(policy, job, method, uri);
     if matches!(
         job.executor.profile(),
         crate::generation::RoutingProfile::Scoped(_)

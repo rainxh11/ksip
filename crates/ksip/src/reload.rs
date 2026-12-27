@@ -45,8 +45,9 @@ impl Controller {
         initial: Arc<Generation>,
     ) -> Self {
         let profile = initial.profile();
-        let fallback = (config.fallback_on_trap && matches!(profile, RoutingProfile::Legacy))
-            .then_some(initial);
+        let fallback = (config.fallback_on_trap
+            && matches!(profile, RoutingProfile::Legacy | RoutingProfile::External))
+        .then_some(initial);
         Self {
             config,
             initialization,
@@ -124,7 +125,7 @@ impl Controller {
                 let profile = self.profile;
                 let profile_matches = current.profile() == profile
                     && match (profile, config.scoped_grants()) {
-                        (RoutingProfile::Legacy, None) => true,
+                        (RoutingProfile::Legacy | RoutingProfile::External, None) => true,
                         (RoutingProfile::Scoped(a), Some(b)) => {
                             a.read_request_uri == b.read_request_uri
                                 && a.rewrite_request_uri == b.rewrite_request_uri
@@ -144,6 +145,12 @@ impl Controller {
                                     .ok()
                                     .and_then(|candidate| {
                                         let staged = match profile {
+                                            RoutingProfile::External => Generation::stage_external(
+                                                &candidate.component,
+                                                &initialization,
+                                                candidate.generation,
+                                                current.external()?.registry.clone(),
+                                            ),
                                             RoutingProfile::Legacy => Generation::stage(
                                                 &candidate.component,
                                                 &initialization,
