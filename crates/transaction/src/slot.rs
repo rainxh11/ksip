@@ -14,6 +14,7 @@ struct Scan {
     call: u64,
     digest: bool,
     answers: bool,
+    refresh: bool,
 }
 
 pub(super) fn fingerprint(id: &str) -> u64 {
@@ -63,6 +64,7 @@ impl Slot {
                 call: fingerprint(&tx.key.call_id),
                 digest: tx.digest.is_some(),
                 answers: !tx.fork_answers.is_empty(),
+                refresh: tx.refresh.is_some(),
             }
         })
     }
@@ -82,6 +84,10 @@ impl Slot {
 
     pub(super) fn has_answers(&self) -> bool {
         self.scan().answers
+    }
+
+    pub(super) fn has_refresh(&self) -> bool {
+        self.scan().refresh
     }
 }
 

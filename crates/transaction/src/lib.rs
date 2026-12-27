@@ -1131,7 +1131,7 @@ impl Engine {
     pub fn transaction_generation(&self, id: TransactionId) -> Option<u64> {
         self.transactions
             .iter()
-            .find(|t| t.id == id)
+            .rfind(|t| t.id == id)
             .map(|t| t.generation)
     }
 
@@ -2111,7 +2111,7 @@ impl Engine {
             StartLine::Request { method, uri } => {
                 let method = method.clone();
                 let uri = uri.clone();
-                let fork_id = if method == "CANCEL" {
+                let fork_id = if method == "CANCEL" && !self.forks.is_empty() {
                     self.transactions
                         .iter()
                         .find(|t| {
@@ -2261,7 +2261,10 @@ impl Engine {
         }
         if method == "CANCEL" {
             if let Some(tx) = self.transactions.iter_mut().find(|t| {
-                t.source == peer && t.key.method == "INVITE" && key.matches_invite(&t.key)
+                t.may_match(call)
+                    && t.source == peer
+                    && t.key.method == "INVITE"
+                    && key.matches_invite(&t.key)
             }) {
                 let mut actions: Vec<_> = local(&message, peer, 200, "OK").into_iter().collect();
                 if tx.last_status.is_none_or(|s| s < 200) {
@@ -2338,7 +2341,8 @@ impl Engine {
                 return handled(vec![]);
             }
             if let Some(tx) = self.transactions.iter_mut().find(|tx| {
-                tx.source == peer
+                tx.may_match(call)
+                    && tx.source == peer
                     && tx.key.method == "INVITE"
                     && key.matches_invite(&tx.key)
                     && tx.last_status.is_some_and(|s| s >= 300)
@@ -2392,7 +2396,8 @@ impl Engine {
                     route
                 };
                 let matching_refresh = self.transactions.iter().position(|tx| {
-                    tx.source == peer
+                    tx.has_refresh()
+                        && tx.source == peer
                         && tx.key.cseq == key.cseq
                         && tx.refresh.as_ref().is_some_and(|r| {
                             r.call_id == key.call_id
