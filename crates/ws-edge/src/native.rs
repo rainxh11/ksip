@@ -22,6 +22,7 @@ use tungstenite::{
 };
 
 mod close;
+mod wake;
 pub use close::CloseSnapshot;
 use close::{CloseCounters, CloseReason};
 
@@ -90,7 +91,7 @@ impl Write for HandshakeIo {
 
 /// Bounded per-flow output. A successful enqueue does not guarantee network delivery.
 #[derive(Clone)]
-pub struct Output(SyncSender<Vec<u8>>);
+pub struct Output(SyncSender<Vec<u8>>, wake::Signal);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WriteError {
@@ -109,7 +110,9 @@ impl Output {
         self.0.try_send(bytes).map_err(|e| match e {
             mpsc::TrySendError::Full(_) => WriteError::Full,
             mpsc::TrySendError::Disconnected(_) => WriteError::Closed,
-        })
+        })?;
+        self.1.notify();
+        Ok(())
     }
 }
 
@@ -496,6 +499,10 @@ fn serve(
     let local = stream.local_addr().ok();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let Ok((stream, signal)) = wake::Stream::new(stream) else {
+        increment(&counters.other_failure);
+        return;
+    };
     let mut secure = tls.is_some();
     let io: Box<dyn Io> = match tls {
         Some(tls) => match rustls::ServerConnection::new(tls) {
@@ -575,7 +582,7 @@ fn serve(
             id,
             peer,
             secure,
-            output: Output(output),
+            output: Output(output, signal),
             alive: alive.clone(),
         })
         .is_err()
@@ -590,32 +597,36 @@ fn serve(
     } else {
         ksip_observe::Transport::Ws
     };
-    let closed = loop {
+    let closed = 'flow: loop {
         if stopping.load(Ordering::Acquire) {
             break CloseReason::Shutdown;
         }
-        match writes.try_recv() {
-            Ok(bytes) => {
-                if bytes.len() > MAX_MESSAGE
-                    || SipMessage::parse_datagram(&bytes, &ParseLimits::default()).is_err()
-                {
-                    break CloseReason::InvalidSip;
+        // One wake may cover multiple writes. Always give input a turn after
+        // one queue's worth even if producers refill it continuously.
+        for _ in 0..WRITE_QUEUE {
+            match writes.try_recv() {
+                Ok(bytes) => {
+                    if bytes.len() > MAX_MESSAGE
+                        || SipMessage::parse_datagram(&bytes, &ParseLimits::default()).is_err()
+                    {
+                        break 'flow CloseReason::InvalidSip;
+                    }
+                    let frame = match String::from_utf8(bytes) {
+                        Ok(text) => Message::Text(text.into()),
+                        Err(e) => Message::Binary(e.into_bytes().into()),
+                    };
+                    let observation = ksip_observe::enabled().then(|| frame.clone());
+                    if let Err(error) = socket.send(frame) {
+                        ksip_observe::send_failed();
+                        break 'flow CloseReason::write_error(&error);
+                    }
+                    if let Some(sent) = observation {
+                        ksip_observe::wire(false, transport, local, Some(peer), &sent.into_data());
+                    }
                 }
-                let frame = match String::from_utf8(bytes) {
-                    Ok(text) => Message::Text(text.into()),
-                    Err(e) => Message::Binary(e.into_bytes().into()),
-                };
-                let observation = ksip_observe::enabled().then(|| frame.clone());
-                if let Err(error) = socket.send(frame) {
-                    ksip_observe::send_failed();
-                    break CloseReason::write_error(&error);
-                }
-                if let Some(sent) = observation {
-                    ksip_observe::wire(false, transport, local, Some(peer), &sent.into_data());
-                }
+                Err(TryRecvError::Disconnected) => break 'flow CloseReason::OutputClosed,
+                Err(TryRecvError::Empty) => break,
             }
-            Err(TryRecvError::Disconnected) => break CloseReason::OutputClosed,
-            Err(TryRecvError::Empty) => {}
         }
         let received = socket.read();
         if received.is_ok() {
@@ -881,6 +892,27 @@ mod tests {
                 ..CloseSnapshot::default()
             }
         );
+    }
+
+    #[test]
+    fn queued_output_is_ordered_while_the_peer_is_silent() {
+        let mut fixture = CloseFixture::open(4);
+        let output = fixture.output.as_ref().unwrap();
+        assert_eq!(output.try_send(Vec::new()), Err(WriteError::InvalidMessage));
+        for i in 0..WRITE_QUEUE {
+            let request = REQUEST.replace("Call-ID: one", &format!("Call-ID: call-{i}"));
+            output.try_send(request.into_bytes()).unwrap();
+        }
+        for i in 0..WRITE_QUEUE {
+            let text = fixture.client.read().unwrap().into_text().unwrap();
+            assert!(text.contains(&format!("Call-ID: call-{i}\r\n")));
+        }
+        fixture.client.send(Message::Text(REQUEST.into())).unwrap();
+        assert!(matches!(
+            fixture.events.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Event::Message { .. }
+        ));
+        assert_eq!(fixture.finish().closed.shutdown, 1);
     }
 
     #[test]

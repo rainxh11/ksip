@@ -1188,6 +1188,7 @@ dependencies = [
  "ksip-observe",
  "ksip-runtime",
  "ksip-sip",
+ "rustix",
  "rustls",
  "serde",
  "signal-hook",

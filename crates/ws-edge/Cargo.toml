@@ -9,6 +9,7 @@ publish.workspace = true
 ksip-observe = { path = "../observe" }
 ksip-runtime = { path = "../runtime" }
 ksip-sip = { path = "../sip" }
+rustix = { version = "=1.1.6", features = ["event"] }
 rustls = { version = "=0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
 serde = { version = "=1.0.230", features = ["derive"] }
 signal-hook = "=0.3.18"
