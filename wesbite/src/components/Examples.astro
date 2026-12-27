@@ -1,0 +1,173 @@
+---
+import { Code } from 'astro:components';
+import Copy from './Copy.astro';
+import Icon from './Icon.astro';
+import { examples } from '../data/examples';
+
+interface Props { docs: string }
+const { docs } = Astro.props;
+const run = `docker pull rainxh11/ksip:0.1.0
+docker run --rm --read-only --network none \\
+  -e NO_COLOR=1 rainxh11/ksip:0.1.0`;
+const scaffold = (sdk: string) => `npx ksip-routing@0.1.0 --sdk ${sdk} my-router
+cd my-router
+docker build --output type=local,dest=out .`;
+---
+<section id="examples" aria-labelledby="example-title">
+  <div class="wrap demo">
+    <div class="intro-example">
+      <h2 id="example-title">One route,<br/><span>five languages.</span></h2>
+      <p>Send an <code>INVITE</code> for extension 100 to Asterisk and answer an <code>OPTIONS</code> request with <code>200 OK</code>.</p>
+      <p>Each starter makes the same decision. The Rust host checks the caller and destination before it forwards a request.</p>
+      <a class="more" href={docs + 'writing-a-policy.md'}>Read the policy guide <Icon name="arrow" size={18}/></a>
+    </div>
+    <div class="editor">
+      <div class="languages" role="tablist" aria-label="Policy language">
+        {examples.map(({ sdk, label }, i) =>
+          <button type="button" role="tab" id={`tab-${sdk}`} aria-controls={`code-${sdk}`} aria-selected={i === 0} tabindex={i===0?0:-1} data-sdk={sdk}>{label}</button>
+        )}
+      </div>
+      {examples.map(({sdk, code, lang, file, label, maturity},i) =>
+        <div id={`code-${sdk}`} role="tabpanel" tabindex="0" aria-labelledby={`tab-${sdk}`} hidden={i!==0} data-snippet>
+          <div class="editor-head">
+            <Icon name="code" size={18}/><span>{file}</span>
+            <Copy label={`${label} policy`}/>
+          </div>
+          <Code code={code} lang={lang} theme="material-theme-ocean" />
+          <div class="editor-foot"><span>{maturity}</span><a href={`#get-started`}>Create a {label} project <Icon name="arrow" size={16}/></a></div>
+        </div>
+      )}
+    </div>
+  </div>
+</section>
+<section id="get-started" class="wrap" aria-labelledby="start-title">
+  <h2 id="start-title">Get started with KSIP</h2>
+  <p>Use Docker on Linux/amd64 and Node.js 20 or later for the policy generator.</p>
+  <div class="quick">
+    <article>
+      <h3><span>01</span> Try the server</h3>
+      <div class="shell" data-snippet>
+        <div class="editor-head">
+          <Icon name="terminal" size={18}/><span>Terminal</span><Copy label="Docker commands"/>
+        </div>
+        <Code code={run} lang="shellscript" theme="material-theme-ocean" />
+      </div>
+      <p>Look for <code>UDP listener started</code> on port 5060. This isolated run publishes no ports and leaves relay disabled. Press <kbd>Ctrl</kbd> + <kbd>C</kbd> to stop.</p>
+    </article>
+    <article>
+      <h3><span>02</span> Build a policy
+        <label>
+          <select id="sdk" aria-label="Starter language">
+            {examples.map(({sdk,label}) => <option value={sdk}>{label}</option>)}
+          </select>
+          <Icon name="chevron" size={16}/>
+        </label>
+      </h3>
+      {examples.map(({sdk, label},i) =>
+        <div class="shell" data-generator={sdk} hidden={i!==0} data-snippet>
+          <div class="editor-head">
+            <Icon name="terminal" size={18}/><span>Terminal</span><Copy label={`${label} starter commands`}/>
+          </div>
+          <Code code={scaffold(sdk)} lang="shellscript" theme="material-theme-ocean" />
+        </div>
+      )}
+      <p>The generator creates a project with tests and a Dockerfile. The build writes <code>out/policy.wasm</code>. Follow the guide to <a href={docs+'writing-a-policy.md#load-the-policy-locally'}>load your policy</a>.</p>
+    </article>
+  </div>
+</section>
+
+<script>
+  const tabs = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"][data-sdk]')];
+  const select = document.querySelector<HTMLSelectElement>('#sdk')!;
+  const starters = document.querySelectorAll<HTMLElement>('[data-generator]');
+
+  function choose(sdk: string) {
+    for (const tab of tabs) {
+      const active = tab.dataset.sdk === sdk;
+      tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+      document.getElementById(tab.getAttribute('aria-controls')!)!.hidden = !active;
+    }
+    for (const starter of starters) starter.hidden = starter.dataset.generator !== sdk;
+    select.value = sdk;
+  }
+  select.addEventListener('change', () => choose(select.value));
+  for (const [i, tab] of tabs.entries()) {
+    tab.addEventListener('click', () => choose(tab.dataset.sdk!));
+    tab.addEventListener('keydown', (event) => {
+      const at = { ArrowLeft: (i+tabs.length-1)%tabs.length, ArrowRight: (i+1)%tabs.length, Home: 0, End: tabs.length-1 };
+      const next = at[event.key as keyof typeof at];
+      if (next === undefined) return;
+      event.preventDefault();
+      choose(tabs[next].dataset.sdk!);
+      tabs[next].focus();
+    });
+  }
+</script>
+
+<style>
+  #examples { background:linear-gradient(110deg,#f0fcfb,#edf6fc); padding:clamp(64px,6vw,105px) 0; border-block:1px solid #dbeff0; }
+  .demo { display:grid; grid-template-columns:minmax(0, .75fr) minmax(0,1.3fr); gap:6%; align-items:center; }
+  h2 { font:700 clamp(36px,3.6vw,54px)/1.12 var(--heading); letter-spacing:-.048em; text-wrap:balance; }
+  h2 span { color:#008a89; }
+  p { margin-top:20px; font-size:clamp(16px,1.17vw,18px); line-height:1.7; color:var(--muted); text-wrap:pretty; }
+  p code,kbd { color:#045a6b; font:.92em var(--mono); background:#04aeae12; border-radius:4px; padding:1px 4px; }
+  .more { margin-top:28px; font-size:17px; }
+  .editor,.shell { min-width:0; color:white; background:#05182b; border:1px solid #173852; border-radius:16px; }
+  .editor { box-shadow:0 32px 45px -29px #0b485476; overflow:hidden; }
+  .languages,.editor-head,.editor-foot,.editor-foot a { display:flex; align-items:center; }
+  .languages { background:#0b253d; padding-inline:15px; border-bottom:1px solid #29506a; }
+  .languages button { height:58px; padding:0 clamp(12px,1.5vw,26px); font:600 16px var(--ui); color:#b5cfe0; position:relative; }
+  .languages button:focus-visible,[role=tabpanel]:focus-visible { outline:2px solid #ffc34d; outline-offset:-3px; }
+  .languages button:hover { color:#fff; }
+  .languages [aria-selected=true] { color:var(--aqua); }
+  .languages [aria-selected=true]::after { content:''; position:absolute; bottom:-1px; left:10px; right:10px; height:3px; background:currentColor; }
+  .editor-head,.editor-foot { gap:10px; color:#9cbacf; font:13px var(--mono); }
+  .editor-head { padding:10px 17px 4px 26px; }
+  .editor-head span { margin-right:auto; }
+  .editor-foot { padding:17px 26px; justify-content:space-between; border-top:1px solid #22394e; font:500 14px var(--ui); }
+  .editor-foot a { gap:6px; color:#4ce9da; font-weight:650; }
+  .editor-foot a:hover { color:white; }
+  #get-started { padding-block:clamp(60px,6vw,104px); }
+  #get-started h2 { font-size:clamp(34px,3.4vw,48px); }
+  #get-started > p { margin-top:14px; }
+  .quick { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:clamp(22px,3vw,50px); margin-top:42px; }
+  h3 { display:flex; align-items:center; min-height:44px; gap:12px; margin-bottom:16px; font:700 clamp(20px,1.6vw,25px)/1.2 var(--heading); letter-spacing:-.04em; }
+  h3 span { color:#038483; font:600 17px var(--mono); }
+  h3 label { position:relative; display:flex; margin-left:auto; }
+  h3 label :global(svg) { position:absolute; right:9px; top:10px; pointer-events:none; }
+  select { width:130px; height:36px; appearance:none; border:1px solid #b8d5df; border-radius:7px; background:#f4fafa; padding:0 10px; font:650 15px var(--ui); color:var(--ink); cursor:pointer; }
+  .shell { border-radius:12px; }
+  .shell .editor-head { padding:7px 15px 7px 22px; color:#afc9da; border-bottom:1px solid #253e57; }
+  .shell :global(pre) { padding:19px 22px 23px; }
+  .quick p { font-size:16px; margin-top:16px; }
+  .quick p a { color:#00777a; font-weight:630; text-decoration:underline; text-underline-offset:3px; }
+  @media(max-width:1080px) {
+    .demo { grid-template-columns:1fr; gap:36px; }
+    .intro-example { max-width:680px; }
+    h2 br { display:none; }
+    h2 span::before { content:' '; }
+    .intro-example p { margin-top:12px; }
+    .more { margin-top:16px; }
+  }
+  @media(max-width:900px) {
+    .quick { grid-template-columns:minmax(0,1fr); gap:32px; }
+  }
+  @media(max-width:580px) {
+    .demo { grid-template-columns:minmax(0,1fr); }
+    .languages { padding:0 6px; justify-content:space-around; }
+    .languages button { padding:0 4px; height:49px; font-size:14px; }
+    .languages [aria-selected=true]::after { left:2px; right:2px; }
+    .editor-head,.shell .editor-head { padding:7px 10px 5px 15px; }
+    .editor-foot { padding:14px 15px; flex-wrap:wrap; font-size:13px; }
+    .shell :global(pre) { padding:16px; }
+    h3 { gap:8px; flex-wrap:wrap; }
+    select { width:114px; font-size:14px; }
+    .quick { margin-top:28px; }
+  }
+  @media(max-width:370px) {
+    .languages button { font-size:13px; }
+    h3 { font-size:18px; }
+    h3 span { display:none; }
+  }
+</style>

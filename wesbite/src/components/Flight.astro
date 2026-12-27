@@ -1,0 +1,103 @@
+---
+import Icon from './Icon.astro';
+import back from '../art/far-wing.svg?url';
+import body from '../art/kingfisher.svg?url';
+import wing from '../art/wing.svg?url';
+const birds = [
+  [822,305,487],[547,360,120],[506,254,66],[558,178,44],
+  [1069,361,106],[1136,263,60],[775,506,48],[553,471,76],
+];
+const dots = Array.from({length:148}, (_,i) => ({
+  x: 250 + ((i*313.41) % 950), y: 85 + ((i*i*237.34) % 422), r: .45 + (i%9)*.097,
+}));
+---
+<div class="scene" aria-hidden="true">
+  <div class="sky">
+    <img class="globe" src="/globe.svg" alt="" />
+    <svg class="network" viewBox="0 0 1600 780" fill="none">
+      <defs>
+        <linearGradient id="swoop">
+          <stop stop-color="#00d9fe" stop-opacity="0"/><stop offset=".68" stop-color="#00ecd9"/><stop offset="1" stop-color="#c7ffff"/>
+        </linearGradient>
+        <radialGradient id="halo"><stop stop-color="currentColor"/><stop offset="1" stop-color="currentColor" stop-opacity="0"/></radialGradient>
+        <filter id="bloom" x="-80%" y="-80%" width="260%" height="260%"><feGaussianBlur stdDeviation="4"/></filter>
+      </defs>
+      {dots.map(({x,y,r},i) => <circle cx={x} cy={y} r={r} fill={i%11 ? '#78efff' : '#ff9e30'} opacity={.14 + i%8*.065}/>)}
+      {[
+        'M95 661Q458 601 855 317','M170 622Q537 533 778 347',
+        'M269 604Q475 558 811 328','M391 616Q659 477 873 298',
+        'M322 562Q575 454 780 351','M290 544Q605 424 796 318'
+      ].map((d,i) => <g opacity={i === 1 || i === 4 ? 1 : .52}>
+        <path d={d} stroke="#00d5f9" stroke-width={i===1?10:4} filter="url(#bloom)" opacity=".7" />
+        <path d={d} stroke={i === 4 ? '#ffa031' : 'url(#swoop)'} stroke-width={i===1 ? 3 : 1.4} />
+      </g>)}
+      {[
+        'M299 767Q549 348 824 579Q1103 745 1314 615','M545 674Q764 323 1056 531T1314 615',
+        'M708 466Q876 264 1056 531','M824 579Q1011 317 1330 398T1570 568',
+        'M545 674Q742 619 824 579Q972 552 1059 724','M708 466Q592 435 545 674',
+        'M873 441Q1100 214 1340 372T1530 713','M1056 531Q1224 396 1314 615',
+        'M1059 724Q1220 530 1314 615','M412 703Q621 240 873 441',
+        'M873 441Q893 392 1009 427','M898 691Q842 440 708 466','M1056 531Q1119 170 1485 229',
+        'M1059 724Q843 351 545 674','M1056 531Q957 481 898 691',
+      ].map((d,i) => <g color={i===2 || i===8 || i===13 ? '#ff9e30' : '#2de5ff'}>
+        <path class="route" d={d} stroke="currentColor" stroke-width="1.4" opacity={i%3 ? .7 : .45} stroke-dasharray={i===4||i===11?'5 6':undefined}/>
+        <path d={d} stroke="currentColor" stroke-width="4" filter="url(#bloom)" opacity=".5"/>
+      </g>)}
+      {[[545,674],[824,579],[1056,531],[708,466],[1059,724],[873,441],[412,703],[1009,427],[898,691],[1314,615]].map(([x,y],i) =>
+        <g transform={`translate(${x} ${y})`} color={i===0||i===2||i===4 ? '#ff9d22' : '#22ecff'}>
+          <circle r="27" fill="url(#halo)" opacity=".65"/>
+          <ellipse rx="17" ry="7" stroke="currentColor" opacity=".8"/>
+          <ellipse rx="29" ry="12" stroke="currentColor" opacity=".37"/>
+          <circle r="7.5" fill="currentColor"/><circle r="4.5" fill="white"/>
+        </g>
+      )}
+    </svg>
+    <div class="flock">
+      {birds.map(([x,y,w],i) => (
+        <div class="bird" data-flight={`${x} ${y} ${w}`} style={`width:${w/12}%;left:${x/12}%;top:${y/7.8}%;z-index:${i?1:2}`}>
+          {[back,body,wing].map(src => <img src={src} alt="" draggable="false" />)}
+        </div>
+      ))}
+    </div>
+    <canvas hidden></canvas>
+  </div>
+</div>
+<button class="motion" aria-label="Pause animation" hidden>
+  <Icon name="pause" size={17}/><Icon name="play" size={17}/>
+</button>
+<script>
+  const sky = document.querySelector<HTMLElement>('.sky')!;
+  const button = document.querySelector<HTMLButtonElement>('.motion')!;
+  const surface = sky.querySelector('canvas')!;
+  const context = surface.getContext('webgl2', { alpha:true, powerPreference:'low-power' });
+  if (context) {
+    import('../scripts/flight').then(({startFlight}) => startFlight(sky,button,context))
+      .catch(error => console.warn('Showing the static flight illustration.',error));
+  }
+</script>
+<style>
+  .scene, .sky > *, .bird img { position:absolute; inset:0; width:100%; height:100%; }
+  .scene { overflow:hidden; pointer-events:none; mask-image:linear-gradient(90deg,transparent 29%, #0001 41%, #000 54%); }
+  .sky { position:absolute; top:50%; right:max(-1vw,(100vw - 1700px)/2); width:min(89vw,1510px); aspect-ratio:1200/780; transform:translateY(-50%); }
+  .globe { opacity:.91; }
+  .sky > .globe, .sky > .network { width:133.3333%; mask-image:linear-gradient(90deg,#000 82%,transparent); }
+  @media(min-width:1700px) {
+    .sky canvas { mask-image:linear-gradient(90deg,#000 94%,transparent); }
+  }
+  .bird { position:absolute; aspect-ratio:600/460; transform:translate(-50%,-50%); }
+  .bird:first-child { filter:drop-shadow(0 10px 16px #00203349); }
+  .bird:not(:first-child) { filter:drop-shadow(-4px 1px 5px #00caca6b); }
+  .motion { position:absolute; z-index:2; right:max(2.5vw,(100vw - 1510px)/2); bottom:24px; border-radius:50%; width:40px; height:40px; background:#01192dbf; color:#e5faff; border:1px solid #a5e5ff75; }
+  .motion:hover { background:#06314e; }
+  .motion :global(svg) { margin:auto; display:block; }
+  .motion[data-paused=true] :global(.pause), .motion[data-paused=false] :global(.play) { display:none; }
+  @media (min-width:801px) and (max-width:1100px) {
+    .scene { mask-image:linear-gradient(90deg, transparent 39%, #0002 49%, #000 60%); }
+    .sky { top:max(50%, 100% - 28.925vw); }
+  }
+  @media (max-width: 800px) {
+    .scene { top:auto; height:65vw; mask-image:linear-gradient(0deg,#000 74%,transparent); }
+    .sky { width:124vw; top:auto; bottom:-10vw; right:-1vw; transform:none; }
+    .motion { bottom:16px; right:16px; }
+  }
+</style>

@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="920" viewBox="0 0 600 460">
+  <defs>
+    <linearGradient id="breast" x1=".85" y1="0" x2=".13" y2=".94">
+      <stop stop-color="#ffda51"/><stop offset=".28" stop-color="#ff9d0c"/><stop offset=".74" stop-color="#ff5d03"/><stop offset="1" stop-color="#e94200"/>
+    </linearGradient>
+    <linearGradient id="sky" x1="0" y1="1" x2="1" y2="0">
+      <stop stop-color="#008695"/><stop offset=".54" stop-color="#00dbd4"/><stop offset="1" stop-color="#62fff6"/>
+    </linearGradient>
+    <linearGradient id="head" x1=".15" y1="1" x2=".85" y2="0">
+      <stop stop-color="#00263f"/><stop offset=".48" stop-color="#005d6b"/><stop offset="1" stop-color="#00cfc9"/>
+    </linearGradient>
+    <radialGradient id="iris" cx=".48" cy=".32" r=".72"><stop stop-color="#010d1b"/><stop offset=".68" stop-color="#00111d"/><stop offset=".83" stop-color="#8f3900"/><stop offset="1" stop-color="#ffb92c"/></radialGradient>
+  </defs>
+
+  <!-- Split tail and the little folded feet tucked behind the belly. -->
+  <path fill="#00243a" d="M229 256L182 353L53 445L86 405L22 425L82 382L8 403Q102 340 185 286Z"/>
+  <path fill="url(#sky)" d="M217 266L153 338L9 403L133 319Z"/>
+  <path fill="#00839a" d="M157 312L115 354L9 403L99 347Z"/>
+  <path fill="#00687e" d="M43 414L180 334L120 387Z"/>
+  <path fill="#06ccc2" d="M65 439L112 388L159 360Z"/>
+  <path fill="#71fff6" d="M13 400L148 308L172 301Z"/>
+  <path fill="#ff6415" d="M149 347L190 343L167 369L122 395L150 371L122 387Z"/>
+  <path fill="#1e1b22" d="M217 330L157 397Q170 389 174 378Q182 380 174 390Q194 382 190 368L233 339Z"/>
+
+  <!-- Silhouette, back and crown. -->
+  <path fill="#002139" d="M70 390Q101 333 169 277Q223 222 307 197L279 194L318 173L297 176Q355 122 405 129Q444 128 468 161L439 190Q406 202 385 231Q345 306 271 335Q216 356 159 358Z"/>
+  <path fill="url(#head)" d="M107 349Q226 215 326 190L292 189L340 164L305 174Q358 122 411 130Q444 132 465 160Q402 164 358 207L298 264Z"/>
+  <path fill="url(#sky)" d="M85 367Q147 279 240 233Q285 211 334 194L296 218L336 207L270 251Z"/>
+  <path fill="#87ffef" d="M122 326Q203 228 326 198L243 232L175 285Z"/>
+  <path fill="#01828c" d="M286 196L337 163L306 174L329 157L314 160Q372 118 418 133L390 141L403 141L331 176L348 177Z"/>
+  <path fill="#00cec5" d="M305 172Q369 111 429 135L388 136L407 138L361 146L376 146Z"/>
+  <path fill="#78fff0" d="M326 155Q387 110 436 139L403 132L414 136L384 133Z"/>
+  <path fill="#35fbed" d="M366 150L395 142L384 147L360 155ZM338 168L367 157L360 164L332 175ZM377 155L395 149L387 154L373 158ZM326 185L347 176L343 182L322 189Z"/>
+
+  <!-- Layered orange plumage. -->
+  <path fill="#c73d03" d="M84 389Q213 299 281 257L365 208L442 187Q403 217 379 254Q336 339 182 361L125 382L150 360Z"/>
+  <path fill="url(#breast)" d="M87 388Q181 301 290 261L386 208L438 189Q397 216 373 255Q338 313 275 333L293 323Q252 344 177 352L122 380L161 346Z"/>
+  <path fill="#ffad0d" d="M166 352Q258 293 332 260L297 286L337 270Q276 316 211 335L239 318Z"/>
+  <path fill="#ffd353" d="M274 307Q340 261 368 242L338 275L351 271Q327 298 298 305L314 289Z"/>
+  <path fill="#ffec9b" d="M364 243Q394 199 441 188Q397 215 380 249Q364 280 343 285L361 260L346 268Z"/>
+  <path fill="#ec4404" d="M174 349L243 334L196 352L216 351L169 364L140 380Z"/>
+
+  <!-- Ivory gorget, cheek, mask and the long spear-shaped bill. -->
+  <path fill="#fffcde" d="M287 268Q320 215 378 190L431 181L450 184Q420 193 397 214Q381 223 348 234L364 221L319 244L327 231Z"/>
+  <path fill="#ffc254" d="M357 229L437 188L420 201L385 220Z"/>
+  <path fill="#001929" d="M306 207Q350 167 404 155Q437 145 466 160L452 181Q418 193 373 203L385 195L344 212L359 198Z"/>
+  <path fill="#ff7900" d="M340 198Q366 175 395 169L432 173L447 180L415 188Q378 182 340 198Z"/>
+  <path fill="#ffb514" d="M374 182L394 169L419 176L407 178L414 185Z"/>
+  <path fill="#00dace" d="M391 153Q424 131 458 154Q435 145 417 152Z"/>
+  <path fill="#92fff6" d="M417 144Q443 140 461 157L440 148Z"/>
+  <path fill="#071022" d="M431 180L462 157L597 95L471 174L438 191L404 188Z"/>
+  <path fill="#0b3347" d="M440 172L463 156L597 95L467 166Z"/>
+  <path fill="#92c8d6" d="M445 168L463 156L597 95L465 159Z"/>
+  <path fill="#ff8a16" d="M428 188L464 174L558 119L465 178L442 191Z"/>
+  <path fill="#ffe6a2" d="M448 183L487 164L465 178L440 191Z"/>
+  <path fill="#fff8dc" d="M394 184L418 188L385 197Z"/>
+  <path fill="#02101f" d="M383 168Q406 148 432 157L446 169L428 169Q408 198 383 168Z"/>
+  <circle cx="413" cy="165" r="14" fill="#000e1b"/>
+  <circle cx="413" cy="165" r="11.5" fill="url(#iris)"/>
+  <circle cx="416" cy="161" r="4.2" fill="#fff"/>
+  <circle cx="411" cy="166" r="1.4" fill="#90e8ef"/>
+</svg>

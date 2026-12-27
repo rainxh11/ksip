@@ -1,0 +1,13 @@
+services:
+  site:
+    build:
+      context: ..
+      dockerfile: wesbite/Dockerfile
+      target: dev
+    image: ksip-website-dev:0.1.0
+    ports:
+      - "127.0.0.1:4321:4321"
+    volumes:
+      - ./src:/app/src:ro
+      - ./astro.config.mjs:/app/astro.config.mjs:ro
+      - ../assets:/assets:ro

@@ -1,0 +1,44 @@
+---
+import Icon from './Icon.astro';
+interface Props { label: string }
+---
+<button class="copy-button" aria-label={`Copy ${Astro.props.label}`} type="button">
+  <Icon name="copy" size={18}/><Icon name="check" size={18}/>
+  <span role="status"></span>
+</button>
+
+<script>
+  for (const button of document.querySelectorAll<HTMLButtonElement>('.copy-button')) {
+    let timer: number;
+    button.addEventListener('click', async () => {
+      const code = button.closest('[data-snippet]')!.querySelector<HTMLElement>('pre code')!;
+      const status = button.querySelector('span')!;
+      try {
+        await navigator.clipboard.writeText(code.textContent ?? '');
+        button.dataset.copied = 'true';
+        status.textContent = 'Copied';
+      } catch {
+        const range = document.createRange();
+        range.selectNodeContents(code);
+        window.getSelection()?.removeAllRanges();
+        window.getSelection()?.addRange(range);
+        status.textContent = 'Select Copy to finish';
+      }
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        status.textContent = '';
+        delete button.dataset.copied;
+      }, 1800);
+    });
+  }
+</script>
+<style>
+  .copy-button { position:relative; display:grid; place-items:center; color:#a5c6d8; width:36px; height:36px; border-radius:7px; flex:none; }
+  .copy-button:hover { background:#7decfa1f; color:white; }
+  .copy-button :global(.check), .copy-button[data-copied] :global(.copy) { display:none; }
+  .copy-button[data-copied] :global(.check) { display:block; color:var(--aqua); }
+  .copy-button span:not(:empty) {
+    position:absolute; right:calc(100% + 4px); background:#145065; color:#fff;
+    font:600 13px var(--ui); padding:6px 10px; border-radius:5px; white-space:nowrap;
+  }
+</style>

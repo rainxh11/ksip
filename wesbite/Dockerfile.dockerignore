@@ -1,0 +1,14 @@
+**
+!assets/
+assets/*
+!assets/branding.png
+!assets/logo.png
+!wesbite/
+wesbite/*
+!wesbite/package.json
+!wesbite/package-lock.json
+!wesbite/astro.config.mjs
+!wesbite/tsconfig.json
+!wesbite/src/
+!wesbite/public/
+!wesbite/tests/
