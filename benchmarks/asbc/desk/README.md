@@ -11,6 +11,7 @@ From PowerShell 7 with the pinned KSIP images, offline Rust registry and
 NuGet store available:
 
 ```powershell
+docker build --target runtime --build-arg KSIP_FEATURES=browser-edge -t ksip:bench-desk-native .
 foreach ($target in 'rust','go','csharp') {
     ./benchmarks/asbc/desk/run.ps1 -Target $target
 }

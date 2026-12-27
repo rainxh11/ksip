@@ -5,6 +5,8 @@
 | Can each router complete or deny the same calls? | [Asterisk and packet counts](#isolated-asbc-subset-benchmark) below |
 | What happens after ringing or an upstream error? | [Busy, retransmission and CANCEL](extended/README.md) |
 | How does an authenticated WebSocket endpoint receive calls? | [Registration, dialog and fork tests](access/README.md) |
+| Can registered UDP phones follow presence and busy lamp events? | [SDK fixtures](desk/README.md) and [Kamailio comparison](desk-reference/README.md) |
+| What happens when an upstream drains or stops? | [Two Asterisk targets](dispatch/README.md) and [Kamailio comparison](dispatch-reference/README.md) |
 | How many answered calls can it sustain? | [SIPp capacity sweep](capacity/README.md) |
 | Where are instructions spent? | [Callgrind and flamegraphs](profiling/README.md) |
 

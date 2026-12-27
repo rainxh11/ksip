@@ -72,7 +72,7 @@ report and makes the sweep exit with an error. A broken fixture stops the run.
 | Introspection, flow ownership, registration and inbound calls | [Reference fixture](kamailio/README.md) | [Access checks](../../../scripts/access_server_wire.py) |
 | Initial feature SUBSCRIBE, NOTIFY and restricted dialog control | [Limited reference](kamailio/FEATURE_SCOPE.md) | [Feature relay](../../../docs/adr/ws-feature-events.md) |
 | SHA-256 Digest retry, hold, renewal, transfer notifications | Outside the matched comparison | Access and subscription checks |
-| Push, expiry, cancellation and registration races | Outside this fixture | [Synthetic gateway](../../../scripts/parking_wire.py) |
+| Push, expiry, cancellation and registration races | [Opt-in offline parking](kamailio/README.md) | [Synthetic gateway](../../../scripts/parking_wire.py) |
 | Live and late branches, crossed answers, sibling cancellation | Outside this fixture | [13 fork cases](forks.py) |
 
 Only the registered inbound dialog is timed. The functional checks use
@@ -84,10 +84,32 @@ deployment parity.
 
 The release build passed 69 scenarios per SDK, comprising 23 access,
 13 parking, 13 fork and 20 feature checks. The expanded reference passed
-16 wire tests. These counts describe different suites.
+18 wire tests including offline cancellation and timeout. These counts
+describe different suites.
 
 The first 100-call test at 20/s filled the default 64 transaction slots
 after about 30 calls. The WS worker also waited for a read between queued
 writes. With the [output wake-up and bounded configuration](../../../docs/adr/ws-access-load.md),
 the same schedule passed on all four targets. The sweep uses 256 slots.
 The individual runner retains 64 unless given `-TransactionsPerFlow 256`.
+
+### Matched registered calls
+
+On 2026-12-27, `./benchmarks/asbc/access/sweep.ps1 -RunId wsisolated
+-Calls 100 -Rates 20 -Trials 2` exited 0. All eight runs completed 100
+calls and delivered exactly 100 INVITEs, 100 ACKs and 100 BYEs each.
+Each cell shows trial one and trial two in order. The second trial ran
+the targets in reverse order.
+
+| Target | Calls/s | WS requests/s | Setup p95 ms | Peak PSS MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Kamailio | 19.13 / 19.13 | 57.40 / 57.40 | <4 / <4 | 28.68 / 28.67 |
+| KSIP Rust | 19.08 / 19.06 | 57.23 / 57.18 | 16 / 16 | 19.74 / 19.68 |
+| KSIP Go | 19.07 / 19.07 | 57.22 / 57.21 | 16 / 16 | 19.10 / 19.25 |
+| KSIP C# | 18.96 / 18.97 | 56.87 / 56.91 | 48 / 52 | 30.64 / 30.21 |
+
+This short, rate-limited test measures the cost of delivering calls to an
+already registered client. Rust and Go used less proportional memory
+here, while Kamailio answered faster. The separate
+[UDP capacity experiment](../capacity/README.md) holds many more
+transactions and samples the whole proxy container.
