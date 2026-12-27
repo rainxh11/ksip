@@ -23,6 +23,9 @@ pub(super) struct Lane {
 }
 
 impl Lane {
+    pub(super) fn has_deferred(&self) -> bool {
+        !self.deferred.borrow().is_empty()
+    }
     pub(super) fn complete(&self, result: &mut Completion) {
         let mut active = self.active.borrow_mut();
         let pos = active.iter().position(|a| {
@@ -128,7 +131,16 @@ impl Workers {
         // Include canceled jobs until their futures have actually been dropped.
         let permit = lane.tasks.clone().try_acquire_owned().map_err(|_| key)?;
         let request = snapshot(&self.policy, &job, method, uri);
-        let control = Arc::new(Control::default());
+        let trace = ksip_observe::trace::Context::from_message(&job.message);
+        let control = Arc::new(Control::observed(ksip_observe::external::Correlation {
+            trace,
+            facts: ksip_observe::trace::Facts {
+                transaction: job.id.0,
+                revision: job.revision,
+                generation: job.executor.id,
+                ..Default::default()
+            },
+        }));
         active.push(Active {
             id: job.id,
             revision: job.revision,
@@ -142,7 +154,6 @@ impl Workers {
         lane.executor.spawn(async move {
             let _permit = permit;
             let runtime = job.executor.external().unwrap();
-            let trace = ksip_observe::trace::Context::from_message(&job.message);
             let started = Instant::now();
             let result = runtime
                 .invoke_event(

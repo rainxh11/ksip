@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod config;
 mod export;
+pub mod external;
 pub mod hep;
 mod operator;
 pub mod privacy;

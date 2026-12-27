@@ -18,6 +18,7 @@ mod asynchronous {
 }
 
 use ksip_config::external::Profile;
+use ksip_observe::external::{Correlation, Outcome as Observed, StoreLease};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -89,10 +90,17 @@ impl Registry {
 /// The owner sets cancellation. Effects are monotonic across traps and timeouts.
 #[derive(Default)]
 pub struct Control {
+    correlation: Correlation,
     cancelled: AtomicBool,
     attempted: AtomicBool,
 }
 impl Control {
+    pub fn observed(correlation: Correlation) -> Self {
+        Self {
+            correlation,
+            ..Default::default()
+        }
+    }
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
@@ -348,6 +356,7 @@ impl ExternalRuntime {
             .stores
             .try_acquire()
             .map_err(|_| ProxyFailure::Other)?;
+        let _lease = StoreLease::acquire();
         let run = async {
             let mut store = self.store(request, control.clone(), deadline)?;
             let router = self.pre.instantiate_async(&mut store).await?;

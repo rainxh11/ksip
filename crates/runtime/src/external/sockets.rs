@@ -163,6 +163,7 @@ pub(super) fn link(linker: &mut Linker<State>, dns: bool) -> Result<()> {
                 state.charge()?;
                 state.table().get(&net)?;
                 let scope = scope(state);
+                let mut span = scope.control.correlation.start("ksip.wasi.dns", 0);
                 let Some(pin) = scope
                     .registry
                     .profile
@@ -170,8 +171,10 @@ pub(super) fn link(linker: &mut Linker<State>, dns: bool) -> Result<()> {
                     .iter()
                     .find(|pin| scope.live() && pin.name == name)
                 else {
+                    span.result(Observed::Denied);
                     return Ok((Err(Code::AccessDenied),));
                 };
+                span.result(Observed::Success);
                 let [a, b, c, d] = pin.address.octets();
                 Ok((Ok(state
                     .table()
@@ -221,18 +224,26 @@ pub(super) fn link(linker: &mut Linker<State>, dns: bool) -> Result<()> {
                 return Ok((Err(Code::InvalidState),));
             }
             let addr: SocketAddr = addr.into();
+            let mut span = scope.control.correlation.start("ksip.wasi.tcp", 0);
             if !scope.registry.profile.tcp.contains(&addr) || !scope.attempt() {
+                span.result(Observed::Denied);
                 return Ok((Err(Code::AccessDenied),));
             }
             *socket = Socket::Connecting(Box::pin(async move {
                 if !scope.live() {
                     return Err(Code::AccessDenied);
                 }
-                tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(addr))
-                    .await
-                    .map_err(|_| Code::Timeout)?
-                    .map(Arc::new)
-                    .map_err(|_| Code::ConnectionRefused)
+                let result =
+                    tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(addr))
+                        .await
+                        .map_err(|_| Code::Timeout)
+                        .and_then(|v| v.map(Arc::new).map_err(|_| Code::ConnectionRefused));
+                span.result(match result {
+                    Ok(_) => Observed::Success,
+                    Err(Code::Timeout) => Observed::Deadline,
+                    _ => Observed::Failed,
+                });
+                result
             }));
             Ok((Ok(()),))
         },

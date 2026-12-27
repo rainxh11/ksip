@@ -57,9 +57,14 @@ pub struct Record {
 struct Intent<'a> {
     registry: &'a Registry,
     record: Record,
+    span: ksip_observe::external::Span,
+    write: bool,
 }
 impl Intent<'_> {
     fn update(&mut self, status: Status) {
+        if status == Status::Attempting && self.write {
+            self.span.result(Observed::Unknown);
+        }
         self.record.status = status;
         let mut records = self
             .registry
@@ -384,6 +389,17 @@ pub(super) async fn dispatch(
     service: &str,
     op: Operation,
 ) -> Result<Success, Failure> {
+    let name = match &op {
+        Operation::Http(_) => "ksip.service.http",
+        Operation::Query(_) | Operation::Execute(_) => "ksip.service.sql",
+        _ => "ksip.service.redis",
+    };
+    let mut span = scope.control.correlation.start(
+        name,
+        id.get(..16)
+            .and_then(|v| u64::from_str_radix(v, 16).ok())
+            .unwrap_or_default(),
+    );
     let failure = |code| Failure {
         operation_id: id.clone(),
         code,
@@ -396,10 +412,15 @@ pub(super) async fn dispatch(
         .pools
         .iter()
         .find(|p| p.config.name == service && p.allows(&op))
-        .ok_or_else(|| failure(Code::Denied))?;
+        .ok_or_else(|| {
+            span.result(Observed::Denied);
+            failure(Code::Denied)
+        })?;
     let write = !matches!(&op, Operation::Get(_) | Operation::Query(_))
         && !matches!(&op,Operation::Http(req) if req.body.is_none());
     let mut intent = Intent {
+        span,
+        write,
         registry: &scope.registry,
         record: Record {
             id: id.clone(),
@@ -411,9 +432,21 @@ pub(super) async fn dispatch(
     let deadline = scope
         .deadline
         .min(Instant::now() + Duration::from_millis(pool.config.timeout_ms));
+    let before = scope.remaining.load(Ordering::Relaxed);
     let outcome = tokio::time::timeout_at(deadline.into(), pool.execute(scope, op, &mut intent))
         .await
         .unwrap_or(Err(Code::DeadlineExceeded));
+    intent
+        .span
+        .bytes(before.saturating_sub(scope.remaining.load(Ordering::Relaxed)));
+    intent.span.result(match outcome {
+        Ok(_) => Observed::Success,
+        Err(_) if write && intent.record.status == Status::Attempting => Observed::Unknown,
+        Err(Code::Denied) => Observed::Denied,
+        Err(Code::Canceled) => Observed::Canceled,
+        Err(Code::DeadlineExceeded) => Observed::Deadline,
+        Err(_) => Observed::Failed,
+    });
     match outcome {
         Ok(data) => Ok(Success {
             operation_id: id,

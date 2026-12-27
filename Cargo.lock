@@ -1145,6 +1145,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ksip-config",
+ "ksip-observe",
  "ksip-sip",
  "libc",
  "socket2",

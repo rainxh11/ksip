@@ -205,6 +205,7 @@ impl WasiHttpHooks for Hooks {
         _: Done,
     ) -> SendRequest {
         let scope = self.0.clone();
+        let mut span = scope.control.correlation.start("ksip.wasi.http", 0);
         let index = scope
             .registry
             .origins
@@ -214,12 +215,13 @@ impl WasiHttpHooks for Hooks {
         let approved = scope.live() && index.is_some() && scope.attempt();
         Box::new(async move {
             if !approved {
+                span.result(Observed::Denied);
                 return Err(Error::HttpRequestDenied);
             }
             let opts = opts.unwrap_or_default();
             let destination = &scope.registry.origins[index.unwrap()];
             let (parts, mut body) = request.into_parts();
-            tokio::time::timeout_at(scope.deadline.into(), async {
+            let result = tokio::time::timeout_at(scope.deadline.into(), async {
                 if !body.is_end_stream() && body.frame().await.is_some() {
                     return Err(Error::HttpRequestDenied);
                 }
@@ -234,6 +236,7 @@ impl WasiHttpHooks for Hooks {
                     )
                     .await?;
                 let (status, data) = conn.exchange(&scope, request, opts).await?;
+                span.bytes(data.len());
                 let response = Response::builder()
                     .status(status)
                     .body(Full::new(data).map_err(|e| match e {}).boxed_unsync())
@@ -242,7 +245,14 @@ impl WasiHttpHooks for Hooks {
                 Ok((response, done))
             })
             .await
-            .map_err(|_| Error::ConnectionReadTimeout)?
+            .unwrap_or(Err(Error::ConnectionReadTimeout));
+            span.result(match &result {
+                Ok(_) => Observed::Success,
+                Err(Error::ConnectionReadTimeout) => Observed::Deadline,
+                Err(Error::HttpRequestDenied) => Observed::Denied,
+                _ => Observed::Failed,
+            });
+            result
         })
     }
     fn p2_outgoing_body_chunk_size(&mut self) -> usize {

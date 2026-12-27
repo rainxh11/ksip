@@ -70,7 +70,7 @@ fn inc(counter: &AtomicU64) {
     counter.fetch_add(1, Relaxed);
 }
 pub fn metrics() -> String {
-    M.render() + &crate::trace::metrics()
+    M.render() + &crate::trace::metrics() + &crate::external::metrics()
 }
 struct Permit(Arc<AtomicUsize>);
 impl Drop for Permit {

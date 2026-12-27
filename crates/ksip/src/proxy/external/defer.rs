@@ -79,8 +79,17 @@ impl Workers {
             return failed(engine);
         };
         let (tx, reply) = tokio::sync::oneshot::channel();
-        let control = Arc::new(Control::default());
         let gen_id = generation.id;
+        let op_id = u64::from_str_radix(&operation[..16], 16).unwrap_or_default();
+        let control = Arc::new(Control::observed(ksip_observe::external::Correlation {
+            trace,
+            facts: ksip_observe::trace::Facts {
+                transaction: id.0,
+                revision: next,
+                generation: gen_id,
+                ..Default::default()
+            },
+        }));
         pending.push(Deferred {
             id,
             revision: next,
@@ -104,6 +113,7 @@ impl Workers {
                     transaction: id.0,
                     revision: next,
                     generation: gen_id,
+                    operation: op_id,
                     elapsed: start.elapsed(),
                     ..Default::default()
                 },

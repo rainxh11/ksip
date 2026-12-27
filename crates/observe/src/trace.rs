@@ -57,6 +57,9 @@ pub struct Facts {
     pub generation: u64,
     pub revision: u64,
     pub wait: u64,
+    pub operation: u64,
+    pub io_bytes: u64,
+    pub io_outcome: u64,
     pub elapsed: Duration,
 }
 struct Event {
@@ -230,6 +233,9 @@ impl Links {
             ("ksip.generation", f.generation),
             ("ksip.revision", f.revision),
             ("ksip.wait_id", f.wait),
+            ("ksip.operation_id", f.operation),
+            ("ksip.io_bytes", f.io_bytes),
+            ("ksip.io_outcome", f.io_outcome),
             ("ksip.owner_node", f.owner_node),
             ("ksip.owner_epoch", f.owner_epoch),
             ("ksip.flow_id", f.flow_id),
