@@ -423,6 +423,7 @@ impl Engine {
         let id = primary.id;
         let peer = endpoint.peer();
         let sibling = Transaction {
+            consultation: crate::consultation::Binding::Ordinary,
             id: sibling_id,
             generation: primary.generation,
             revision: 1,
@@ -721,6 +722,7 @@ impl Engine {
         }
         self.next_id = next_id;
         let sibling = Transaction {
+            consultation: crate::consultation::Binding::Ordinary,
             id: sibling_id,
             generation,
             revision: 1,

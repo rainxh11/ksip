@@ -324,6 +324,29 @@ impl Message {
             .filter(move |h| canonical(&h.name).eq_ignore_ascii_case(name))
             .map(|h| h.value.as_str())
     }
+    /// Consume a hop-local consultation marker. Repeated or malformed values
+    /// are errors even when the first value would have been valid.
+    pub fn take_consultation(&mut self) -> Result<Option<String>, ParseError> {
+        let mut result = Ok(None);
+        self.headers.retain(|header| {
+            if !header.name.eq_ignore_ascii_case("X-Consultation-Of") {
+                return true;
+            }
+            let value = &header.value;
+            result = if matches!(result, Ok(None))
+                && (1..=200).contains(&value.len())
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.@-".contains(&b))
+            {
+                Ok(Some(value.clone()))
+            } else {
+                Err(ParseError::InvalidTransaction)
+            };
+            false
+        });
+        result
+    }
     pub fn max_forwards(&self) -> Result<Option<u8>, ParseError> {
         let mut values = self.header_values("max-forwards");
         let value = values.next();

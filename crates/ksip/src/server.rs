@@ -341,6 +341,14 @@ pub(crate) fn run_with_args(
                     .or_else(|| proxy.group.as_ref().map(|group| group.alternate)),
                 max_transactions: proxy.max_transactions,
             });
+            if config
+                .dispatcher
+                .as_ref()
+                .is_some_and(|d| d.consultation_affinity)
+                && !engine.enable_consultation_affinity()
+            {
+                return Err("consultation affinity unavailable for this engine".into());
+            }
             if proxy.group.as_ref().is_some_and(|g| g.serial_failure_retry)
                 && !engine.enable_serial_failure_retry()
             {
@@ -1741,7 +1749,22 @@ fn service_worker_completions(state: &mut LoopState) {
                             if let Some(dispatcher) = dispatcher.as_ref()
                                 && is_guarded_relay(&decision)
                             {
-                                let Some(reservation) = dispatcher.reserve() else {
+                                let required =
+                                    match engine.dispatch_target(result.id, result.revision, now) {
+                                        Ok(peer) => peer,
+                                        Err(actions) => {
+                                            drive_actions(
+                                                engine,
+                                                dispatch,
+                                                socket,
+                                                actions,
+                                                now,
+                                                proxy_send_errors,
+                                            );
+                                            continue;
+                                        }
+                                    };
+                                let Some(reservation) = dispatcher.reserve_for(required) else {
                                     let actions = engine.complete_route(
                                         result.id,
                                         result.revision,

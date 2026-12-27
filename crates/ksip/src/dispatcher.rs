@@ -147,12 +147,19 @@ impl Controller {
     }
     /// Select and reserve in one critical section; branch ownership belongs to caller.
     pub fn reserve(&self) -> Option<Reservation> {
+        self.reserve_for(None)
+    }
+    /// A consultation may narrow the choice, never bypass health, drain or DNS.
+    pub fn reserve_for(&self, required: Option<SocketAddr>) -> Option<Reservation> {
         if self.thread.as_ref().is_none_or(JoinHandle::is_finished) {
             return None;
         }
         let mut registry = self.registry.lock().ok()?;
         let snapshot = registry.snapshot();
-        let member = dispatcher::least_loaded(&snapshot, self.started.elapsed().as_secs())?;
+        let member = match required {
+            Some(peer) => snapshot.members.iter().find(|m| m.pin.address() == peer)?,
+            None => dispatcher::least_loaded(&snapshot, self.started.elapsed().as_secs())?,
+        };
         let destination = member.pin.current(self.started.elapsed().as_secs()).ok()?;
         let token = registry
             .reserve(

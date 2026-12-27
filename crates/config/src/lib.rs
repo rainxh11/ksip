@@ -100,6 +100,9 @@ pub struct ScopedGrantsConfig {
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DispatcherConfig {
+    /// Allow the trusted edge to bind a consultation to a live caller dialog.
+    #[serde(default)]
+    pub consultation_affinity: bool,
     pub interval_ms: u64,
     pub timeout_ms: u64,
     pub failures: u16,

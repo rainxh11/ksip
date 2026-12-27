@@ -106,6 +106,7 @@ mod tests {
         });
         assert!(engine.enable_media());
         engine.dialogs.push(Dialog {
+            dispatch_user: None,
             received_udp: false,
             call_id: "media-update-test".into(),
             initial_uri: "sip:100@lab.invalid".into(),

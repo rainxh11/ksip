@@ -135,6 +135,16 @@ fn aor_user<'a>(uri: &'a str, domain: &str) -> Result<&'a str, RegisterError> {
     }
     Ok(user)
 }
+impl Message {
+    /// Strict local identity for matching dialogs at an authenticated ingress.
+    /// The header alone is never proof of caller ownership.
+    pub fn local_from_user(&self, domain: &str) -> Option<&str> {
+        let value = one(self, "from").ok()?;
+        address_tag(value).ok()?;
+        let (uri, _) = name_addr(&value[value.find('<')?..]).ok()?;
+        aor_user(uri, domain).ok()
+    }
+}
 fn append_header(response: &mut Vec<u8>, name: &str, value: &str) {
     response.truncate(response.len() - 2);
     response.extend_from_slice(name.as_bytes());

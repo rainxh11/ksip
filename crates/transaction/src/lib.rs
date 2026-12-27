@@ -5,6 +5,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::net::SocketAddr;
 mod access_update;
 pub mod cluster_hop;
+mod consultation;
 pub mod deferred;
 mod delayed;
 pub mod dialog_events;
@@ -290,6 +291,7 @@ impl Key {
 }
 #[derive(Clone)]
 struct Dialog {
+    dispatch_user: Option<Box<str>>,
     received_udp: bool,
     call_id: String,
     initial_uri: String,
@@ -356,6 +358,7 @@ struct Refresh {
     awaiting_ack: bool,
 }
 struct Transaction {
+    consultation: consultation::Binding,
     id: TransactionId,
     generation: u64,
     revision: u64,
@@ -408,6 +411,20 @@ struct Transaction {
     fork_answers: Vec<fork_answers::Answer>,
 }
 impl Transaction {
+    fn route_reply(&mut self, status: u16, reason: &str, now: u64) -> Vec<Action> {
+        let Some(Action::Send { peer, bytes }) = local(&self.original, self.source, status, reason)
+        else {
+            return vec![];
+        };
+        self.cached = Some(bytes.clone());
+        self.last_status = Some(status);
+        self.deadline = now.saturating_add(LIFETIME);
+        self.revision = self.revision.saturating_add(1);
+        if status >= 300 && self.key.method == "INVITE" {
+            self.server_retransmit = (!self.source_reliable).then_some(now.saturating_add(T1));
+        }
+        vec![Action::Send { peer, bytes }]
+    }
     fn egress_reliable(&self) -> bool {
         matches!(
             self.destination_endpoint,
@@ -433,6 +450,7 @@ pub struct Engine {
     media_enabled: bool,
     fork_media_enabled: bool,
     serial_failure_retry: bool,
+    consultation_affinity: bool,
     delayed_enabled: bool,
     transfer_enabled: bool,
     access_update_pbx: Option<SocketAddr>,
@@ -708,6 +726,7 @@ impl Engine {
             media_enabled: false,
             fork_media_enabled: false,
             serial_failure_retry: false,
+            consultation_affinity: false,
             delayed_enabled: false,
             transfer_enabled: false,
             access_update_pbx: None,
@@ -1074,7 +1093,8 @@ impl Engine {
     /// Permit a serial fork to try its fixed alternate after a matched 408 or 500.
     /// Silent timeouts remain ineligible because the upstream outcome is ambiguous.
     pub fn enable_serial_failure_retry(&mut self) -> bool {
-        if self.media_enabled
+        if self.consultation_affinity
+            || self.media_enabled
             || !self.transactions.is_empty()
             || !self.dialogs.is_empty()
             || !self.forks.is_empty()
@@ -2093,7 +2113,7 @@ impl Engine {
                 .iter()
                 .any(|dialog| dialog.caller == peer || dialog.peer == peer)
     }
-    fn receive_inner(&mut self, message: Message, peer: SocketAddr, now: u64) -> Outcome {
+    fn receive_inner(&mut self, mut message: Message, peer: SocketAddr, now: u64) -> Outcome {
         if Some(peer) != self.config.trusted_ingress
             && Some(peer) != self.config.upstream
             && Some(peer) != self.config.alternate
@@ -2111,6 +2131,15 @@ impl Engine {
         let Some(key) = Key::from(&message) else {
             return unhandled();
         };
+        if self.consultation_affinity
+            && !(matches!(message.start_line(), StartLine::Request { method, .. } if method == "INVITE")
+                && message
+                    .transaction_fields()
+                    .is_ok_and(|fields| fields.to_tag.is_none()))
+        {
+            // In-dialog requests, ACK, CANCEL and replies never select a peer.
+            let _ = message.take_consultation();
+        }
         match message.start_line() {
             StartLine::Response { status, .. } => {
                 let status = *status;
@@ -2194,7 +2223,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)] // Explicit routing inputs keep admission separate from parsed wire data.
     fn request(
         &mut self,
-        message: Message,
+        mut message: Message,
         key: Key,
         peer: SocketAddr,
         now: u64,
@@ -2498,6 +2527,11 @@ impl Engine {
             }
             return handled(vec![]);
         }
+        let consultation = if self.consultation_affinity && method == "INVITE" {
+            self.bind_consultation(&mut message, peer, self.active_generation, now)
+        } else {
+            consultation::Binding::Ordinary
+        };
         let tag = message.transaction_fields().ok().and_then(|f| f.to_tag);
         let is_initial = tag.is_none()
             && (Some(peer) == self.config.trusted_ingress || admission.is_some())
@@ -2818,6 +2852,7 @@ impl Engine {
             None => None,
         };
         let mut tx = Transaction {
+            consultation,
             id,
             generation,
             revision: 1,
@@ -3025,6 +3060,11 @@ impl Engine {
             other => (other, None),
         };
         let decision = match decision {
+            RouteDecision::Fork { .. } | RouteDecision::Redirect { .. }
+                if self.consultation_affinity =>
+            {
+                RouteDecision::Failed
+            }
             RouteDecision::Fork { uri, parallel } => {
                 return self.fork_start(id, revision, uri, parallel, now);
             }
@@ -3048,20 +3088,8 @@ impl Engine {
         {
             return vec![];
         }
-        let reply = |tx: &mut Transaction, status, reason: &str| -> Vec<Action> {
-            let Some(Action::Send { peer, bytes }) = local(&tx.original, tx.source, status, reason)
-            else {
-                return vec![];
-            };
-            tx.cached = Some(bytes.clone());
-            tx.last_status = Some(status);
-            tx.deadline = now.saturating_add(LIFETIME);
-            tx.revision = tx.revision.saturating_add(1);
-            if status >= 300 && tx.key.method == "INVITE" {
-                tx.server_retransmit = (!tx.source_reliable).then_some(now.saturating_add(T1));
-            }
-            vec![Action::Send { peer, bytes }]
-        };
+        let reply =
+            |tx: &mut Transaction, status, reason: &str| tx.route_reply(status, reason, now);
         if now >= tx.deadline {
             tx.timed_out = true;
             return reply(tx, 408, "Request Timeout");
@@ -3074,6 +3102,15 @@ impl Engine {
             }
             RouteDecision::Relay { uri } => {
                 tx.relay_attempted = true;
+                if self.consultation_affinity {
+                    match tx.consultation_target(&self.dialogs, now) {
+                        Err((status, reason)) => return reply(tx, status, reason),
+                        Ok(Some(peer)) if tx.destination != Some(peer) => {
+                            return reply(tx, 503, "Service Unavailable");
+                        }
+                        _ => {}
+                    }
+                }
                 let initial_user = match tx.original.start_line() {
                     StartLine::Request { uri, .. } => {
                         user_for(uri, &self.config.domain, &self.trusted_uri_users)
@@ -3357,6 +3394,7 @@ impl Engine {
                 }
             }
         }
+        let late_success = tx.timed_out;
         if tx.timed_out {
             if tx.key.method == "INVITE" && status >= 300 {
                 return handled(
@@ -3602,6 +3640,7 @@ impl Engine {
                 tx.cached = None;
                 tx.deadline = now.saturating_add(if status < 200 { TIMER_C } else { LIFETIME });
                 self.dialogs.push(Dialog {
+                    dispatch_user: None,
                     received_udp: false,
                     call_id: fields.call_id.into(),
                     initial_uri: match tx.original.start_line() {
@@ -3855,6 +3894,35 @@ impl Engine {
                     }
                 }
             }
+            let mut dispatch_user = None;
+            if self.consultation_affinity
+                && tx.key.method == "INVITE"
+                && tx.refresh.is_none()
+                && (200..300).contains(&status)
+                && let Some(to) = message
+                    .transaction_fields()
+                    .ok()
+                    .and_then(|fields| fields.to_tag)
+            {
+                if let consultation::Binding::Confirmed(tag) = &tx.consultation {
+                    if tag.as_ref() == to {
+                        // Forward the end-to-end response without reviving an ended dialog.
+                        return handled(actions);
+                    }
+                    // Two distinct accepted tags make Call-ID-only lookup ambiguous.
+                    for dialog in self.dialogs.iter_mut().filter(|d| d.media_id == tx.id) {
+                        dialog.dispatch_user = None;
+                    }
+                } else {
+                    tx.consultation = consultation::Binding::Confirmed(to.into());
+                    if !late_success && previous_final.is_none() && !tx.cancel_pending {
+                        dispatch_user = tx
+                            .original
+                            .local_from_user(&self.config.domain)
+                            .map(Into::into);
+                    }
+                }
+            }
             if tx.key.method == "INVITE"
                 && tx.refresh.is_none()
                 && (200..300).contains(&status)
@@ -3919,6 +3987,7 @@ impl Engine {
                     }
                 }
                 self.dialogs.push(Dialog {
+                    dispatch_user,
                     received_udp: tx.received_proof.is_some(),
                     call_id: fields.call_id.into(),
                     initial_uri: match tx.original.start_line() {
