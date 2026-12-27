@@ -1,0 +1,32 @@
+services:
+  proxy:
+    image: ${BENCH_PROXY_IMAGE:?select a build}
+    command: ${BENCH_COMMAND}
+    volumes:
+      - ${PROXY_CONFIG_PATH}:${BENCH_CONFIG}:ro
+      - ../results/build/${BENCH_GUEST}.wasm:/lab/router.wasm:ro
+    networks:
+      lab: {ipv4_address: 172.30.197.10}
+    mem_limit: 1g
+    pids_limit: 160
+  sink:
+    image: ksip:benchmark-driver
+    entrypoint: ["sipp","-i","172.30.197.11","-p","5060","-sf","/uas.xml","-nostdin","-trace_stat","-fd","1","-stf","/out/sink.csv"]
+    volumes:
+      - ../../../lab/observe-load/uas.xml:/uas.xml:ro
+      - ${REPORT}:/out
+    networks:
+      lab: {ipv4_address: 172.30.197.11}
+  caller:
+    image: ksip:benchmark-driver
+    entrypoint: ["python3","-Bu","/capacity/drive.py","${CALLS}","${RATE}"]
+    volumes:
+      - ./:/capacity:ro
+      - ../scenarios/answer.xml:/scenario.xml:ro
+      - ${REPORT}:/out
+    networks:
+      lab: {ipv4_address: 172.30.197.20}
+networks:
+  lab:
+    internal: true
+    ipam: {config: [{subnet: 172.30.197.0/24}]}
