@@ -33,6 +33,7 @@ From the repository root, in PowerShell with Linux Docker:
 ./benchmarks/asbc/rust/run.ps1 -Calls 30 -Rate 5
 ./benchmarks/asbc/go/run.ps1 -Calls 30 -Rate 5
 ./benchmarks/asbc/csharp/run.ps1 -Calls 30 -Rate 5
+./benchmarks/asbc/sweep.ps1 -Calls 30 -Rates 5,10,20 -Trials 2 -RunId example
 ```
 
 Runs are sequential: the fixed project and subnet deliberately prevent
@@ -44,16 +45,45 @@ results stay in ignored `results/`. The runner tears down its own Compose
 project on success or failure. It does not remove other projects' resources.
 The build needs network access for pinned tool and dependency downloads.
 
-The reported request rate is **three times the number of completed calls
-divided by the wall time of the SIPp process**, including startup and drain.
-It is an estimate for the INVITE, ACK and BYE request mix; ACK has no success
-response. Docker stats reports container memory usage, sampled periodically,
-not process RSS or an observed true peak. Samples include the denial and call
-checks. A single low-rate run is not a capacity test; no warmup, rate sweep,
-latency distribution or repeated samples are included.
+The runner counts actual proxy-to-upstream UDP request packets at the Asterisk
+network interface and requires exactly the offered call count for each of
+INVITE, ACK and BYE. It divides their sum by SIPp process wall time, including
+startup and drain. SIPp independently requires success for INVITE and BYE;
+ACK has no response. Counts are packets, not correlated transactions, and
+there is no capture-drop measurement. Docker stats samples CPU percentage and
+container memory periodically, including the denial and call checks; neither
+memory nor CPU samples establish true peaks, and memory is not process RSS.
+Each trial uses a fresh proxy, so this is not a warm steady-state or soak test.
+The default sweep uses two trials, rotates target order, and records separate
+ignored result directories for every rate, trial and target. It refuses to
+overwrite a sweep with the same ID. Runs stop on any failed assertion.
+
+The host currently configures at most 1,024 native transactions and retains
+transaction state for protocol timers (a 32-second lifetime is present in the
+transaction engine). These short trials use only 30 calls per fresh server;
+the tested rates do not establish maximum throughput or a safe sustained rate.
+
+An additional `-CheckOptions` trial sends trusted OPTIONS to
+`sip:health@sip.lab.invalid` and expects a local 200 without forwarding.
+Kamailio passed, but KSIP Rust timed out in this proxy configuration; this is
+an observed comparison failure and is excluded from the matched sweep. Run
+`./benchmarks/asbc/run.ps1 -Target rust -CheckOptions -RunId options-check`
+to reproduce that independent check. Its timeout is not a passing feature.
+The separate `-CheckHealth` control sends the same request to
+`sip:health@localhost`, the native KSIP health URI. On 2026-12-27 it returned
+200 without upstream forwarding for Kamailio and each of the Rust, Go and C#
+KSIP components. Each control also ran one call and the denial checks. The
+control was separate from the measured sweep:
+
+```powershell
+foreach ($target in @('kamailio','rust','go','csharp')) {
+    ./benchmarks/asbc/run.ps1 -Target $target -Calls 1 -Rate 5 -RunId native-health-20261227 -CheckHealth
+}
+```
 
 ## Recorded run
 
+The original smoke evidence below used the previous estimated-rate runner.
 On 2026-12-27, Linux Docker reported x86-64, 12 CPUs and 19.53 GiB of
 memory. Each target ran once, sequentially, at an offered 5 calls/s. All four
 completed 30/30 calls and both denial checks; the observer counted 30 each of
@@ -84,3 +114,47 @@ The individual Linux image and component build commands and the four runner
 commands succeeded. The consolidated `build.ps1` assembles those commands but
 was not itself run end to end for this measurement. The raw synthetic outputs
 are local and ignored by Git.
+
+## Repeated matched sweep
+
+On 2026-12-27, `./benchmarks/asbc/build.ps1` completed with exit 0 in Linux
+Docker, including Forge 0.2.2 builds and component generation. The KSIP
+runtime image was `sha256:3ad97a5bee2d016f6ac28d1f0cee6f51ce95c148d28375117e0dbbe73f3c0dba`.
+The Rust, Go and C# components had SHA-256 values
+`daf07d33587c183683fab7914f81e7ec4e49b8d53c9a763e35d7541e7cb289c7`,
+`3707cc801d30dfac2a432da4f7a651eec2358e15fc0b8f075b12e6560cb3b6dc`, and
+`826413fd1df0a3b3429138714185eefa6c0adae9c1692f8c8f63364482b37892`.
+The build included concurrent uncommitted source changes; the image digest
+identifies the tested image, but a clean commit alone cannot reproduce it.
+
+`./benchmarks/asbc/sweep.ps1 -Calls 30 -Rates 5,10,20 -Trials 2 -RunId matched20261227`
+exited 0. All 24 fresh-container trials passed: 720/720 calls, 720 each of
+sink-observed INVITE, ACK and BYE packets, 24 trusted denials, and 24 silent
+untrusted drops. Each row below shows the minimum and maximum of two observed
+request rates. CPU is the range of sampled Docker container CPU percentages;
+memory is the largest sampled Docker container usage. Both sets of samples
+include the denial checks, not just the timed call process. There were six,
+four, and two samples per row at 5, 10, and 20 calls/s respectively, so 20 CPS
+has only one sample per trial.
+
+| Target | Offered calls/s | Sink requests/s, min–max | Sampled CPU %, min–max | Largest sampled memory MiB |
+|---|---:|---:|---:|---:|
+| Kamailio | 5 | 14.03–14.03 | 0.47–0.89 | 10.24 |
+| KSIP Rust | 5 | 13.85–13.92 | 0.67–1.26 | 3.83 |
+| KSIP Go | 5 | 13.89–13.95 | 0.70–1.16 | 3.81 |
+| KSIP C# | 5 | 13.80–13.87 | 11.68–20.10 | 41.89 |
+| Kamailio | 10 | 25.82–26.33 | 0.98–1.66 | 10.65 |
+| KSIP Rust | 10 | 25.29–25.93 | 1.04–2.03 | 4.36 |
+| KSIP Go | 10 | 25.70–25.91 | 1.08–1.78 | 4.08 |
+| KSIP C# | 10 | 25.02–25.77 | 21.98–42.43 | 48.27 |
+| Kamailio | 20 | 45.83–47.09 | 1.64–1.91 | 9.17 |
+| KSIP Rust | 20 | 45.38–45.82 | 1.79–1.96 | 3.99 |
+| KSIP Go | 20 | 45.87–46.05 | 1.88–2.08 | 4.09 |
+| KSIP C# | 20 | 44.23–44.52 | 45.59–53.59 | 57.84 |
+
+Docker reported 12 CPUs and 19.53 GiB memory. Another low-traffic lab was
+present; the coordinated sustained capture load had finished before this
+sweep. Startup and drain affect rates, and two short trials cannot determine
+capacity, tail latency, sustained performance or production readiness. The
+matched sweep does not exercise media, registration, authentication, failover,
+forking or transfer; see the exclusions above.

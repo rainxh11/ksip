@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<scenario name="trusted local health OPTIONS">
+  <send retrans="500"><![CDATA[
+OPTIONS sip:health@sip.lab.invalid SIP/2.0
+Via: SIP/2.0/UDP 172.30.197.20:5061;branch=z9hG4bK-health-[call_number];rport
+From: <sip:caller@sip.lab.invalid>;tag=health-[call_number]
+To: <sip:health@sip.lab.invalid>
+Call-ID: [call_id]
+CSeq: 1 OPTIONS
+Max-Forwards: 70
+Content-Length: 0
+
+]]></send>
+  <recv response="200" />
+</scenario>
