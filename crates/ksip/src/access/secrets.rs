@@ -37,6 +37,7 @@ pub struct EnvSecrets {
     basic: Zeroizing<String>,
     push: Option<Zeroizing<String>>,
     feature: Option<Zeroizing<String>>,
+    command: Option<Zeroizing<String>>,
 }
 fn valid_ref(value: &str) -> Option<&str> {
     value.strip_prefix("env:").filter(|name| {
@@ -82,6 +83,20 @@ impl EnvSecrets {
             }
             None => None,
         };
+        let command = config
+            .feature_events
+            .as_ref()
+            .and_then(|f| f.command.as_ref())
+            .map(|c| env_secret(&c.token_ref))
+            .transpose()?;
+        if command.as_ref().is_some_and(|v| {
+            !(32..=128).contains(&v.len())
+                || !v.bytes().all(|b| b.is_ascii_alphanumeric())
+                || v == &basic
+                || push.as_ref() == Some(v)
+        }) {
+            return Err(Error::Invalid);
+        }
         Ok(Self {
             basic_ref: config.introspection.basic_secret_ref.clone(),
             basic,
@@ -91,7 +106,8 @@ impl EnvSecrets {
                 .as_ref()
                 .map(|f| {
                     let value = env_secret(&f.service_token_ref)?;
-                    if !(32..=256).contains(&value.len())
+                    if command.as_ref() == Some(&value)
+                        || !(32..=256).contains(&value.len())
                         || !value
                             .bytes()
                             .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
@@ -101,7 +117,11 @@ impl EnvSecrets {
                     Ok(value)
                 })
                 .transpose()?,
+            command,
         })
+    }
+    pub fn command_token(&self) -> Option<&str> {
+        self.command.as_deref().map(String::as_str)
     }
     pub fn feature_token(&self) -> Option<&str> {
         self.feature.as_deref().map(String::as_str)

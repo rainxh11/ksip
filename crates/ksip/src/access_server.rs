@@ -1,6 +1,7 @@
 //! Dedicated registration profile. The PBX socket belongs exclusively to the
 //! client transaction owner. No datagram enters the default UDP routing path.
 mod call_path;
+mod command_http;
 mod feature;
 mod mobile;
 mod park_host;

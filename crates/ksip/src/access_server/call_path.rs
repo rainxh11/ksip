@@ -953,6 +953,21 @@ impl CallPath {
         }
         Ok(proof)
     }
+    /// Host command targets are configured identities, never request-supplied URIs.
+    pub(super) fn command_proof(
+        &self,
+        user: &str,
+        tenant: &str,
+        ctx: &mut Context<'_>,
+        now: u64,
+        wall: u64,
+    ) -> Option<FeatureProof> {
+        let selected = select_proof(&self.proofs, user, tenant, |p| {
+            Self::proof_current(p, ctx, now, wall, false)
+        })
+        .ok()?;
+        self.feature_proof(selected.flow.id, ctx, now, wall)
+    }
     pub(super) fn feature_proof(
         &self,
         flow: NonZeroU64,

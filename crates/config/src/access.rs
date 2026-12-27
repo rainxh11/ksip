@@ -51,7 +51,17 @@ pub struct FeatureEventsConfig {
     pub notifier: SocketAddr,
     pub backup_notifier: Option<SocketAddr>,
     pub service_token_ref: String,
+    pub command: Option<CommandConfig>,
     pub trusted_isolated_network: bool,
+}
+/// One local operator can request a fixed event for one configured account.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandConfig {
+    pub listen: SocketAddr,
+    pub token_ref: String,
+    pub sip_user: String,
+    pub tenant_code: String,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -247,6 +257,29 @@ impl AccessConfig {
             endpoints.push(f.notifier);
             endpoints.extend(f.backup_notifier);
             endpoints.push(f.listen);
+            if let Some(c) = &f.command {
+                if c.listen.ip() != std::net::Ipv4Addr::LOCALHOST
+                    || c.listen.port() == 0
+                    || !secret_reference(&c.token_ref)
+                    || c.token_ref == f.service_token_ref
+                    || c.token_ref == i.basic_secret_ref
+                    || self
+                        .push
+                        .as_ref()
+                        .is_some_and(|p| p.hmac_secret_ref == c.token_ref)
+                    || !c
+                        .sip_user
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                    || !self
+                        .accounts
+                        .iter()
+                        .any(|a| a.sip_user == c.sip_user && a.tenant_code == c.tenant_code)
+                {
+                    return Err(ConfigError("invalid local feature command"));
+                }
+                endpoints.push(c.listen);
+            }
         }
         if let Some(p) = &self.push {
             if !private_endpoint(p.endpoint)
@@ -421,6 +454,22 @@ trusted_isolated_network = true
             "{GOOD}\n[feature_events]\nlisten='127.0.0.1:5070'\nnotifier='127.0.0.1:5071'\nservice_token_ref='env:KSIP_FEATURE_KEY'\ntrusted_isolated_network=true\n"
         );
         assert!(check(&enabled).is_ok());
+        let command = format!(
+            "{enabled}[feature_events.command]\nlisten='127.0.0.1:8090'\ntoken_ref='env:KSIP_COMMAND'\nsip_user='alice'\ntenant_code='tenant1'\n"
+        );
+        assert!(check(&command).is_ok());
+        for bad in [
+            command.replace("127.0.0.1:8090", "0.0.0.0:8090"),
+            command.replace("127.0.0.1:8090", "10.1.2.3:8090"),
+            command.replace("127.0.0.1:8090", "127.0.0.1:5070"),
+            command.replace("env:KSIP_COMMAND", "env:KSIP_FEATURE_KEY"),
+            command.replace("env:KSIP_COMMAND", "env:KSIP_AUTH_KEY"),
+            command.replace("env:KSIP_COMMAND", "env:KSIP_PUSH_KEY"),
+            command.replace("sip_user='alice'", "sip_user='bob'"),
+            command.replace("tenant_code='tenant1'", "tenant_code='tenant2'"),
+        ] {
+            assert!(check(&bad).is_err());
+        }
         let with_backup = |peer: &str| format!("{enabled}backup_notifier='{peer}'\n");
         assert!(check(&with_backup("127.0.0.1:5072")).is_ok());
         for invalid in [

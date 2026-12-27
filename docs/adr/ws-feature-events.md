@@ -60,6 +60,55 @@ covers the failure cases with two synthetic providers. A server that
 processed a request before losing its reply may retain its own remote state.
 Providers must reconcile such state or allow it to expire.
 
+## Local check-sync command
+
+An operator can opt into one vendor-specific, unsolicited notification for
+one account. The host owns this action. A routing guest cannot invoke it,
+read its secret, choose an event or supply a destination. Add the following
+table to a working feature configuration only on an isolated test instance.
+
+```toml
+[access.feature_events.command]
+listen = '127.0.0.1:5084'
+token_ref = 'env:KSIP_OPERATOR_TOKEN'
+sip_user = 'm-alice'
+tenant_code = 'blue'
+```
+
+Supply a separate random 32–128 character alphanumeric bearer token at
+startup. Keep it out of command arguments, configuration and logs. The
+listener accepts IPv4 localhost only. Do not publish it through a proxy.
+Remove the table and restart to disable it.
+
+From the same network namespace, send HTTP/1.1 `POST /v1/notify` with
+`Authorization: Bearer <token>`, `Content-Type: application/json`, one
+Content-Length and this JSON body.
+
+```json
+{"Id":"m-alice","CommandText":"check-sync"}
+```
+
+The SIP username must match the configured account. The native owner
+rechecks the tenant, credentials, registration revision, expiry and unique
+live flow. It sends a bodyless NOTIFY over that connection using the
+confirmed Contact as the request URI. If two devices qualify, it refuses
+the command. The host never dials the advertised Contact.
+
+| HTTP result | Meaning |
+| --- | --- |
+| 200 | The host queued one message. The endpoint may still reject or miss it. |
+| 400 | The request failed the format, credential or command checks. |
+| 412 | No unique current registration, a pending command, rate limit or local queue failure prevented submission. |
+| Connection closed without a result | Outcome unknown. Check device state before issuing another command. |
+
+The worker accepts one connection at a time, limits headers to 4 KiB and
+the body to 1 KiB, and gives reading and handoff two seconds each. The
+native owner permits one outstanding command and at most one send per
+second. Only a matching final response on the same flow, disconnection
+or the 32 s deadline releases the slot. There is no automatic replay or
+durable queue. This test uses a simulated endpoint. Real devices may
+interpret `check-sync` as a request to reload configuration or restart.
+
 ## Limits and recovery
 
 Native state owns 128 watches globally, eight watches/pending requests per flow,

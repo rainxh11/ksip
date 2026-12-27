@@ -1,5 +1,6 @@
 //! Opt-in feature-event proxy. One serialized native owner holds registration
 //! revisions, pinned generations, dialog tags, UDP timers and exact WS flows.
+mod command;
 #[path = "../subscriptions/headers.rs"]
 mod headers;
 use super::call_path::{CallPath, Context, FeatureProof};
@@ -69,6 +70,7 @@ pub(super) struct Feature {
     advertised: std::net::SocketAddr,
     domain: String,
     token: Zeroizing<String>,
+    command: Option<command::Trigger>,
     policy: policy::PolicyWorker,
     watches: BTreeMap<String, Watch>,
     pending: BTreeMap<u64, Pending>,
@@ -253,6 +255,7 @@ impl Feature {
             .set_nonblocking(true)
             .map_err(|_| "feature socket unavailable")?;
         Ok(Some(Self {
+            command: command::Trigger::new(config, secrets)?,
             socket,
             notifier: feature.notifier,
             backup: feature.backup_notifier,
@@ -291,6 +294,9 @@ impl Feature {
         self.watches.retain(|_, w| w.proof.flow != flow);
         self.pending.retain(|_, p| p.watch.proof.flow != flow);
         self.transactions.retain(|t| t.proof.flow != flow);
+        if let Some(command) = &mut self.command {
+            command.disconnect(flow);
+        }
     }
     pub fn live_generations(&self) -> Vec<u64> {
         self.watches
@@ -306,6 +312,7 @@ impl Feature {
         };
         match fields.cseq_method {
             "SUBSCRIBE" => true,
+            "NOTIFY" if self.command.as_ref().is_some_and(|c| c.matches(flow, m)) => true,
             "NOTIFY" if matches!(m.start_line(), StartLine::Response { .. }) => self
                 .transactions
                 .iter()
@@ -401,6 +408,11 @@ impl Feature {
         now: u64,
         wall: u64,
     ) {
+        if let Some(c) = &mut self.command
+            && c.consume(flow, &m)
+        {
+            return;
+        }
         self.receive(Side::Browser(flow), m, calls, ctx, now, wall);
     }
     fn receive(
@@ -735,6 +747,9 @@ impl Feature {
         Some((dest, bytes))
     }
     pub fn service(&mut self, calls: &CallPath, ctx: &mut Context<'_>, now: u64, wall: u64) {
+        if let Some(c) = &mut self.command {
+            c.service(calls, ctx, now, wall);
+        }
         self.watches
             .retain(|_, w| now < w.deadline && current(&w.proof, calls, ctx, now, wall));
         let expired: Vec<_> = self
