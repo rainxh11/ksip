@@ -244,6 +244,12 @@ fn browser_target(raw: &str, alias: &str, domain: &str) -> Option<String> {
         return Some(format!("<{raw}>"));
     }
     let (extension, uri) = raw.strip_prefix('"')?.split_once("\" <")?;
+    // SIP.js friendlyName falls back to the full address of record.
+    let extension = match extension.split_once('@') {
+        Some((user, host)) if host.eq_ignore_ascii_case(domain) => user,
+        Some(_) => return None,
+        None => extension,
+    };
     if extension.is_empty()
         || extension.len() > 32
         || !extension.bytes().all(|b| b.is_ascii_digit())
@@ -575,6 +581,19 @@ mod tests {
         let alias = "sip:alice@10.0.0.1:5062";
         let query = "call%3Bto-tag%3Da%3Bfrom-tag%3Db";
         let raw = format!("\"123\" <{alias}?Replaces={query}>");
+        let aor = raw.replace("123", "123@local.sip");
+        assert_eq!(
+            browser_target(&aor, alias, "local.sip"),
+            browser_target(&raw, alias, "local.sip")
+        );
+        assert!(
+            browser_target(
+                &aor.replace("local.sip", "foreign.invalid"),
+                alias,
+                "local.sip"
+            )
+            .is_none()
+        );
         assert_eq!(
             browser_target(&raw, alias, "local.sip").unwrap(),
             format!("<sip:123@local.sip?Replaces={query}>")
