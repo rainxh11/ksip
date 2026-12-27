@@ -382,6 +382,12 @@ mod tests {
     #[test]
     #[ignore = "requires the built browser routing component in KSIP_ARTIFACTS"]
     fn real_bridge_replies_to_control_frames_and_denies_unauthenticated_invite() {
+        exercise(false);
+        exercise(true);
+    }
+
+    #[allow(deprecated)] // The workspace pins the ring provider.
+    fn exercise(secure: bool) {
         let artifacts = PathBuf::from(std::env::var_os("KSIP_ARTIFACTS").unwrap());
         let component = bounded(&artifacts.join("ws.wasm"), 8 * 1024 * 1024).unwrap();
         let runtime = Arc::new(Runtime::compile(&component).unwrap());
@@ -438,7 +444,7 @@ mod tests {
             ntex::rt::System::new("browser-test", ntex::rt::DefaultRuntime).block_on(async move {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 let (socket, peer) = listener.accept().await.unwrap();
-                connection(socket, peer, false, state).await;
+                connection(socket, peer, secure, state).await;
             });
         });
         let socket = TcpStream::connect(addr).unwrap();
@@ -448,7 +454,44 @@ mod tests {
         socket
             .set_write_timeout(Some(Duration::from_secs(5)))
             .unwrap();
-        let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+        if secure {
+            let mut roots = rustls::RootCertStore::empty();
+            let cert = CertificateDer::from_pem_slice(include_bytes!(
+                "../../../lab/ws-native/test-cert.pem"
+            ))
+            .unwrap();
+            roots.add(cert).unwrap();
+            let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            let client = rustls::ClientConnection::new(
+                Arc::new(config),
+                rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+            )
+            .unwrap();
+            check_client(
+                rustls::StreamOwned::new(client, socket),
+                format!("wss://localhost:{}/ws", addr.port()),
+                ready_rx,
+            );
+        } else {
+            check_client(socket, format!("ws://{addr}/ws"), ready_rx);
+        }
+        edge.join().unwrap();
+        upstream.join().unwrap();
+        shutdown.store(true, Ordering::Relaxed);
+    }
+
+    fn check_client(
+        socket: impl Read + std::io::Write + std::fmt::Debug,
+        url: String,
+        ready_rx: mpsc::Receiver<()>,
+    ) {
+        let mut request = url.into_client_request().unwrap();
         request
             .headers_mut()
             .insert("origin", HeaderValue::from_static("http://localhost:3000"));
@@ -481,8 +524,5 @@ mod tests {
         };
         client.close(Some(reason.clone())).unwrap();
         assert_eq!(client.read().unwrap(), Message::Close(Some(reason)));
-        edge.join().unwrap();
-        upstream.join().unwrap();
-        shutdown.store(true, Ordering::Relaxed);
     }
 }
