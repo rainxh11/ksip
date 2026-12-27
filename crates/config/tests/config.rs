@@ -307,6 +307,35 @@ fn csharp_clock_profile_is_explicit_and_restricted() {
 const GROUP: &str = "[proxy.group]\nalternate = '172.29.83.13:5060'\nserial_domain = 'serial.lab.invalid'\nparallel_domain = 'parallel.lab.invalid'\n";
 
 #[test]
+fn csharp_media_requires_an_early_offer_and_fixed_native_proxy() {
+    let lab = Lab::new();
+    let base = VALID.replace(
+        "component = 'router.wasm'",
+        "component = 'router.wasm'\nprofile = 'csharp-media'",
+    );
+    let media = "[media]\nendpoint = '172.29.83.14:2223'\nrelay_ip = '172.29.83.14'\nport_min = 30000\nport_max = 30100\n";
+    let proxy = format!("{base}{PROXY}{media}");
+    let config = lab.load(&proxy).unwrap();
+    assert!(config.csharp_clock && config.proxy.is_some() && config.media.is_some());
+    for bad in [
+        format!("{base}{PROXY}"),
+        format!("{base}{media}"),
+        format!("{proxy}delayed_offer = true\n"),
+        format!("{proxy}{GROUP}"),
+        format!("{proxy}[media_recovery]\ndirectory = 'journal'\n"),
+        proxy.replace("workers = 2", "workers = 3"),
+        proxy.replace("queue_capacity = 16", "queue_capacity = 17"),
+        proxy.replace(
+            "profile = 'csharp-media'",
+            "profile = 'csharp-media'\nallow_edits = true",
+        ),
+        format!("{proxy}[websocket]\nws_listen = '127.0.0.1:8080'\n"),
+    ] {
+        assert!(lab.load(&bad).is_err(), "accepted {bad}");
+    }
+}
+
+#[test]
 fn csharp_proxy_requires_bounded_static_proxy_and_restricted_profile() {
     let lab = Lab::new();
     let base = VALID.replace(

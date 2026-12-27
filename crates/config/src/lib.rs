@@ -506,6 +506,7 @@ enum Profile {
     Strict,
     CsharpClock,
     CsharpProxy,
+    CsharpMedia,
     CsharpDispatch,
     CsharpAccess,
     CsharpDesk,
@@ -1156,7 +1157,10 @@ impl Config {
         }
         let csharp_clock = matches!(
             raw.routing.profile,
-            Profile::CsharpClock | Profile::CsharpProxy | Profile::CsharpDispatch
+            Profile::CsharpClock
+                | Profile::CsharpProxy
+                | Profile::CsharpDispatch
+                | Profile::CsharpMedia
         );
         if let Some(websocket) = raw.websocket.as_ref().filter(|ws| ws.registrar_calls) {
             let registrar = raw.registrar.as_ref().ok_or(ConfigError(
@@ -1199,6 +1203,7 @@ impl Config {
             return Err(ConfigError("incompatible C# clock profile configuration"));
         }
         let csharp_dispatch = matches!(raw.routing.profile, Profile::CsharpDispatch);
+        let csharp_media = matches!(raw.routing.profile, Profile::CsharpMedia);
         if raw.proxy.as_ref().is_some_and(|p| p.trusted_health_options)
             && (!matches!(raw.routing.profile, Profile::Strict | Profile::CsharpProxy)
                 || raw.external.is_some()
@@ -1209,7 +1214,7 @@ impl Config {
                 "health OPTIONS require a fixed local routing component",
             ));
         }
-        if (matches!(raw.routing.profile, Profile::CsharpProxy) || csharp_dispatch)
+        if (matches!(raw.routing.profile, Profile::CsharpProxy) || csharp_dispatch || csharp_media)
             && (raw.server.workers > 2
                 || raw.server.queue_capacity > 16
                 || raw.routing.allow_edits
@@ -1226,10 +1231,13 @@ impl Config {
                 || raw.websocket.is_some()
                 || raw.reload.is_some()
                 || raw.services.is_some()
-                || raw.media.is_some()
+                || raw.media.is_some() != csharp_media
+                || raw.media_recovery.is_some()
+                || raw.media.is_some_and(|media| media.delayed_offer)
                 || raw.media_webrtc.is_some()
                 || raw.dispatcher.is_some() != csharp_dispatch
-                || (csharp_dispatch && raw.proxy.as_ref().is_some_and(|p| p.group.is_some()))
+                || ((csharp_dispatch || csharp_media)
+                    && raw.proxy.as_ref().is_some_and(|p| p.group.is_some()))
                 || raw.cdr.is_some()
                 || raw.maintenance.is_some())
         {
@@ -1529,7 +1537,7 @@ impl Config {
         if raw.media.is_some()
             && (raw.registrar.is_some()
                 || raw.services.is_some()
-                || csharp_clock
+                || (csharp_clock && !csharp_media)
                 || raw.routing.allow_edits
                 || raw.proxy.as_ref().is_none_or(|proxy| {
                     proxy

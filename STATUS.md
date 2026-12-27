@@ -22,6 +22,15 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 
 ### Evidence and limits
 
+- Native configuration · The original C# UDP proxy profile rejected the
+  media fixture. The separate [fixed media profile](docs/adr/csharp.md#fixed-udp-media-policy)
+  passed three focused C# configuration tests. Linux Docker Forge 0.2.2
+  `fmt --all -- --check`, `clippy --offline --locked --workspace --all-targets
+  --all-features -- -D warnings` and `test --offline --locked --workspace
+  --all-features` exited 0 with 957 passed and 20 ignored. The profile
+  keeps the existing UDP runtime limits and excludes delayed offer, WebRTC,
+  grouped routing, reload, recovery and guest media control.
+
 - Access host and integration · [Teardown pressure](benchmarks/asbc/access/directory/README.md#pressure-and-teardown).
   The 200-call run at 20/s originally finished 125 C# and 126 Rust and Go
   calls with 256 slots. Four to six answered calls lacked BYE. At 512,

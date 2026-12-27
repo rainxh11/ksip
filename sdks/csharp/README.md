@@ -1,7 +1,8 @@
 # Experimental C# routing SDK
 
 Choose `csharp-clock` for local diagnostic replies, `csharp-proxy` for
-stateful UDP routing or `csharp-access` for a browser-edge component with
+stateful UDP routing, [`csharp-media`](../../benchmarks/asbc/media/README.md)
+for fixed UDP routing with RTPengine, or `csharp-access` for a browser-edge component with
 mobile policy. All require an explicit host profile. The default strict
 linker rejects clock imports. These profiles are experimental.
 

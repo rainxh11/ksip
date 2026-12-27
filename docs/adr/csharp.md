@@ -1,8 +1,24 @@
 # C# component feasibility
 
-C# remains experimental. Five opt-in profiles use the restricted clock linker.
+C# remains experimental. Six opt-in profiles use the restricted clock linker.
 The diagnostic profile accepts local replies only. The proxy profile also
 allows stateful UDP routing in an isolated lab.
+
+## Fixed UDP media policy
+
+The opt-in `csharp-media` profile uses the same restricted clock linker,
+UDP routing contract and execution limits as `csharp-proxy`. It requires a
+single fixed upstream, trusted ingress and a native `[media]` configuration.
+Only an SDP offer in the initial INVITE is in scope. The native host owns
+RTPengine control, SDP handling and session cleanup. The guest can propose a
+logical target and gets no raw socket, media control or new WASI imports.
+
+This profile rejects more than two workers, a queue above 16, guest edits,
+external services, group routing, dynamic dispatch, reload, WebRTC, delayed
+offer and media recovery. Keep the existing proxy profile for deployments
+without media. To roll back, drain active calls, restore the previous host
+and configuration together and verify the relay no longer has live sessions.
+See the [four-target PCMU test](../../benchmarks/asbc/media/README.md).
 
 ## WebSocket access policy
 
