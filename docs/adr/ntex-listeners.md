@@ -10,6 +10,13 @@ codec and 16-message output queue. Incoming frames and ready writes compete
 on the same task. After 16 iterations the task yields to other connections.
 A failed write ends the flow without replay.
 
+The access profile waits on its event queue instead of sleeping after
+each batch. A WebSocket response can wake the owner immediately. The
+first event still counts against the next 32-event budget. A five
+millisecond timeout preserves the existing checks for UDP, timers and
+other work when the browser is quiet. The [before and after measurements](../../benchmarks/asbc/access/README.md#listener-comparison)
+include a separate HTTP test and a fixed-rate SIPp trial.
+
 The [native listener](../../crates/ws-edge/src/native.rs) and the
 [fixed-upstream lab bridge](../../crates/ws-edge/src/standalone.rs) share
 a bounded ntex decoder for the opening request. Tungstenite still parses
