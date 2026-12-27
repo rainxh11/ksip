@@ -435,6 +435,18 @@ impl ParkHost {
             .receive(message.clone(), endpoint, now_ms)
             .map_err(|_| "ambiguous parked call")?
         {
+            if matches!(message.start_line(),StartLine::Request{method,..} if method=="CANCEL")
+                && let Some(call) = self.calls.get(&id)
+            {
+                call.trace.emit(
+                    "ksip.deferred.cancel_received",
+                    Facts {
+                        generation: call.generation_id,
+                        wait: id,
+                        ..Facts::default()
+                    },
+                );
+            }
             self.send_path(ctx, id, outcome.actions)?;
             return Ok(true);
         }
@@ -1283,6 +1295,19 @@ impl ParkHost {
             .filter_map(|(id, c)| (!c.cancel && !self.path.is_waiting(*id, now_ms)).then_some(*id))
             .collect();
         for id in ended {
+            if let Some(call) = self.calls.get(&id)
+                && now_ms >= call.deadline_ms
+                && call.endpoint.is_none()
+            {
+                call.trace.emit(
+                    "ksip.deferred.expired",
+                    Facts {
+                        generation: call.generation_id,
+                        wait: id,
+                        ..Facts::default()
+                    },
+                );
+            }
             self.cancel(ctx, id)?;
         }
         self.path.reap();

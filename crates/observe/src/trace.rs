@@ -7,7 +7,6 @@ use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     io::{Read, Write},
-    net::TcpStream,
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering::*},
@@ -277,9 +276,7 @@ fn attr(name: &str, value: impl ToString) -> Value {
 fn send(config: &Otel, spans: Vec<Value>) -> std::io::Result<bool> {
     let body=json!({"resourceSpans":[{"resource":{"attributes":[attr("service.name","ksip"),attr("service.instance.id",&config.node_id)]},"scopeSpans":[{"scope":{"name":"ksip.native","version":"1"},"spans":spans}]}]}).to_string();
     let timeout = Duration::from_millis(200);
-    let mut conn = TcpStream::connect_timeout(&config.destination, timeout)?;
-    conn.set_write_timeout(Some(timeout))?;
-    conn.set_read_timeout(Some(timeout))?;
+    let mut conn = crate::export::Timed::connect(&config.destination, timeout)?;
     let headers = format!(
         "POST /v1/traces HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         config.destination,

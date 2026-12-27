@@ -1,7 +1,7 @@
 use crate::config::{Carrier, Hep, Trust};
 use rustls::{ClientConnection, StreamOwned};
 use std::{
-    io::{self, Write},
+    io::{self, Read, Write},
     net::{TcpStream, UdpSocket},
     sync::{
         Arc,
@@ -10,10 +10,44 @@ use std::{
     time::{Duration, Instant},
 };
 
+// A peer that continuously trickles handshake bytes must not reset our budget.
+pub(crate) struct Timed {
+    socket: TcpStream,
+    deadline: Instant,
+}
+impl Timed {
+    pub(crate) fn connect(address: &std::net::SocketAddr, timeout: Duration) -> io::Result<Self> {
+        let deadline = Instant::now() + timeout;
+        let socket = TcpStream::connect_timeout(address, timeout)?;
+        socket.set_nodelay(true)?;
+        Ok(Self { socket, deadline })
+    }
+    fn remaining(&self) -> io::Result<Duration> {
+        self.deadline
+            .checked_duration_since(Instant::now())
+            .filter(|t| !t.is_zero())
+            .ok_or_else(|| io::ErrorKind::TimedOut.into())
+    }
+}
+impl Read for Timed {
+    fn read(&mut self, data: &mut [u8]) -> io::Result<usize> {
+        self.socket.set_read_timeout(Some(self.remaining()?))?;
+        self.socket.read(data)
+    }
+}
+impl Write for Timed {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.socket.set_write_timeout(Some(self.remaining()?))?;
+        self.socket.write(data)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
 enum Link {
     Datagram(UdpSocket),
-    Plain(TcpStream),
-    Secure(Box<StreamOwned<ClientConnection, TcpStream>>),
+    Plain(Timed),
+    Secure(Box<StreamOwned<ClientConnection, Timed>>),
 }
 pub enum Outcome {
     Sent,
@@ -49,10 +83,7 @@ impl Sink {
             sock.connect(h.destination)?;
             return Ok(Link::Datagram(sock));
         }
-        let sock = TcpStream::connect_timeout(&h.destination, timeout)?;
-        sock.set_write_timeout(Some(timeout))?;
-        sock.set_read_timeout(Some(timeout))?;
-        sock.set_nodelay(true)?;
+        let sock = Timed::connect(&h.destination, timeout)?;
         if let Some((cfg, name)) = &self.trust {
             let mut conn =
                 ClientConnection::new(Arc::clone(cfg), name.clone()).map_err(io::Error::other)?;
@@ -98,10 +129,17 @@ impl Sink {
         if Instant::now() >= deadline {
             return Outcome::Expired;
         }
+        let budget = (Instant::now() + Duration::from_millis(h.timeout_ms)).min(deadline);
         let result = match self.link.as_mut().unwrap() {
             Link::Datagram(s) => s.send(bytes).is_ok_and(|n| n == bytes.len()),
-            Link::Plain(s) => s.write_all(bytes).is_ok(),
-            Link::Secure(s) => s.write_all(bytes).and_then(|_| s.flush()).is_ok(),
+            Link::Plain(s) => {
+                s.deadline = budget;
+                s.write_all(bytes).is_ok()
+            }
+            Link::Secure(s) => {
+                s.sock.deadline = budget;
+                s.write_all(bytes).and_then(|_| s.flush()).is_ok()
+            }
         };
         if result {
             self.failures = 0;

@@ -71,6 +71,7 @@ enum Grant {
     Defer(Continuation),
 }
 struct Job {
+    trace: ksip_observe::trace::Context,
     id: u64,
     revision: u64,
     deadline: Instant,
@@ -314,6 +315,7 @@ impl PolicyWorker {
             _ => return Err(SubmitError::Invalid),
         };
         self.enqueue(Job {
+            trace: ksip_observe::trace::Context::from_message(request),
             id,
             revision,
             deadline,
@@ -496,6 +498,7 @@ impl PolicyWorker {
             return Err(SubmitError::Invalid);
         }
         self.enqueue(Job {
+            trace: ksip_observe::trace::Context::from_message(request),
             id,
             revision,
             deadline,
@@ -609,6 +612,7 @@ impl PolicyWorker {
             return Err(SubmitError::Invalid);
         }
         self.enqueue(Job {
+            trace: ksip_observe::trace::Context::from_message(request),
             id,
             revision,
             deadline,
@@ -701,7 +705,23 @@ fn evaluate(policy: &Policy, job: &Job) -> Option<Grant> {
     let expected = if inbound { &job.uri } else { &policy.target };
     let runtime = job.generation.legacy_runtime()?;
     let init = &job.generation.init;
-    if !matches!(runtime.invoke_for_proxy(init, request), Ok(Ok(Decision::Relay(target))) if target.uri == *expected && target.listener.is_none())
+    let started = Instant::now();
+    let result = runtime.invoke_for_proxy(init, request);
+    job.trace.emit(
+        if result.is_err() {
+            "ksip.wasm.failed"
+        } else {
+            "ksip.wasm.invoke"
+        },
+        ksip_observe::trace::Facts {
+            transaction: job.id,
+            generation: job.generation.id,
+            revision: job.revision,
+            elapsed: started.elapsed(),
+            ..Default::default()
+        },
+    );
+    if !matches!(result, Ok(Ok(Decision::Relay(target))) if target.uri == *expected && target.listener.is_none())
         || Instant::now() >= job.deadline
     {
         return None;

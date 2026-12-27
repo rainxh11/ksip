@@ -25,16 +25,18 @@ static ACTIVE: RwLock<Option<Arc<Publisher>>> = RwLock::new(None);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 const SLOT: usize = 2048;
 
-macro_rules! metrics{
- ($($name:ident),*)=>{
- struct Metrics{$($name:AtomicU64,)*}
- static M:Metrics=Metrics{$($name:AtomicU64::new(0),)*};
- impl Metrics{fn render(&self)->String{
- let mut text=String::new();
- $(text.push_str(&format!("ksip_hep_{} {}\n",stringify!($name),self.$name.load(Relaxed)));)*
- text
- }}
- }
+macro_rules! metrics {
+    ($($name:ident),*) => {
+        struct Metrics { $($name: AtomicU64,)* }
+        static M: Metrics = Metrics { $($name: AtomicU64::new(0),)* };
+        impl Metrics {
+            fn render(&self) -> String {
+                let mut text = String::new();
+                $(text.push_str(&format!("ksip_hep_{} {}\n", stringify!($name), self.$name.load(Relaxed)));)*
+                text
+            }
+        }
+    }
 }
 metrics!(
     attempted,
@@ -65,9 +67,9 @@ pub fn metrics() -> String {
 struct Permit(Arc<AtomicUsize>);
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Release);
         M.retained.fetch_sub(1, Relaxed);
         M.bytes.fetch_sub(SLOT as u64, Relaxed);
+        self.0.fetch_sub(1, Release);
     }
 }
 struct Packet {
@@ -466,6 +468,46 @@ impl Drop for Service {
         let deadline = Instant::now() + Duration::from_millis(1100);
         while !self.join.is_finished() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(2))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn count_and_byte_permits_cover_inflight_packets() {
+        for (count, bytes, expected) in [(2, 32768, 2), (16, 6144, 3)] {
+            let (config, _) = Settings::parse(&format!(
+                "[hep]\ndestination='127.0.0.1:9000'\ncapture_id=1\ntransport='tcp'\nqueue_capacity={count}\nqueue_max_bytes={bytes}"
+            )).ok().unwrap();
+            let (tx, _rx) = mpsc::sync_channel(16);
+            let publisher = Publisher {
+                cfg: Arc::new(config.hep.unwrap()),
+                key: Arc::new(hmac::Key::new(hmac::HMAC_SHA256, b"fixture")),
+                used: Arc::default(),
+                valid: Arc::new(AtomicBool::new(true)),
+                tx,
+            };
+            let barrier = Barrier::new(17);
+            thread::scope(|scope| {
+                for _ in 0..16 {
+                    scope.spawn(|| {
+                        let permit = publisher.reserve();
+                        barrier.wait();
+                        barrier.wait();
+                        drop(permit);
+                    });
+                }
+                barrier.wait();
+                assert_eq!(publisher.used.load(Acquire), expected);
+                assert!(publisher.reserve().is_none());
+                barrier.wait();
+            });
+            assert_eq!(publisher.used.load(Acquire), 0);
+            assert!(publisher.reserve().is_some());
         }
     }
 }

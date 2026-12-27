@@ -11,6 +11,7 @@ if (docker ps -aq --filter 'label=com.docker.compose.project=ksip-telemetry') {
 New-Item -ItemType Directory -Force $generated | Out-Null
 docker run --rm --network none -v "${root}:/workspace:ro" -v ksip-registry:/cache/cargo -v "${generated}:/out" -w /workspace -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/tmp/target -e KSIP_PARKING_GENERATION_OUTPUT=/out ksip-rust-sdk:0.1.0 sh lab/parking/build-generations.sh
 docker run --rm -v "${root}:/workspace:ro" -v ksip-cache:/cache ksip-dev:0.2.2 sh -ec 'forge build --locked -p ksip --features browser-edge,dns-pin --bin ksip; python3 -B lab/telemetry/check.py'
+docker run --rm --network none -v "${root}:/workspace:ro" -v ksip-cache:/cache:ro -v "${generated}:/generations:ro" ksip-dev:0.2.2 sh -ec 'python3 -B lab/telemetry/transports.py /cache/forge-target/debug/ksip; python3 -B lab/telemetry/failure.py'
 try {
     $env:KSIP_GRAFANA_PASSWORD = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(24))
     docker compose -f $compose config -q
