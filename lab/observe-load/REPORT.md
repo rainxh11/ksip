@@ -66,3 +66,84 @@ stability, statistical confidence, capacity ramp, independent timer lateness,
 sampling coherence, true multi-node isolation, storage size/retention,
 collector indexing/search, Asterisk interoperability, TLS, burst/deferred
 workloads, or real-time guarantees. No production readiness is claimed.
+
+## Separate warmed trials — 2026-12-27
+
+These results are separate from, and do not replace, the preceding experiment.
+Each of ten sequential trials used a fresh KSIP process, 50 warm-up calls at
+10 CPS, a one-second drain, then 650 measured calls at 10 CPS. All 6,500
+measured calls succeeded; each measured interval lasted 65.23–65.43 seconds.
+This interval includes SIPp startup and drain and does not independently
+establish a stationary 60-second window. The four recovery probes each added
+20 successful calls. RTT is INVITE-to-final-response; CPU is process CPU as
+percent of one logical CPU; RSS and queue are sampled every 0.5 seconds.
+
+| Mode | Trial | p50 / p95 / p99 ms | CPU % | Peak RSS MiB | Measured HEP outcome |
+|---|---:|---:|---:|---:|---|
+| Disabled | 1 | 48 / 56 / 80 | 2.36 | 16.65 | 0 attempted |
+| Disabled | 2 | 48 / 76 / 80 | 2.45 | 17.00 | 0 attempted |
+| Healthy | 1 | 52 / 76 / 80 | 3.90 | 17.04 | 7,150 sent and decoded |
+| Healthy | 2 | 48 / 56 / 76 | 3.26 | 17.27 | 7,150 sent and decoded |
+| 10% sample | 1 | 52 / 68 / 80 | 3.09 | 17.17 | 759 decoded; 6,391 filtered |
+| 10% sample | 2 | 52 / 56 / 80 | 2.65 | 17.05 | 902 decoded; 6,248 filtered |
+| Stalled | 1 | 52 / 76 / 80 | 2.97 | 16.96 | 7,130 local writes; 6 expired, 13 unavailable, 1 uncertain |
+| Stalled | 2 | 52 / 76 / 80 | 2.94 | 16.98 | 7,132 local writes; 4 expired, 13 unavailable, 1 uncertain |
+| Refused | 1 | 48 / 68 / 80 | 3.71 | 17.22 | 7,150 unavailable |
+| Refused | 2 | 48 / 52 / 76 | 2.65 | 17.22 | 7,150 unavailable |
+
+Throughput was 9.93–9.96 completed CPS including driver startup/drain. Each
+healthy trial decoded 11 observations for each of 650 calls, without loss.
+Each healthy trial also performed three successful capture-policy reloads.
+The sampled trials captured 69 and 82 complete calls respectively: all 151
+captured calls had 11 observations, with no missing Call-ID. The combined
+151/1,300 fraction is 11.6%; this finite sample is not proof of a long-run
+ratio or of coherence across every possible traffic pattern. The receiver
+groups synthetic IDs in memory only and stores aggregate counts, not payloads.
+
+After the sustained stalled trials actually expired queued records, a healthy
+receiver was restored and each 20-call recovery probe succeeded; 218 of 220
+observations were decoded per probe, with one unavailable and one uncertain
+observation during reconnection in each case. Both refused-endpoint recovery
+probes succeeded and decoded 220 observations each. Successful TCP writes to
+the stalled receiver do not establish receipt. Counter conservation passed in
+all trials; retained records and bytes were zero after each measured run.
+Sampled peak queue occupancy was 10,240 bytes, below the 131,072-byte limit;
+sampling can miss short peaks, and this experiment cannot prove a memory bound
+over a long soak.
+
+Against the provisional OBS-04 thresholds, all measured outage calls succeeded,
+and healthy throughput was above 90% of disabled throughput with no observed
+healthy receiver loss. The two disabled p95 values were 56 and 76 ms, and the
+healthy values were 76 and 56 ms: their arithmetic means are both 66 ms, but
+the large run-to-run variation and concurrent host activity do not support a
+reliable 10% latency-gate verdict. There is no uninstrumented baseline for the
+disabled-overhead gate. The stalled sink creates export pressure but is not a
+demonstrated SIP capacity overload. OBS-01/03/04/05 therefore remain partial,
+not accepted: no long soak, sustained saturation, task/permit or generation-pin
+leak measurement, independent timer-lateness measurement, or production gate.
+Fresh processes per trial are restarts, not repeated restart/reload under a
+single continuing call. No storage retention, media, Asterisk or HOMER search
+is assessed here.
+
+Provenance: repository HEAD was `ec91079d2e0fba6b4691f4d85655f237cb16eaa4`
+with concurrent uncommitted changes; the image is the candidate identifier,
+not a clean-source attribution. `ksip:homer-lab` saved manifest configuration
+was `sha256:63b9d1a11efb81d686d491ce7ed831492a4d444b396b40bb0b43a801cd70919e`
+(Linux manifest `sha256:5ca2952f9cee05b49261d059a83b2f9712d368303658eae7756eca3bc65ba351`);
+copied executable SHA-256 was
+`45b8c8836b413ff86c94c28bb0493dca032034f59413044a7056516c56c1b982`.
+The SIPp image Linux manifest was
+`sha256:79e87986c88de9a3cd4fc4d31aa72582d998849bbaa9e9bdb6d417366da005ef`;
+the component SHA-256 was
+`daf07d33587c183683fab7914f81e7ec4e49b8d53c9a763e35d7541e7cb289c7`.
+Docker server 29.10.2 reported 12 CPUs and 20,972,187,648 bytes memory.
+Other KSIP development and HOMER/Asterisk functional containers ran during
+the experiment; host load was neither isolated nor quantified.
+
+The README Docker command with the pinned copied binary and arguments
+`--warmup 50 --calls 650 --rate 10 --repeats 2 --recovery --label measured-`
+exited 0. Docker `/lab/verify.py 'measured-*'` exited 0: 10/10 result files
+passed, including SIPp successful/failed call counts, RTT counts, accounting,
+queue limits, healthy receiver totals, coherent sampled call counts, reloads,
+recovery and measured elapsed duration. Raw synthetic logs and results remain
+under ignored `lab/observe-load/out/`.

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Isolated process benchmark; execute inside the pinned SIPp lab image."""
 import argparse
+from collections import Counter
 import csv
 import json
 import math
@@ -38,6 +39,8 @@ class Sink:
         self.stop = threading.Event()
         self.frames = 0
         self.ids = {}
+        self.calls = Counter()
+        self.missing_call_id = 0
         self.errors = []
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.ready = threading.Event()
@@ -83,6 +86,14 @@ class Sink:
                                     assert size > 6 and pos + size <= n
                                     if vendor == 0 and kind == 12:
                                         cid = int.from_bytes(frame[pos+6:pos+size], 'big')
+                                    if vendor == 0 and kind == 15:
+                                        payload = frame[pos+6:pos+size]
+                                        call_ids = [line.split(b':', 1)[1].strip() for line in payload.split(b'\r\n')
+                                                    if line.lower().startswith(b'call-id:')]
+                                        if len(call_ids) == 1:
+                                            self.calls[call_ids[0]] += 1
+                                        else:
+                                            self.missing_call_id += 1
                                     pos += size
                                 assert pos == n and cid is not None
                                 self.frames += 1
@@ -120,7 +131,7 @@ def reload(server, cfg, mode, cid):
         time.sleep(.02)
     raise RuntimeError('reload timed out')
 
-def execute(mode, repeat, calls, rate, binary, recovery, label):
+def execute(mode, repeat, calls, rate, binary, recovery, label, warmup):
     prefix = OUT / f'{label}{mode}-{repeat}'
     cfg = OUT / 'observe.toml'
     cfg.write_text(settings(mode))
@@ -133,6 +144,21 @@ def execute(mode, repeat, calls, rate, binary, recovery, label):
         try:
             wait_metrics()
             time.sleep(1)
+            warmup_command = ['sipp', '127.0.0.1:5060', '-i', '127.0.0.3', '-p', '5061',
+                              '-sf', '/lab/uac.xml', '-m', str(warmup), '-r', str(rate),
+                              '-nostdin', '-timeout', f'{warmup // rate + 30}s', '-timeout_error']
+            if warmup:
+                with (prefix.with_suffix('.warmup.log')).open('w') as log:
+                    warm = subprocess.run(warmup_command, stdout=log, stderr=subprocess.STDOUT)
+                if warm.returncode:
+                    raise RuntimeError(f'warmup failed: {warm.returncode}')
+                time.sleep(1)
+            baseline = metrics()
+            if sink:
+                sink.frames = 0
+                sink.ids.clear()
+                sink.calls.clear()
+                sink.missing_call_id = 0
             start_cpu, _ = cpu_rss(server.pid)
             started = time.monotonic()
             command = ['sipp', '127.0.0.1:5060', '-i', '127.0.0.3', '-p', '5061', '-sf', '/lab/uac.xml', '-m', str(calls), '-r', str(rate), '-nostdin', '-timeout', f'{calls // rate + 30}s', '-timeout_error', '-trace_stat', '-trace_rtt', '-stf', str(prefix) + '.csv', '-rtt_freq', '1']
@@ -153,6 +179,15 @@ def execute(mode, repeat, calls, rate, binary, recovery, label):
             end_cpu, _ = cpu_rss(server.pid)
             time.sleep(1)
             before = metrics()
+            measured = {k: v - baseline[k] for k, v in before.items()}
+            # Current gauges are not cumulative counters.
+            for key in ('retained', 'bytes'):
+                measured[key] = before[key]
+            call_histogram = dict(Counter(sink.calls.values())) if sink else {}
+            missing_call_id = sink.missing_call_id if sink else 0
+            captured_calls = len(sink.calls) if sink else 0
+            measured_frames = sink.frames if sink else 0
+            measured_ids = dict(sink.ids) if sink else {}
             recovery_result = None
             if recovery and mode in ('outage', 'slow'):
                 if sink:
@@ -182,6 +217,11 @@ def execute(mode, repeat, calls, rate, binary, recovery, label):
             summary = dict(mode=mode, repeat=repeat, command=command, exit_code=rc,
                            seconds=round(duration, 3), cpu_seconds=round(end_cpu-start_cpu, 3),
                            mean_cpu_percent=round(100*(end_cpu-start_cpu)/duration, 2),
+                           warmup_calls=warmup, warmup_command=warmup_command if warmup else None,
+                           measured_metrics=measured,
+                           captured_calls=captured_calls, call_frame_histogram=call_histogram,
+                           missing_call_id=missing_call_id,
+                           measured_receiver_frames=measured_frames, measured_receiver_ids=measured_ids,
                            peak_rss_bytes=maxrss, peak_queue_bytes=max((s['bytes'] for s in samples), default=0),
                            rtt_count=len(values), invite_response_ms=percentiles,
                            recovery=recovery_result,
@@ -209,13 +249,14 @@ def main():
     parser.add_argument('--rate', type=int, default=10)
     parser.add_argument('--repeats', type=int, default=2)
     parser.add_argument('--recovery', action='store_true')
+    parser.add_argument('--warmup', type=int, default=0, help='Unmeasured calls before each trial')
     parser.add_argument('--label', default='', help='Prefix for result filenames')
     parser.add_argument('--modes', nargs='+', default=['disabled', 'healthy', 'sample', 'slow', 'outage'])
     args = parser.parse_args()
     failed = False
     for mode in args.modes:
         for repeat in range(1, args.repeats + 1):
-            failed |= execute(mode, repeat, args.calls, args.rate, args.binary, args.recovery, args.label) != 0
+            failed |= execute(mode, repeat, args.calls, args.rate, args.binary, args.recovery, args.label, args.warmup) != 0
     raise SystemExit(int(failed))
 
 if __name__ == '__main__':
