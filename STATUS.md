@@ -1,52 +1,70 @@
 # KSIP implementation and acceptance
 
-## 2026-12-27 · Native observation and public tooling
+## 2026-12-27 · Native observation, public tooling and external services
 
-Integration owner is Codex. The table uses equal weights for ten deliverables
-in this change. A source point requires reviewed implementation. An acceptance
-point requires a reproduced test for the stated scope. Full H0–H3 milestones
-are tracked separately because one passing lab does not close a milestone.
+Codex owns integration. Each mandatory HOMER matrix row, public guide set,
+CLI distribution, full ASBC port and WASI milestone counts once. The
+percentages apply only to this work, rounded to one decimal. A source point
+requires reviewed code and an acceptance point requires reproducible evidence
+in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 
-| Deliverables | Source | Acceptance |
-| --- | ---: | ---: |
-| Encoder and sanitization (2) | 100% | 100% |
-| HEP transport and native boundary matrix (2) | 100% | 50% |
-| HOMER call search and retention rehearsal (2) | 100% | 100% |
-| Linked deferred traces and live dashboards (2) | 100% | 100% |
-| Public guides and CLI distribution (2) | 100% | 100% |
-| Total (10) | 100% | 90% |
+| Area | Owner | Source | Acceptance |
+| --- | --- | ---: | ---: |
+| HEP-01–15, SIP-OBS-01–10 | Native and lab contributors | 25/25 · 100% | 25/25 · 100% |
+| COR-01–11, SEC-01–07 | Integration | 18/18 · 100% | 18/18 · 100% |
+| OBS-01–08 | Integration and load lab | 8/8 · 100% | 7/8 · 87.5% |
+| Public guides and CLI | Documentation and release | 2/2 · 100% | 2/2 · 100% |
+| Full ASBC port | Benchmarks | 0/1 · 0% | 0/1 · 0% |
+| External services N0–N4 | WASI and integration | 1/5 · 20% | 1/5 · 20% |
+| **Total** | | **54/59 · 91.5%** | **53/59 · 89.8%** |
+
+### Evidence and limits
 
 - Linux Docker, Forge 0.2.2. Baseline `forge test --offline --locked -p ksip-sip -p ksip-transport -p ksip-transaction`
-  exited 101 on a networkless container (two dispatcher cases). Repeating
-  on the Docker bridge exited 0 with 372 passes. The combined build needed
-  a one-time locked dependency download for the DNS feature.
-- `forge fmt --all -- --check`, `forge clippy --offline --locked --workspace --all-targets --all-features -- -D warnings`
-  and `forge test --offline --locked --workspace --all-features` exited 0
-  after HEP integration, 924 passed and 18 ignored. See the subsequent
-  integration checks below for changes after this run.
-- `python3 lab/telemetry/check.py` exited 0 with five check groups including
-  independent TCP and UDP decoding, TLS trust, redaction, outages, quotas,
-  reload rejection, conservation and shutdown. No HEP delivery guarantee.
-- The [HOMER lab](lab/homer/README.md) includes actual SIPp, Asterisk,
-  search, PCAP, retention and a limited rollback rehearsal. A separate UI
-  smoke test used a disposable loopback-only forwarding port. Authenticated
-  Call-ID and millisecond range search opened the upstream Call Flow tab
-  with 18 messages and three hosts. The port and storage were removed.
-- `docker compose -f lab/telemetry/compose.yml run --rm -T probe` exited 0
-  with six signed reload scenarios and 44 independently checked HEP records.
-  Grafana returned the dashboard, Prometheus counters and a Tempo trace
-  linking the generation-1 resume to a distinct committed REGISTER.
-- Public documentation worker verified 171 links, 20 SIPp smoke calls,
-  five starter projects, 10 Go and 12 C# policy cases. The npm worker ran
-  four CLI tests. A clean Node 22.14.0 Linux container downloaded
-  `ksip-routing@0.1.0`, compared it byte-for-byte to the reviewed tarball,
-  and generated all five starters with `npx` (exit 0).
-
-Current scope excludes full routing parity, broad production qualification
-and support for multi-tenant self-service searches. Keep the README feature
-flag Planned until the full matrix closes. Next gates include observation
-under sustained load, transport-specific negatives, correlation isolation,
-operator access and the four-target ASBC comparison.
+  exited 101 on a networkless container (two dispatcher cases). The Docker
+  bridge repeat exited 0 with 372 passes. After native integration, before
+  the external-services changes, `forge fmt --all -- --check`,
+  `forge clippy --offline --locked --workspace --all-targets --all-features -- -D warnings`
+  and `forge test --offline --locked --workspace --all-features` exited 0,
+  930 passed and 18 ignored. Five selected isolated race tests passed
+  separately, including registration admission and deferred-owner churn.
+- [HEP and access](docs/observation.md) · `python3 lab/telemetry/check.py`
+  exited 0. Independent decode, invalid trust, quotas, reload and stalled
+  shutdown settled 226 attempts with zero retained bytes. The ten-minute
+  `lab/telemetry/soak.py` run exited 0 with 180 reloads, 3,000 successful
+  OPTIONS, 3,000 decoded and 3,000 unavailable observations. Each of 60
+  cycles returned to two threads and five file descriptors.
+- [HOMER](lab/homer/README.md) · `run.sh` and `storage.sh` exited 0. The
+  authenticated upstream UI opened a real 18-message ladder with three hosts
+  via a temporary loopback port. The storage run passed 14 search assertions
+  and four unauthorized checks across pressure, aging, upgrade and rollback.
+  This is a single operator trust domain with separate deployments for
+  isolation. Asterisk raw capture is restricted to synthetic tests.
+- [Telemetry](lab/telemetry) · `run.ps1` and `correlate.sh` exited 0.
+  Twelve fragmented transport observations, eight outage cases, six signed
+  reload scenarios, 44 decoded frames matched in HOMER, six Grafana series,
+  a live alert, and a Tempo trace linking a generation-1 resume to a distinct
+  REGISTER. `effects.py --churn` passed 12 traces and `forks.py` six cases.
+  The cluster, failover and media checks exited 0 with 31, 14 and 11 records
+  respectively. RTPengine rewrites were verified on both SDP directions.
+- [Load](lab/observe-load/REPORT.md) · 10/10 warmed trials passed, 6,500
+  calls, including refused and stalled receivers. OBS-04 awaits a matched
+  control. The public feature remains Planned until qualification.
+- [Public guides](documentations/kamailio-comparison.md) · 239 links,
+  10 Kamailio syntax checks, six cases per primary SDK and 24 mocked HTTP
+  checks passed. Native adapter snippets are illustrative. Four CLI tests
+  passed. Clean Node 22.14.0 Docker downloaded `ksip-routing@0.1.0`,
+  matched the reviewed tarball byte for byte and generated all five starters
+  with `npx` (exit 0).
+- [ASBC](benchmarks/asbc) · 24/24 restricted-policy trials, 720 calls at
+  5/10/20 calls per second, exit 0. This covers a common routing subset.
+  Production authentication, media, registration and distributed state are
+  outside these measurements.
+- External services · N0 runtime tests with `--include-ignored` passed 25
+  cases, component validation exited 0. [Fixture checks](lab/external-services/infra)
+  via Compose `test-runner` and `postgres-check` exited 0, including TLS,
+  role and key restrictions and a lost response after commit. N1 must
+  demonstrate authorized and rejected guest operations under real SIP load.
 
 ## 2026-12-27 · SIP.js access interoperability
 
