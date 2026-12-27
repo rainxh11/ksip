@@ -19,6 +19,7 @@ import unittest
 from http.server import ThreadingHTTPServer
 
 import access_server_wire as sip
+import subscriptions as feature
 
 
 HOST = "127.0.0.1"
@@ -82,7 +83,7 @@ class Router:
         self.process = None
         try:
             template = Path(__file__).with_name("kamailio.cfg").read_text()
-            config = template.replace("@BASIC@", sip.BASIC).replace("@HTTP_PORT@", str(self.http.server_port))
+            config = template.replace("@BASIC@", sip.BASIC).replace("@HTTP_PORT@", str(self.http.server_port)).replace("@SERVICE@", feature.SERVICE)
             path = Path(self.temp.name) / "kamailio.cfg"
             path.write_text(config)
             syntax = subprocess.run(["kamailio", "-c", "-f", str(path)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
@@ -148,7 +149,7 @@ class Router:
         if exc_type and os.environ.get("KSIP_KAMAILIO_DEBUG"):
             self.log.seek(0)
             diagnostic = self.log.read().decode(errors="replace")
-            for value in (sip.TOKEN, sip.BAD_TOKEN, sip.BASIC):
+            for value in (sip.TOKEN, sip.BAD_TOKEN, sip.BASIC, feature.SERVICE):
                 diagnostic = diagnostic.replace(value, "[redacted]")
             print(diagnostic[-8000:], file=sys.stderr)
         self.log.close()
@@ -203,6 +204,57 @@ def ws_dialog_request(method, original, reply, *, reverse=False):
 
 
 class WireCases(unittest.TestCase):
+    def test_feature_subscription_and_revision_fence(self):
+        with Router() as r, udp() as pbx, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as notifier:
+            notifier.bind((HOST, 5091))
+            notifier.settimeout(3)
+            r.ws.send(feature.subscribe())
+            recv_ws(r.ws, "SIP/2.0 403 ")
+            registration, peer = r.register(pbx)
+            r.confirm(pbx, registration, peer)
+            request = feature.subscribe()
+            r.ws.send(request)
+            sent, peer = recv_udp(notifier, "SUBSCRIBE")
+            self.assertEqual(sip.fields(sent, "X-Ksip-Service-Token"), [feature.SERVICE])
+            self.assertEqual(sip.fields(sent, "X-Ksip-Tenant"), ["blue"])
+            self.assertEqual(sip.fields(sent, "X-Ksip-User"), ["m-alice"])
+            self.assertNotIn(sip.TOKEN, sent)
+            self.assertNotIn("forged", sent)
+            route = sip.fields(sent, "Record-Route")[0]
+            answer = sip.pbx_reply(sent, 200, f"Contact: <sip:m-alice@{HOST}:5091>\r\nExpires: 60\r\nRecord-Route: {route}\r\n").replace(b";tag=pbx", b";tag=notifier")
+            notifier.sendto(answer, peer)
+            recv_ws(r.ws, "SIP/2.0 200 ")
+            note = feature.notification(sent, route).replace("UDP notifier.invalid", "UDP 127.0.0.1:5091")
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as wrong:
+                wrong.bind((HOST, 0))
+                wrong.sendto(note.replace("127.0.0.1:5091", f"127.0.0.1:{wrong.getsockname()[1]}", 1).encode(), peer)
+                feature.quiet(r.ws.sock)
+            notifier.sendto(note.replace(";tag=client", ";tag=forged").encode(), peer)
+            feature.quiet(r.ws.sock)
+            notifier.sendto(note.replace("id=features", "id=other").encode(), peer)
+            feature.quiet(r.ws.sock)
+            notifier.sendto(note.encode(), peer)
+            incoming = recv_ws(r.ws, "NOTIFY ")
+            self.assertNotIn(feature.SERVICE, incoming)
+            r.ws.send(sip.pbx_reply(incoming, 200).decode())
+            while True:
+                result = notifier.recvfrom(65535)[0]
+                if result.startswith(b"SIP/2.0 200 "):
+                    break
+                self.assertTrue(result.startswith(b"SIP/2.0 100 "), result.split(b"\\r\\n", 1)[0])
+            stale = feature.notification(sent, route, seq=1).replace("UDP notifier.invalid", "UDP 127.0.0.1:5091")
+            notifier.sendto(stale.encode(), peer)
+            feature.quiet(r.ws.sock)
+            r.log.flush()
+            r.log.seek(0)
+            output = r.log.read()
+            for secret in (sip.TOKEN, sip.BAD_TOKEN, sip.BASIC, feature.SERVICE):
+                self.assertNotIn(secret.encode(), output)
+            registration, peer2 = r.register(pbx, seq=2)
+            r.confirm(pbx, registration, peer2)
+            notifier.sendto(feature.notification(sent, route, seq=2).encode(), peer)
+            feature.quiet(r.ws.sock)
+
     def test_load_context_releases_upstream_and_has_live_master(self):
         with registered_client() as (ws, pid):
             os.kill(pid, 0)
@@ -268,6 +320,34 @@ class WireCases(unittest.TestCase):
             registration, peer = r.register(pbx, expires=0, seq=3)
             r.confirm(pbx, registration, peer, expires=0)
             r.ws.send(sip.request("INVITE", 4, target="sip:100@local.sip"))
+            recv_ws(r.ws, "SIP/2.0 403 ")
+            assert_quiet(pbx)
+
+    def test_dialog_control_methods_and_denials(self):
+        with Router() as r, udp() as pbx:
+            registration, peer = r.register(pbx)
+            r.confirm(pbx, registration, peer)
+            invite = sip.request("INVITE", 2, target="sip:100@local.sip")
+            r.ws.send(invite)
+            forwarded, peer = recv_udp(pbx, "INVITE")
+            pbx.sendto(response(forwarded).encode(), peer)
+            answer = recv_ws(r.ws, "SIP/2.0 200 ")
+            r.ws.send(ws_dialog_request("ACK", invite, answer))
+            recv_udp(pbx, "ACK")
+            for seq, method in enumerate(("INVITE", "UPDATE", "REFER"), 3):
+                request = ws_dialog_request(method, invite, answer).replace(f"CSeq: 2 {method}", f"CSeq: {seq} {method}")
+                if method == "REFER":
+                    request = request.replace("Content-Length: 0", "Refer-To: <sip:100@local.sip>\r\nContent-Length: 0")
+                r.ws.send(request)
+                sent, peer = recv_udp(pbx, method)
+                pbx.sendto(sip.pbx_reply(sent, 200), peer)
+                recv_ws(r.ws, "SIP/2.0 200 ")
+                if method == "INVITE":
+                    ack = ws_dialog_request("ACK", invite, answer).replace("CSeq: 2 ACK", f"CSeq: {seq} ACK")
+                    r.ws.send(ack)
+                    recv_udp(pbx, "ACK")
+            bad = ws_dialog_request("REFER", invite, answer).replace("Content-Length: 0", "Refer-To: <sip:999@local.sip>\r\nContent-Length: 0")
+            r.ws.send(bad)
             recv_ws(r.ws, "SIP/2.0 403 ")
             assert_quiet(pbx)
 
@@ -420,3 +500,7 @@ class WireCases(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+
+
