@@ -1740,7 +1740,8 @@ impl Engine {
         // Keep the latest success for the dialog lifetime. Older successes are
         // eligible only while their bounded native transaction is retained.
         let retained = self.transactions.iter().find(|tx| {
-            tx.source_endpoint == dialog.endpoints_from(source).0
+            (tx.has_refresh() || (from_caller && tx.cached_id() == dialog.media_id))
+                && tx.source_endpoint == dialog.endpoints_from(source).0
                 && tx.key.cseq == key.cseq
                 && now < tx.deadline
                 && tx.last_status.is_some_and(|s| (200..300).contains(&s))
@@ -1785,8 +1786,10 @@ impl Engine {
         let Some(to_tag) = to_tag else {
             return false;
         };
+        let call = slot::fingerprint(&key.call_id);
         self.transactions.iter().any(|tx| {
-            if tx.source_endpoint != endpoint
+            if !tx.may_match(call)
+                || tx.source_endpoint != endpoint
                 || tx.key.method != "INVITE"
                 || !key.matches_invite(&tx.key)
                 || now >= tx.deadline
@@ -1851,9 +1854,11 @@ impl Engine {
         if !endpoint.accepts_via(&key.transport) {
             return false;
         }
+        let call = slot::fingerprint(&key.call_id);
         match message.start_line() {
-            StartLine::Response { .. } => self.transactions.iter().any(|t| {
-                t.destination_endpoint == Some(endpoint)
+            StartLine::Response { .. } => self.transactions.iter().rev().any(|t| {
+                (t.may_match(call) || t.has_digest())
+                    && t.destination_endpoint == Some(endpoint)
                     && (t.digest.as_ref().is_some_and(|d| d.challenge == *message)
                         || (t.branch == key.branch
                             && t.key.call_id == key.call_id
@@ -1864,8 +1869,9 @@ impl Engine {
                             && t.key.from_tag == key.from_tag))
             }),
             StartLine::Request { method, uri } => {
-                self.transactions.iter().any(|t| {
-                    t.source == peer
+                self.transactions.iter().rev().any(|t| {
+                    t.may_match(call)
+                        && t.source == peer
                         && (t.key == key
                             || (matches!(method.as_str(), "ACK" | "CANCEL")
                                 && t.key.method == "INVITE"

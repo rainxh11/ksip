@@ -10,6 +10,7 @@ pub(super) struct Slot {
 }
 
 struct Scan {
+    id: super::TransactionId,
     next: Option<u64>,
     call: u64,
     digest: bool,
@@ -60,6 +61,7 @@ impl Slot {
                 Some(at)
             };
             Scan {
+                id: tx.id,
                 next,
                 call: fingerprint(&tx.key.call_id),
                 digest: tx.digest.is_some(),
@@ -88,6 +90,10 @@ impl Slot {
 
     pub(super) fn has_refresh(&self) -> bool {
         self.scan().refresh
+    }
+
+    pub(super) fn cached_id(&self) -> super::TransactionId {
+        self.scan().id
     }
 }
 
