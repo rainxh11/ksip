@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<scenario name="Core to registered WebSocket endpoint">
+  <send retrans="500" start_rtd="true"><![CDATA[
+INVITE sip:m-alice@127.0.0.1:5060 SIP/2.0
+Via: SIP/2.0/UDP 127.0.0.1:5090;branch=[branch];rport
+From: <sip:caller@local.sip>;tag=pbx-[call_number]
+To: <sip:m-alice.blue@local.sip>
+Call-ID: [call_id]
+CSeq: 1 INVITE
+Contact: <sip:caller@127.0.0.1:5090>
+Max-Forwards: 70
+Content-Length: 0
+
+]]></send>
+  <recv response="100" optional="true" />
+  <recv response="180" optional="true" />
+  <recv response="200" rrs="true" rtd="true" />
+  <send><![CDATA[
+ACK [next_url] SIP/2.0
+Via: SIP/2.0/UDP 127.0.0.1:5090;branch=[branch];rport
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+CSeq: 1 ACK
+[routes]
+Max-Forwards: 70
+Content-Length: 0
+
+]]></send>
+  <pause milliseconds="200"/>
+  <send retrans="500"><![CDATA[
+BYE [next_url] SIP/2.0
+Via: SIP/2.0/UDP 127.0.0.1:5090;branch=[branch];rport
+[last_From:]
+[last_To:]
+[last_Call-ID:]
+CSeq: 2 BYE
+[routes]
+Max-Forwards: 70
+Content-Length: 0
+
+]]></send>
+  <recv response="200"/>
+</scenario>

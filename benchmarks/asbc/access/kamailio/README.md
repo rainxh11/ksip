@@ -81,43 +81,26 @@ pending/success/failure control. Tests never need private source or accounts.
 - Token and authorization headers are removed before relay. The fixture
   emits test names and status summaries, not SIP payloads or tokens.
 
-## Authorized comparison difference and limits
+## Registration and scope
 
-For this independent benchmark, the upstream already trusts the proxy on
-its isolated loopback socket. It returns REGISTER 200 directly **after token
-introspection succeeds**, without a Digest challenge. This is the explicitly
-authorized comparison difference: Debian 6.0.1 `uac_auth` did not support the
-existing SHA-256 fixture, and an earlier MD5 retry reused CSeq. Neither failed
-approach is used here. Authentication/identity checks and upstream-success
-gating remain mandatory. The shared inbound load trial starts after successful
-registration; it does not measure equivalent Digest registration performance.
+Both timed fixtures use a trusted loopback registrar that returns 200 after
+token introspection. Timing begins after confirmation. The separate KSIP
+functional suite also checks SHA-256 Digest. The pinned Kamailio package
+failed that challenge in this fixture and a trial with MD5 reused the CSeq.
+Neither retry path contributes to the timed measurements.
 
 The fixture supports one synthetic account and a deliberately restricted
 Contact shape, one current binding, up to 60-second registration lifetimes,
 and 90-second dialog metadata. Same-Call-ID CSeq history covers the current
-registration series, not persistent arbitrary registration histories. It has
-no durable registrar, WSS, RTP/media, arbitrary dialing, transfer, re-INVITE,
-push parking, sibling forking, subscription relay or production rate policy.
-Unsupported requests fail closed. This is neither full ASBC parity nor
-production readiness. WS next hops explicitly pin an existing native TCP
-connection using tcpops; this profile does not implement Outbound/Path or NAT
-Contact aliasing. Kamailio's generic warning about absent nathelper/outbound
-therefore remains visible in optional failure diagnostics.
+registration series. The benchmark has no durable registrar, WSS, RTP,
+arbitrary dialing, push parking, sibling forking or production rate policy.
+The [feature comparison](FEATURE_SCOPE.md) covers selected subscription and
+dialog requests. WS next hops pin an existing native TCP connection using
+tcpops. The profile omits Outbound, Path and NAT Contact aliasing.
 
 ## Verified evidence (2026-12-27)
 
-| Area | Source completion for this slice | Acceptance |
-| --- | ---: | ---: |
-| Pinned image, isolated fixture and context | 100% | 100% |
-| Identity, connection ownership and success-gated binding | 100% | 100% |
-| Allowed/denied routing and inbound/outbound dialog slice | 100% | 100% |
-| Total assigned slice | 100% | 100% |
-
-These percentages describe only the restricted slice above, not KSIP or ASBC
-feature completion. Review/integration and broader acceptance belong to the
-orchestrator. No common files, STATUS.md, blueprint or ADR paths are modified
-by this owned-directory task; the comparison difference above is supplied
-for integration into the orchestrator's ADR/evidence ledger.
+The following checks apply to the [registered WebSocket profile](../README.md).
 
 - `build.ps1`: exit 0; actual Linux Docker build with `--network none`.
 - `run.ps1`: 14 tests passed, exit 0, including real WS/HTTP/UDP traffic:
@@ -126,12 +109,6 @@ for integration into the orchestrator's ADR/evidence ledger.
   removal, stale CSeq, out-of-order registration responses, disconnected flow,
   forged dialog flow/tags, outbound 100 dialog, both inbound BYE directions,
   CANCEL/487/negative ACK, live worker-tree PID and context cleanup.
-- Shared driver in the orchestrator's `ksip:bench-access-reference` image,
-  with the same mounts and `--network none`:
-  `python3 -Bu /access/load.py kamailio 30 5`, exit 0. 30 successful calls,
-  zero failed calls; 30 INVITEs, 30 ACKs and 30 BYEs delivered to WS;
-  `clean=true`. This focused smoke run took 6.233 seconds and sampled the
-  complete Kamailio tree at 24.64 MiB peak PSS. Its SIPp RTT p95 was 0 ms at
-  the driver's measurement resolution; do not interpret it as zero latency
-  or a capacity result. Repeated matched trials and broader interop remain
-  the common driver's responsibility.
+- The [extended run](FEATURE_SCOPE.md) passed 16 tests, including the original
+  14 and new event and dialog checks. The [shared report](../README.md)
+  covers SIPp performance.

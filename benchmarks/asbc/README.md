@@ -4,6 +4,7 @@
 | --- | --- |
 | Can each router complete or deny the same calls? | [Asterisk and packet counts](#isolated-asbc-subset-benchmark) below |
 | What happens after ringing or an upstream error? | [Busy, retransmission and CANCEL](extended/README.md) |
+| How does an authenticated WebSocket endpoint receive calls? | [Registration, dialog and fork tests](access/README.md) |
 | How many answered calls can it sustain? | [SIPp capacity sweep](capacity/README.md) |
 | Where are instructions spent? | [Callgrind and flamegraphs](profiling/README.md) |
 

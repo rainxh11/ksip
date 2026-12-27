@@ -32,6 +32,11 @@ not an authorization input.
 
 ## Sanitized coverage and gaps
 
+The table describes the UDP and Asterisk profiles only. The separate
+[WebSocket access suite](../access/README.md) exercises token introspection,
+upstream-confirmed registration, dialog ownership, transfer, push and fork
+races. Its four-way performance comparison covers one registered endpoint.
+
 | Reference behavior family | Comparison coverage | Limit |
 |---|---|---|
 | Trusted ingress, allowed call and dialog teardown | Existing baseline: allow user 100, deny 101 and 999, drop untrusted sender; INVITE/ACK/BYE observed | One synthetic source and upstream; baseline counts packets rather than correlated dialogs. |
