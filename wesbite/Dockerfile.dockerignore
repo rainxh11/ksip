@@ -3,6 +3,20 @@
 assets/*
 !assets/branding.png
 !assets/logo.png
+!README.md
+!LICENSE
+!documentations/*.md
+!docs/*.md
+!docs/adr/*.md
+!sdks/*/README.md
+!benchmarks/asbc/**/*.md
+!lab/**/*.md
+!tools/ksip-routing/README.md
+!config/README.md
+!deploy/lab/README.md
+**/node_modules/
+**/.cache/
+docs/replacement-progress.md
 !wesbite/
 wesbite/*
 !wesbite/package.json
@@ -10,5 +24,4 @@ wesbite/*
 !wesbite/astro.config.mjs
 !wesbite/tsconfig.json
 !wesbite/src/
-!wesbite/public/
 !wesbite/tests/

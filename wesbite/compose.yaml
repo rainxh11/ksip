@@ -11,3 +11,4 @@ services:
       - ./src:/app/src:ro
       - ./astro.config.mjs:/app/astro.config.mjs:ro
       - ../assets:/assets:ro
+      - ../documentations:/guides/documentations:ro

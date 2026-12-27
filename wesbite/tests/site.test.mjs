@@ -27,7 +27,11 @@ test('every local link and accessible control points to a unique element', () =>
 test('all five languages have highlighted policy extracts and matching starter commands', () => {
   assert.equal(html.match(/role="tab"/g)?.length, 5);
   assert.equal(html.match(/role="tabpanel"/g)?.length, 5);
-  assert.equal(html.match(/aria-selected="true"/g)?.length, 1);
+  for (const role of ['tab', 'option']) {
+    const active = new RegExp(`role="${role}"[^>]+aria-selected="true"`, 'g');
+    assert.equal(html.match(active)?.length, 1);
+  }
+  assert.doesNotMatch(html, /<select\b/);
   const blocks = [...html.matchAll(/<pre\b[^>]*data-language="([^"]+)"[^>]*>([\s\S]+?)<\/pre>/g)];
   const commands = blocks.filter(([, language]) => language === 'shellscript')
     .map(([, , body]) => body.replace(/<[^>]+>/g, ''));

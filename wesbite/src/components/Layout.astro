@@ -1,0 +1,87 @@
+---
+import '../styles/main.css';
+import Icon from './Icon.astro';
+
+interface Props {
+  title: string;
+  description: string;
+}
+
+const { title, description } = Astro.props;
+const repo = 'https://github.com/rainxh11/ksip';
+const inDocs = Astro.url.pathname.startsWith('/docs/');
+const benchmarks = Astro.url.pathname.startsWith('/docs/benchmarks/');
+---
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <meta name="theme-color" content="#031326" />
+    <link rel="icon" type="image/png" href="/logo.png" />
+  </head>
+  <body class:list={{'documentation': inDocs}}>
+    <a class="skip" href="#main">Skip to content</a>
+    <header class="masthead" id="top">
+      <div class="wrap bar">
+        <a class="brand" href={inDocs ? "/" : "#top"} aria-label="KSIP home"><img src="/branding.png" alt="KSIP"/></a>
+        <nav id="links" aria-label="Main">
+          <a href={inDocs ? "/#features" : "#features"}>Features</a>
+          <a href={inDocs ? "/#examples" : "#examples"}>Examples</a>
+          <a href="/docs/" aria-current={inDocs && !benchmarks ? 'page' : undefined}>Documentation</a>
+          <a href="/docs/benchmarks/" aria-current={benchmarks ? 'page' : undefined}>Benchmarks</a>
+        </nav>
+        <a class="source" href={repo}><Icon name="github" size={21}/> GitHub <Icon name="upRight" size={16}/></a>
+        <button id="menu" aria-label="Toggle navigation" aria-expanded="false" aria-controls="links"><Icon name="menu" size={24}/><Icon name="close" size={24}/></button>
+      </div>
+    </header>
+    <slot />
+    <footer class="site-foot">
+      <div class="wrap">
+        <a class="brand" href="#top" aria-label="Back to top"><img src="/branding.png" alt="KSIP"/></a>
+        <p>Open source under the <a href="/docs/license/">MIT license</a>.</p>
+        <a href="/docs/#feature-maturity">Project status</a>
+        <a href="/docs/routing-api/">Routing API</a>
+        <a href="/docs/notices/">Notices</a>
+        <a href="https://hub.docker.com/r/rainxh11/ksip">Docker Hub</a>
+        <a href={repo} aria-label="KSIP on GitHub"><Icon name="github" size={22}/></a>
+      </div>
+    </footer>
+    <script>
+      // A fading edge shows when a table or code line continues offscreen.
+      function updateEdges(element: HTMLElement) {
+        element.toggleAttribute('data-before', element.scrollLeft > 1);
+        element.toggleAttribute('data-after', element.scrollLeft + element.clientWidth < element.scrollWidth - 1);
+        const scrollable = element.scrollWidth > element.clientWidth || element.scrollHeight > element.clientHeight;
+        element.tabIndex = scrollable ? 0 : -1;
+      }
+      const sizes = new ResizeObserver(entries => {
+        for (const entry of entries) updateEdges(entry.target as HTMLElement);
+      });
+      for (const region of document.querySelectorAll<HTMLElement>('pre.astro-code, .table-scroll')) {
+        sizes.observe(region);
+        region.addEventListener('scroll', () => updateEdges(region), { passive:true });
+      }
+
+      const menu = document.querySelector<HTMLButtonElement>('#menu')!;
+      const links = document.querySelector<HTMLElement>('#links')!;
+      function closeMenu() { menu.setAttribute('aria-expanded', 'false'); }
+      menu.addEventListener('click', () => {
+        const open = menu.getAttribute('aria-expanded') !== 'true';
+        menu.setAttribute('aria-expanded', String(open));
+        if (open) links.querySelector('a')?.focus({preventScroll:true});
+      });
+      document.addEventListener('click', event => {
+        if (event.target instanceof Node && !menu.contains(event.target)) closeMenu();
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && menu.getAttribute('aria-expanded') === 'true') {
+          closeMenu();
+          menu.focus();
+        }
+      });
+    </script>
+  </body>
+</html>

@@ -1,0 +1,45 @@
+---
+import core from '../art/core.svg?url';
+import wasm from '../art/wasm.svg?url';
+---
+<figure aria-label="A SIP client sends an INVITE to the Rust host. Wasmtime receives request metadata and returns a decision. The host relays an authorized branch to a PBX or registered endpoint.">
+  <div class="flow">
+    <div class="node">
+      <svg viewBox="0 0 64 64" width="60" height="60" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.6" aria-hidden="true">
+        <rect x="14" y="7" width="32" height="50" rx="6" fill="#095679" stroke="#07374e"/>
+        <rect x="17" y="6" width="32" height="49" rx="6" fill="#caf6f5" stroke="#07536d"/>
+        <rect x="22" y="13" width="22" height="32" rx="2" fill="#fff" stroke="none"/>
+        <path d="M26 29h3l2-7 3 14 3-10 1.5 3H41" stroke="#02ac9d"/>
+        <path d="M31 50h4" stroke="#036b77"/>
+        <path d="M46 10q5 0 5 5m-5-10q10 0 10 10" stroke="#f07724"/>
+      </svg>
+      SIP client
+    </div>
+    <div class="route">INVITE<i></i></div>
+    <div class="node"><img src={core} alt=""/>Rust host</div>
+    <div class="route roundtrip">Metadata<i></i><i></i>Decision</div>
+    <div class="node"><img src={wasm} alt=""/>Wasmtime</div>
+  </div>
+  <figcaption>Only the host can forward the call to a PBX or registered endpoint.</figcaption>
+</figure>
+<style>
+  figure { margin:24px 0; padding:28px 24px 18px; border:1px solid #d7e6ed; border-radius:12px; }
+  .flow { display:grid; grid-template-columns:1fr 1fr 1fr 1fr 1fr; align-items:center; gap:10px; }
+  .node { display:grid; justify-items:center; gap:10px; font:700 16px var(--ui); color:#073652; }
+  .node img { height:60px; max-width:100%; }
+  .route { text-align:center; color:#006864; font:550 12px var(--mono); margin-top:-48px; }
+  i { display:block; position:relative; height:2px; background:#00a899; margin:8px 0; }
+  i::after { content:''; position:absolute; right:0; top:-3px; width:8px; height:8px; border:solid #00a899; border-width:2px 2px 0 0; transform:rotate(45deg); }
+  .roundtrip { margin-top:-30px; }
+  i+i { transform:rotate(180deg); }
+  figcaption { border-top:1px solid #dce8ef; padding-top:16px; margin-top:22px; font:500 15px/1.45 var(--ui); color:var(--muted); text-align:center; }
+  @media(max-width:600px) {
+    figure { padding:20px 10px 14px; }
+    .flow { gap:3px; grid-template-columns:1.2fr 1fr 1.2fr 1fr 1.2fr; }
+    .node { font-size:12px; gap:6px; text-align:center; }
+    .node :is(svg,img) { height:40px; width:44px; }
+    .route { font-size:10px; margin-top:-40px; }
+    .roundtrip { margin-top:-18px; }
+    figcaption { font-size:14px; }
+  }
+</style>

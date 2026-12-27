@@ -4,8 +4,7 @@ import Copy from './Copy.astro';
 import Icon from './Icon.astro';
 import { examples } from '../data/examples';
 
-interface Props { docs: string }
-const { docs } = Astro.props;
+const rows = Math.max(...examples.map(example => example.code.split('\n').length));
 const run = `docker pull rainxh11/ksip:0.1.0
 docker run --rm --read-only --network none \\
   -e NO_COLOR=1 rainxh11/ksip:0.1.0`;
@@ -16,12 +15,12 @@ docker build --output type=local,dest=out .`;
 <section id="examples" aria-labelledby="example-title">
   <div class="wrap demo">
     <div class="intro-example">
-      <h2 id="example-title">One route,<br/><span>five languages.</span></h2>
+      <h2 id="example-title">One route,<br/> five languages</h2>
       <p>Send an <code>INVITE</code> for extension 100 to Asterisk and answer an <code>OPTIONS</code> request with <code>200 OK</code>.</p>
       <p>Each starter makes the same decision. The Rust host checks the caller and destination before it forwards a request.</p>
-      <a class="more" href={docs + 'writing-a-policy.md'}>Read the policy guide <Icon name="arrow" size={18}/></a>
+      <a class="more" href="/docs/writing-a-policy/">Read the policy guide</a>
     </div>
-    <div class="editor">
+    <div class="editor" style={{'--rows':rows}}>
       <div class="languages" role="tablist" aria-label="Policy language">
         {examples.map(({ sdk, label }, i) =>
           <button type="button" role="tab" id={`tab-${sdk}`} aria-controls={`code-${sdk}`} aria-selected={i === 0} tabindex={i===0?0:-1} data-sdk={sdk}>{label}</button>
@@ -34,7 +33,7 @@ docker build --output type=local,dest=out .`;
             <Copy label={`${label} policy`}/>
           </div>
           <Code code={code} lang={lang} theme="material-theme-ocean" />
-          <div class="editor-foot"><span>{maturity}</span><a href={`#get-started`}>Create a {label} project <Icon name="arrow" size={16}/></a></div>
+          <div class="editor-foot"><span>{maturity}</span><a href={`#get-started`}>Create a {label} project</a></div>
         </div>
       )}
     </div>
@@ -42,10 +41,10 @@ docker build --output type=local,dest=out .`;
 </section>
 <section id="get-started" class="wrap" aria-labelledby="start-title">
   <h2 id="start-title">Get started with KSIP</h2>
-  <p>Use Docker on Linux/amd64 and Node.js 20 or later for the policy generator.</p>
+  <p>The <a href="https://hub.docker.com/r/rainxh11/ksip">KSIP 0.1.0 Docker image</a> runs on Linux/amd64. The policy generator requires Node.js 20 or later.</p>
   <div class="quick">
     <article>
-      <h3><span>01</span> Try the server</h3>
+      <div class="quick-title"><h3>Try the server</h3></div>
       <div class="shell" data-snippet>
         <div class="editor-head">
           <Icon name="terminal" size={18}/><span>Terminal</span><Copy label="Docker commands"/>
@@ -55,14 +54,22 @@ docker build --output type=local,dest=out .`;
       <p>Look for <code>UDP listener started</code> on port 5060. This isolated run publishes no ports and leaves relay disabled. Press <kbd>Ctrl</kbd> + <kbd>C</kbd> to stop.</p>
     </article>
     <article>
-      <h3><span>02</span> Build a policy
-        <label>
-          <select id="sdk" aria-label="Starter language">
-            {examples.map(({sdk,label}) => <option value={sdk}>{label}</option>)}
-          </select>
-          <Icon name="chevron" size={16}/>
-        </label>
-      </h3>
+      <div class="quick-title">
+        <h3>Build a policy</h3>
+        <div class="starter-picker">
+          <button id="sdk" type="button" role="combobox" aria-label="Starter language"
+            aria-controls="sdk-options" aria-haspopup="listbox" aria-expanded="false">
+            <span>{examples[0].label}</span><Icon name="chevron" size={16}/>
+          </button>
+          <ul id="sdk-options" role="listbox" aria-label="Starter language" hidden>
+            {examples.map(({sdk, label}, index) =>
+              <li id={`option-${sdk}`} role="option" aria-selected={index===0} data-sdk={sdk}>
+                {label}<Icon name="check" size={16}/>
+              </li>
+            )}
+          </ul>
+        </div>
+      </div>
       {examples.map(({sdk, label},i) =>
         <div class="shell" data-generator={sdk} hidden={i!==0} data-snippet>
           <div class="editor-head">
@@ -71,17 +78,19 @@ docker build --output type=local,dest=out .`;
           <Code code={scaffold(sdk)} lang="shellscript" theme="material-theme-ocean" />
         </div>
       )}
-      <p>The generator creates a project with tests and a Dockerfile. The build writes <code>out/policy.wasm</code>. Follow the guide to <a href={docs+'writing-a-policy.md#load-the-policy-locally'}>load your policy</a>.</p>
+      <p>The generator creates a project with tests and a Dockerfile. The build writes <code>out/policy.wasm</code>. Follow the guide to <a href="/docs/writing-a-policy/#load-the-policy-locally">load your policy</a>.</p>
     </article>
   </div>
 </section>
 
 <script>
   const tabs = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"][data-sdk]')];
-  const select = document.querySelector<HTMLSelectElement>('#sdk')!;
+  const picker = document.querySelector<HTMLButtonElement>('#sdk')!;
+  const list = document.querySelector<HTMLElement>('#sdk-options')!;
+  const options = [...list.querySelectorAll<HTMLElement>('[role=option]')];
   const starters = document.querySelectorAll<HTMLElement>('[data-generator]');
 
-  function choose(sdk: string) {
+  function choose(sdk: string, updateUrl = true) {
     for (const tab of tabs) {
       const active = tab.dataset.sdk === sdk;
       tab.setAttribute('aria-selected', String(active));
@@ -89,9 +98,68 @@ docker build --output type=local,dest=out .`;
       document.getElementById(tab.getAttribute('aria-controls')!)!.hidden = !active;
     }
     for (const starter of starters) starter.hidden = starter.dataset.generator !== sdk;
-    select.value = sdk;
+    for (const option of options) option.setAttribute('aria-selected', String(option.dataset.sdk === sdk));
+    picker.querySelector('span')!.textContent = tabs.find(t => t.dataset.sdk === sdk)!.textContent;
+    if (updateUrl) {
+      const url = new URL(location.href);
+      url.searchParams.set('sdk', sdk);
+      history.replaceState(history.state, '', url);
+    }
   }
-  select.addEventListener('change', () => choose(select.value));
+
+  function restore() {
+    const selected = new URL(location.href).searchParams.get('sdk');
+    choose(tabs.find(t => t.dataset.sdk === selected)?.dataset.sdk ?? 'rust', false);
+  }
+  restore();
+  window.addEventListener('popstate', restore);
+
+  let highlighted = 0;
+  function highlight(index: number) {
+    highlighted = (index + options.length) % options.length;
+    for (const [i, item] of options.entries()) item.toggleAttribute('data-highlighted', i === highlighted);
+    picker.setAttribute('aria-activedescendant', options[highlighted].id);
+  }
+  function expand(open: boolean) {
+    picker.setAttribute('aria-expanded', String(open));
+    list.hidden = !open;
+    if (open) {
+      highlight(options.findIndex(item => item.getAttribute('aria-selected') === 'true'));
+      list.scrollIntoView({ block: 'nearest' });
+    } else {
+      picker.removeAttribute('aria-activedescendant');
+    }
+  }
+  picker.addEventListener('click', () => expand(Boolean(list.hidden)));
+  picker.addEventListener('keydown', event => {
+    const key = event.key;
+    if (key === 'Tab' || key === 'Escape') { expand(false); return; }
+    if (key === 'Enter' || key === ' ') {
+      if (list.hidden) return;
+      event.preventDefault();
+      choose(options[highlighted].dataset.sdk!);
+      expand(false);
+      return;
+    }
+    const index = options.findIndex(item => item.textContent?.trim().toLowerCase().startsWith(key.toLowerCase()));
+    if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(key) && index < 0) return;
+    event.preventDefault();
+    if (list.hidden) expand(true);
+    if (key === 'Home' || key === 'End') highlight(key === 'Home' ? 0 : options.length - 1);
+    else if (index >= 0) highlight(index);
+    else highlight(highlighted + (key === 'ArrowUp' ? -1 : 1));
+  });
+  for (const [index, option] of options.entries()) {
+    option.addEventListener('pointermove', () => highlight(index));
+    option.addEventListener('click', () => {
+      choose(option.dataset.sdk!);
+      expand(false);
+      picker.focus({preventScroll:true});
+    });
+  }
+  document.addEventListener('pointerdown', event => {
+    if (!list.hidden && !picker.parentElement!.contains(event.target as Node)) expand(false);
+  });
   for (const [i, tab] of tabs.entries()) {
     tab.addEventListener('click', () => choose(tab.dataset.sdk!));
     tab.addEventListener('keydown', (event) => {
@@ -106,15 +174,20 @@ docker build --output type=local,dest=out .`;
 </script>
 
 <style>
-  #examples { background:linear-gradient(110deg,#f0fcfb,#edf6fc); padding:clamp(64px,6vw,105px) 0; border-block:1px solid #dbeff0; }
+  #examples { background:#eff8fa; padding:clamp(64px,6vw,105px) 0; border-block:1px solid #dbeff0; }
   .demo { display:grid; grid-template-columns:minmax(0, .75fr) minmax(0,1.3fr); gap:6%; align-items:center; }
   h2 { font:700 clamp(36px,3.6vw,54px)/1.12 var(--heading); letter-spacing:-.048em; text-wrap:balance; }
-  h2 span { color:#008a89; }
   p { margin-top:20px; font-size:clamp(16px,1.17vw,18px); line-height:1.7; color:var(--muted); text-wrap:pretty; }
   p code,kbd { color:#045a6b; font:.92em var(--mono); background:#04aeae12; border-radius:4px; padding:1px 4px; }
   .more { margin-top:28px; font-size:17px; }
   .editor,.shell { min-width:0; color:white; background:#05182b; border:1px solid #173852; border-radius:16px; }
-  .editor { box-shadow:0 32px 45px -29px #0b485476; overflow:hidden; }
+  .editor {
+    transform:perspective(1180px) rotateY(-12deg);
+    box-shadow:0 28px 44px -28px #0b485476;
+    overflow:hidden;
+    margin-right:3%;
+  }
+  .editor :global(pre) { height:calc(var(--rows) * 1lh + 48px); line-height:1.6; }
   .languages,.editor-head,.editor-foot,.editor-foot a { display:flex; align-items:center; }
   .languages { background:#0b253d; padding-inline:15px; border-bottom:1px solid #29506a; }
   .languages button { height:58px; padding:0 clamp(12px,1.5vw,26px); font:600 16px var(--ui); color:#b5cfe0; position:relative; }
@@ -132,21 +205,28 @@ docker build --output type=local,dest=out .`;
   #get-started h2 { font-size:clamp(34px,3.4vw,48px); }
   #get-started > p { margin-top:14px; }
   .quick { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:clamp(22px,3vw,50px); margin-top:42px; }
-  h3 { display:flex; align-items:center; min-height:44px; gap:12px; margin-bottom:16px; font:700 clamp(20px,1.6vw,25px)/1.2 var(--heading); letter-spacing:-.04em; }
-  h3 span { color:#038483; font:600 17px var(--mono); }
-  h3 label { position:relative; display:flex; margin-left:auto; }
-  h3 label :global(svg) { position:absolute; right:9px; top:10px; pointer-events:none; }
-  select { width:130px; height:36px; appearance:none; border:1px solid #b8d5df; border-radius:7px; background:#f4fafa; padding:0 10px; font:650 15px var(--ui); color:var(--ink); cursor:pointer; }
-  .shell { border-radius:12px; }
+  .quick-title { display:flex; align-items:center; flex-wrap:wrap; min-height:44px; gap:8px; margin-bottom:16px; }
+  h3 { font:700 clamp(20px,1.6vw,25px)/1.2 var(--heading); letter-spacing:-.04em; }
+  .starter-picker { position:relative; margin-left:auto; font:650 15px var(--ui); }
+  #sdk, [role=option] { display:flex; align-items:center; justify-content:space-between; gap:6px; padding:0 12px; min-height:40px; }
+  #sdk { width:136px; border:1px solid #9ebfc9; border-radius:8px; background:#f4fbfb; color:#15435a; }
+  #sdk:hover,#sdk[aria-expanded=true] { color:#00575e; border-color:#00847f; background:#e5f8f6; }
+  #sdk[aria-expanded=true] :global(svg) { transform:rotate(180deg); }
+  #sdk-options { position:absolute; top:calc(100% + 6px); right:0; z-index:2; list-style:none; margin:0; padding:5px; width:158px; background:white; border:1px solid #bad7df; border-radius:10px; box-shadow:0 10px 24px #0a25442e; }
+  [role=option] { border-radius:6px; }
+  [role=option][data-highlighted] { background:#e6f7f7; }
+  [role=option][aria-selected=true] { color:#006966; }
+  [role=option][aria-selected=false] :global(svg) { visibility:hidden; }
+  .shell { border-radius:12px; overflow:hidden; }
   .shell .editor-head { padding:7px 15px 7px 22px; color:#afc9da; border-bottom:1px solid #253e57; }
   .shell :global(pre) { padding:19px 22px 23px; }
   .quick p { font-size:16px; margin-top:16px; }
-  .quick p a { color:#00777a; font-weight:630; text-decoration:underline; text-underline-offset:3px; }
+  #get-started p a { color:#00777a; font-weight:630; text-decoration:underline; text-underline-offset:3px; }
   @media(max-width:1080px) {
     .demo { grid-template-columns:1fr; gap:36px; }
     .intro-example { max-width:680px; }
     h2 br { display:none; }
-    h2 span::before { content:' '; }
+    .editor { transform:perspective(1150px) rotateY(-6deg); margin-right:2%; }
     .intro-example p { margin-top:12px; }
     .more { margin-top:16px; }
   }
@@ -159,15 +239,14 @@ docker build --output type=local,dest=out .`;
     .languages button { padding:0 4px; height:49px; font-size:14px; }
     .languages [aria-selected=true]::after { left:2px; right:2px; }
     .editor-head,.shell .editor-head { padding:7px 10px 5px 15px; }
-    .editor-foot { padding:14px 15px; flex-wrap:wrap; font-size:13px; }
+    .editor-foot { padding:13px 15px; flex-direction:column; align-items:start; gap:6px; font-size:13px; }
     .shell :global(pre) { padding:16px; }
-    h3 { gap:8px; flex-wrap:wrap; }
-    select { width:114px; font-size:14px; }
+    #sdk { width:118px; font-size:14px; padding-inline:8px; }
+    .editor { transform:perspective(850px) rotateY(-3deg); margin-right:0; }
     .quick { margin-top:28px; }
   }
   @media(max-width:370px) {
     .languages button { font-size:13px; }
     h3 { font-size:18px; }
-    h3 span { display:none; }
   }
 </style>

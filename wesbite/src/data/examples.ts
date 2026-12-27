@@ -4,7 +4,10 @@ export const examples = [
     lang: "rust",
     sdk: "rust",
     file: "src/lib.rs",
-    code: `pub fn route(method: &str, uri: &str) -> Decision {
+    code: `mod sdk;
+use sdk::Decision;
+
+pub fn route(method: &str, uri: &str) -> Decision {
     match (method, uri) {
         ("OPTIONS", _) => Decision::Reply(200, "OK"),
         ("ACK" | "CANCEL", _) => Decision::Drop,
@@ -41,15 +44,18 @@ export const examples = [
     lang: "csharp",
     sdk: "csharp",
     file: "Policy/Policy.cs",
-    code: `public static Decision Route(string method, string uri) =>
-    (method, uri) switch
-    {
-        ("ACK" or "CANCEL", _) => new Drop(),
-        ("OPTIONS", _) => new Respond(new Reply(200, "OK")),
-        ("INVITE", "sip:100@sip.lab.invalid") =>
-            new Relay("sip:100@asterisk-a.invalid"),
-        _ => new Respond(new Reply(405, "Method Not Allowed"))
-    };`,
+    code: `public static class Policy
+{
+    public static Decision Route(string method, string uri) =>
+        (method, uri) switch
+        {
+            ("ACK" or "CANCEL", _) => new Drop(),
+            ("OPTIONS", _) => new Respond(new Reply(200, "OK")),
+            ("INVITE", "sip:100@sip.lab.invalid") =>
+                new Relay("sip:100@asterisk-a.invalid"),
+            _ => new Respond(new Reply(405, "Method Not Allowed"))
+        };
+}`,
     maturity: "Experimental",
   },
   {
@@ -57,7 +63,11 @@ export const examples = [
     lang: "typescript",
     sdk: "typescript",
     file: "example/policy.ts",
-    code: `export function route(request: Request): Decision {
+    code: `import {
+  drop, relay, respond, type Decision, type Request
+} from "../src/index";
+
+export function route(request: Request): Decision {
   if (request.method === "OPTIONS") return respond(200, "OK");
   if (request.method === "ACK" || request.method === "CANCEL")
     return drop();
@@ -74,7 +84,9 @@ export const examples = [
     lang: "dart",
     sdk: "dart",
     file: "example/policy.dart",
-    code: `Decision route(Request request) {
+    code: `import '../lib/ksip.dart';
+
+Decision route(Request request) {
   if (request.method == 'OPTIONS') return Respond(200, 'OK');
   if (request.method == 'ACK' || request.method == 'CANCEL')
     return const Drop();

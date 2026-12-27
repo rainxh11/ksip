@@ -1,0 +1,103 @@
+---
+import Layout from '../../components/Layout.astro';
+import Icon from '../../components/Icon.astro';
+import Copy from '../../components/Copy.astro';
+import CallFlow from '../../components/CallFlow.astro';
+import { directory, guides, legalPages, renderGuide, sections } from '../../lib/guides.mjs';
+import '../../styles/docs.css';
+
+export async function getStaticPaths() {
+  const pages = [...guides, directory(), ...await legalPages()];
+  return pages.map(guide => ({
+    params:{slug:guide.href.slice('/docs/'.length, -1) || undefined},
+    props:{guide},
+  }));
+}
+
+const {guide} = Astro.props;
+const {parts, contents} = await renderGuide(guide);
+const activeGroup = sections.find(group => group.links.some(link => link.href === guide.href));
+const readingOrder = sections.flatMap(group => group.links);
+const index = readingOrder.findIndex(link => link.href === guide.href);
+const previous = index > 0 ? readingOrder[index-1] : null;
+const next = index >= 0 ? readingOrder[index+1] : null;
+const languages:Record<string,string> = {
+  shellscript:'Shell', sh:'Shell', bash:'Shell', rust:'Rust', go:'Go', csharp:'C#',
+  yaml:'YAML', toml:'TOML', sql:'SQL', python:'Python', powershell:'PowerShell',
+  text:'Text', plaintext:'Text', json:'JSON', wit:'WIT', cfg:'Configuration', ini:'Configuration',
+};
+const overview = guide.href === '/docs/';
+const isDirectory = guide.href === '/docs/all/';
+const license = ['/docs/license/', '/docs/notices/'].includes(guide.href);
+---
+<Layout title={overview ? 'KSIP documentation' : guide.title + ' · KSIP documentation'}
+  description={overview ? 'Run KSIP, write a WebAssembly routing policy and explore the SIP proxy and registrar.' : guide.title + '. Guides, examples and technical reference for KSIP.'}>
+  <div class="docs-layout">
+    <div class="docs-tools">
+      <button id="guide-toggle" aria-controls="guides" aria-expanded="false">
+        <Icon name="book" size={18}/> Guides <Icon name="chevron" size={16}/>
+      </button>
+      {contents.length > 0 && <button id="outline-toggle" aria-controls="outline" aria-expanded="false">
+        <Icon name="list" size={18}/> On this page <Icon name="chevron" size={16}/>
+      </button>}
+    </div>
+    <aside id="guides" aria-label="Documentation browser">
+      <div class="search-box" role="search">
+        <Icon name="search" size={19}/>
+        <input id="guide-search" type="text" aria-label="Search documentation" placeholder="Search docs"
+          autocomplete="off" spellcheck="false" aria-controls="results" aria-keyshortcuts="/" />
+        <kbd>/</kbd>
+        <button id="clear-search" type="button" aria-label="Clear search" hidden><Icon name="close" size={16}/></button>
+      </div>
+      <nav id="chapters" aria-label="Documentation">
+        {sections.map(group =>
+          <div>
+            <h2>{group.title}</h2>
+            {group.links.map(link =>
+              <a href={link.href} aria-current={guide.href === link.href ? 'page' : undefined}>{link.label}</a>
+            )}
+          </div>
+        )}
+        <a class="all-guides" href="/docs/all/" aria-current={guide.href === '/docs/all/' ? 'page' : undefined}>
+          <Icon name="book" size={17}/> All documentation
+        </a>
+      </nav>
+      <nav id="results" aria-label="Search results" hidden>
+        <p role="status"></p>
+        <div></div>
+      </nav>
+    </aside>
+    <main id="main" tabindex="-1">
+      {!overview && !isDirectory && <div class="breadcrumbs">
+        <a href="/docs/">Documentation</a>
+        <Icon name="chevron" size={14}/>
+        {activeGroup?.title ?? (license ? 'Project' : <a href="/docs/all/">All guides</a>)}
+      </div>}
+      <article class:list={['prose', {license}]}>
+        {parts.map(({content, language}) =>
+          !language ? <Fragment set:html={content}/> :
+          overview && content.includes('SIP client') && content.includes('Wasmtime') ? <CallFlow/> :
+          <div class="code-block" data-snippet>
+            <div class="code-tools">
+              <span>{languages[language] ?? language}</span>
+              <Copy label={(languages[language] ?? language) + ' block'}/>
+            </div>
+            <Fragment set:html={content}/>
+          </div>
+        )}
+      </article>
+      <nav class="adjacent" aria-label="Guide navigation">
+        {previous && <a rel="prev" href={previous.href}><Icon name="arrow" size={19}/><span>Previous<strong>{previous.label}</strong></span></a>}
+        {next && <a rel="next" href={next.href}><span>Next<strong>{next.label}</strong></span><Icon name="arrow" size={19}/></a>}
+        {!previous && !next && <a href="/docs/"><Icon name="book" size={19}/>Documentation home</a>}
+      </nav>
+    </main>
+    {contents.length > 0 &&
+      <nav id="outline" aria-label="On this page">
+        <h2>On this page</h2>
+        {contents.map(heading => <a href={'#' + heading.slug}>{heading.text}</a>)}
+      </nav>
+    }
+  </div>
+  <script src="../../lib/docs.ts"></script>
+</Layout>

@@ -8,6 +8,7 @@ RUN npm ci --no-audit --no-fund
 
 FROM dependencies AS dev
 COPY --chown=node:node assets/logo.png assets/branding.png /assets/
+COPY --parents README.md LICENSE documentations docs sdks benchmarks lab tools config deploy /guides/
 COPY --chown=node:node wesbite/astro.config.mjs wesbite/tsconfig.json ./
 COPY --chown=node:node wesbite/src ./src/
 EXPOSE 4321

@@ -1,106 +1,50 @@
 ---
-import '../styles/main.css';
+import Layout from '../components/Layout.astro';
 import Icon from '../components/Icon.astro';
 import Flight from '../components/Flight.astro';
 import core from '../art/core.svg?url';
 import wasm from '../art/wasm.svg?url';
 import reload from '../art/reload.svg?url';
 import Examples from '../components/Examples.astro';
-
-const repo = 'https://github.com/rainxh11/ksip';
-const docs = repo + '/blob/master/documentations/';
 ---
-<!doctype html>
-<html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>KSIP — Programmable SIP routing in Rust and WebAssembly</title>
-    <meta name="description" content="KSIP is an open-source, stateful SIP proxy and registrar built in Rust. Write routing policies in Rust, Go, C#, TypeScript or Dart and run them as WebAssembly components." />
-    <meta name="theme-color" content="#031326" />
-    <link rel="icon" type="image/png" href="/logo.png" />
-  </head>
-  <body>
-    <a class="skip" href="#main">Skip to content</a>
-    <header id="top">
-      <div class="wrap bar">
-        <a class="brand" href="#top" aria-label="KSIP home"><img src="/branding.png" alt="KSIP"/></a>
-        <nav id="links" aria-label="Main">
-          <a href="#features">Features</a>
-          <a href="#examples">Examples</a>
-          <a href={docs + 'writing-a-policy.md'}>Documentation <Icon name="upRight" size={15}/></a>
-          <a href={repo + '/tree/master/benchmarks/asbc'}>Benchmarks <Icon name="upRight" size={15}/></a>
-        </nav>
-        <a class="source" href={repo}><Icon name="github" size={21}/> GitHub <Icon name="upRight" size={16}/></a>
-        <button id="menu" aria-label="Toggle navigation" aria-expanded="false" aria-controls="links"><Icon name="menu" size={24}/><Icon name="close" size={24}/></button>
-      </div>
-    </header>
-    <main id="main">
-      <section class="hero">
-        <Flight />
-        <div class="wrap headline">
-          <div class="intro">
-            <a class="version" href="https://hub.docker.com/r/rainxh11/ksip"><span class="dot"></span>KSIP v0.1.0<span class="sep"></span> Docker Hub <Icon name="upRight" size={14}/></a>
-            <h1>SIP routing.<br/><span>Your code.</span></h1>
-            <p>KSIP is a stateful SIP proxy and registrar built in <strong>Rust</strong>. Write routing logic in your language of choice and run it as <strong>WebAssembly</strong>.</p>
-            <div class="actions">
-              <a class="button primary" href="#get-started">Get started <Icon name="arrow"/></a>
-              <a class="button secondary" href="#examples"><Icon name="code" /> View examples</a>
-            </div>
+<Layout
+  title="KSIP — Programmable SIP routing in Rust and WebAssembly"
+  description="KSIP is an open-source, stateful SIP proxy and registrar built in Rust. Write routing policies in Rust, Go, C#, TypeScript or Dart and run them as WebAssembly components."
+>
+  <main id="main">
+    <section class="hero">
+      <Flight />
+      <div class="wrap headline">
+        <div class="intro">
+          <h1>Write your<br/><span>SIP routes</span></h1>
+          <p>KSIP is a stateful SIP proxy and registrar built in <strong>Rust</strong>. Choose where calls go with a <strong>WebAssembly</strong> policy in Rust, Go, C#, TypeScript or Dart.</p>
+          <div class="actions">
+            <a class="button primary" href="#get-started">Get started</a>
+            <a class="button secondary" href="#examples"><Icon name="code" /> View examples</a>
           </div>
         </div>
-      </section>
-      <section id="features" class="wrap features" aria-label="Features">
-        <article>
-          <img src={core} alt="" width="96" height="82"/>
-          <h2>Native SIP core</h2>
-          <p>Rust handles SIP transactions, timers, retransmissions and registration. Your code decides where a call goes.</p>
-          <a href={docs + 'routing-api.md'}>Explore the routing API <Icon name="arrow" size={18}/></a>
-        </article>
-        <article>
-          <img src={wasm} alt="" width="96" height="82"/>
-          <h2>WebAssembly routing</h2>
-          <p>Compile a policy in Rust, Go, C#, TypeScript or Dart. Wasmtime runs it with access to the services you grant.</p>
-          <a href={docs + 'built-in-services.md'}>See built-in services <Icon name="arrow" size={18}/></a>
-        </article>
-        <article>
-          <img src={reload} alt="" width="96" height="82"/>
-          <h2>Live policy updates</h2>
-          <p>Load a new policy for incoming calls while active transactions keep the version they started with.</p>
-          <a href={repo + '/tree/master/lab/lifecycle'}>Try the reload lab <Icon name="arrow" size={18}/></a>
-        </article>
-      </section>
-      <Examples docs={docs} />
-    </main>
-    <footer>
-      <div class="wrap">
-        <a class="brand" href="#top" aria-label="Back to top"><img src="/branding.png" alt="KSIP"/></a>
-        <p>Open source under the <a href={repo+'/blob/master/LICENSE'}>MIT license</a>.</p>
-        <a href={repo+'#feature-maturity'}>Project status</a>
-        <a href={docs + 'routing-api.md'}>Routing API</a>
-        <a href="/notices.txt">Notices</a>
-        <a href="https://hub.docker.com/r/rainxh11/ksip">Docker Hub</a>
-        <a href={repo} aria-label="KSIP on GitHub"><Icon name="github" size={22}/></a>
       </div>
-    </footer>
-    <script>
-      const menu = document.querySelector<HTMLButtonElement>('#menu')!;
-      const links = document.querySelector<HTMLElement>('#links')!;
-      function closeMenu() { menu.setAttribute('aria-expanded', 'false'); }
-      menu.addEventListener('click', () => {
-        const open = menu.getAttribute('aria-expanded') !== 'true';
-        menu.setAttribute('aria-expanded', String(open));
-        if (open) links.querySelector('a')?.focus({preventScroll:true});
-      });
-      document.addEventListener('click', event => {
-        if (event.target instanceof Node && !menu.contains(event.target)) closeMenu();
-      });
-      document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape' && menu.getAttribute('aria-expanded') === 'true') {
-          closeMenu();
-          menu.focus();
-        }
-      });
-    </script>
-  </body>
-</html>
+    </section>
+    <section id="features" class="wrap features" aria-label="Features">
+      <article>
+        <img src={core} alt="" width="96" height="82"/>
+        <h2>Native SIP core</h2>
+        <p>Rust handles SIP transactions, timers, retransmissions and registration. Your code decides where a call goes.</p>
+        <a href="/docs/routing-api/">Explore the routing API</a>
+      </article>
+      <article>
+        <img src={wasm} alt="" width="96" height="82"/>
+        <h2>WebAssembly routing</h2>
+        <p>Compile a policy in Rust, Go, C#, TypeScript or Dart. Wasmtime runs it with access to the services you grant.</p>
+        <a href="/docs/built-in-services/">See built-in services</a>
+      </article>
+      <article>
+        <img src={reload} alt="" width="96" height="82"/>
+        <h2>Live policy updates</h2>
+        <p>Load a new policy for incoming calls while active transactions keep the version they started with.</p>
+        <a href="/docs/lab/lifecycle/">Try the reload lab</a>
+      </article>
+    </section>
+    <Examples />
+  </main>
+</Layout>
