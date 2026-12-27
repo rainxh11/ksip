@@ -1,0 +1,27 @@
+services:
+  a: &asterisk
+    image: andrius/asterisk:20.22.0_debian-trixie-amd64@sha256:f7a56d5fb95f5b3438654e538c975eac4228a58c95bc5195eda0970b01e2106d
+    environment: {ASTERISK_TERMINAL_OPTS: "-n"}
+    volumes:
+      - "./pjsip.conf:/etc/asterisk/pjsip.conf:ro"
+      - "../../../lab/dispatch-asterisk/extensions.conf:/etc/asterisk/extensions.conf:ro"
+      - "../../../lab/dispatch-asterisk/rtp.conf:/etc/asterisk/rtp.conf:ro"
+    healthcheck:
+      test: ["CMD-SHELL", "asterisk -rx 'core show uptime' | grep -q 'System uptime'"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks: {lab: {ipv4_address: 172.29.96.11}}
+  b:
+    <<: *asterisk
+    networks: {lab: {ipv4_address: 172.29.96.12}}
+  proxy:
+    image: ksip:bench-access-kamailio
+    user: "0:0"
+    entrypoint: ["kamailio", "-DD", "-E", "-f", "/fixture/kamailio.cfg"]
+    volumes: ["./:/fixture:ro"]
+    networks: {lab: {ipv4_address: 172.29.96.10}}
+networks:
+  lab:
+    internal: true
+    ipam: {config: [{subnet: 172.29.96.0/24}]}
