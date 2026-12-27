@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -14,9 +15,10 @@ from urllib.parse import urlencode
 from check import decode
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "parking"))
 import reload_wire
-from observation_links import links
+from observation_links import links, origin
 
 grafana = "http://grafana:3000/api/"
+grafana_password = os.environ.pop("KSIP_GRAFANA_PASSWORD")
 prom = "datasources/proxy/uid/ksip-prom/api/v1/"
 tempo = "datasources/proxy/uid/ksip-tempo/api/"
 gate = reload_wire.gate
@@ -24,7 +26,7 @@ secrets = (gate.TOKEN, gate.PASSWORD, gate.BASIC, gate.PUSH_SECRET, gate.PUSH_TO
 
 
 def query(path):
-    auth = base64.b64encode(("admin:" + os.environ["KSIP_GRAFANA_PASSWORD"]).encode()).decode()
+    auth = base64.b64encode(("admin:" + grafana_password).encode()).decode()
     req = urllib.request.Request(grafana + path, headers={"Authorization": "Basic " + auth,
                                                             "Accept": "application/json"})
     with urllib.request.urlopen(req, timeout=5) as reply:
@@ -135,6 +137,24 @@ node_id="{node}"
             urls = links(tmp, node, cid, *args)
             assert "%40parking.invalid" in urls[0] and any(trace_id in u for u in urls[1:])
             assert all("token" not in u for u in urls)
+            # An unrelated local UID must be stopped before the query parser.
+            subprocess.run([sys.executable, "-c", """
+import socket, sys
+sock = socket.socket(socket.AF_UNIX)
+try:
+    sock.connect(sys.argv[1])
+except PermissionError:
+    sys.exit(0)
+sys.exit(1)
+""", str(Path(tmp) / "observe.sock")], user=65534, group=65534,
+                           extra_groups=(), check=True, env={})
+            for invalid in ("https://homer.invalid:0", "https://u:p@homer.invalid",
+                            "http://homer.invalid", "https://homer.invalid/?token=x"):
+                try:
+                    origin(invalid)
+                except ValueError:
+                    continue
+                raise AssertionError("unsafe operator origin")
             for scope, target in [("another-node", cid), (node, "missing"), (node, "a&token=x")]:
                 try:
                     links(tmp, scope, target, *args)

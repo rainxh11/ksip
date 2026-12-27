@@ -13,7 +13,7 @@ def origin(value):
     parts = urlsplit(value)
     if (parts.scheme != "https" or not parts.hostname or
             not re.fullmatch(r"[a-zA-Z0-9.-]+(?::[0-9]{1,5})?", parts.netloc)
-            or parts.path or parts.query or parts.fragment or not (parts.port or 443)):
+            or parts.path or parts.query or parts.fragment or parts.port == 0):
         raise ValueError("expected HTTPS origin without credentials or path")
     return value
 
