@@ -17,6 +17,23 @@ requests, with room for bursts. A larger limit increases worst-case memory
 and the cost of linear scans. Check CPU, failure rates and memory under
 load before changing it. Restart with the previous configuration to revert.
 
+## Admission before transaction allocation
+
+Default per-IP UDP buckets refill at 100 new requests/s and 200 correlated
+messages/s with two seconds of burst capacity. That protects protocol work
+such as responses, ACK and BYE separately. A single SIPp source can hit
+these limits even with free table entries.
+
+For a controlled proxy deployment `[proxy].peer_request_rate` accepts
+100–1,000. It applies to the IPs of `trusted_ingress` and `upstream`,
+including other source ports on those IPs. Each IP gets the configured
+new-request rate and twice that rate for correlated messages. If the IPs
+coincide they share the same budgets. Traffic still has to pass the global
+limits, pre-parse cap, endpoint and transaction authorization checks.
+Other IPs retain the original rates. The override does not grant trust.
+Use on isolated, source-filtered networks and account for peers behind NAT.
+Remove the option and restart to restore the defaults.
+
 ## Alternatives
 
 Early eviction or shorter retransmission windows would change replay and

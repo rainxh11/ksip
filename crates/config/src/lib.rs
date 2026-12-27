@@ -292,6 +292,8 @@ pub struct Proxy {
     /// Maximum live and retained transactions, including in-dialog requests.
     #[serde(default = "default_transaction_limit")]
     pub max_transactions: usize,
+    /// Optional per-IP UDP request budget for the two configured proxy peers.
+    pub peer_request_rate: Option<u64>,
     pub group: Option<Group>,
 }
 
@@ -614,6 +616,12 @@ fn validate_proxy(
     proxy.upstream = normalize_endpoint(proxy.upstream)?;
     if !(1..=16384).contains(&proxy.max_transactions) {
         return Err(ConfigError("invalid proxy transaction capacity"));
+    }
+    if proxy
+        .peer_request_rate
+        .is_some_and(|rate| !(100..=1000).contains(&rate))
+    {
+        return Err(ConfigError("invalid proxy peer request rate"));
     }
     if !valid_domain(&proxy.target_domain)
         || proxy.target_domain.parse::<IpAddr>().is_ok()

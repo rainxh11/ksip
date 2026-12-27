@@ -710,6 +710,8 @@ pub(crate) fn run_with_args(
     } else {
         None
     };
+    let admission =
+        ksip::admission::Admission::for_proxy(0, config.as_ref().and_then(|c| c.proxy.as_ref()));
     let mut state = LoopState {
         subscriptions,
         cluster_routes: replica::Routes::new(config.as_ref()),
@@ -753,7 +755,7 @@ pub(crate) fn run_with_args(
         proxy_send_errors,
         proxy_received,
         proxy_input_burst,
-        admission: ksip::admission::Admission::new(0),
+        admission,
         metrics: Metrics::default(),
     };
     ingress_loop(&mut state);

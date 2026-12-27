@@ -50,6 +50,7 @@ struct Lane {
     global_burst: u64,
     source_rate: u64,
     source_burst: u64,
+    proxy_peers: Option<([IpAddr; 2], u64)>,
     next_cleanup: u64,
 }
 pub struct Admission {
@@ -79,6 +80,7 @@ impl Lane {
             global_burst,
             source_rate,
             source_burst,
+            proxy_peers: None,
             next_cleanup: now,
         }
     }
@@ -101,11 +103,15 @@ impl Lane {
                 return Err(Rejection::Table);
             }
         }
+        let (rate, burst) = match self.proxy_peers {
+            Some((peers, rate)) if peers.contains(&ip) => (rate, rate * 2),
+            _ => (self.source_rate, self.source_burst),
+        };
         let source = self
             .sources
             .entry(ip)
-            .or_insert_with(|| Bucket::new(self.source_burst, now));
-        source.refill(now, self.source_rate, self.source_burst);
+            .or_insert_with(|| Bucket::new(burst, now));
+        source.refill(now, rate, burst);
         if source.tokens < 1000 {
             return Err(Rejection::Source);
         }
@@ -115,6 +121,20 @@ impl Lane {
     }
 }
 impl Admission {
+    /// Preserve both global budgets and the pre-parse lane. Only the
+    /// per-source buckets for the configured peer IPs change.
+    pub fn for_proxy(now: u64, proxy: Option<&ksip_config::Proxy>) -> Self {
+        let mut admission = Self::new(now);
+        if let Some(proxy) = proxy
+            && let Some(rate @ 100..=1000) = proxy.peer_request_rate
+        {
+            let peers = [proxy.trusted_ingress.ip(), proxy.upstream.ip()];
+            admission.normal.proxy_peers = Some((peers, rate));
+            admission.reserve.proxy_peers = Some((peers, rate * 2));
+        }
+        admission
+    }
+
     pub fn new(now: u64) -> Self {
         Self {
             preparse: Lane::new(now, 20_000, 40_000, 2_000, 4_000),
@@ -168,6 +188,37 @@ impl Admission {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn peer_budget_is_opt_in_and_keeps_other_sources_and_reserves_separate() {
+        let proxy = ksip_config::Proxy {
+            advertised: "192.0.2.1:5060".parse().unwrap(),
+            trusted_ingress: "192.0.2.2:5061".parse().unwrap(),
+            upstream: "192.0.2.3:5060".parse().unwrap(),
+            target_domain: "example.invalid".into(),
+            max_transactions: 1024,
+            peer_request_rate: Some(250),
+            group: None,
+        };
+        let mut a = Admission::for_proxy(0, Some(&proxy));
+        for (peer, burst) in [
+            (proxy.advertised, 200),
+            (proxy.trusted_ingress, 500),
+            (proxy.upstream, 500),
+        ] {
+            for _ in 0..burst {
+                assert!(a.allow(peer.ip(), 0, false));
+            }
+            assert!(!a.allow(peer.ip(), 0, false));
+            for _ in 0..2 * burst {
+                assert!(a.allow(peer.ip(), 0, true));
+            }
+            assert!(!a.allow(peer.ip(), 0, true));
+            assert!(a.allow(peer.ip(), 10, false));
+        }
+        assert_eq!(a.normal.global_rate, GLOBAL_RATE);
+        assert_eq!(a.reserve.global_rate, 2000);
+        assert!(a.preparse.proxy_peers.is_none());
+    }
     #[test]
     fn source_limit_refills_and_correlated_bypasses() {
         let mut a = Admission::new(0);
