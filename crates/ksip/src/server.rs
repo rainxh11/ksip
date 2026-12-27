@@ -72,6 +72,14 @@ pub(crate) fn run_with_args(
     let csharp_proxy = config
         .as_ref()
         .is_some_and(|c| c.csharp_clock && c.proxy.is_some());
+    let csharp_desk = config.as_ref().is_some_and(|c| c.csharp_desk);
+    if csharp_desk && listen.is_some() {
+        return Err("C# desk profile forbids listener overrides".into());
+    }
+    #[cfg(feature = "dns-pin")]
+    if csharp_desk && dns_pin.is_some() {
+        return Err("C# desk profile requires a fixed notifier".into());
+    }
     if config.as_ref().is_some_and(|c| c.external.is_some()) {
         if listen.is_some() {
             return Err("external proxy forbids listener overrides".into());
@@ -204,7 +212,7 @@ pub(crate) fn run_with_args(
         } else {
             let runtime = if config.csharp_access {
                 ksip_runtime::Runtime::compile_csharp_access(component)
-            } else if csharp_proxy {
+            } else if csharp_proxy || csharp_desk {
                 ksip_runtime::Runtime::compile_csharp_proxy(component)
             } else if config.csharp_clock {
                 ksip_runtime::Runtime::compile_csharp_diagnostic(&config.component)

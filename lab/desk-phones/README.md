@@ -33,8 +33,11 @@ status in a fresh directory under `artifacts`. The timeout case needs
 
 The optional `event_peer` setting is an IPv4 socket address inside
 `[registrar]`. The [probe](probe.py) supplies the IP and ports at runtime.
-It requires `received_udp = true`, the strict guest profile and disabled
-guest edits. Omit the setting to disable event forwarding. For example,
+It requires `received_udp = true` and disabled guest edits. The probe
+defaults to the strict guest profile. For a clock-virtualized C# component,
+set `KSIP_TEST_CSHARP_DESK=1` inside the probe container to select
+[`csharp-desk`](../../docs/adr/csharp.md#registered-udp-desk-phones).
+Omit `event_peer` in the strict profile to disable forwarding. For example,
 on an isolated loopback network the registrar section could be
 
 ```toml

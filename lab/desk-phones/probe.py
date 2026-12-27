@@ -229,6 +229,7 @@ workers = 2
 queue_capacity = 16
 [routing]
 component = "router.wasm"
+{"profile = 'csharp-desk'" if os.getenv("KSIP_TEST_CSHARP_DESK") == "1" else ""}
 allow_edits = false
 [application]
 domain = "{DOMAIN}"

@@ -41,6 +41,8 @@ pub struct Config {
     pub csharp_clock: bool,
     /// Enables the restricted C# linker for the access profile only.
     pub csharp_access: bool,
+    /// Opt in to read-only UDP routing for the desk-phone registrar.
+    pub csharp_desk: bool,
     /// Trusted, explicitly configured forwarding fixture; absent means no proxy.
     pub proxy: Option<Proxy>,
     /// Host-only registrar configuration and precomputed credentials.
@@ -502,6 +504,7 @@ enum Profile {
     CsharpClock,
     CsharpProxy,
     CsharpAccess,
+    CsharpDesk,
     ScopedV02,
 }
 #[derive(Deserialize, Serialize)]
@@ -1293,6 +1296,23 @@ impl Config {
         if raw.registrar.is_some() && (raw.proxy.is_some() || csharp_clock) {
             return Err(ConfigError("incompatible registrar configuration"));
         }
+        // The event-peer and received-UDP checks below additionally exclude
+        // other transports, editing, persistence, reload and host services.
+        let csharp_desk = matches!(raw.routing.profile, Profile::CsharpDesk);
+        if csharp_desk
+            && (raw.server.workers > 2
+                || raw.server.queue_capacity > 16
+                || raw
+                    .registrar
+                    .as_ref()
+                    .is_none_or(|r| r.event_peer.is_none() || r.cluster.is_some())
+                || raw.maintenance.is_some()
+                || raw.media_recovery.is_some()
+                || raw.media_webrtc.is_some()
+                || raw.external.is_some())
+        {
+            return Err(ConfigError("incompatible C# desk profile configuration"));
+        }
         if let Some(registrar) = raw.registrar.as_ref()
             && let Some(peer) = registrar.event_peer
         {
@@ -1316,7 +1336,7 @@ impl Config {
             };
             if !valid_peer
                 || !registrar.received_udp
-                || !matches!(raw.routing.profile, Profile::Strict)
+                || !matches!(raw.routing.profile, Profile::Strict | Profile::CsharpDesk)
                 || raw.reload.is_some()
                 || raw.routing.allow_edits
                 || peer == normalize_endpoint(registrar.advertised)?
@@ -1682,6 +1702,7 @@ impl Config {
                 scoped_grants,
                 csharp_clock,
                 csharp_access,
+                csharp_desk,
                 proxy,
                 registrar,
                 stream,
@@ -1881,6 +1902,23 @@ mod durable_config_tests {
             assert!(Config::load(&path).is_err(), "accepted {peer}");
         }
         let enabled = format!("{base}event_peer='127.0.0.1:5070'\n");
+        let desk = enabled.replace("[routing]", "[routing]\nprofile='csharp-desk'");
+        std::fs::write(&path, &desk).unwrap();
+        let config = Config::load(&path).unwrap();
+        assert!(config.csharp_desk && !config.csharp_access && !config.csharp_clock);
+        for bad in [
+            desk.replace("workers=1", "workers=3"),
+            desk.replace("queue_capacity=8", "queue_capacity=17"),
+            desk.replace("received_udp=true", "received_udp=false"),
+            desk.replace("event_peer='127.0.0.1:5070'", ""),
+            desk.replace("[routing]", "[routing]\nallow_edits=true"),
+            desk.replace("csharp-desk", "csharp-clock"),
+            desk.replace("csharp-desk", "csharp-proxy"),
+            desk.replace("csharp-desk", "csharp-access"),
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(Config::load(&path).is_err());
+        }
         for bad in [
             enabled.replace("received_udp=true", "received_udp=false"),
             enabled.replace("listen='127.0.0.1:5060'", "listen='0.0.0.0:5070'"),

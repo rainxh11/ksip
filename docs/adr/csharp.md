@@ -1,6 +1,6 @@
 # C# component feasibility
 
-C# remains experimental. Three opt-in profiles use the restricted clock linker.
+C# remains experimental. Four opt-in profiles use the restricted clock linker.
 The diagnostic profile accepts local replies only. The proxy profile also
 allows stateful UDP routing in an isolated lab.
 
@@ -22,15 +22,27 @@ traffic and restart with the matching component and host configuration. Keep
 the previous image and configuration together for rollback. This profile
 does not establish production throughput, full PBX behavior or device delivery.
 
+## Registered UDP desk phones
+
+Use `profile = "csharp-desk"` under `[routing]` only with the received-UDP
+registrar and a fixed private `event_peer`. This profile uses the plain
+router world and the same read-only UDP runtime as the proxy. The registrar
+authenticates the source and validates the exact target before forwarding.
+The application cannot select the physical notifier or read credentials.
+Registration remains native. At most two workers and 16 queued requests are
+allowed. Edits, reload, remote services, cluster membership, persistence,
+other transports and listener or DNS overrides are excluded. For rollback,
+restore the strict profile and its compatible component together.
+
 ## Stateful proxy decision
 
 Use a separate `csharp-proxy` configuration with a fixed trusted ingress
 and statically configured upstreams. The clock needed for .NET startup
 grants no network authority. The host validates the requested logical
 target, selects the configured peer and owns all retransmissions, forks
-and teardown. No extra WASI imports are linked. Both C# profiles reject
-service calls and staged edits at invocation time. Only the proxy profile
-can propose UDP relay. Listener and DNS overrides cannot change its trust
+and teardown. No extra WASI imports are linked. All C# profiles reject
+service calls and staged edits at invocation time. The diagnostic profile
+cannot propose relay. Listener and DNS overrides cannot change the proxy trust
 boundary. The existing strict and diagnostic profiles need no migration.
 
 The [SDK guide](../../sdks/csharp/README.md) describes limits and commands.
