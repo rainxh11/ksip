@@ -26,6 +26,17 @@ $project = 'ksip-bench-asbc'
 $compose = @('compose','-p',$project,'-f',"$PSScriptRoot/compose.yml")
 $output = Join-Path $PSScriptRoot "results/runs/$RunId/$Target"
 New-Item -ItemType Directory -Force $output | Out-Null
+if ($CheckOptions -and $Target -ne 'kamailio') {
+    $settings = Get-Content -Raw -LiteralPath "$PSScriptRoot/config/$Target.conf"
+    if (!$settings.Contains('[proxy]')) { throw 'Missing proxy configuration' }
+    $healthConfig = Join-Path $output 'health.toml'
+    $settings.Replace('[proxy]', "[proxy]`ntrusted_health_options = true") |
+        Set-Content -LiteralPath $healthConfig -Encoding utf8NoBOM
+    $mount = @{type='bind';source=$healthConfig;target='/lab/server.toml';read_only=$true}
+    @{services=@{proxy=@{volumes=@($mount)}}} | ConvertTo-Json -Depth 6 |
+        Set-Content -LiteralPath "$output/health.json" -Encoding utf8NoBOM
+    $compose += @('-f', "$output/health.json")
+}
 Set-Content -LiteralPath "$output/memory.jsonl" -Value ''
 Remove-Item -LiteralPath "$output/result.json" -ErrorAction SilentlyContinue
 try {

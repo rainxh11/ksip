@@ -298,6 +298,9 @@ pub struct Proxy {
     pub max_transactions: usize,
     /// Optional per-IP UDP request budget for the two configured proxy peers.
     pub peer_request_rate: Option<u64>,
+    /// Route out-of-dialog health OPTIONS from the configured UDP ingress locally.
+    #[serde(default)]
+    pub trusted_health_options: bool,
     pub group: Option<Group>,
 }
 
@@ -1196,6 +1199,16 @@ impl Config {
             return Err(ConfigError("incompatible C# clock profile configuration"));
         }
         let csharp_dispatch = matches!(raw.routing.profile, Profile::CsharpDispatch);
+        if raw.proxy.as_ref().is_some_and(|p| p.trusted_health_options)
+            && (!matches!(raw.routing.profile, Profile::Strict | Profile::CsharpProxy)
+                || raw.external.is_some()
+                || raw.reload.is_some()
+                || raw.dispatcher.is_some())
+        {
+            return Err(ConfigError(
+                "health OPTIONS require a fixed local routing component",
+            ));
+        }
         if (matches!(raw.routing.profile, Profile::CsharpProxy) || csharp_dispatch)
             && (raw.server.workers > 2
                 || raw.server.queue_capacity > 16

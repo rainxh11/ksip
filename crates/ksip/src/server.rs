@@ -2769,7 +2769,13 @@ fn ingress_loop(state: &mut LoopState) {
                 let decision =
                     if let (Some(route_uri), Some(pool)) = (route_uri.as_deref(), pool.as_ref()) {
                         match parsed.map_or(Ingress::Drop, |message| {
-                            app::classify_message(message, route_uri, peer)
+                            let health = config.as_ref().and_then(|c| {
+                                c.proxy
+                                    .as_ref()
+                                    .filter(|p| p.trusted_health_options)
+                                    .map(|p| (p.trusted_ingress, c.domain.as_str()))
+                            });
+                            app::classify_with_health(message, route_uri, peer, health)
                         }) {
                             Ingress::Route(job) => {
                                 pool.stats.received.fetch_add(1, Ordering::Relaxed);

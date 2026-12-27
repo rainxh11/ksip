@@ -9,9 +9,13 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
     sock.bind(('172.30.197.21', 5062))
     sock.settimeout(2)
     sock.sendto(packet, ('172.30.197.10', 5060))
+    health = (packet.replace(b'INVITE', b'OPTIONS')
+              .replace(b'sip:100@', b'sip:health@')
+              .replace(b'untrusted', b'untrusted-health'))
+    sock.sendto(health, ('172.30.197.10', 5060))
     try:
         sock.recvfrom(65535)
     except TimeoutError:
-        print('untrusted ingress silently dropped')
+        print('untrusted INVITE and domain health OPTIONS silently dropped')
     else:
         raise SystemExit('untrusted ingress received a response')

@@ -2,13 +2,37 @@
 
 | Question | Experiment |
 | --- | --- |
-| Can each router complete or deny the same calls? | [Asterisk and packet counts](#isolated-asbc-subset-benchmark) below |
+| Can each router complete or deny the same calls? | [Asterisk and packet counts](#udp-trunk-scenario) below |
 | What happens after ringing or an upstream error? | [Busy, retransmission and CANCEL](extended/README.md) |
 | How does an authenticated WebSocket endpoint receive calls? | [Registration, dialog and fork tests](access/README.md) |
 | Can registered UDP phones follow presence and busy lamp events? | [SDK fixtures](desk/README.md) and [Kamailio comparison](desk-reference/README.md) |
 | What happens when an upstream drains or stops? | [Two Asterisk targets](dispatch/README.md) and [Kamailio comparison](dispatch-reference/README.md) |
 | How many answered calls can it sustain? | [SIPp capacity sweep](capacity/README.md) |
 | Where are instructions spent? | [Callgrind and flamegraphs](profiling/README.md) |
+
+## What the four targets have in common
+
+Choose the traffic pattern before comparing numbers. Only the first two
+rows have matched SIPp load. The other rows exercise signaling and failure
+handling. The four targets run independently against synthetic peers.
+
+| Call path | Shared checks | Differences that affect interpretation |
+| --- | --- | --- |
+| UDP trunk | Trusted source, permitted URI, two forbidden users, untrusted source drop, answered dialog | Asterisk counts actual requests. The longer capacity run substitutes an answering SIPp process. |
+| Registered browser | Token introspection, upstream-confirmed registration, one UDP to WS call path, ACK and BYE | The timer starts after registration. No challenge or subscription traffic is included in the load. |
+| Failed and cancelled trunk calls | Busy, duplicate INVITE, correlated CANCEL and negative ACK | Single upstream. No retry to a different member. |
+| Two upstreams | Existing dialog survives selection changes, new calls use a healthy member, recovery | The reference marks a dispatcher member inactive. KSIP has a separate administrative drain. |
+| Desk phones | Digest, dialog and presence SUBSCRIBE, NOTIFY, refresh, termination and stale-registration rejection | The reference has one account and a fixed admission budget. KSIP uses the native registrar. |
+| Browser event and transfer signaling | Feature SUBSCRIBE and NOTIFY, restricted in-dialog re-INVITE, UPDATE and REFER | See [event coverage](access/kamailio/FEATURE_SCOPE.md) for differences in refresh, early NOTIFY and dialog state. |
+| Offline call | Wake webhook, retransmission, cancellation, timeout and registration-driven resume | [The reference](access/kamailio/README.md#opt-in-offline-parking-experiment) models one device. The SDK tests also exercise quotas, sibling branches and crossed answers. |
+
+These are separate server profiles. A single combined deployment with
+directory-backed device credentials, tenant and trunk selection, topology
+hiding, NAT and media handling, event-server retry, durable mobile delivery
+and management commands has not been reproduced across all four routers.
+None of the tables estimates the cost of that combined deployment.
+
+## UDP trunk scenario
 
 This compares one stateful UDP call path and three denial paths on Kamailio and
 KSIP with Rust, Go and C# components. All addresses and identities are synthetic.
@@ -76,26 +100,28 @@ The default sweep uses two trials, rotates target order, and records separate
 ignored result directories for every rate, trial and target. It refuses to
 overwrite a sweep with the same ID. Runs stop on any failed assertion.
 
-The host currently configures at most 1,024 native transactions and retains
+This fixture uses the default 1,024 native transaction slots and retains
 transaction state for protocol timers (a 32-second lifetime is present in the
 transaction engine). These short trials use only 30 calls per fresh server;
 the tested rates do not establish maximum throughput or a safe sustained rate.
 
-An additional `-CheckOptions` trial sends trusted OPTIONS to
-`sip:health@sip.lab.invalid` and expects a local 200 without forwarding.
-Kamailio passed, but KSIP Rust timed out in this proxy configuration; this is
-an observed comparison failure and is excluded from the matched sweep. Run
-`./benchmarks/asbc/run.ps1 -Target rust -CheckOptions -RunId options-check`
-to reproduce that independent check. Its timeout is not a passing feature.
-The separate `-CheckHealth` control sends the same request to
-`sip:health@localhost`, the native KSIP health URI. On 2026-12-27 it returned
-200 without upstream forwarding for Kamailio and each of the Rust, Go and C#
-KSIP components. Each control also ran one call and the denial checks. The
-control was separate from the measured sweep:
+## Domain and native health checks
+
+The original Rust trial timed out on `sip:health@sip.lab.invalid`. The
+guest had a health rule but that URI never reached the routing worker.
+`-CheckOptions` now writes an isolated proxy configuration with the
+[trusted health alias](../../docs/adr/trusted-health-options.md) enabled.
+`-CheckHealth` tests `sip:health@localhost` separately. The timed capacity
+sweep keeps the default configuration.
+
+On 2026-12-27, both probes received 200 locally on all four targets. The
+observer saw no forwarded OPTIONS and counted 120 INVITEs, 120 ACKs and
+120 BYEs across four runs. The additional untrusted client sends both
+an INVITE and a domain health probe and expects silence.
 
 ```powershell
 foreach ($target in @('kamailio','rust','go','csharp')) {
-    ./benchmarks/asbc/run.ps1 -Target $target -Calls 1 -Rate 5 -RunId native-health-20261227 -CheckHealth
+    ./benchmarks/asbc/run.ps1 -Target $target -Calls 30 -Rate 5 -RunId health -CheckHealth -CheckOptions
 }
 ```
 

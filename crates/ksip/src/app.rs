@@ -39,13 +39,32 @@ pub fn classify(data: &[u8], limits: &ParseLimits, route_uri: &str, peer: Socket
 }
 /// Classify a previously parsed message without reparsing it.
 pub fn classify_message(message: Message, route_uri: &str, peer: SocketAddr) -> Ingress {
+    classify_with_health(message, route_uri, peer, None)
+}
+
+/// A health alias can reach only the stateless response worker. It cannot relay.
+pub fn classify_with_health(
+    message: Message,
+    route_uri: &str,
+    peer: SocketAddr,
+    health: Option<(SocketAddr, &str)>,
+) -> Ingress {
     let StartLine::Request { method, uri } = message.start_line() else {
         return Ingress::Drop;
     };
     if method == "ACK" {
         return Ingress::Drop;
     }
-    if uri != route_uri {
+    if uri != route_uri
+        && !(method == "OPTIONS"
+            && health.is_some_and(|(source, domain)| {
+                source == peer
+                    && uri.strip_prefix("sip:health@") == Some(domain)
+                    && message
+                        .transaction_fields()
+                        .is_ok_and(|f| f.to_tag.is_none())
+            }))
+    {
         return Ingress::Native(message);
     }
     let Ok(hops) = message.max_forwards() else {
@@ -319,6 +338,46 @@ mod tests {
             Ingress::Route(job) => job,
             _ => panic!("expected routed job"),
         }
+    }
+    #[test]
+    fn health_alias_is_opt_in_and_matches_only_initial_options_from_one_socket() {
+        let peer = "127.0.0.1:5060".parse().unwrap();
+        let check = |method, hops, tag: &str, health| {
+            let wire = String::from_utf8(packet(method, hops))
+                .unwrap()
+                .replace("sip:route@", "sip:health@")
+                .replace("<sip:b@localhost>", &format!("<sip:b@localhost>{tag}"));
+            let message =
+                Message::parse_datagram(wire.as_bytes(), &ParseLimits::default()).unwrap();
+            classify_with_health(message, "sip:route@sip.lab.invalid", peer, health)
+        };
+        let enabled = Some((peer, "sip.lab.invalid"));
+        assert!(matches!(
+            check("OPTIONS", "70", "", enabled),
+            Ingress::Route(_)
+        ));
+        for scope in [
+            None,
+            Some((peer, "other.invalid")),
+            Some(("127.0.0.1:5061".parse().unwrap(), "sip.lab.invalid")),
+        ] {
+            assert!(matches!(
+                check("OPTIONS", "70", "", scope),
+                Ingress::Native(_)
+            ));
+        }
+        assert!(matches!(
+            check("OPTIONS", "70", ";tag=bound", enabled),
+            Ingress::Native(_)
+        ));
+        assert!(matches!(
+            check("INVITE", "70", "", enabled),
+            Ingress::Native(_)
+        ));
+        assert!(matches!(check("ACK", "70", "", enabled), Ingress::Drop));
+        assert!(
+            matches!(check("OPTIONS", "0", "", enabled), Ingress::Reply(r) if r.starts_with(b"SIP/2.0 483"))
+        );
     }
     #[test]
     fn safety_gates_before_guest() {

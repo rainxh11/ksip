@@ -197,6 +197,7 @@ mod tests {
             target_domain: "example.invalid".into(),
             max_transactions: 1024,
             peer_request_rate: Some(250),
+            trusted_health_options: false,
             group: None,
         };
         let mut a = Admission::for_proxy(0, Some(&proxy));
