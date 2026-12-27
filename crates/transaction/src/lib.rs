@@ -28,6 +28,8 @@ pub mod parking;
 mod prack;
 mod registered_ws;
 mod stream_routes;
+#[cfg(test)]
+mod timer_scan_tests;
 use fork::ForkGroup;
 
 const T1: u64 = 500;
@@ -3917,7 +3919,7 @@ impl Engine {
     }
     /// Advance timers. The caller must supply nondecreasing monotonic milliseconds.
     pub fn tick(&mut self, now: u64) -> Vec<Action> {
-        if self.next_deadline().is_none_or(|deadline| deadline > now) {
+        if !self.has_due_timer(now) {
             return Vec::new();
         }
         let mut actions = self.expire_dialogs(now);
@@ -4213,6 +4215,26 @@ impl Engine {
         }
         self.ticket_fork_cleanups(&mut actions);
         actions
+    }
+    // Unlike next_deadline, tick only needs to know whether any timer is due.
+    // Keep this predicate equivalent to the deadline sources below; it must
+    // never cache timer state because many native paths can change deadlines.
+    fn has_due_timer(&self, now: u64) -> bool {
+        let due = |at: Option<u64>| at.is_some_and(|at| at <= now);
+        self.transactions.iter().any(|t| {
+            !t.reserved
+                && (t.deadline <= now
+                    || (t.last_status.is_none_or(|s| s < 200) && due(t.cancel_invite_deadline))
+                    || due(t.retransmit)
+                    || due(t.cancel_retransmit)
+                    || (t.cancel_retransmit.is_some() && due(t.cancel_deadline))
+                    || due(t.server_retransmit)
+                    || due(t.operation_deadline)
+                    || due(t.media_pending.as_ref().map(|p| p.deadline))
+                    || t.fork_answers.iter().any(|a| due(a.deadline()))
+                    || due(t.media_cleanup_at))
+        }) || self.forks.iter().any(|g| !g.complete && g.expires <= now)
+            || self.dialogs.iter().any(|dialog| dialog.expires <= now)
     }
     pub fn next_deadline(&self) -> Option<u64> {
         self.transactions
