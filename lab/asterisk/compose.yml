@@ -27,7 +27,7 @@ services:
       lab:
         ipv4_address: 172.29.83.12
   ksip:
-    image: ksip:lab
+    image: ${KSIP_ASTERISK_IMAGE:-ksip:lab}
     command: ["--config", "/lab/server.toml"]
     volumes:
       - type: bind

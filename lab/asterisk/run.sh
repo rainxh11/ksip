@@ -1,5 +1,5 @@
 #!/bin/sh
-# Invoke from the repository root after building ksip:lab and artifacts/proxy.wasm.
+# Set KSIP_ASTERISK_IMAGE or use local ksip:lab. Requires artifacts/proxy.wasm.
 set -eu
 for target in a b; do
   (

@@ -49,14 +49,13 @@ can relay media. RTP packets stay outside the routing component.
 
 ## Run KSIP
 
-Use Linux/amd64 Docker, BuildKit and Docker Compose v2 or later. Run shell
-examples from the repository root. The [Dockerfile](Dockerfile) uses
-[Forge v0.2.2](https://github.com/0xtlt/forge) and produces a non-root
-Alpine image. The first build downloads dependencies.
+Pull [`rainxh11/ksip:0.1.0` from Docker Hub](https://hub.docker.com/r/rainxh11/ksip).
+The Linux/amd64 image runs as a non-root user on Alpine and includes
+WebSocket support. You can try it without cloning this repository.
 
 ```sh
-docker build -t ksip:lab .
-docker run --rm --read-only --network none -e NO_COLOR=1 ksip:lab
+docker pull rainxh11/ksip:0.1.0
+docker run --rm --read-only --network none -e NO_COLOR=1 rainxh11/ksip:0.1.0
 ```
 
 Expect `UDP listener started` on port 5060. Stop with Ctrl+C. This isolated
@@ -65,15 +64,45 @@ start publishes no ports. With no configuration, `OPTIONS` to
 Logs include UTC microseconds, severity and service. Use
 `KSIP_LOG_COLOR=auto` for terminal detection or `NO_COLOR=1` for plain text.
 
-### Send SIP traffic with Compose
+### Run with Docker Compose
+
+Save this as `compose.yaml` in an empty directory. It exposes the SIP
+listener on the host's loopback interface for local testing.
+
+```yaml
+services:
+  ksip:
+    image: rainxh11/ksip:0.1.0
+    read_only: true
+    cap_drop: [ALL]
+    ports:
+      - "127.0.0.1:5060:5060/udp"
+```
 
 ```sh
-docker compose -p ksip-smoke -f lab/sipp/compose.yml up --build --abort-on-container-exit --exit-code-from sipp
+docker compose up -d
+docker compose logs ksip
+# When finished
+docker compose down
+```
+
+To load your own routing policy, [mount the TOML and WASM files](documentations/writing-a-policy.md#load-the-policy-locally)
+and pass `--config /lab/server.toml` to the image.
+
+### Send SIP traffic with SIPp
+
+From the repository root, use Docker Compose v2 or later. This optional
+[smoke test](lab/sipp/README.md) uses the published KSIP image and builds
+only the SIPp test client. Both run on an internal network with no published
+ports.
+
+```sh
+docker compose -p ksip-smoke -f lab/sipp/compose.yml build sipp
+docker compose -p ksip-smoke -f lab/sipp/compose.yml up --no-build --abort-on-container-exit --exit-code-from sipp
 docker compose -p ksip-smoke -f lab/sipp/compose.yml down --volumes
 ```
 
-The [Compose lab](lab/sipp/compose.yml) builds its own server and probe on
-an internal network. Look for **`RESULT tests=20 failures=0`** and exit
+Look for **`RESULT tests=20 failures=0`** and exit
 code 0 from `up`. Run `down` even after a failed check. The
 [probe](lab/sipp/probe.py) checks five SIPp scenarios plus UDP assertions,
 including exhausted hops, malformed packets, ACK silence and recovery.

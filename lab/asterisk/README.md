@@ -10,10 +10,13 @@ From the repository root on a Linux Docker host, build the real proxy guest with
 `sdks/rust/build.sh` in the documented SDK image, then run:
 
 ```sh
-docker build -t ksip:lab .
+export KSIP_ASTERISK_IMAGE=rainxh11/ksip:0.1.0
+docker pull "$KSIP_ASTERISK_IMAGE"
 sh lab/asterisk/run.sh
 ```
 
+Leave `KSIP_ASTERISK_IMAGE` set for the group test below. With the variable
+unset, the lab uses the local development image `ksip:lab`.
 Each run starts both PBXs but selects only one as the configured upstream.
 SIPp sends all initial requests to KSIP, and tests assert signaling through
 KSIP for the answer/ACK/BYE, busy/ACK and CANCEL flows. A separate synthetic

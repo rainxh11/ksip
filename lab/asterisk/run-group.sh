@@ -1,5 +1,5 @@
 #!/bin/sh
-# Invoke from repository root after building ksip:lab and artifacts/proxy.wasm.
+# Set KSIP_ASTERISK_IMAGE or use local ksip:lab. Requires artifacts/proxy.wasm.
 set -eu
 export LAB_TARGET=group PROXY_CONFIG=proxy-group.toml
 mkdir -p artifacts/asterisk/group

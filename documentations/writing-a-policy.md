@@ -138,16 +138,16 @@ request after a failed invocation.
 
 ## Load the policy locally
 
-Build the server once. Use the complete [two-target configuration](../config/proxy-group.toml)
+Use the published server and the [two-target configuration](../config/proxy-group.toml)
 for the Rust example. This command mounts both files read-only and starts
 an isolated server without any connected callers or PBXs.
 
 ```sh
-docker build -t ksip:lab .
+docker pull rainxh11/ksip:0.1.0
 docker run --rm --read-only --network none -e NO_COLOR=1 \
   -v "$PWD/config/proxy-group.toml:/lab/server.toml:ro" \
   -v "$PWD/my-router/out/policy.wasm:/lab/router.wasm:ro" \
-  ksip:lab --config /lab/server.toml
+  rainxh11/ksip:0.1.0 --config /lab/server.toml
 ```
 
 Look for the UDP listener on port 5060. Stop with Ctrl+C. For C# change
@@ -167,10 +167,11 @@ no proxy grants, so it cannot substitute for the group configuration.
 First establish a baseline with the repository's own Rust proxy fixture.
 It covers more extensions than the starter. The following commands build
 the fixture and run the [Asterisk lab](../lab/asterisk/README.md) using
-the `ksip:lab` image above. Reserve `172.29.83.0/24` for this isolated
+the published image above. Reserve `172.29.83.0/24` for this isolated
 lab. Do not run another copy on that subnet at the same time.
 
 ```sh
+export KSIP_ASTERISK_IMAGE=rainxh11/ksip:0.1.0
 docker build --target dev -t ksip-dev:0.2.2 .
 docker build -f sdks/rust/Dockerfile -t ksip-rust-sdk:0.1.0 .
 docker run --rm -v "$PWD:/workspace" -v ksip-cache:/cache ksip-rust-sdk:0.1.0 sh sdks/rust/build.sh
@@ -200,7 +201,7 @@ services:
       - ../../my-router/out/policy.wasm:/lab/router.wasm:ro
 YAML
 docker compose -p ksip-my-route -f lab/asterisk/compose.yml down --volumes
-unset LAB_TARGET PROXY_CONFIG
+unset LAB_TARGET PROXY_CONFIG KSIP_ASTERISK_IMAGE
 ```
 
 Compose resolves the relative path from the first Compose file. Only

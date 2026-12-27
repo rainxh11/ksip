@@ -95,7 +95,8 @@ In Git Bash on Windows, use `MSYS_NO_PATHCONV=1 sh lab/services/run.sh`
 for the last command to preserve paths inside the containers.
 
 ```sh
-docker build -t ksip:lab .
+export KSIP_SERVICES_IMAGE=rainxh11/ksip:0.1.0
+docker pull "$KSIP_SERVICES_IMAGE"
 docker build -f sdks/rust/Dockerfile -t ksip-rust-sdk:0.1.0 .
 docker run --rm -v "$PWD:/workspace" -w /workspace ksip-rust-sdk:0.1.0 sh sdks/rust/build.sh
 sh lab/services/run.sh

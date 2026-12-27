@@ -1,7 +1,11 @@
-Run from the repository root:
+Run from the repository root. The lab uses
+[`rainxh11/ksip:0.1.0`](https://hub.docker.com/r/rainxh11/ksip) by default.
+To check a local server build, set `KSIP_IMAGE` to its image tag before
+running the commands. Only the SIPp probe is built here.
 
-```
-docker compose -f lab/sipp/compose.yml up --build --abort-on-container-exit --exit-code-from sipp
+```sh
+docker compose -f lab/sipp/compose.yml build sipp
+docker compose -f lab/sipp/compose.yml up --no-build --abort-on-container-exit --exit-code-from sipp
 docker compose -f lab/sipp/compose.yml down
 ```
 

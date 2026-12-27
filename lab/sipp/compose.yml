@@ -1,8 +1,8 @@
 services:
   ksip:
-    build:
-      context: ../..
-      dockerfile: Dockerfile
+    image: ${KSIP_IMAGE:-rainxh11/ksip:0.1.0}
+    read_only: true
+    cap_drop: [ALL]
     networks: [lab]
   sipp:
     build:

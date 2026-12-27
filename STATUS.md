@@ -1,5 +1,39 @@
 # KSIP implementation and acceptance
 
+## 2026-12-27 · Docker Hub release 0.1.0
+
+| Area | Owner | Source | Acceptance |
+| --- | --- | ---: | ---: |
+| Public runtime and anonymous access | Codex | 100% | 100% |
+| Docker and Compose guides | Codex | 100% | 100% |
+| **Total** | | **2/2 · 100%** | **2/2 · 100%** |
+
+Published [`rainxh11/ksip:0.1.0`](https://hub.docker.com/r/rainxh11/ksip)
+from tracked source at `2852291e9386816f08451b6153d50df9cf312a8f`.
+The immutable pull reference is
+`rainxh11/ksip@sha256:8b9d28b61c2a6035f586e097d922012075e309fd3158d2c38500827585e538a5`.
+
+- `docker build --platform linux/amd64 --target runtime --build-arg KSIP_FEATURES=browser-edge`
+  used the locked Forge 0.2.2 release build. The runtime check
+  `sh /check.sh browser-edge` passed in a read-only container running as
+  UID and GID 10001. The SIPp lab passed 20/20 before publication.
+- `docker push` and `docker pull` exited 0 for the versioned tag. Docker Hub
+  reported public visibility. Anonymous registry requests verified the
+  matching index digest, Linux/amd64 manifest and all three layer headers.
+- The [quick start](README.md#run-ksip) started with and without mounted
+  policy files. The Compose sample published UDP on 127.0.0.1:5060.
+  An OPTIONS probe inside its network namespace received 200 OK.
+  `docker compose build sipp` and `up --no-build --abort-on-container-exit --exit-code-from sipp`
+  exited 0 with 20/20 checks on the published image.
+- With the release selected, `lab/asterisk/run.sh` passed 7/7 checks per
+  PBX and `run-group.sh` passed 4/4. Asterisk logged optional module and
+  CSV recording errors. These checks cover signaling and media, excluding
+  billing records. `lab/services/run.sh` passed 12/12 checks. All three
+  scripts exited 0. A Linux Docker check resolved 285 links in nine guides.
+
+Only Linux/amd64 was published. ARM64 and the separate DNS pinning
+profile require their own builds and verification before distribution.
+
 ## 2026-12-27 · Built-in service examples
 
 | Area | Owner | Source | Acceptance |
