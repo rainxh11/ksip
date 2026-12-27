@@ -81,6 +81,36 @@ pending/success/failure control. Tests never need private source or accounts.
 - Token and authorization headers are removed before relay. The fixture
   emits test names and status summaries, not SIP payloads or tokens.
 
+## Synthetic management command
+
+`Router(management=True)` enables a loopback-only HTTP listener on port 5081;
+the listener rejects requests by default. The runner generates a fresh random
+bearer secret for each `Router`, available to the test as
+`router.management_secret`, and inserts it only into the temporary config.
+`POST /v1/notify` requires exactly one matching Authorization header and the
+exact body `{"Id":"m-alice","CommandText":"check-sync"}`. `m-alice` is the
+synthetic SIP user. No alternate JSON encoding,
+extra field, caller-selected destination or event is accepted. The request is
+limited to 2048 bytes and one accepted command per wall-clock second.
+
+With a live upstream-confirmed registration, HTTP 200 means an internal SIP
+request was queued; the subsequent relay rechecks the pinned binding and sends a
+fixed `Event: check-sync` NOTIFY over that WS connection. HTTP 412 means
+no active contact at the initial check, 403 denies authentication, method or
+disabled access, 400 rejects a different body, and 429 applies the rate limit.
+The internal request and its credential remain on isolated container loopback
+and internal headers are stripped before WS relay. A changed binding prevents
+the relay; a change or disconnect can still occur after the final check. No
+delivery guarantee, retry, operation id, durable queue, or production-grade
+management security is provided. This is functional comparison only.
+
+On 2026-12-27, `./benchmarks/asbc/access/kamailio/run.ps1` passed all 36
+tests (exit 0) in the existing `ksip:bench-access-kamailio` image with
+`--network none`. The management cases include positive WS delivery,
+disabled and unauthorized access, invalid commands, pending and rejected
+registration, disconnect, rate limiting and a controlled binding replacement
+between queueing and relay.
+
 ## Registration and scope
 
 Both timed fixtures use a trusted loopback registrar that returns 200 after

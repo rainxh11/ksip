@@ -7,6 +7,7 @@ is needed by the caller, except the mounted public synthetic helpers/config.
 from contextlib import contextmanager
 import os
 import hashlib
+import http.client
 import re
 from pathlib import Path
 import secrets
@@ -151,7 +152,9 @@ class MockHttp(sip.Introspection):
 class Router:
     """Owns synthetic introspection, process group, WS clients and temp files."""
 
-    def __init__(self, *, parking=False, barrier=False, credentials=None, topology=False, media_lab=False, failover=False):
+    def __init__(self, *, parking=False, barrier=False, credentials=None, topology=False, media_lab=False, failover=False, management=False):
+        self.management = management
+        self.management_secret = secrets.token_hex(32)
         self.failover = failover
         self.media_lab = media_lab
         self.parking = parking
@@ -182,6 +185,7 @@ class Router:
             template = Path(__file__).with_name("kamailio.cfg").read_text()
             config = template.replace("@BASIC@", sip.BASIC).replace("@HTTP_PORT@", str(self.http.server_port)).replace("@SERVICE@", feature.SERVICE).replace("@PARKING@", "1" if self.parking else "0")
             config = config.replace("@FAILOVER@", "1" if self.failover else "0").replace("@RECHECK_BARRIER@", "1" if self.barrier else "0").replace("@TOPOLOGY@", "1" if self.topology else "0")
+            config = config.replace("@MANAGEMENT@", "1" if self.management else "0").replace("@MANAGEMENT_SECRET@", self.management_secret)
             path = Path(self.temp.name) / "kamailio.cfg"
             path.write_text(config)
             syntax = subprocess.run(["kamailio", "-c", "-f", str(path)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
@@ -251,7 +255,7 @@ class Router:
         if exc_type and os.environ.get("KSIP_KAMAILIO_DEBUG"):
             self.log.seek(0)
             diagnostic = self.log.read().decode(errors="replace")
-            for value in (sip.TOKEN, sip.BAD_TOKEN, sip.BASIC, feature.SERVICE, *self.http.tokens.values()):
+            for value in (sip.TOKEN, sip.BAD_TOKEN, sip.BASIC, feature.SERVICE, self.management_secret, *self.http.tokens.values()):
                 diagnostic = diagnostic.replace(value, "[redacted]")
             print(diagnostic[-8000:], file=sys.stderr)
         self.log.close()
@@ -306,6 +310,90 @@ def ws_dialog_request(method, original, reply, *, reverse=False):
 
 
 class WireCases(unittest.TestCase):
+    def test_management_notify_and_denials(self):
+        body = '{"Id":"m-alice","CommandText":"check-sync"}'
+        with Router(management=True) as r, udp() as pbx:
+            def command(payload=body, *, method="POST", token=None):
+                conn = http.client.HTTPConnection(HOST, 5081, timeout=3)
+                try:
+                    conn.request(method, "/v1/notify", payload, {"Authorization": "Bearer " + (token if token is not None else r.management_secret)})
+                    reply = conn.getresponse()
+                    reply.read()
+                    return reply.status
+                finally:
+                    conn.close()
+
+            self.assertEqual(command(), 412)
+            registration, peer = r.register(pbx)
+            self.assertEqual(command(), 412)
+            r.confirm(pbx, registration, peer, status=403)
+            self.assertEqual(command(), 412)
+            registration, peer = r.register(pbx, seq=2)
+            r.confirm(pbx, registration, peer)
+            for payload, method, token, expected in (
+                (body, "POST", "wrong", 403),
+                (body, "GET", None, 403),
+                ('{"Id":"bob","CommandText":"check-sync"}', "POST", None, 400),
+                ('{"Id":"m-alice","CommandText":"other"}', "POST", None, 400),
+                ('{"Id":"m-alice","Id":"bob","CommandText":"check-sync"}', "POST", None, 400),
+                ('{"Id":"m-alice","CommandText":"check-sync","destination":"sip:evil@invalid"}', "POST", None, 400),
+                (body + " " * 2048, "POST", None, 400),
+            ):
+                self.assertEqual(command(payload, method=method, token=token), expected)
+            assert_no_final_or_request(r.ws)
+            self.assertEqual(command(), 200)
+            notify = recv_ws(r.ws, "NOTIFY ")
+            self.assertEqual(sip.fields(notify, "Event"), ["check-sync"])
+            self.assertNotIn(r.management_secret, notify)
+            r.ws.send(response(notify))
+            limited = 0
+            for _ in range(5):
+                status = command()
+                if status == 429:
+                    limited += 1
+                else:
+                    self.assertEqual(status, 200)
+                    r.ws.send(response(recv_ws(r.ws, "NOTIFY ")))
+            self.assertGreater(limited, 0)
+            assert_no_final_or_request(r.ws)
+            r.ws.close()
+            self.assertEqual(command(), 412)
+            r.log.flush()
+            r.log.seek(0)
+            self.assertNotIn(r.management_secret.encode(), r.log.read())
+
+    def test_management_disabled_by_default(self):
+        with Router() as r:
+            conn = http.client.HTTPConnection(HOST, 5081, timeout=3)
+            try:
+                conn.request("POST", "/v1/notify", '{"Id":"m-alice","CommandText":"check-sync"}', {"Authorization": "Bearer " + r.management_secret})
+                reply = conn.getresponse()
+                self.assertEqual(reply.status, 403)
+                reply.read()
+            finally:
+                conn.close()
+
+    def test_management_does_not_follow_replacement_binding(self):
+        with Router(management=True, barrier=True) as r, udp() as pbx:
+            registration, peer = r.register(pbx)
+            r.confirm(pbx, registration, peer)
+            conn = http.client.HTTPConnection(HOST, 5081, timeout=3)
+            try:
+                conn.request("POST", "/v1/notify", '{"Id":"m-alice","CommandText":"check-sync"}', {"Authorization": "Bearer " + r.management_secret})
+                reply = conn.getresponse()
+                self.assertEqual(reply.status, 200)
+                reply.read()
+                self.assertTrue(r.http.selected.wait(2))
+                replacement = r.client()
+                registration, peer = r.register(pbx, ws=replacement, seq=2)
+                r.confirm(pbx, registration, peer, ws=replacement)
+                r.http.release.set()
+                assert_no_final_or_request(replacement)
+                assert_no_final_or_request(r.ws)
+            finally:
+                r.http.release.set()
+                conn.close()
+
     def test_topology_inbound_dialog(self):
         with Router(credentials=lambda: "synthetic", topology=True) as r, udp() as pbx:
             reg, peer = r.register(pbx)
