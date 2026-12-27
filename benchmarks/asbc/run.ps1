@@ -51,7 +51,7 @@ try {
     $scenarios = @()
     if ($CheckOptions) { $scenarios += 'options' }
     if ($CheckHealth) { $scenarios += 'options-health' }
-    $scenarios += @('deny','answer')
+    $scenarios += @('deny','deny-101','answer')
     foreach ($scenario in $scenarios) {
         $count = if ($scenario -eq 'answer') { $Calls } else { 1 }
         $watch = [System.Diagnostics.Stopwatch]::StartNew()
