@@ -1,10 +1,12 @@
 #[cfg(feature = "browser-edge")]
 mod access_server;
 mod continuations;
+mod logo;
 mod reload;
 mod server;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    logo::print();
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--ws-config")) {
         #[cfg(feature = "browser-edge")]
         {

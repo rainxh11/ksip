@@ -41,6 +41,20 @@ fn check_case(color: Option<&str>, no_color: Option<&str>, expect_ansi: bool) {
             }
         }
     });
+    let expect_logo_ansi = no_color.is_none_or(str::is_empty) && color == Some("always");
+    let mut logo = Vec::new();
+    for _ in 0..25 {
+        logo.push(
+            rx.recv_timeout(Duration::from_secs(10))
+                .expect("startup logo"),
+        );
+    }
+    assert_eq!(logo.last().map(String::as_str), Some("    KSIP"));
+    assert_eq!(
+        logo.iter().any(|line| line.contains('\x1b')),
+        expect_logo_ansi
+    );
+    assert!(logo.iter().any(|line| strip_ansi(line).contains('@')));
     let started = rx
         .recv_timeout(Duration::from_secs(10))
         .expect("listener startup");
