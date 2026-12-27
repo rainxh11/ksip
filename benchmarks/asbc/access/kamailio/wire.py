@@ -72,6 +72,18 @@ def assert_quiet(sock):
 
 class MockHttp(sip.Introspection):
     def do_POST(self):
+        if self.path in ("/recheck", "/cancelled"):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            if self.path == "/cancelled":
+                self.server.release.set()
+            else:
+                self.server.selected.set()
+            ready = self.server.release.wait(0.8)
+            self.send_response(200 if ready else 503)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+            return
         if self.path != "/wake":
             return super().do_POST()
         size = int(self.headers.get("Content-Length", "0"))
@@ -79,18 +91,23 @@ class MockHttp(sip.Introspection):
             self.send_error(400)
             return
         body = parse_qs(self.rfile.read(size).decode())
-        self.server.wakes.append((body.get("device", [""])[0], body.get("call_id", [""])[0]))
-        self.send_response(204)
-        self.send_header("Content-Length", "0")
+        call = body.get("call_id", [""])[0]
+        token = secrets.token_hex(16)
+        self.server.tokens[call] = token
+        self.server.wakes.append((body.get("device", [""])[0], call))
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(token)))
         self.send_header("Connection", "close")
         self.end_headers()
+        self.wfile.write(token.encode())
 
 
 class Router:
     """Owns synthetic introspection, process group, WS clients and temp files."""
 
-    def __init__(self, *, parking=False):
+    def __init__(self, *, parking=False, barrier=False):
         self.parking = parking
+        self.barrier = barrier
 
     def __enter__(self):
         assert Path("/.dockerenv").is_file() and set(os.listdir("/sys/class/net")) == {"lo"}, "run only in Linux Docker with --network none"
@@ -98,6 +115,9 @@ class Router:
         self.log = open(Path(self.temp.name) / "server.log", "w+b")
         self.http = ThreadingHTTPServer((HOST, 0), MockHttp)
         self.http.wakes = []
+        self.http.tokens = {}
+        self.http.selected = threading.Event()
+        self.http.release = threading.Event()
         self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.thread.start()
         self.clients = []
@@ -105,6 +125,7 @@ class Router:
         try:
             template = Path(__file__).with_name("kamailio.cfg").read_text()
             config = template.replace("@BASIC@", sip.BASIC).replace("@HTTP_PORT@", str(self.http.server_port)).replace("@SERVICE@", feature.SERVICE).replace("@PARKING@", "1" if self.parking else "0")
+            config = config.replace("@RECHECK_BARRIER@", "1" if self.barrier else "0")
             path = Path(self.temp.name) / "kamailio.cfg"
             path.write_text(config)
             syntax = subprocess.run(["kamailio", "-c", "-f", str(path)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10)
@@ -133,15 +154,19 @@ class Router:
         self.clients.append(ws)
         return ws
 
-    def register(self, pbx, *, ws=None, expires=60, seq=1, call_id=None):
+    def register(self, pbx, *, ws=None, expires=60, seq=1, call_id=None, wake=None):
         ws = ws or self.ws
         message = sip.request("REGISTER", seq, call_id=call_id)
         message = message.replace("expires=60", f"expires={expires}")
+        if wake:
+            message = message.replace("\r\n\r\n", f"\r\nX-Lab-Wake: {wake}\r\n\r\n")
         ws.send(message)
         forwarded, peer = recv_udp(pbx, "REGISTER")
         assert peer == PROXY
         assert not sip.fields(forwarded, "Authorization")
         assert not sip.fields(forwarded, "X-authorization-jwt")
+        assert not sip.fields(forwarded, "X-Lab-Wake")
+        assert not wake or wake not in forwarded
         assert sip.TOKEN not in forwarded
         assert sip.fields(forwarded, "Contact") == [f"<sip:m-alice.blue@127.0.0.1:5060>;expires={expires}"]
         # Before upstream success even the authenticated flow has no binding.
@@ -170,7 +195,7 @@ class Router:
         if exc_type and os.environ.get("KSIP_KAMAILIO_DEBUG"):
             self.log.seek(0)
             diagnostic = self.log.read().decode(errors="replace")
-            for value in (sip.TOKEN, sip.BAD_TOKEN, sip.BASIC, feature.SERVICE):
+            for value in (sip.TOKEN, sip.BAD_TOKEN, sip.BASIC, feature.SERVICE, *self.http.tokens.values()):
                 diagnostic = diagnostic.replace(value, "[redacted]")
             print(diagnostic[-8000:], file=sys.stderr)
         self.log.close()
@@ -226,17 +251,29 @@ def ws_dialog_request(method, original, reply, *, reverse=False):
 
 class WireCases(unittest.TestCase):
     def test_offline_park_rejected_registration_does_not_resume(self):
+        self.unclaimed(403)
+
+    def test_offline_park_wrong_wake_does_not_resume(self):
+        self.unclaimed(200)
+
+    def unclaimed(self, status):
         with Router(parking=True) as r, udp() as pbx:
             reg, peer = r.register(pbx)
             r.confirm(pbx, reg, peer)
             r.ws.close()
             time.sleep(0.3)
-            pbx.sendto(inbound_request().encode(), PROXY)
+            invite = inbound_request()
+            call_id = sip.fields(invite, "Call-ID")[0]
+            pbx.sendto(invite.encode(), PROXY)
             while not recv_udp(pbx)[0].startswith("SIP/2.0 180 "):
                 pass
             replacement = r.client()
-            reg, peer = r.register(pbx, ws=replacement, seq=2)
-            r.confirm(pbx, reg, peer, ws=replacement, status=403)
+            deadline = time.monotonic() + 2
+            while not r.http.wakes and time.monotonic() < deadline:
+                time.sleep(0.01)
+            token = r.http.tokens[call_id] if status == 403 else secrets.token_hex(16)
+            reg, peer = r.register(pbx, ws=replacement, seq=2, wake=token)
+            r.confirm(pbx, reg, peer, ws=replacement, status=status)
             pbx.settimeout(8)
             while not pbx.recvfrom(65535)[0].startswith(b"SIP/2.0 480 "):
                 pass
@@ -258,7 +295,7 @@ class WireCases(unittest.TestCase):
                 time.sleep(0.01)
             self.assertEqual(r.http.wakes, [("alice-blue-browser", call_id)])
             replacement = r.client()
-            reg, peer = r.register(pbx, ws=replacement, seq=2)
+            reg, peer = r.register(pbx, ws=replacement, seq=2, wake=r.http.tokens[call_id])
             r.confirm(pbx, reg, peer, ws=replacement)
             replacement.sock.settimeout(8)
             forwarded = recv_ws(replacement, "INVITE ")
@@ -269,7 +306,13 @@ class WireCases(unittest.TestCase):
             feature.quiet(replacement.sock)
 
     def test_offline_park_cancel_and_late_registration(self):
-        with Router(parking=True) as r, udp() as pbx:
+        self.cancel_parked(False)
+
+    def test_cancel_during_recheck_fences_resume(self):
+        self.cancel_parked(True)
+
+    def cancel_parked(self, racing):
+        with Router(parking=True, barrier=racing) as r, udp() as pbx:
             reg, peer = r.register(pbx)
             r.confirm(pbx, reg, peer)
             r.ws.close()
@@ -283,22 +326,37 @@ class WireCases(unittest.TestCase):
             pbx.sendto(invite.encode(), PROXY)
             duplicate, _ = recv_udp(pbx)
             self.assertEqual(duplicate, ringing)
+            deadline = time.monotonic() + 2
+            while not r.http.wakes and time.monotonic() < deadline:
+                time.sleep(0.01)
             self.assertEqual(r.http.wakes, [("alice-blue-browser", call_id)])
+            if racing:
+                other = r.client()
+                reg, peer = r.register(pbx, ws=other, seq=2, wake=r.http.tokens[call_id])
+                r.confirm(pbx, reg, peer, ws=other)
+                self.assertTrue(r.http.selected.wait(8))
             cancel = invite.replace("INVITE ", "CANCEL ").replace("CSeq: 1 INVITE", "CSeq: 1 CANCEL")
             pbx.sendto(cancel.encode(), PROXY)
             results = set()
             deadline = time.monotonic() + 4
             while time.monotonic() < deadline and results != {"200 CANCEL", "487 INVITE"}:
-                message, _ = recv_udp(pbx)
+                try:
+                    message, _ = recv_udp(pbx)
+                except socket.timeout:
+                    self.fail(f"cancel replies {results}, cancellation signalled={r.http.release.is_set()}")
                 status = message.split(" ", 2)[1]
                 method = sip.fields(message, "CSeq")[0].split()[1]
                 if status in ("200", "487"):
                     results.add(status + " " + method)
             self.assertEqual(results, {"200 CANCEL", "487 INVITE"})
-            other = r.client()
-            reg, peer = r.register(pbx, ws=other, seq=2)
-            r.confirm(pbx, reg, peer, ws=other)
-            time.sleep(5.3)
+            if racing:
+                self.assertTrue(r.http.release.is_set())
+                time.sleep(0.5)
+            else:
+                other = r.client()
+                reg, peer = r.register(pbx, ws=other, seq=2, wake=r.http.tokens[call_id])
+                r.confirm(pbx, reg, peer, ws=other)
+                time.sleep(5.3)
             feature.quiet(other.sock)
             self.assertEqual(r.http.wakes, [("alice-blue-browser", call_id)])
 

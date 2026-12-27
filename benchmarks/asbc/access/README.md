@@ -84,7 +84,7 @@ deployment parity.
 
 The release build passed 69 scenarios per SDK, comprising 23 access,
 13 parking, 13 fork and 20 feature checks. The expanded reference passed
-18 wire tests including offline cancellation and timeout. These counts
+22 wire tests including wake correlation, resume, cancellation and timeout. These counts
 describe different suites.
 
 The first 100-call test at 20/s filled the default 64 transaction slots

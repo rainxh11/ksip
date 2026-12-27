@@ -120,26 +120,32 @@ INVITE from the trusted loopback upstream for the fixed account is suspended
 when an earlier binding exists but its WS flow has gone away or expired. Native
 TM sends 180 and handles retransmissions and CANCEL; one synchronous HTTP POST
 to the loopback mock contains the bounded Call-ID and fixed synthetic device
-`alice-blue-browser`. At the single delayed recheck (configured for five
-seconds), a newer upstream-confirmed, unexpired registration on a different
-live connection is routed to that flow; otherwise it receives 480. The fixed
-account and device stand in for device correlation: registration does not echo
-or validate a wake token. The usual `registered_client()` and registered fast
-path keep parking disabled. No host network or real push service is used.
+`alice-blue-browser`. The mock returns a fresh random token for each call.
+The simulated device receives it from the test harness and echoes it in
+`X-Lab-Wake` on REGISTER. The proxy strips this header before forwarding
+and only publishes the token with a confirmed binding. At the five-second
+recheck, the call requires a matching token, a newer upstream-confirmed
+registration and a different live, unexpired connection. A mismatch returns
+480 on the parked call. The ordinary `registered_client()` path keeps parking
+disabled. No host network or real push service is used.
 
 The wire tests cover duplicate INVITE and one observed correlated wake,
 successful replacement-flow resume and response, rejected registration,
-CANCEL 200 and INVITE 487 followed by registration without resurrection, and
-an uncancelled timeout. `./benchmarks/asbc/access/kamailio/run.ps1` on the
-existing image, with `--network none`, passed 20 tests, exit 0, on 2026-12-27.
+wrong-token registration, CANCEL 200 and INVITE 487 followed by registration
+without resurrection, and an uncancelled timeout. The race test pauses after
+selecting the replacement. CANCEL marks the matching parked transaction
+before the recheck can publish its branch. That order initially returned
+only CANCEL 200. The recheck now completes the INVITE with 487 and the
+test checks that the replacement received no INVITE.
+`./benchmarks/asbc/access/kamailio/run.ps1` on the existing image, with
+`--network none`, passed 22 tests, exit 0, on 2026-12-27.
 This is functional evidence only, not a load measurement or KSIP acceptance.
 
-This is deliberately incomplete: there is no independent device authentication
-or wake-token matching, persistent binding, wake delivery guarantee, idempotency
-journal, per-account quota, push failure handling, cancel notification, or
-race/concurrency qualification. The cancellation check and relay are separate
-operations; the test does not establish atomicity when CANCEL races the recheck.
-A synchronous
-one-second HTTP timeout can delay processing; effect outcome may be unknown.
+The fixture lacks independent device authentication, persistent binding,
+wake delivery guarantees, an idempotency journal, per-account quotas and
+cancel notifications. The controlled test covers one ordering. It does
+not establish all interleavings with branch transmission or late answers.
+A synchronous one-second HTTP timeout can delay processing and leave the
+effect outcome unknown.
 The mock records received HTTP requests, not actual device notifications. Do not
 use this fixture as an equivalent comparison for the complete KSIP push flow.
