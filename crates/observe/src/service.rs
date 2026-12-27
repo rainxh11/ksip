@@ -10,8 +10,8 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use std::{
-    io::{self, Read, Write},
-    net::{SocketAddr, TcpListener, UdpSocket},
+    io,
+    net::{SocketAddr, UdpSocket},
     sync::{
         Arc, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*},
@@ -367,29 +367,12 @@ fn publish(candidate: Option<(Arc<Publisher>, Worker)>, current: &mut Option<Wor
         old.stop()
     }
 }
-fn scrape(listener: &TcpListener) {
-    let Ok((mut stream, _)) = listener.accept() else {
-        return;
-    };
-    let timeout = Some(Duration::from_millis(50));
-    if stream.set_read_timeout(timeout).is_err() || stream.set_write_timeout(timeout).is_err() {
-        return;
-    }
-    let mut buf = [0; 2048];
-    if let Ok(n) = stream.read(&mut buf)
-        && buf[..n].starts_with(b"GET /metrics HTTP/1.")
-    {
-        let body = metrics();
-        let _ = write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-    }
-}
+mod metrics_http;
+
 pub struct Service {
     stop: Arc<AtomicBool>,
     join: JoinHandle<()>,
+    metrics: Option<metrics_http::Listener>,
 }
 impl Service {
     pub fn from_env() -> Result<Option<Self>, Box<dyn std::error::Error>> {
@@ -407,15 +390,11 @@ impl Service {
                 .map_err(|_| "observation key unavailable")?;
         }
         let key = Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &secret));
-        let listener = settings.metrics.map(TcpListener::bind).transpose()?;
         let operator = settings
             .operator_dir
             .as_deref()
             .map(crate::operator::Operator::open)
             .transpose()?;
-        if let Some(l) = &listener {
-            l.set_nonblocking(true)?
-        }
         let stop = Arc::new(AtomicBool::new(false));
         let done = stop.clone();
         let reload = Arc::new(AtomicBool::new(false));
@@ -428,6 +407,10 @@ impl Service {
         let initial = settings
             .hep
             .map(|h| Worker::stage(h, trust, key.clone()))
+            .transpose()?;
+        let metrics = settings
+            .metrics
+            .map(metrics_http::Listener::start)
             .transpose()?;
         let (ready, started) = mpsc::sync_channel(1);
         let join = thread::Builder::new()
@@ -484,9 +467,6 @@ impl Service {
                             }
                         }
                     }
-                    if let Some(l) = &listener {
-                        scrape(l)
-                    }
                     if let Some(op) = &operator {
                         op.poll(&key, otel.as_ref().map(|o| o.node_id.as_str()))
                     }
@@ -513,11 +493,16 @@ impl Service {
                 );
             })?;
         started.recv()?;
-        Ok(Some(Self { stop, join }))
+        Ok(Some(Self {
+            stop,
+            join,
+            metrics,
+        }))
     }
 }
 impl Drop for Service {
     fn drop(&mut self) {
+        self.metrics.take();
         self.stop.store(true, Release);
         self.join.thread().unpark();
         let deadline = Instant::now() + Duration::from_millis(1100);
