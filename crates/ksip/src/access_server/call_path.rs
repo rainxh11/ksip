@@ -1084,7 +1084,10 @@ impl CallPath {
         };
         let transformed = if matches!(transformed.start_line(), StartLine::Request { method, .. } if matches!(method.as_str(), "REFER" | "NOTIFY"))
         {
-            calls::sanitize_transfer(&transformed).map_err(|_| "invalid transfer")?
+            let user = &proof.as_ref().ok_or("missing flow")?.sip_user;
+            let alias = format!("sip:{user}@{}", self.advertised);
+            calls::sanitize_browser_transfer(&transformed, &alias, &self.domain)
+                .map_err(|_| "invalid transfer")?
         } else {
             transformed
         };

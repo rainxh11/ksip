@@ -3,6 +3,14 @@
 //! transport liveness; emitted sends are attempts and require a final live check.
 mod transfer;
 
+pub fn sanitize_browser_transfer(
+    message: &Message,
+    alias: &str,
+    domain: &str,
+) -> Result<Message, Error> {
+    transfer::sanitize_for(message, Some((alias, domain))).ok_or(Error::Invalid)
+}
+
 /// Strip untrusted asserted identity and credentials before retaining transfer bytes.
 pub fn sanitize_transfer(message: &Message) -> Result<Message, Error> {
     transfer::sanitize(message).ok_or(Error::Invalid)

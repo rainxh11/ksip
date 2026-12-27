@@ -234,7 +234,35 @@ pub(super) fn notify(message: &Message) -> Option<Notify> {
 
 /// Remove client-asserted identity and private credentials before the native
 /// transaction retains bytes for retransmission.
+/// SIP.js sends a bare URI for blind transfer. For attended transfer it
+/// quotes the dialed extension and uses the dialog Contact as the URI.
+/// Normalize syntax only. The owner still checks the tenant, target and
+/// exact live consultation Call-ID and tags before any forwarding.
+fn browser_target(raw: &str, alias: &str, domain: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.starts_with("sip:") && !raw.contains(['?', '<', '>', ',', ';']) {
+        return Some(format!("<{raw}>"));
+    }
+    let (extension, uri) = raw.strip_prefix('"')?.split_once("\" <")?;
+    if extension.is_empty()
+        || extension.len() > 32
+        || !extension.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let query = uri
+        .strip_suffix('>')?
+        .strip_prefix(alias)?
+        .strip_prefix("?Replaces=")?;
+    replaces(query)?;
+    Some(format!("<sip:{extension}@{domain}?Replaces={query}>"))
+}
+
 pub(super) fn sanitize(message: &Message) -> Option<Message> {
+    sanitize_for(message, None)
+}
+
+pub(super) fn sanitize_for(message: &Message, browser: Option<(&str, &str)>) -> Option<Message> {
     let StartLine::Request { method, uri } = message.start_line() else {
         return None;
     };
@@ -255,6 +283,14 @@ pub(super) fn sanitize(message: &Message) -> Option<Message> {
                 | "p-preferred-identity"
         ) || lower.starts_with("x-saylo-")
         {
+            continue;
+        }
+        if method == "REFER"
+            && matches!(lower.as_str(), "refer-to" | "r")
+            && let Some((alias, domain)) = browser
+            && let Some(target) = browser_target(value, alias, domain)
+        {
+            bytes.extend_from_slice(format!("Refer-To: {target}\r\n").as_bytes());
             continue;
         }
         bytes.extend_from_slice(name.as_bytes());
@@ -534,6 +570,24 @@ mod tests {
         );
         Message::parse_datagram(wire.as_bytes(), &ParseLimits::default()).unwrap()
     }
+    #[test]
+    fn sipjs_contact_is_bound_to_the_registered_alias() {
+        let alias = "sip:alice@10.0.0.1:5062";
+        let query = "call%3Bto-tag%3Da%3Bfrom-tag%3Db";
+        let raw = format!("\"123\" <{alias}?Replaces={query}>");
+        assert_eq!(
+            browser_target(&raw, alias, "local.sip").unwrap(),
+            format!("<sip:123@local.sip?Replaces={query}>")
+        );
+        assert!(browser_target(&raw, "sip:bob@10.0.0.1:5062", "local.sip").is_none());
+        assert!(browser_target(&raw.replace("123", "x"), alias, "local.sip").is_none());
+        assert!(browser_target("sip:123@local.sip?bad=x", alias, "local.sip").is_none());
+        assert_eq!(
+            browser_target("sip:123@local.sip", alias, "local.sip").unwrap(),
+            "<sip:123@local.sip>"
+        );
+    }
+
     #[test]
     fn refer_accepts_only_configured_local_numeric_target_and_strict_replaces() {
         let allowed = vec!["123".to_owned()];
