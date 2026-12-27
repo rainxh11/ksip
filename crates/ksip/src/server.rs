@@ -1508,12 +1508,21 @@ fn service_worker_completions(state: &mut LoopState) {
         // Service queued datagrams, including CANCEL, before policy results.
 
         // Limit the burst so sustained ingress cannot starve completions.
-        let mut peek = [0_u8; 1];
+        if let Some(runtime) = generations.active().external() {
+            runtime.registry.drain_revoked();
+            if *proxy_input_burst >= 32 || !proxy::wakeup::queued(socket) {
+                let now = elapsed_ms(*clock_start);
+                let actions = engine.tick(now);
+                drive_actions(engine, dispatch, socket, actions, now, proxy_send_errors);
+                let actions = workers.poll_deferred(engine, now);
+                drive_actions(engine, dispatch, socket, actions, now, proxy_send_errors);
+            }
+        }
         let pending = workers.has_pending();
         if !pending {
             *proxy_input_burst = 0;
         }
-        if pending && (*proxy_input_burst >= 32 || socket.peek_from(&mut peek).is_err()) {
+        if pending && (*proxy_input_burst >= 32 || !proxy::wakeup::queued(socket)) {
             *proxy_input_burst = 0;
             for _ in 0..64 {
                 let Some(result) = workers.try_recv() else {
@@ -1557,11 +1566,29 @@ fn service_worker_completions(state: &mut LoopState) {
                     continue;
                 }
                 if matches!(&result.decision, proxy::WorkDecision::Suspend { .. }) {
-                    let proxy::WorkDecision::Suspend { user, suspension } = result.decision else {
+                    let proxy::WorkDecision::Suspend {
+                        user,
+                        suspension,
+                        trace,
+                    } = result.decision
+                    else {
                         unreachable!()
                     };
                     let actions = if result.admission.is_none() && result.resumed_user.is_none() {
-                        if let Some(services) = services.as_mut() {
+                        if result.generation.external().is_some() {
+                            workers.begin_deferred(
+                                engine,
+                                proxy::DeferredRequest {
+                                    id: result.id,
+                                    revision: result.revision,
+                                    generation: result.generation,
+                                    user,
+                                    suspension,
+                                    trace,
+                                },
+                                now,
+                            )
+                        } else if let Some(services) = services.as_mut() {
                             services.begin(
                                 engine,
                                 crate::continuations::Submission {
@@ -2245,7 +2272,15 @@ fn ingress_loop(state: &mut LoopState) {
                 }
             }
         }
-        let received = state.socket.sip_recv_from(&mut buffer);
+        let received = if state
+            .proxy_workers
+            .as_ref()
+            .is_some_and(|w| !w.wait_input(&state.socket))
+        {
+            Err(std::io::ErrorKind::WouldBlock.into())
+        } else {
+            state.socket.sip_recv_from(&mut buffer)
+        };
         service_reload(state);
         if service_maintenance(state) {
             break;

@@ -52,6 +52,7 @@ pub enum WorkDecision {
     Suspend {
         user: String,
         suspension: Suspension,
+        trace: ksip_observe::trace::Context,
     },
 }
 #[derive(Default)]
@@ -73,7 +74,10 @@ pub struct WorkerConfig {
     pub capacity: usize,
 }
 mod external;
+pub mod wakeup;
+pub use external::DeferredRequest;
 pub struct Workers {
+    notify: Arc<wakeup::Notify>,
     external: Option<external::Lane>,
     results: SyncSender<Completion>,
     policy: Arc<Policy>,
@@ -108,10 +112,12 @@ impl Workers {
         let (tx, jobs) = mpsc::sync_channel::<Job>(capacity);
         let jobs = Arc::new(Mutex::new(jobs));
         let (results, rx) = mpsc::sync_channel::<Completion>(capacity + workers);
+        let notify = Arc::new(wakeup::Notify::new());
         let mut threads = Vec::with_capacity(workers);
         for _ in 0..workers {
             let jobs = Arc::clone(&jobs);
             let results = results.clone();
+            let notify = notify.clone();
             let stats = Arc::clone(&stats);
             let policy = Arc::clone(&policy);
             threads.push(thread::spawn(move || {
@@ -179,12 +185,15 @@ impl Workers {
                     {
                         stats.pending.fetch_sub(1, Ordering::AcqRel);
                         stats.lost_completions.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        notify.signal();
                     }
                 }
             }));
         }
         Self {
             external: None,
+            notify,
             results,
             policy,
             tx: Some(tx),
@@ -208,6 +217,13 @@ impl Workers {
         }
     }
     pub fn has_pending(&self) -> bool {
+        self.has_result()
+            || self
+                .external
+                .as_ref()
+                .is_some_and(|lane| lane.has_deferred())
+    }
+    fn has_result(&self) -> bool {
         self.stats.pending.load(Ordering::Acquire) != 0
     }
     pub fn try_recv(&self) -> Option<Completion> {
@@ -360,7 +376,11 @@ fn evaluate(policy: &Policy, job: &Job) -> WorkDecision {
             job.resume.as_ref().map(|resume| resume.completion.clone()),
         ) {
             Ok(Ok(Decision::Suspend(suspension))) if job.resume.is_none() => {
-                return WorkDecision::Suspend { user, suspension };
+                return WorkDecision::Suspend {
+                    user,
+                    suspension,
+                    trace: Default::default(),
+                };
             }
             Ok(Ok(decision)) => decision,
             _ => return failed(),
