@@ -10,6 +10,7 @@
 | What happens when a browser account is suspended? | [PostgreSQL, Digest and recovery](access/directory/README.md) |
 | Can registered UDP phones follow presence and busy lamp events? | [SDK fixtures](desk/README.md) and [Kamailio comparison](desk-reference/README.md) |
 | What happens when an upstream drains or stops? | [Two Asterisk targets](dispatch/README.md) and [Kamailio comparison](dispatch-reference/README.md) |
+| When does an INVITE get a second attempt? | [Serial response and cancellation checks](serial/README.md) |
 | How many answered calls can it sustain? | [SIPp capacity sweep](capacity/README.md) |
 | Where are instructions spent? | [Callgrind and flamegraphs](profiling/README.md) |
 
@@ -25,6 +26,7 @@ handling. The four targets run independently against synthetic peers.
 | Registered browser | Token introspection, upstream-confirmed registration, one UDP to WS call path, ACK and BYE | The timer starts after registration. No challenge or subscription traffic is included in the load. |
 | Directory-backed browser | Scoped PostgreSQL read, upstream SHA-256 Digest, credential rotation, suspension, recovery and the same call path | KSIP uses short leases. The reference queries on challenge. Only the calls are timed. |
 | Failed and cancelled trunk calls | Busy, duplicate INVITE, correlated CANCEL and negative ACK | Single upstream. No retry to a different member. |
+| Serial INVITE | Retry on a received 408, 500 or 503, failure ACKs and winning dialog teardown | Fixed upstream pair. Local silence is tested separately with each router's own deadline. |
 | UDP media | PCMU echo, rejected re-INVITE and UPDATE, busy, cancellation and relay deletion | Fixed Asterisk upstream and a userspace RTPengine. Signaling and media checks run separately from load. |
 | Two upstreams | Existing dialog survives selection changes, new calls use a healthy member, recovery | The reference marks a dispatcher member inactive. KSIP has a separate administrative drain. |
 | Desk phones | Digest, dialog and presence, NOTIFY, refresh, termination, revocation, translated Contact port and initial provider failover | The reference has one account and a 3 s timer. KSIP uses the native registrar and retries silence after 16 s within a 32 s deadline. |
