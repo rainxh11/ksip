@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)][ValidateSet('kamailio','rust','go','csharp')][string]$Target,
-    [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$RunId = 'functional'
+    [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$RunId = 'functional',
+    [string]$Image = 'ksip:benchmark-local'
 )
 $ErrorActionPreference = 'Stop'
 $env:BENCH_TARGET = $Target
@@ -11,7 +12,7 @@ if ($Target -eq 'kamailio') {
     $env:BENCH_CONFIG = '/etc/kamailio/ksip-reference.cfg'
     $env:BENCH_COMMAND = ''
 } else {
-    $env:BENCH_PROXY_IMAGE = 'ksip:benchmark-local'
+    $env:BENCH_PROXY_IMAGE = $Image
     $env:BENCH_CONFIG = '/lab/server.toml'
     $env:BENCH_COMMAND = '--config /lab/server.toml'
 }

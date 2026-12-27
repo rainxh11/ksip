@@ -1,5 +1,12 @@
 # Isolated ASBC subset benchmark
 
+| Question | Experiment |
+| --- | --- |
+| Can each router complete or deny the same calls? | [Asterisk and packet counts](#isolated-asbc-subset-benchmark) below |
+| What happens after ringing or an upstream error? | [Busy, retransmission and CANCEL](extended/README.md) |
+| How many answered calls can it sustain? | [SIPp capacity sweep](capacity/README.md) |
+| Where are instructions spent? | [Callgrind and flamegraphs](profiling/README.md) |
+
 This compares one stateful UDP call path and three denial paths on Kamailio and
 KSIP with Rust, Go and C# components. All addresses and identities are synthetic.
 The lab exercises trusted ingress, denial, transactional forwarding and
@@ -221,3 +228,19 @@ The C# component hash differed (`3dbe1f2cfde01d2618ec51636ba603fe5299854851a37f7
 byte-for-byte C# build reproducibility is not established. A separate one-call
 C# smoke with health, both trusted denials and untrusted ingress passed on
 the rebuilt component.
+
+### Regression check after profiling
+
+The [capacity image](capacity/README.md#trial-data) passed the same
+trusted denials and untrusted drop for each of Rust, Go and C#. Each
+30-call run at 5 calls/s produced exactly 30 upstream INVITEs, 30 ACKs
+and 30 BYEs. The [extended scenarios](extended/README.md) also passed
+for all three components, including CANCEL on the original branch.
+To repeat with a separate local build, point both scripts at its tag.
+
+```powershell
+foreach ($target in 'rust','go','csharp') {
+    ./benchmarks/asbc/extended.ps1 -Target $target -RunId verify -Image ksip:benchmark-local
+    ./benchmarks/asbc/run.ps1 -Target $target -RunId verify -Image ksip:benchmark-local -Rate 5 -Calls 30
+}
+```

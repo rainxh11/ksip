@@ -4,7 +4,8 @@ param(
     [int]$Rate = 5,
     [ValidatePattern('^[a-zA-Z0-9_-]+$')][string]$RunId = 'latest',
     [switch]$CheckOptions,
-    [switch]$CheckHealth
+    [switch]$CheckHealth,
+    [string]$Image = 'ksip:benchmark-local'
 )
 $ErrorActionPreference = 'Stop'
 if ($Calls -lt 1 -or $Rate -lt 1) { throw 'Calls and Rate must be positive' }
@@ -17,7 +18,7 @@ if ($Target -eq 'kamailio') {
     $env:BENCH_CONFIG = '/etc/kamailio/ksip-reference.cfg'
     $env:BENCH_COMMAND = ''
 } else {
-    $env:BENCH_PROXY_IMAGE = 'ksip:benchmark-local'
+    $env:BENCH_PROXY_IMAGE = $Image
     $env:BENCH_CONFIG = '/lab/server.toml'
     $env:BENCH_COMMAND = '--config /lab/server.toml'
 }
