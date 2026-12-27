@@ -22,6 +22,28 @@ in the stated profile. Optional RTCP and direct HOMER OTLP are excluded.
 
 ### Evidence and limits
 
+- Integration · [Browser to RTPengine](benchmarks/asbc/media/bridge/README.md#rtpengine-as-the-browser-endpoint).
+  Linux Docker `access/build.ps1 -OnlyHost` and the four-target
+  `media/bridge/run.ps1 -Translated` rerun passed with 104 markers.
+  The additional `-RelayWebRTC` Rust call and four-target matrix
+  passed with 24 and 94 markers respectively. Each target completed
+  30 SIPp calls, then one Chromium call with the relay as its selected
+  ICE peer. Both dialogs closed and all relay allocations were released.
+  This path uses a fixed signaling fixture on the PBX side of access.
+  Forge 0.2.2 formatting, locked offline all-feature workspace Clippy
+  with all targets and warnings denied, and workspace tests exited 0
+  with 975 passed and 20 ignored. Three focused WebRTC configuration
+  tests and config Clippy also passed. The Linux Docker documentation
+  check found 389 valid relative links across 36 files.
+
+- Delivery contributor · [Offline event journal](benchmarks/asbc/access/delivery/README.md).
+  `access/delivery/run.ps1 -Target` for each router exited 0.
+  The Kamailio case covered a duplicate INVITE, replayed HTTP wake,
+  authenticated reconnect and dialog teardown. Each KSIP SDK completed
+  13 parking scenarios with a signed webhook and duplicate delivery.
+  SQLite committed the records across connections in temporary storage.
+  Host crash recovery and an actual phone receiving a push are untested.
+
 - Integration · [Encrypted WS audio](benchmarks/asbc/media/bridge/README.md#chromium-media).
   In Linux Docker, `benchmarks/asbc/media/bridge/run.ps1 -WebRTC`
   exited 0 with 90 PASS markers, 120 SIPp calls and four Chromium
