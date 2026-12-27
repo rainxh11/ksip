@@ -1,0 +1,17 @@
+services:
+  caller:
+    image: ksip-dev:0.2.2
+    profiles: [registration]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs: ['/tmp:size=128m']
+    working_dir: /work
+    entrypoint: ['python3', '-Bu', '/work/lab/external-services/sip/registration/linked.py']
+    volumes:
+      - '../../../..:/work:ro'
+      - 'cache:/cache:ro'
+    networks:
+      lab: {ipv4_address: 172.29.77.30}
+volumes:
+  guest: {external: true, name: ksip-io-registration-target}

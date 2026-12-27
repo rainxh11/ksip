@@ -112,14 +112,19 @@ def ack_and_bye(ws, branch, ws_ok, pbx, udp, call_id):
     bye_dialog(ws, branch, ws_ok, pbx, call_id)
 
 
-def scenario(mode):
+def scenario(mode, *, call_id=None, wait_hook=None):
     def run(root, key, process, logpath, udp, ws_port, pbx, clients):
-        call_id = mode + "-" + secrets.token_hex(8) + "@parking.invalid"
+        current_id = call_id or mode + "-" + secrets.token_hex(8) + "@parking.invalid"
+        return run_call(root, key, process, logpath, udp, ws_port, pbx, clients, current_id)
+
+    def run_call(root, key, process, logpath, udp, ws_port, pbx, clients, call_id):
         invite = gate.pbx_invite(udp, call_id, "z9hG4bK-" + secrets.token_hex(8))
         target = (gate.HOST, udp)
         pbx.sendto(invite.encode(), target)
         gate.recv_pbx(pbx, gate.status_for(180, "INVITE", call_id))
         gate.wait_event("invite", call_id)
+        if wait_hook is not None:
+            wait_hook(call_id)
         a = new_ws(ws_port, clients)
         overlap = mode == "first-pending"
         if overlap:
