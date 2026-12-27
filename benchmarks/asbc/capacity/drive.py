@@ -9,6 +9,8 @@ import subprocess
 import sys
 import time
 
+from qualification import central_rate, qualifies
+
 calls, rate = map(int, sys.argv[1:])
 out = Path("/out")
 peer = "172.30.197.10"
@@ -66,22 +68,14 @@ answered = int(sink[-1]["SuccessfulCall(C)"]) if sink else 0
 rows = stats("uac.csv")
 created = int(rows[-1]["OutgoingCall(C)"])
 assert ok + failed <= created <= calls
-window = rows[1:-2]
-steady = None
-if len(window) > 1:
-    first, last = window[0], window[-1]
-    elapsed = float(last["CurrentTime"].split()[-1]) - float(first["CurrentTime"].split()[-1])
-    if elapsed > 0:
-        steady = (int(last["SuccessfulCall(C)"]) - int(first["SuccessfulCall(C)"])) / elapsed
+steady = central_rate(rows)
 sink_failed = int(sink[-1]["FailedCall(C)"]) if sink else None
-clean = (ok == calls == answered == len(rtts) and proc.returncode == 0
-         and failed == sink_failed == 0)
 result = dict(calls=calls,rate=rate,created=created,ok=ok,failed=failed,unresolved=calls-ok-failed,
               sink=answered,sink_failed=sink_failed,exit=proc.returncode,seconds=round(duration,3),
-              cps=round(ok/duration,2),requests_per_second=round(3*answered/duration,2) if clean else None,
-              steady_cps=round(steady,2) if steady is not None else None,
+              cps=round(ok/duration,2),steady_cps=steady,
               sip_503_seen="503 Service Unavailable" in log, rtt_count=len(rtts),
-              p50=pct(50),p95=pct(95),p99=pct(99),
-              clean=clean)
+              p50=pct(50),p95=pct(95),p99=pct(99))
+result["clean"] = qualifies(result, rows[-1], sink[-1] if sink else None, steady)
+result["requests_per_second"] = round(3*answered/duration,2) if result["clean"] else None
 (out/"result.json").write_text(json.dumps(result,indent=2))
 print(json.dumps(result))

@@ -5,6 +5,7 @@ param(
     [ValidateRange(0,1000)][int]$PeerRequestRate = 0,
     [ValidateRange(0,512)][int]$KamailioSharedMiB = 0,
     [ValidateRange(65,600)][int]$Seconds = 70,
+    [ValidateRange(0,20000)][int]$StartRate = 0,
     [ValidateRange(1,10)][int]$Steps = 5,
     [ValidateSet('kamailio','rust','go','csharp')][string[]]$Targets = @('rust','go','csharp','kamailio')
 )
@@ -12,7 +13,7 @@ $ErrorActionPreference = 'Stop'
 # Bound the search. A failed offer is evidence, a failed harness stops the sweep.
 $initial = @{kamailio=400; rust=100; go=100; csharp=30}
 foreach ($target in $Targets) {
-    $rate = $initial[$target]
+    $rate = if ($StartRate) { $StartRate } else { $initial[$target] }
     $low = 0
     $high = $null
     for ($i = 0; $i -lt $Steps; $i++) {
@@ -21,7 +22,7 @@ foreach ($target in $Targets) {
         $row = Get-Content -Raw "$PSScriptRoot/../results/capacity/$Run/$target-$rate/result.json" | ConvertFrom-Json
         if ($row.clean) { $low = $rate } else { $high = $rate }
         if ($null -eq $high) {
-            $rate += [Math]::Max(5, [int]($rate / 4))
+            $rate = [Math]::Min(20000, $rate + [Math]::Max(5, [int]($rate / 4)))
         } elseif (!$low) {
             $rate = [Math]::Max(1, [int][Math]::Floor($rate * 0.75))
         } else {

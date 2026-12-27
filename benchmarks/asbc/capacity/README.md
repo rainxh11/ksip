@@ -25,8 +25,10 @@ $limits = @{MaxTransactions=16384; PeerRequestRate=500; Seconds=70}
 ./benchmarks/asbc/capacity/bracket.ps1 -Run search -Steps 5 @limits
 docker build --target runtime -t ksip:benchmark-capacity .
 & $runner -Run retention -Targets rust,go -Image ksip:benchmark-capacity -MaxTransactions 32768 -PeerRequestRate 1000 -Rates 300,400,500,550 -Seconds 70
+& $runner -Run dotnet -Targets csharp -Image ksip:benchmark-capacity -MaxTransactions 32768 -PeerRequestRate 1000 -Rates 25,30,35,45,55 -Seconds 70
+./benchmarks/asbc/capacity/bracket.ps1 -Run managedBound -Targets csharp -Image ksip:benchmark-capacity -MaxTransactions 32768 -PeerRequestRate 1000 -Seconds 70 -StartRate 50 -Steps 2
 & $runner -Run largerPool -Targets kamailio -KamailioSharedMiB 256 -Rates 500,750,875,1000 -Seconds 70
-docker run --rm --network none --entrypoint python3 -v "${PWD}/benchmarks/asbc:/asbc:ro" ksip:benchmark-driver /asbc/capacity/summary.py retention largerPool
+docker run --rm --network none --entrypoint python3 -v "${PWD}/benchmarks/asbc:/asbc:ro" ksip:benchmark-driver /asbc/capacity/summary.py retention largerPool dotnet managedBound
 docker run --rm --network none --entrypoint python3 -v "${PWD}/benchmarks/asbc:/asbc:ro" ksip:benchmark-driver /asbc/capacity/summary.py short reference configured managedCode overload search
 ```
 
@@ -44,8 +46,12 @@ results stay available. One Docker project at a time can use this subnet.
   endpoint and a successful caller exit. Inspect sustained completion
   rates too. For runs of 65 seconds or longer the summary also checks
   the central completion rate against 95% of the offer, dropping the
-  first and final two SIPp samples. The search adjusts the rate and then
-  bisects the observed interval. Repeat before planning capacity.
+  first and final two SIPp samples. The search and report apply the same
+  [qualification rules](qualification.py). The summary recomputes that
+  rate from SIPp timestamps, including for the early trials that used a
+  different sampling interval. The search adjusts the rate and then
+  bisects the observed interval. Use `-StartRate` to start near a previous
+  result. Repeat before planning capacity.
 - Wall calls/s includes startup of the caller, hold time and final drain.
   The request estimate for clean runs counts three requests per completed
   dialog divided by that time. It excludes OPTIONS and retransmissions.
@@ -212,7 +218,12 @@ rate. Rust and Go both completed every call at 300, 400 and 500/s. At
 two requests per dialog require 1,100 new requests/s and roughly 35,200
 retained transactions over 32 seconds. Both exceed the configured limits.
 These losses cannot isolate the processing cost of the guest or parser.
-The earlier C# runs showed losses well before those limits.
+The C# repeat with the same higher limits passed at 25, 30, 35, 45 and
+50/s. At 50/s both endpoints recorded 3,500 completed calls, setup p95
+was 40 ms and mean CPU reached 166.09%. At 55/s the caller lost 61
+of 3,850 and at 62/s it lost 548 of 4,340. The lower-budget trials also
+lost calls at 30 and 35/s. These tests do not isolate the effects of
+changes to the server, configuration and host contention.
 
 With the larger shared pool Kamailio also passed 52,500/52,500 at 750/s
 and 61,250/61,250 at **875/s**, the highest clean offer tested. At 875/s
@@ -221,6 +232,19 @@ calls/s and an estimated 2,614.24 requests/s. At 1,000/s the caller
 reported 70,000 successes, but the answering endpoint failed 15 calls.
 That trial failed the two-endpoint check. These are individual trials
 and do not establish a guaranteed rate.
+
+### Highest clean 70-second offers with the larger budgets
+
+These rows are at **different loads**. For resource comparisons use the
+matched table above. The failure column gives the lowest higher offer
+that failed in this series.
+
+| Target | Clean offer/s | Higher failure/s | Wall calls/s | Estimated requests/s | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kamailio | 875 | 1,000 | 871.41 | 2,614.24 | 138.10 |
+| KSIP Rust | 500 | 550 | 498.28 | 1,494.83 | 161.30 |
+| KSIP Go | 500 | 550 | 498.25 | 1,494.76 | 160.90 |
+| KSIP C# | 50 | 55 | 49.79 | 149.36 | 99.47 |
 
 ## Overload at a target of 10,000 calls/s
 
@@ -246,7 +270,7 @@ original KSIP settings. `wake1` added receive wake-ups. `tune1` through
 peer budget change. `scanload`, `edge`, `peak`, `bound`, `ceiling` and
 `burst` use the KSIP image
 `sha256:607e956651f2ee48b9d44902a417d3be1f011ca43d36bfed85c2bf81f7a84fdd`.
-The `retention*` runs used
+The `retention*`, `dotnetUpper` and `managedBound` runs used
 `sha256:210a4efe7b4d877dfb78dd53365e181910b2f46281de00f35cf9df3ec198a964`.
 All Kamailio rows use the same reference image. Only `reference256`
 and `reference875` changed the shared pool to 256 MiB. Two exploratory searches were

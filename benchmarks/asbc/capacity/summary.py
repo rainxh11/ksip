@@ -6,6 +6,8 @@ from pathlib import Path
 from statistics import mean
 import sys
 
+from qualification import central_rate, qualifies
+
 
 def mib(text):
     value, unit = re.fullmatch(r"([0-9.]+)([A-Za-z]+)", text.split()[0]).groups()
@@ -26,24 +28,18 @@ for run in runs:
         samples = [json.loads(line) for line in path.with_name("stats.jsonl").read_text(encoding="utf-8-sig").splitlines()]
         peak = max(mib(s["MemUsage"]) for s in samples)
         cpu = mean(float(s["CPUPerc"].rstrip("%")) for s in samples)
-        clean = row["clean"]
         with path.with_name("uac.csv").open() as stream:
-            caller = list(csv.DictReader(stream, delimiter=";"))[-1]
+            rows = list(csv.DictReader(stream, delimiter=";"))
+        caller = rows[-1]
+        with path.with_name("sink.csv").open() as stream:
+            sink_rows = list(csv.DictReader(stream, delimiter=";"))
+        steady = central_rate(rows)
+        clean = qualifies(row, caller, sink_rows[-1] if sink_rows else None, steady)
+        if clean != row["clean"]:
+            raise ValueError(f"recorded result disagrees with SIPp statistics: {path}")
         created = int(caller["OutgoingCall(C)"])
         assert row["ok"] + row["failed"] <= created <= row["calls"]
-        if clean:
-            assert int(caller["FailedCall(C)"]) == 0
-            assert int(caller["SuccessfulCall(C)"]) == created
-            # A long drain can hide a sender that could not sustain the offer.
-            if row["calls"] >= 65 * row["rate"]:
-                assert row["steady_cps"] >= .95 * row["rate"], path
-            with path.with_name("sink.csv").open() as stream:
-                sink = list(csv.DictReader(stream, delimiter=";"))[-1]
-            assert int(sink["FailedCall(C)"]) == 0
-            assert int(sink["SuccessfulCall(C)"]) == row["calls"]
-            assert row["calls"] == row["ok"] == row["sink"] == row["rtt_count"]
-            assert row["exit"] == row["unresolved"] == row["failed"] == 0
         print(run, path.parent.name.split("-")[0], row["rate"], row["calls"], created, row["ok"],
-              row["sink"], "yes" if clean else "no", row["steady_cps"], row["cps"],
+              row["sink"], "yes" if clean else "no", steady, row["cps"],
               row["requests_per_second"] if clean else "-", row["p95"],
               round(peak, 2), round(cpu, 2), len(samples))
