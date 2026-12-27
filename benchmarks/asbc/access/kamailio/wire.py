@@ -7,6 +7,7 @@ is needed by the caller, except the mounted public synthetic helpers/config.
 from contextlib import contextmanager
 import os
 import hashlib
+import json
 import http.client
 import re
 from pathlib import Path
@@ -87,6 +88,23 @@ def assert_no_final_or_request(ws):
 
 class MockHttp(sip.Introspection):
     def do_POST(self):
+        if self.path == "/introspect" and self.server.second:
+            assert self.headers.get("Authorization") == "Basic " + sip.BASIC
+            size = int(self.headers.get("Content-Length", "0"))
+            assert 0 < size <= 4096
+            body = parse_qs(self.rfile.read(size).decode())
+            token = body.get("token", [""])[0]
+            identity = ("alice", "blue") if token == sip.TOKEN else (
+                ("bob", "green") if token == self.server.second[0] else ("", ""))
+            data = json.dumps({"active": bool(identity[0]), "sub": identity[0],
+                "tenant_code": identity[1], "exp": int(time.time()) + 300,
+                "iss": "https://issuer.invalid", "aud": "ksip"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if self.path == "/digest":
             size = int(self.headers.get("Content-Length", "0"))
             if not 0 < size <= 128:
@@ -94,11 +112,12 @@ class MockHttp(sip.Introspection):
                 return
             body = parse_qs(self.rfile.read(size).decode(), strict_parsing=True)
             nonce = body.get("nonce", [""])[0]
-            if set(body) != {"nonce"} or not re.fullmatch(r"[0-9a-f]{32}", nonce):
+            if set(body) not in ({"nonce"}, {"nonce", "account"}) or body.get("account", ["alice"]) not in (["alice"], ["bob"]) or not re.fullmatch(r"[0-9a-f]{32}", nonce):
                 self.send_error(400)
                 return
             try:
-                password = self.server.credentials() if self.server.credentials else None
+                password = (self.server.second[1] if body.get("account") == ["bob"] and self.server.second else
+                            self.server.credentials() if self.server.credentials and "account" not in body else None)
             except Exception:
                 password = None
             if not isinstance(password, str) or not 0 < len(password) <= 1024:
@@ -108,10 +127,11 @@ class MockHttp(sip.Introspection):
                 return
             digest = lambda value: hashlib.sha256(value.encode()).hexdigest()
             cnonce = secrets.token_hex(16)
-            ha1 = digest(f"m-alice.blue:pbx.invalid:{password}")
+            username = "m-bob.green" if body.get("account") == ["bob"] else "m-alice.blue"
+            ha1 = digest(f"{username}:pbx.invalid:{password}")
             ha2 = digest("REGISTER:sip:local.sip")
             result = digest(f"{ha1}:{nonce}:00000001:{cnonce}:auth:{ha2}")
-            value = (f'Digest username="m-alice.blue", realm="pbx.invalid", nonce="{nonce}", '
+            value = (f'Digest username="{username}", realm="pbx.invalid", nonce="{nonce}", '
                      f'uri="sip:local.sip", response="{result}", algorithm=SHA-256, '
                      f'qop=auth, nc=00000001, cnonce="{cnonce}"').encode()
             self.send_response(200)
@@ -152,7 +172,10 @@ class MockHttp(sip.Introspection):
 class Router:
     """Owns synthetic introspection, process group, WS clients and temp files."""
 
-    def __init__(self, *, parking=False, barrier=False, credentials=None, topology=False, media_lab=False, failover=False, management=False):
+    def __init__(self, *, parking=False, barrier=False, credentials=None, topology=False, media_lab=False, failover=False, management=False, second=None):
+        if second is not None and (len(second) != 2 or not all(isinstance(x, str) and x for x in second) or second[0] == sip.TOKEN):
+            raise ValueError("second tenant requires a distinct token and password")
+        self.second = second
         self.management = management
         self.management_secret = secrets.token_hex(32)
         self.failover = failover
@@ -173,6 +196,7 @@ class Router:
         self.log = open(Path(self.temp.name) / "server.log", "w+b")
         self.http = ThreadingHTTPServer((HOST, 0), MockHttp)
         self.http.credentials = self.credentials
+        self.http.second = self.second
         self.http.wakes = []
         self.http.tokens = {}
         self.http.selected = threading.Event()
@@ -185,6 +209,7 @@ class Router:
             template = Path(__file__).with_name("kamailio.cfg").read_text()
             config = template.replace("@BASIC@", sip.BASIC).replace("@HTTP_PORT@", str(self.http.server_port)).replace("@SERVICE@", feature.SERVICE).replace("@PARKING@", "1" if self.parking else "0")
             config = config.replace("@FAILOVER@", "1" if self.failover else "0").replace("@RECHECK_BARRIER@", "1" if self.barrier else "0").replace("@TOPOLOGY@", "1" if self.topology else "0")
+            config = config.replace("@SECOND@", "1" if self.second else "0").replace("@DOUBLE_RR@", "0" if self.second else "2")
             config = config.replace("@MANAGEMENT@", "1" if self.management else "0").replace("@MANAGEMENT_SECRET@", self.management_secret)
             path = Path(self.temp.name) / "kamailio.cfg"
             path.write_text(config)
@@ -255,7 +280,7 @@ class Router:
         if exc_type and os.environ.get("KSIP_KAMAILIO_DEBUG"):
             self.log.seek(0)
             diagnostic = self.log.read().decode(errors="replace")
-            for value in (sip.TOKEN, sip.BAD_TOKEN, sip.BASIC, feature.SERVICE, self.management_secret, *self.http.tokens.values()):
+            for value in (sip.TOKEN, sip.BAD_TOKEN, sip.BASIC, feature.SERVICE, self.management_secret, *(self.second or ()), *self.http.tokens.values()):
                 diagnostic = diagnostic.replace(value, "[redacted]")
             print(diagnostic[-8000:], file=sys.stderr)
         self.log.close()
@@ -472,6 +497,48 @@ class WireCases(unittest.TestCase):
             self.assertTrue(answer.startswith("SIP/2.0 400 "))
             feature.quiet(r.ws.sock)
 
+    def test_two_tenants_concurrent_digest_and_inbound(self):
+        from tenants import probe
+        alice_password, bob_password = secrets.token_hex(16), secrets.token_hex(16)
+        bob_token = sip.synthetic_token()
+        probe.PASSWORDS.update({"m-alice.blue": alice_password, "m-bob.green": bob_password})
+        with Router(credentials=lambda: alice_password, second=(bob_token, bob_password),
+                    parking=True, topology=True, management=True, failover=True) as r, udp() as pbx:
+            bob = r.client()
+            for ws, user, token in ((r.ws, "m-alice", bob_token), (bob, "m-bob", sip.TOKEN)):
+                ws.send(probe.registration(user, token, 10))
+                recv_ws(ws, "SIP/2.0 403 ")
+                assert_quiet(pbx)
+            r.ws.send(probe.registration("m-alice", sip.TOKEN))
+            bob.send(probe.registration("m-bob", bob_token))
+            pending = {}
+            for _ in range(2):
+                first, peer = recv_udp(pbx, "REGISTER")
+                contact = sip.fields(first, "Contact")[0]
+                username = "m-bob.green" if "m-bob.green" in contact else "m-alice.blue"
+                nonce = secrets.token_hex(16)
+                pending[sip.fields(first, "Call-ID")[0]] = (first, username, nonce)
+                challenge = f'WWW-Authenticate: Digest realm="pbx.invalid", nonce="{nonce}", algorithm=SHA-256, qop="auth"\r\n'
+                pbx.sendto(sip.pbx_reply(first, 401, challenge), peer)
+            for _ in range(2):
+                retry, peer = recv_udp(pbx, "REGISTER")
+                first, username, nonce = pending[sip.fields(retry, "Call-ID")[0]]
+                probe.verify_retry(first, retry, username, nonce)
+                contact = sip.fields(retry, "Contact")[0]
+                pbx.sendto(sip.pbx_reply(retry, 200, "Expires: 60\r\nContact: " + contact + "\r\n"), peer)
+            recv_ws(r.ws, "SIP/2.0 200 ")
+            recv_ws(bob, "SIP/2.0 200 ")
+            bob.send(feature.subscribe())
+            recv_ws(bob, "SIP/2.0 403 ")
+            probe.invite(pbx, 5060, "m-alice.blue", r.ws, bob)
+            probe.invite(pbx, 5060, "m-bob.green", bob, r.ws)
+            for target in ("m-alice.green", "m-bob.blue"):
+                pbx.sendto(inbound_request().replace("m-alice.blue", target).encode(), PROXY)
+                reply, _ = recv_udp(pbx)
+                self.assertTrue(reply.startswith("SIP/2.0 403 "))
+                probe.quiet(r.ws)
+                probe.quiet(bob)
+
     def test_digest_challenge_register_and_invite(self):
         password = secrets.token_hex(16)
         calls = []
@@ -600,7 +667,13 @@ class WireCases(unittest.TestCase):
             feature.quiet(replacement.sock)
 
     def test_offline_park_resumes_on_confirmed_replacement_flow(self):
-        with Router(parking=True) as r, udp() as pbx:
+        self.park_resumes(False)
+
+    def test_topology_park_resumes_on_confirmed_replacement_flow(self):
+        self.park_resumes(True)
+
+    def park_resumes(self, topology):
+        with Router(parking=True, topology=topology) as r, udp() as pbx:
             reg, peer = r.register(pbx)
             r.confirm(pbx, reg, peer)
             r.ws.close()
@@ -620,6 +693,9 @@ class WireCases(unittest.TestCase):
             replacement.sock.settimeout(8)
             forwarded = recv_ws(replacement, "INVITE ")
             self.assertEqual(sip.fields(forwarded, "Call-ID"), [call_id])
+            if topology:
+                self.assertEqual(sip.fields(forwarded, "Contact"), ["<sip:m-alice@127.0.0.1:5060>"])
+                self.assertTrue(any("127.0.0.8:5060" in via for via in sip.fields(forwarded, "Via")))
             replacement.send(response(forwarded))
             while not recv_udp(pbx)[0].startswith("SIP/2.0 200 "):
                 pass
