@@ -4,13 +4,19 @@ import sys
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[2] not in ("ksip", "both"):
-        raise SystemExit("usage: assert_search.py CALL_ID ksip|both")
+    if len(sys.argv) != 3 or sys.argv[2] not in ("ksip", "both", "privacy"):
+        raise SystemExit("usage: assert_search.py CALL_ID ksip|both|privacy")
     call_id, mode = sys.argv[1:]
-    rows = json.load(sys.stdin)
+    raw = sys.stdin.buffer.read()
+    assert b"PRIVATEPROBE" not in raw
+    rows = json.loads(raw)
     expected_ids = {"1001", "2001"} if mode == "both" else {"1001"}
     assert rows and {str(row["node_id"]) for row in rows} == expected_ids
     assert all(row["cid"] == call_id for row in rows)
+    if mode == "privacy":
+        assert sorted(row["method"] for row in rows) == ["200", "200", "OPTIONS", "OPTIONS"]
+        print("PASS HOMER search returned both OPTIONS exchanges without sentinels")
+        return
     required = {("INVITE", ""), ("100", "INVITE"), ("200", "INVITE"),
                 ("ACK", ""), ("BYE", ""), ("200", "BYE")}
     for capture_id in expected_ids:

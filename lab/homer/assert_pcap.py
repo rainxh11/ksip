@@ -6,6 +6,7 @@ import sys
 data = base64.b64decode(sys.stdin.buffer.read(), validate=False)
 assert len(sys.argv) == 2, 'usage: assert_pcap.py CALL_ID'
 call_id = sys.argv[1].encode('ascii')
+assert b"PRIVATEPROBE" not in data
 assert data[:4] == b'\xd4\xc3\xb2\xa1' and len(data) >= 24
 assert struct.unpack_from('<I', data, 20)[0] == 1  # Ethernet
 offset = 24
@@ -25,7 +26,15 @@ while offset < len(data):
     assert {source, destination} == {5060, 5061}
     payload = frame[udp + 8:udp + length]
     assert b'Call-ID: ' + call_id + b'\r\n' in payload
+    if call_id == b'privacy-1@lab.invalid':
+        assert payload.endswith(b'Content-Length: 0\r\n\r\n')
     messages.append(payload.split(b'\r\n', 1)[0])
+if call_id == b'privacy-1@lab.invalid':
+    assert len(messages) == 4
+    assert sum(x.startswith(b'OPTIONS ') for x in messages) == 2
+    assert sum(x.startswith(b'SIP/2.0 200 ') for x in messages) == 2
+    print("PASS HOMER PCAP returned four sanitized messages without sentinels")
+    sys.exit(0)
 assert len(messages) == 6
 assert any(x.startswith(b'INVITE ') for x in messages)
 assert any(x.startswith(b'ACK ') for x in messages)

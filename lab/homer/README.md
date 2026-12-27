@@ -156,7 +156,16 @@ new fixture; 11.0.393 read that new fixture after rollback. The lake was
 originally initialized by 11.0.394. This is not a full migration test or proof
 of safe rollback for other tables, versions or production datasets.
 
-Missing: automation of the remaining checks; REGISTER/auth and negative scenarios;
-browser ladder; scheduled retention, physical erasure, comprehensive upgrade and rollback, load and security tests; RTCP; and
+The release-image rerun also injected two identical native OPTIONS requests
+after unloading Asterisk's raw exporter. Each received a 200. The CLI search
+and independently decoded Ethernet PCAP contained four messages. Digest,
+repeated custom header, Contact URI, ICE and crypto markers were absent
+from both exports and the KSIP and HOMER logs. The script uses the cached
+session for search after the initial authenticated readiness check.
+An authenticated browser smoke check of the combined call showed three hosts
+and 18 messages in the upstream Call Flow tab.
+
+Remaining checks include REGISTER/auth in this topology, scheduled retention,
+physical erasure, comprehensive upgrade and rollback, load and security tests, RTCP and
 the remaining H0/H1/H3 gates. The Asterisk image is a prerequisite, not built by
 this Compose file. Do not interpret this control as a production readiness claim.

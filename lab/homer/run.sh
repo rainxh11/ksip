@@ -61,7 +61,7 @@ call() {
 search_check() {
     cid="$1-1@lab.invalid"
     for n in $(seq 1 30); do
-        if docker exec "$container" /homer search --host 127.0.0.1:8080 --user admin --pass "$password" --call-id "$cid" --format json 2>/dev/null |
+        if docker exec "$container" /homer search --host 127.0.0.1:8080 --call-id "$cid" --event-type "${3:-call}" --format json 2>/dev/null |
             compose run --rm -T --no-deps --entrypoint python3 sipp /lab/assert_search.py "$cid" "$2" 2>/dev/null; then return 0; fi
         sleep 1
     done
@@ -74,3 +74,13 @@ docker exec "$asterisk" asterisk -rx 'module unload res_hep_pjsip.so' >/dev/null
 call ksiponly
 search_check ksiponly ksip
 echo 'PASS two SIPp calls and HOMER combined/KSIP-only searches'
+compose run --rm -T --no-deps --entrypoint python3 sipp /lab/privacy.py
+search_check privacy privacy default
+docker exec "$container" /homer search --host 127.0.0.1:8080 --call-id privacy-1@lab.invalid --event-type default --format pcap -o /tmp/privacy.pcap >/dev/null
+docker exec "$container" base64 /tmp/privacy.pcap |
+    compose run --rm -T --no-deps --entrypoint python3 sipp /lab/assert_pcap.py privacy-1@lab.invalid
+if compose logs --no-color ksip homer 2>&1 | grep -q PRIVATEPROBE; then
+    echo 'Privacy sentinel found in service logs' >&2
+    exit 1
+fi
+echo 'PASS privacy sentinel absent from KSIP and HOMER logs'
