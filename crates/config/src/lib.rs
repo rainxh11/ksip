@@ -289,7 +289,14 @@ pub struct Proxy {
     pub trusted_ingress: SocketAddr,
     pub upstream: SocketAddr,
     pub target_domain: String,
+    /// Maximum live and retained transactions, including in-dialog requests.
+    #[serde(default = "default_transaction_limit")]
+    pub max_transactions: usize,
     pub group: Option<Group>,
+}
+
+fn default_transaction_limit() -> usize {
+    1024
 }
 
 /// Host-only, fixed alternate and logical names for the proxy lab.
@@ -605,6 +612,9 @@ fn validate_proxy(
     proxy.advertised = normalize_endpoint(proxy.advertised)?;
     proxy.trusted_ingress = normalize_endpoint(proxy.trusted_ingress)?;
     proxy.upstream = normalize_endpoint(proxy.upstream)?;
+    if !(1..=16384).contains(&proxy.max_transactions) {
+        return Err(ConfigError("invalid proxy transaction capacity"));
+    }
     if !valid_domain(&proxy.target_domain)
         || proxy.target_domain.parse::<IpAddr>().is_ok()
         || proxy.target_domain == local_domain
@@ -1235,6 +1245,10 @@ impl Config {
                 || raw.routing.allow_edits
                 || csharp_clock
                 || scoped_grants.is_some()
+                || raw
+                    .proxy
+                    .as_ref()
+                    .is_some_and(|p| p.max_transactions > 4096)
                 || !valid_state_directory_path(&cdr.producer_dir)
                 || !valid_state_directory_path(&cdr.consumer_dir)
                 || cdr.producer_dir == cdr.consumer_dir

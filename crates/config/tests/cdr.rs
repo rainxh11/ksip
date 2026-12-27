@@ -23,6 +23,7 @@ fn cdr_is_opt_in_private_and_limited_to_standalone_udp() {
     let valid = format!("{base}{cdr}");
     assert!(load(&valid).unwrap().cdr.is_some());
     for invalid in [
+        format!("{base}max_transactions=4097\n{cdr}"),
         valid.replace("/tmp/ksip-outbox", "relative"),
         valid.replace("/tmp/ksip-ledger", "/tmp/ksip-outbox"),
         valid.replace("/tmp/ksip-outbox", "/tmp/../unsafe"),

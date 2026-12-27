@@ -331,7 +331,7 @@ pub(crate) fn run_with_args(
                     .as_ref()
                     .map(|d| d.members[1].expected)
                     .or_else(|| proxy.group.as_ref().map(|group| group.alternate)),
-                max_transactions: 1024,
+                max_transactions: proxy.max_transactions,
             });
             if (config.stream.is_some() || config.outbound.is_some())
                 && proxy.group.is_none()

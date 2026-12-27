@@ -203,6 +203,7 @@ fn proxy_is_host_only_and_validates_wildcard_listener() {
     assert_eq!(proxy.trusted_ingress.to_string(), "172.29.83.12:5060");
     assert_eq!(proxy.upstream.to_string(), "172.29.83.11:5060");
     assert_eq!(proxy.target_domain, "target.lab.invalid");
+    assert_eq!(proxy.max_transactions, 1024);
     assert_eq!(config.config_json, base.config_json);
     assert_eq!(config.config_digest, base.config_digest);
     let mapped = PROXY.replace("172.29.83.12:5060", "[::ffff:172.29.83.12]:5060");
@@ -215,6 +216,25 @@ fn proxy_is_host_only_and_validates_wildcard_listener() {
             .to_string(),
         "172.29.83.12:5060"
     );
+}
+
+#[test]
+fn transaction_capacity_is_bounded_and_host_only() {
+    let lab = Lab::new();
+    let base = lab.load(VALID).unwrap();
+    for limit in [1, 8192, 16384] {
+        let cfg = lab
+            .load(&format!("{VALID}{PROXY}max_transactions={limit}\n"))
+            .unwrap();
+        assert_eq!(cfg.proxy.unwrap().max_transactions, limit);
+        assert_eq!(cfg.config_digest, base.config_digest);
+    }
+    for limit in [-1, 0, 16385] {
+        assert!(
+            lab.load(&format!("{VALID}{PROXY}max_transactions={limit}\n"))
+                .is_err()
+        );
+    }
 }
 
 #[test]
