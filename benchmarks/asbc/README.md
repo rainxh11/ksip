@@ -1,4 +1,9 @@
-# Isolated ASBC subset benchmark
+# ASBC routing benchmarks
+
+Run the same SIPp traffic through Kamailio and three KSIP routing
+components. Start with [the comparison](#run-the-comparison) to check
+routing decisions and memory use. For sustained throughput, go directly
+to [capacity results](capacity/README.md).
 
 | Question | Experiment |
 | --- | --- |
@@ -6,14 +11,67 @@
 | What happens after ringing or an upstream error? | [Busy, retransmission and CANCEL](extended/README.md) |
 | Does audio survive a rejected refresh, and when does the relay release resources? | [Asterisk and RTPengine](media/README.md) |
 | How does an authenticated WebSocket endpoint receive calls? | [Registration, dialog and fork tests](access/README.md) |
+| Can an offline call resume after a duplicate wake? | [SQLite event journal and reconnect](access/delivery/README.md) |
 | Can the same WebSocket make a call with real audio through the trunk? | [Two Asterisk processes and RTPengine](media/bridge/README.md) |
 | Does encrypted audio survive address and port translation? | [Chromium and local STUN](media/bridge/README.md#translated-media) |
 | What happens when a browser account is suspended? | [PostgreSQL, Digest and recovery](access/directory/README.md) |
+| Can a registration ring a different tenant? | [Two tenants and one PBX](access/tenants/README.md) |
 | Can registered UDP phones follow presence and busy lamp events? | [SDK fixtures](desk/README.md) and [Kamailio comparison](desk-reference/README.md) |
 | What happens when an upstream drains or stops? | [Two Asterisk targets](dispatch/README.md) and [Kamailio comparison](dispatch-reference/README.md) |
 | When does an INVITE get a second attempt? | [Serial response and cancellation checks](serial/README.md) |
 | How many answered calls can it sustain? | [SIPp capacity sweep](capacity/README.md) |
 | Where are instructions spent? | [Callgrind and flamegraphs](profiling/README.md) |
+
+## Run the comparison
+
+Use PowerShell 7 and Linux amd64 Docker. Prepare the images and components
+once using the [access build](access/README.md#build), the
+[media build](media/README.md#run) and the
+[Chromium fixture](media/bridge/README.md#run). For the extended suite,
+also prepare the [dispatcher build](dispatch/README.md) and
+the [desk prerequisites](desk/README.md). Keep the lab subnets free.
+Use a different run ID each time.
+
+```powershell
+./benchmarks/asbc/compare.ps1 -RunId first
+./benchmarks/asbc/compare.ps1 -RunId pair -Targets rust,go
+./benchmarks/asbc/compare.ps1 -RunId allpaths -Extended
+```
+
+The [runner](compare.ps1) measures two call paths per target, then
+checks encrypted audio via RTPengine. Each target runs alone within the
+suite. The extended option adds busy and CANCEL, registration and
+subscriptions, offline wake, desk phones, dispatcher health, serial
+retry, media failures and translated browser calls. These extra checks
+use fresh projects and do not contribute to the throughput figures.
+All paths use synthetic accounts. No production configuration is needed.
+
+Find `measurements.csv` in `results/comparison/<RunId>/`. Check for
+`completed.txt` before treating the selected suite as successful.
+The CSV can survive a subsequent failed call. Keep raw output local.
+
+### Four-target run
+
+On 2026-12-27 the default run completed 120 UDP calls, 400 calls to
+registered WebSocket clients and another 120 calls before the four
+Chromium audio checks. The UDP rate is based on INVITE, ACK and BYE
+observed at Asterisk. The WS rate counts the same methods at a client
+after a credential change, suspension and recovery. The access phase
+also checks authorization, operator notifications and notifier failover
+before starting the timer.
+
+| Router | UDP requests/s | UDP container samples (MiB) | WS requests/s | Peak WS process PSS (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| Kamailio | 26.13 | 8.51, 9.26 | 57.43 | 32.44 |
+| KSIP Rust | 26.10 | 3.70, 3.53 | 57.22 | 20.00 |
+| KSIP Go | 26.20 | 3.59, 4.04 | 57.27 | 19.61 |
+| KSIP C# | 25.19 | 17.15, 17.60 | 56.87 | 30.61 |
+
+SIPp offered 10 calls/s for three seconds on UDP and 20 calls/s for five
+seconds on WS. The rates include startup and drain. Two Docker samples
+can miss a brief peak. Proportional set size (PSS) accounts for shared
+pages differently from Docker's container memory metric. Compare values
+within a column only. These short runs do not rank sustained capacity.
 
 ## What the four targets have in common
 

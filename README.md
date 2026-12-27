@@ -202,7 +202,8 @@ The [load report](lab/observe-load/REPORT.md) covers overhead and overload behav
 | Compare a full dial plan, call barring, do not disturb, failover and parallel ringing | [Four-language routing examples](documentations/kamailio-comparison.md) |
 | Compare SQL, Redis Cluster, hash tables, HTTP and Firebase push | [Recipe index and adapter examples](documentations/kamailio-comparison.md#example-index) |
 | Decide which module responsibilities belong in the host | [Common module map](documentations/module-map.md) |
-| Measure memory and SIP throughput for the same isolated call path | [Kamailio and KSIP benchmarks](benchmarks/asbc/README.md) |
+| Compare memory and throughput on UDP and registered WebSocket calls | [Run the four-router comparison](benchmarks/asbc/README.md#run-the-comparison) |
+| Verify encrypted calls, mute and resume through RTPengine | [Chromium audio trial](benchmarks/asbc/media/bridge/README.md#rtpengine-as-the-browser-endpoint) |
 | Test inbound calls to a registered WebSocket endpoint | [Access routing, push and fork tests](benchmarks/asbc/access/README.md) |
 | Configure a mobile client and its gateway | [Push headers and upgrade notes](docs/adr/push-header-namespace.md) |
 | Exercise presence, busy lamps and upstream recovery | [Desk phones](benchmarks/asbc/desk/README.md) and [two Asterisk targets](benchmarks/asbc/dispatch/README.md) |
