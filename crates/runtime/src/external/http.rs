@@ -131,6 +131,9 @@ impl Drop for Connection {
 }
 
 impl Connection {
+    pub fn closed(&self) -> bool {
+        self.sender.is_closed() || self.driver.is_finished()
+    }
     async fn start(
         stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static,
     ) -> Result<Self, Error> {

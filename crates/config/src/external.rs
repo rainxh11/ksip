@@ -24,6 +24,98 @@ pub struct Profile {
     pub dns: Vec<Pin>,
     #[serde(default)]
     pub http: Vec<Origin>,
+    #[serde(default)]
+    pub service: Vec<Service>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    pub name: String,
+    pub address: SocketAddr,
+    pub host: String,
+    pub ca_file: Option<String>,
+    pub secret_file: String,
+    pub epoch: u64,
+    pub connections: usize,
+    pub timeout_ms: u64,
+    pub kind: Kind,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "lowercase", deny_unknown_fields)]
+pub enum Kind {
+    Http {
+        get: Vec<String>,
+        post: Vec<String>,
+    },
+    Redis {
+        user: String,
+        prefix: String,
+        operations: Vec<String>,
+    },
+    Postgres {
+        user: String,
+        database: String,
+        statements: std::collections::BTreeMap<String, Statement>,
+    },
+}
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Statement {
+    pub sql: String,
+    pub write: bool,
+}
+
+fn identifier(s: &str) -> bool {
+    (1..=48).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+impl Service {
+    fn valid(&self, plaintext: bool) -> bool {
+        identifier(&self.name)
+            && hostname(&self.host)
+            && file_ref(&self.secret_file)
+            && !self.secret_file.ends_with("-guest")
+            && self.ca_file.as_deref().map_or(plaintext, file_ref)
+            && self.epoch > 0
+            && (1..=8).contains(&self.connections)
+            && (1..=2000).contains(&self.timeout_ms)
+            && match &self.kind {
+                Kind::Http { get, post } => {
+                    (1..=32).contains(&(get.len() + post.len()))
+                        && get.iter().chain(post).all(|p| safe_path(p))
+                }
+                Kind::Redis {
+                    user,
+                    prefix,
+                    operations,
+                } => {
+                    identifier(user)
+                        && prefix.strip_suffix(':').is_some_and(identifier)
+                        && (1..=4).contains(&operations.len())
+                        && operations
+                            .iter()
+                            .all(|op| matches!(op.as_str(), "get" | "set" | "increment" | "delete"))
+                }
+                Kind::Postgres {
+                    user,
+                    database,
+                    statements,
+                } => {
+                    identifier(user)
+                        && identifier(database)
+                        && (1..=32).contains(&statements.len())
+                        && statements.iter().all(|(name, s)| {
+                            identifier(name)
+                                && (1..=2048).contains(&s.sql.len())
+                                && !s.sql.contains('\0')
+                        })
+                }
+            }
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -93,6 +185,7 @@ impl Profile {
         let invalid = ConfigError("invalid external grant or component identity");
         let mut names = BTreeSet::new();
         let mut authorities = BTreeSet::new();
+        let mut services = BTreeSet::new();
         let endpoint = |addr: &SocketAddr| {
             private_endpoint(*addr)
                 && !sip.contains(addr)
@@ -129,6 +222,13 @@ impl Profile {
             || self.tcp.len() > 16
             || self.dns.len() > 16
             || self.http.len() > 8
+            || self.service.len() > 8
+            || self.service.iter().any(|svc| {
+                !endpoint(&svc.address)
+                    || self.tcp.contains(&svc.address)
+                    || !services.insert(&svc.name)
+                    || !svc.valid(self.lab_plaintext)
+            })
             || self.tcp.iter().any(|a| !endpoint(a))
             || self.dns.iter().any(|pin| {
                 !hostname(&pin.name)

@@ -25,10 +25,13 @@ use std::sync::{
 use tokio::sync::Semaphore;
 use wasmtime::component::HasSelf;
 mod http;
+mod managed;
 mod sockets;
 
 /// One validated deployment, shared by compatible signed generations.
 pub struct Registry {
+    pools: Vec<managed::Pool>,
+    journal: std::sync::Mutex<std::collections::VecDeque<managed::Record>>,
     profile: Profile,
     origins: Vec<http::Destination>,
     stores: Semaphore,
@@ -45,6 +48,12 @@ impl Registry {
     ) -> Result<Arc<Self>> {
         profile.validate(component, domain, sip)?;
         Ok(Arc::new(Self {
+            pools: profile
+                .service
+                .iter()
+                .map(managed::Pool::new)
+                .collect::<Result<_>>()?,
+            journal: Default::default(),
             secrets: profile
                 .guest_secrets
                 .iter()
@@ -180,6 +189,9 @@ impl ExternalRuntime {
         }
         if !registry.profile.tcp.is_empty() {
             sockets::link(&mut linker, !registry.profile.dns.is_empty())?;
+        }
+        if !registry.pools.is_empty() {
+            managed::link(&mut linker)?;
         }
         if !registry.secrets.is_empty() {
             linker.instance("wasi:cli/environment@0.2.12")?.func_wrap(

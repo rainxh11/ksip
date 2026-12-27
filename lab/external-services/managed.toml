@@ -1,0 +1,75 @@
+[external]
+application = "probe"
+tenant = "lab.invalid"
+components = ["@SHA256@"]
+timeout_ms = 450
+stores = 8
+bytes = 65536
+lab_plaintext = true
+tcp = ["172.29.77.10:9000"]
+dns = [
+  { name = "billing.internal", address = "172.29.77.10" },
+
+
+]
+
+[[external.http]]
+host = "billing.internal"
+address = "172.29.77.10:8080"
+paths = ["/allow", "/slow", "/large", "/drop", "/redirect", "/v1/customers/blocked", "/v1/error"]
+
+[[external.http]]
+host = "billing.internal"
+address = "172.29.77.10:8443"
+ca_file = "/run/ksip/ca.pem"
+paths = ["/allow"]
+
+[[external.http]]
+host = "wrong.internal"
+address = "172.29.77.10:8443"
+ca_file = "/run/ksip/ca.pem"
+paths = ["/allow"]
+
+
+[[external.service]]
+name = "billing"
+host = "billing.internal"
+address = "172.29.77.10:8080"
+secret_file = "/run/ksip/http-token"
+epoch = 1
+connections = 2
+timeout_ms = 350
+[external.service.kind.http]
+get = ["/authenticated", "/allow", "/slow", "/drop", "/redirect", "/large", "/v1/error"]
+post = ["/v1/reservations"]
+
+[[external.service]]
+name = "cache"
+host = "redis.internal"
+address = "172.29.77.12:6379"
+secret_file = "/run/ksip/redis-service"
+epoch = 1
+connections = 2
+timeout_ms = 350
+[external.service.kind.redis]
+user = "ksip_service"
+prefix = "ksip:"
+operations = ["get", "set", "increment", "delete"]
+
+[[external.service]]
+name = "customers"
+host = "postgres.internal"
+address = "172.29.77.11:5432"
+secret_file = "/run/ksip/postgres-service"
+epoch = 1
+connections = 2
+timeout_ms = 350
+[external.service.kind.postgres]
+user = "ksip_service"
+database = "ksip_lab"
+[external.service.kind.postgres.statements]
+find = { sql = "SELECT id, routing_group, balance, NULL::text FROM customers WHERE username = $1", write = false }
+reserve = { sql = "INSERT INTO test_reservations VALUES ($1, 1, 1.25)", write = true }
+count = { sql = "SELECT count(*) FROM test_reservations WHERE operation_id = $1", write = false }
+slow = { sql = "SELECT 1 FROM pg_sleep(2)", write = false }
+many = { sql = "SELECT generate_series(1, 1000)", write = false }

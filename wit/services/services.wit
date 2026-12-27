@@ -1,0 +1,38 @@
+package ksip:services@0.1.0;
+
+/// Short operations against the named services of the active invocation.
+/// No resource, credential or connection can be retained by a guest.
+interface managed {
+    enum error-code {
+        denied, invalid-argument, quota-exceeded, unavailable,
+        deadline-exceeded, canceled, response-too-large, protocol,
+        unknown-outcome, unsupported,
+    }
+    record failure { code: error-code, operation-id: string }
+    record http-request {
+        path: string,
+        // None selects GET. A body selects an authorized POST.
+        body: option<list<u8>>,
+        idempotency-key: option<string>,
+    }
+    record http-response { status: u16, body: list<u8> }
+    variant scalar {
+        null-value, boolean(bool), integer(s64), text(string),
+        decimal-text(string), binary(list<u8>),
+    }
+    record statement { name: string, parameters: list<scalar> }
+    record result-set { columns: list<string>, rows: list<list<scalar>> }
+    record entry { key: string, value: list<u8>, ttl-ms: u32 }
+    variant operation {
+        http(http-request), query(statement), execute(statement),
+        get(string), set(entry), delete(string), increment(string),
+    }
+    variant outcome {
+        response(http-response), rows(result-set), count(u64),
+        value(option<list<u8>>), stored, counter(s64),
+    }
+    record success { operation-id: string, data: outcome }
+    call: func(service: string, op: operation) -> result<success, failure>;
+}
+
+world client { import managed; }
