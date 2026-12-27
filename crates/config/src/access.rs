@@ -34,6 +34,16 @@ pub struct AccessConfig {
     pub accounts: Vec<AccessAccount>,
     pub introspection: IntrospectionConfig,
     pub push: Option<PushConfig>,
+    /// Opt-in host-owned feature-event relay. Never included in guest configuration.
+    pub feature_events: Option<FeatureEventsConfig>,
+}
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeatureEventsConfig {
+    pub listen: SocketAddr,
+    pub notifier: SocketAddr,
+    pub service_token_ref: String,
+    pub trusted_isolated_network: bool,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -206,6 +216,23 @@ impl AccessConfig {
             return Err(ConfigError("invalid access introspection configuration"));
         }
         let mut endpoints = vec![self.upstream, self.advertised, i.endpoint];
+        if let Some(f) = &self.feature_events {
+            if !private_endpoint(f.notifier)
+                || !private_endpoint(f.listen)
+                || f.listen == f.notifier
+                || !f.trusted_isolated_network
+                || !secret_reference(&f.service_token_ref)
+                || f.service_token_ref == i.basic_secret_ref
+                || self
+                    .push
+                    .as_ref()
+                    .is_some_and(|p| p.hmac_secret_ref == f.service_token_ref)
+            {
+                return Err(ConfigError("invalid access feature events configuration"));
+            }
+            endpoints.push(f.notifier);
+            endpoints.push(f.listen);
+        }
         if let Some(p) = &self.push {
             if !private_endpoint(p.endpoint)
                 || !valid_domain(&p.parking_host)
@@ -356,6 +383,29 @@ trusted_isolated_network = true
     #[test]
     fn accepts_scoped_synthetic_profile() {
         assert!(check(GOOD).is_ok());
+    }
+    #[test]
+    fn feature_events_are_opt_in_host_only_and_endpoints_cannot_overlap() {
+        assert!(parse(GOOD).feature_events.is_none());
+        let enabled = format!(
+            "{GOOD}\n[feature_events]\nlisten='127.0.0.1:5070'\nnotifier='127.0.0.1:5071'\nservice_token_ref='env:KSIP_FEATURE_KEY'\ntrusted_isolated_network=true\n"
+        );
+        assert!(check(&enabled).is_ok());
+        for bad in [
+            enabled.replace("127.0.0.1:5070", "127.0.0.1:5060"),
+            enabled.replace("127.0.0.1:5071", "127.0.0.1:5070"),
+            enabled.replace("127.0.0.1:5071", "127.0.0.1:5062"),
+            enabled.replace("127.0.0.1:5071", "8.8.8.8:5071"),
+            enabled.replace("env:KSIP_FEATURE_KEY", "env:KSIP_AUTH_KEY"),
+            enabled.replace("env:KSIP_FEATURE_KEY", "env:KSIP_PUSH_KEY"),
+            enabled.replace("env:KSIP_FEATURE_KEY", "inline-secret"),
+            enabled.replace(
+                "trusted_isolated_network=true",
+                "trusted_isolated_network=false",
+            ),
+        ] {
+            assert!(check(&bad).is_err());
+        }
     }
     #[test]
     fn push_journal_capacity_defaults_and_accepts_inclusive_bounds() {

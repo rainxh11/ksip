@@ -101,6 +101,7 @@ fn call_method(method: &str) -> bool {
             | "INFO"
             | "REFER"
             | "NOTIFY"
+            | "SUBSCRIBE"
             | "OPTIONS"
     )
 }
@@ -562,8 +563,17 @@ mod tests {
         assert!(registry.is_live(id));
         let peer = registry.flows.get(&id).unwrap().peer;
         for method in [
-            "INVITE", "UPDATE", "PRACK", "ACK", "CANCEL", "BYE", "INFO", "REFER", "NOTIFY",
+            "INVITE",
+            "UPDATE",
+            "PRACK",
+            "ACK",
+            "CANCEL",
+            "BYE",
+            "INFO",
+            "REFER",
+            "NOTIFY",
             "OPTIONS",
+            "SUBSCRIBE",
         ] {
             let call = String::from_utf8(options.to_vec())
                 .unwrap()

@@ -99,6 +99,7 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let config = AccessConfig {
             hide_via_topology: false,
+            feature_events: None,
             dial_users: vec![],
             tenant_dial_users: Default::default(),
             ws_advertised: None,

@@ -1682,6 +1682,7 @@ mod tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let cfg = AccessConfig {
             hide_via_topology: false,
+            feature_events: None,
             dial_users: vec![],
             tenant_dial_users: BTreeMap::new(),
             ws_advertised: None,

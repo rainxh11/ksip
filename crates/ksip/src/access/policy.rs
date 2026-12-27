@@ -134,6 +134,49 @@ fn valid_domain(domain: &str) -> bool {
         })
 }
 impl PolicyWorker {
+    /// Native caller has already verified exact account, tenant and registration.
+    /// Only bounded metadata reaches the guest; its grant is an authorization
+    /// marker, never the physical notifier address.
+    pub fn submit_feature(
+        &self,
+        id: u64,
+        revision: u64,
+        uri: &str,
+        deadline: Instant,
+        generation: Arc<Generation>,
+    ) -> Result<(), SubmitError> {
+        self.check_generation(&generation)?;
+        let parsed = SipUri::parse(uri).map_err(|_| SubmitError::Invalid)?;
+        let user = parsed.user.ok_or(SubmitError::Invalid)?;
+        let now = Instant::now();
+        if id == 0
+            || revision == 0
+            || deadline <= now
+            || deadline.saturating_duration_since(now) > Duration::from_secs(2)
+            || parsed.scheme != "sip"
+            || parsed.host != self.domain
+            || parsed.port.is_some()
+            || parsed.query.is_some()
+            || parsed.parameters().next().is_some()
+            || user.is_empty()
+            || user.len() > 128
+            || !user
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return Err(SubmitError::Invalid);
+        }
+        self.enqueue(Job {
+            trace: Default::default(),
+            id,
+            revision,
+            deadline,
+            method: "SUBSCRIBE",
+            uri: uri.into(),
+            route: Route::Outgoing,
+            generation,
+        })
+    }
     pub fn new(config: Config) -> Result<Self, SubmitError> {
         if !(1..=8).contains(&config.workers)
             || !(1..=1024).contains(&config.capacity)
@@ -803,6 +846,84 @@ fn evaluate(policy: &Policy, job: &Job) -> Option<Grant> {
 mod tests {
     use super::*;
     use ksip_sip::ParseLimits;
+
+    #[test]
+    #[ignore = "requires benchmarks/asbc/access Rust component"]
+    fn feature_policy_is_bounded_pinned_and_requires_exact_grant() {
+        let bytes = std::fs::read(std::env::var_os("KSIP_FEATURE_COMPONENT").unwrap()).unwrap();
+        let runtime = Arc::new(Runtime::compile(&bytes).unwrap());
+        let init = Arc::new(Initialization {
+            generation: 1,
+            config_json: b"{}".to_vec(),
+            config_digest: "fixture".into(),
+            state_schema: 1,
+        });
+        let make = |upstream, grant| {
+            PolicyWorker::new(Config {
+                runtime: runtime.clone(),
+                initialization: init.clone(),
+                workers: 1,
+                capacity: 1,
+                domain: "local.sip".into(),
+                upstream,
+                grant,
+            })
+            .unwrap()
+        };
+        let worker = make("127.0.0.1:5090".parse().unwrap(), true);
+        let pinned = worker.generation().unwrap();
+        let next = Generation::stage(&bytes, &init, 2).unwrap();
+        worker.set_generation(next).unwrap();
+        let deadline = || Instant::now() + Duration::from_secs(1);
+        for bad in [
+            "sip:m-alice@other.invalid",
+            "sip:m-alice@local.sip:5090",
+            "sip:m-alice@local.sip;transport=udp",
+            "sip:m-alice@local.sip?secret=value",
+            "sip:m+alice@local.sip",
+        ] {
+            assert_eq!(
+                worker.submit_feature(1, 7, bad, deadline(), pinned.clone()),
+                Err(SubmitError::Invalid)
+            );
+        }
+        let submit = |id, uri: &str| worker.submit_feature(id, 7, uri, deadline(), pinned.clone());
+        submit(1, "sip:m-alice@local.sip").unwrap();
+        assert_eq!(
+            submit(1, "sip:m-alice@local.sip"),
+            Err(SubmitError::Duplicate)
+        );
+        assert_eq!(
+            submit(2, "sip:m-alice.blue@local.sip"),
+            Err(SubmitError::Busy)
+        );
+        assert!(output(&worker).allow);
+        submit(2, "sip:m-alice.blue@local.sip").unwrap();
+        assert!(output(&worker).allow);
+        submit(3, "sip:other@local.sip").unwrap();
+        assert!(
+            !output(&worker).allow,
+            "an application denial must fail closed"
+        );
+        for worker in [
+            make("127.0.0.1:5091".parse().unwrap(), true),
+            make("127.0.0.1:5090".parse().unwrap(), false),
+        ] {
+            worker
+                .submit_feature(
+                    1,
+                    1,
+                    "sip:m-alice@local.sip",
+                    deadline(),
+                    worker.generation().unwrap(),
+                )
+                .unwrap();
+            assert!(
+                !output(&worker).allow,
+                "wrong route or missing host grant must fail closed"
+            );
+        }
+    }
 
     fn message(method: &str, uri: &str) -> Message {
         Message::parse_datagram(format!("{method} {uri} SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK-test\r\nFrom: <sip:a@local.sip>;tag=1\r\nTo: <sip:a@local.sip>\r\nCall-ID: synthetic\r\nCSeq: 1 REGISTER\r\nContact: <sip:a@client.invalid;pn-token=synthetic>\r\nX-Authorization-JWT: synthetic-secret\r\nContent-Length: 4\r\n\r\nbody").as_bytes(), &ParseLimits::default()).unwrap()

@@ -36,6 +36,7 @@ pub struct EnvSecrets {
     basic_ref: String,
     basic: Zeroizing<String>,
     push: Option<Zeroizing<String>>,
+    feature: Option<Zeroizing<String>>,
 }
 fn valid_ref(value: &str) -> Option<&str> {
     value.strip_prefix("env:").filter(|name| {
@@ -85,7 +86,25 @@ impl EnvSecrets {
             basic_ref: config.introspection.basic_secret_ref.clone(),
             basic,
             push,
+            feature: config
+                .feature_events
+                .as_ref()
+                .map(|f| {
+                    let value = env_secret(&f.service_token_ref)?;
+                    if !(32..=256).contains(&value.len())
+                        || !value
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                    {
+                        return Err(Error::Invalid);
+                    }
+                    Ok(value)
+                })
+                .transpose()?,
         })
+    }
+    pub fn feature_token(&self) -> Option<&str> {
+        self.feature.as_deref().map(String::as_str)
     }
     pub fn push_key(&self) -> Option<&[u8]> {
         self.push.as_deref().map(|s| s.as_bytes())
@@ -464,6 +483,7 @@ mod tests {
         use ksip_config::{AccessAccount, IntrospectionConfig};
         AccessConfig {
             hide_via_topology: false,
+            feature_events: None,
             dial_users: vec![],
             tenant_dial_users: Default::default(),
             ws_advertised: None,

@@ -3,7 +3,9 @@ mod access;
 pub mod external;
 mod media_webrtc;
 mod reload;
-pub use access::{AccessAccount, AccessConfig, IntrospectionConfig, PushConfig};
+pub use access::{
+    AccessAccount, AccessConfig, FeatureEventsConfig, IntrospectionConfig, PushConfig,
+};
 pub use media_webrtc::MediaWebRtc;
 pub use reload::{Candidate, ReloadConfig, Startup as ReloadStartup};
 use serde::{Deserialize, Serialize};

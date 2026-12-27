@@ -1,6 +1,7 @@
 //! Dedicated registration profile. The PBX socket belongs exclusively to the
 //! client transaction owner. No datagram enters the default UDP routing path.
 mod call_path;
+mod feature;
 mod mobile;
 mod park_host;
 mod park_path;
@@ -27,6 +28,30 @@ use std::{
 };
 
 type Failure = Box<dyn std::error::Error>;
+
+fn deny_subscription(message: &ksip_sip::Message) -> Option<Option<Vec<u8>>> {
+    let fields = message.transaction_fields().ok()?;
+    if fields.cseq_method != "SUBSCRIBE" {
+        return None;
+    }
+    Some(
+        if matches!(message.start_line(), ksip_sip::StartLine::Request { .. }) {
+            message.local_response(403, "Forbidden").ok()
+        } else {
+            None
+        },
+    )
+}
+
+#[test]
+fn subscription_requests_are_denied_and_responses_are_not_answered() {
+    let raw = "SUBSCRIBE sip:100@local.invalid SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK-1\r\nFrom: <sip:a@local.invalid>;tag=a\r\nTo: <sip:100@local.invalid>\r\nCall-ID: denial-test\r\nCSeq: 1 SUBSCRIBE\r\nEvent: presence\r\nContent-Length: 0\r\n\r\n";
+    let request = ksip_sip::Message::parse_datagram(raw.as_bytes(), &Default::default()).unwrap();
+    let response = deny_subscription(&request).unwrap().unwrap();
+    assert!(response.starts_with(b"SIP/2.0 403 Forbidden\r\n"));
+    let response = ksip_sip::Message::parse_datagram(&response, &Default::default()).unwrap();
+    assert!(matches!(deny_subscription(&response), Some(None)));
+}
 
 #[cfg(test)]
 fn hold_offline_results() -> bool {
@@ -619,6 +644,7 @@ struct Owner {
     parking: Option<park_host::ParkHost>,
     pbx: std::net::SocketAddr,
     calls: Option<call_path::CallPath>,
+    features: Option<feature::Feature>,
     call_errors: CallErrors,
     registration_errors: CallErrors,
     mobile: Option<mobile::Mobile>,
@@ -648,9 +674,14 @@ impl Owner {
             return Ok(());
         };
         let live = || {
-            self.parking
+            let mut live = self
+                .parking
                 .as_ref()
-                .map_or_else(Vec::new, |owner| owner.live_generations())
+                .map_or_else(Vec::new, |owner| owner.live_generations());
+            if let Some(features) = &self.features {
+                live.extend(features.live_generations());
+            }
+            live
         };
         if reload
             .controller
@@ -665,6 +696,9 @@ impl Owner {
                 .map_err(|_| "registration generation rejected")?;
             if let Some(calls) = &mut self.calls {
                 calls.set_generation(generation.clone())?;
+            }
+            if let Some(features) = &self.features {
+                features.set_generation(generation.clone())?;
             }
             if let Some(parking) = &mut self.parking {
                 parking.set_generation(generation)?;
@@ -725,6 +759,9 @@ impl Owner {
     }
 
     fn disconnected(&mut self, id: std::num::NonZeroU64, now: u64) -> Result<(), Failure> {
+        if let Some(features) = &mut self.features {
+            features.disconnect(id);
+        }
         if let Some(calls) = &mut self.calls {
             calls.disconnect(id);
         }
@@ -885,6 +922,27 @@ impl Owner {
             match self.flows.ingest_access(event) {
                 Some(AccessIncoming::Registration(incoming)) => self.incoming(incoming, now)?,
                 Some(AccessIncoming::Call { id, message, .. }) => {
+                    if self
+                        .features
+                        .as_ref()
+                        .is_some_and(|f| f.handles_ws(id, &message))
+                        && let (Some(features), Some(calls)) = (&mut self.features, &self.calls)
+                    {
+                        let mut ctx = call_path::Context {
+                            upstream: &mut self.upstream,
+                            registrar: &mut self.registrar,
+                            devices: &mut self.devices,
+                            flows: &mut self.flows,
+                        };
+                        features.receive_ws(id, message, calls, &mut ctx, now, wall);
+                        continue;
+                    }
+                    if let Some(response) = deny_subscription(&message) {
+                        if let Some(bytes) = response {
+                            self.send(id, bytes);
+                        }
+                        continue;
+                    }
                     if let Some(flow) = self.flows.flow(id) {
                         let endpoint = Endpoint::Reliable {
                             peer: flow.peer,
@@ -1010,6 +1068,15 @@ impl Owner {
         if self.calls.is_some() {
             self.with_calls(logger, |calls, ctx| calls.service(ctx, start, now, wall));
         }
+        if let (Some(features), Some(calls)) = (&mut self.features, &self.calls) {
+            let mut ctx = call_path::Context {
+                upstream: &mut self.upstream,
+                registrar: &mut self.registrar,
+                devices: &mut self.devices,
+                flows: &mut self.flows,
+            };
+            features.service(calls, &mut ctx, now, wall);
+        }
         {
             use push::publication::Outcome;
             for _ in 0..32 {
@@ -1133,10 +1200,14 @@ pub fn run(
         snapshot,
     )
     .map_err(|_| "invalid access transaction configuration")?;
-    let mut calls = (!profile.dial_users.is_empty())
+    let mut calls = (!profile.dial_users.is_empty() || profile.feature_events.is_some())
         .then(|| call_path::CallPath::new(config, runtime.clone(), initialization.clone()))
         .transpose()?;
     let initial = ksip::generation::Generation::new(runtime.clone(), initialization.clone());
+    let features = feature::Feature::new(config, &secret, runtime.clone(), initialization.clone())?;
+    if let Some(features) = &features {
+        features.set_generation(initial.clone())?;
+    }
     let policy = policy::PolicyWorker::new(policy::Config {
         runtime,
         initialization,
@@ -1184,6 +1255,7 @@ pub fn run(
         parking,
         pbx: profile.upstream,
         calls,
+        features,
         call_errors: CallErrors::default(),
         registration_errors: CallErrors::default(),
         mobile,

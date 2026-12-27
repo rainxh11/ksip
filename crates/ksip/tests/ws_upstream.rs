@@ -86,6 +86,7 @@ fn fixture(requests: usize) -> Fixture {
     let upstream = pbx.local_addr().unwrap();
     let config = AccessConfig {
         hide_via_topology: false,
+        feature_events: None,
         dial_users: vec![],
         tenant_dial_users: Default::default(),
         ws_advertised: None,

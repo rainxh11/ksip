@@ -1,0 +1,69 @@
+# Opt-in authenticated WebSocket feature subscriptions
+
+The authorized access-profile scope includes `as-feature-event` from registered
+WS/WSS clients. This advances the relevant supplementary behavior without
+changing the original blueprint or claiming provider/phone acceptance.
+
+`access.feature_events` enables a dedicated native UDP listener and a fixed
+private notifier address. Both endpoints must be distinct from the access,
+introspection, push and WebSocket endpoints. `service_token_ref` resolves a
+separate environment secret at startup; `trusted_isolated_network = true` is
+required. These settings stay outside the guest application snapshot.
+
+```toml
+[access.feature_events]
+listen = '127.0.0.1:5083'
+notifier = '127.0.0.1:5093'
+service_token_ref = 'env:KSIP_FEATURE_SERVICE_TOKEN'
+trusted_isolated_network = true
+```
+
+Only an upstream-confirmed, currently authenticated registration can subscribe.
+The From, To and target must identify that account's configured local alias or
+tenant-qualified AoR, with the exact registered Contact and native flow. The
+initial request runs through a separate bounded policy queue using the existing
+ABI. The guest sees only SUBSCRIBE metadata, a canonical local URI and revision;
+headers, body, source address and listener are empty. It must return the exact
+configured upstream route grant with no listener override. That grant is an
+authorization marker; only native configuration selects the notifier's physical
+endpoint. Guest rejection, trap, quota or invalid result cannot widen routing.
+
+The host strips credentials, asserted identities and extension headers before
+forwarding. It adds `X-Ksip-Service-Token`, `X-Ksip-Tenant` and `X-Ksip-User` only
+on the trusted notifier leg, using the configured secret and committed identity.
+The receiving service must verify that assertion; a phone-supplied header grants
+no authority. Notifier responses and notifications cannot leak those headers to
+the browser. Inbound NOTIFY requires the fixed source tuple and exact native
+dialog, tags, Event/id, route, Contact, CSeq and live registration proof. An early
+NOTIFY may establish the provider tag before the SUBSCRIBE final response.
+
+Native state owns 128 watches globally, eight watches/pending requests per flow,
+512 retained transactions, 1.5-second policy deadlines, 32-second transactions,
+bounded UDP retransmission, response replay and 16-KiB packets. The shared event
+validators bound bodies to 8 KiB and expiry to one hour. Reliable WS/WSS delivery
+does not use SIP retransmission. Dialogs, pending policy and transaction caches
+retain their immutable generation. Every send and replay rechecks the captured
+device/registration revision, current credential authorization and exact flow.
+Refresh, removal, expiry or disconnect invalidates old proof; a registration
+refresh requires a fresh subscription rather than silently adopting a revision.
+Expires zero and terminated NOTIFY retain only bounded transaction replay state.
+
+The separate socket deliberately avoids the voice-upstream coordinator: a guest
+cannot retarget it, and a notifier packet cannot enter the call routing path.
+Existing REFER/NOTIFY call-dialog handling remains with the call owner. Presence
+and dialog packages remain denied on WS; the existing UDP desk-phone scope is
+unchanged.
+
+`benchmarks/asbc/access/subscriptions.py` exercises actual WS and UDP sockets,
+synthetic HTTP introspection and a SHA-256-challenged upstream registration with
+the Rust, Go and C# benchmark components. `--timers` additionally checks native
+UDP retransmission and timeout. All traffic is isolated with Docker `--network
+none`; generated credentials live only in a temporary private directory.
+
+This is a fixed single-node proxy, not a feature-state service or general event
+server. Source-tuple trust requires the configured isolated network; exposed UDP
+spoof resistance is not established. The XML envelope is bounded but feature XML
+semantics, real notifier assertion verification, WSS feature interop, DND and
+forwarding synchronization, physical phones, provider failover, process restart,
+load/soak and production readiness remain separate acceptance gates. Remove the
+feature configuration and drain/restart to disable; older releases reject it.

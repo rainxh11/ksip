@@ -575,6 +575,7 @@ mod tests {
     fn fixture() -> AccessConfig {
         AccessConfig {
             hide_via_topology: false,
+            feature_events: None,
             dial_users: Vec::new(),
             tenant_dial_users: Default::default(),
             ws_advertised: None,

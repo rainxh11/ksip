@@ -43,6 +43,15 @@ struct Proof {
     identity: Identity,
     sip_user: String,
 }
+/// Opaque snapshot of a native committed registration, never a guest attestation.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct FeatureProof {
+    pub flow: NonZeroU64,
+    pub event: device::DeviceEvent,
+    pub sip_user: String,
+    pub contact: String,
+    pub secure: bool,
+}
 /// A route is selected only when exactly one current, authorized device proof exists.
 fn select_proof(
     proofs: &BTreeMap<NonZeroU64, Proof>,
@@ -916,6 +925,29 @@ impl CallPath {
             return Err("stale call proof");
         }
         Ok(proof)
+    }
+    pub(super) fn feature_proof(
+        &self,
+        flow: NonZeroU64,
+        ctx: &mut Context<'_>,
+        now_ms: u64,
+        wall: u64,
+    ) -> Option<FeatureProof> {
+        let proof = self.current_proof(flow, ctx, now_ms, wall).ok()?;
+        let live = ctx.flows.is_live(flow);
+        let device = ctx
+            .devices
+            .recheck_route(now_ms / 1000, &proof.event, ctx.registrar, |id| {
+                id == flow && live
+            })
+            .ok()?;
+        Some(FeatureProof {
+            flow,
+            event: proof.event.clone(),
+            sip_user: proof.sip_user.clone(),
+            contact: device.contact,
+            secure: proof.flow.secure,
+        })
     }
     /// Repeat uniqueness and binding checks at the asynchronous policy commit.
     fn current_unique_pbx_proof(
