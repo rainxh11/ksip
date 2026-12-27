@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Za-z0-9_-]+$')][string]$Run,
     [string]$Image = 'ksip:benchmark-local',
-    [ValidateRange(0,16384)][int]$MaxTransactions = 0,
+    [ValidateRange(0,32768)][int]$MaxTransactions = 0,
     [ValidateRange(0,1000)][int]$PeerRequestRate = 0,
     [ValidateRange(65,600)][int]$Seconds = 70,
     [ValidateRange(1,10)][int]$Steps = 5,

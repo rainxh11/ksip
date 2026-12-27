@@ -3,7 +3,12 @@
 ## Decision
 
 The operator can set `max_transactions` under `[proxy]`. Omission keeps
-the original 1,024 limit. Valid values are 1 through 16,384 inclusive.
+the original 1,024 limit. Valid values are 1 through 32,768 inclusive.
+The larger opt-in ceiling allows more than 16,384 entries to survive a
+full retransmission window. A two-transaction call at 400 calls/s can
+require roughly 25,600 entries over 32 seconds. Provision memory for the
+actual message sizes and reserve room for in-dialog requests. Reduce
+values above 16,384 before reverting to a build with the older ceiling.
 When CDR is enabled the native dialog event stream limits the maximum to
 4,096. The registrar-only configuration is unchanged. This field stays
 outside guest configuration and a component reload cannot change it.

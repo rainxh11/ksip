@@ -231,14 +231,14 @@ fn transaction_capacity_is_bounded_and_host_only() {
             assert_eq!(cfg.proxy.unwrap().peer_request_rate, Some(rate));
         }
     }
-    for limit in [1, 8192, 16384] {
+    for limit in [1, 8192, 16384, 32768] {
         let cfg = lab
             .load(&format!("{VALID}{PROXY}max_transactions={limit}\n"))
             .unwrap();
         assert_eq!(cfg.proxy.unwrap().max_transactions, limit);
         assert_eq!(cfg.config_digest, base.config_digest);
     }
-    for limit in [-1, 0, 16385] {
+    for limit in [-1, 0, 32769] {
         assert!(
             lab.load(&format!("{VALID}{PROXY}max_transactions={limit}\n"))
                 .is_err()

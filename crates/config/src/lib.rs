@@ -616,7 +616,7 @@ fn validate_proxy(
     proxy.advertised = normalize_endpoint(proxy.advertised)?;
     proxy.trusted_ingress = normalize_endpoint(proxy.trusted_ingress)?;
     proxy.upstream = normalize_endpoint(proxy.upstream)?;
-    if !(1..=16384).contains(&proxy.max_transactions) {
+    if !(1..=32768).contains(&proxy.max_transactions) {
         return Err(ConfigError("invalid proxy transaction capacity"));
     }
     if proxy

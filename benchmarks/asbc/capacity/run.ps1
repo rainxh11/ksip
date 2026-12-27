@@ -3,7 +3,7 @@ param(
     [string[]]$Targets = @('kamailio','rust','go','csharp'),
     [int[]]$Rates = @(20,100,1000),
     [ValidateRange(5,600)][int]$Seconds = 10,
-    [ValidateRange(0,16384)][int]$MaxTransactions = 0,
+    [ValidateRange(0,32768)][int]$MaxTransactions = 0,
     [ValidateRange(0,1000)][int]$PeerRequestRate = 0,
     [string]$Image = 'ksip:benchmark-local'
 )
