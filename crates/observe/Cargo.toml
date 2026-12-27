@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+ntex = { version = "=4.13.4", default-features = false, features = ["tokio"] }
 ksip-sip = { path = "../sip" }
 libc = "=0.2.192"
 ring = "=0.17.14"

@@ -1,12 +1,12 @@
+use ntex::{
+    util::Either,
+    ws::{CloseCode, CloseReason as CloseFrame, error::ProtocolError},
+};
 use std::{
     io,
     sync::atomic::{AtomicU64, Ordering},
 };
-use tungstenite::{
-    Error,
-    error::ProtocolError,
-    protocol::{CloseFrame, frame::coding::CloseCode},
-};
+type Error = Either<ProtocolError, io::Error>;
 
 /// Bounded termination counters for one listener, without peer data or close-reason text.
 /// Every established flow increments exactly one category. Counts saturate at `u64::MAX`;
@@ -15,7 +15,7 @@ use tungstenite::{
 pub struct CloseSnapshot {
     /// Peer sent code 1000 or a close frame without a code.
     pub peer_normal: u64,
-    /// Peer close reported as 1002, including disallowed codes normalized by tungstenite.
+    /// Peer close reported as 1002.
     pub peer_protocol: u64,
     pub peer_other: u64,
     /// EOF or reset without a WebSocket close handshake.
@@ -63,7 +63,7 @@ impl CloseReason {
 
     pub(super) fn read_error(error: &Error) -> Self {
         match error {
-            Error::Io(error)
+            Either::Right(error)
                 if matches!(
                     error.kind(),
                     io::ErrorKind::UnexpectedEof
@@ -73,24 +73,9 @@ impl CloseReason {
             {
                 Self::Abrupt
             }
-            Error::Io(_) | Error::Tls(_) => Self::ReadIo,
-            _ => Self::frame_error(error),
-        }
-    }
-
-    pub(super) fn write_error(error: &Error) -> Self {
-        match error {
-            Error::Io(_) | Error::Tls(_) => Self::WriteIo,
-            _ => Self::frame_error(error),
-        }
-    }
-
-    fn frame_error(error: &Error) -> Self {
-        match error {
-            Error::Protocol(ProtocolError::ResetWithoutClosingHandshake) => Self::Abrupt,
-            Error::Protocol(_) | Error::Utf8(_) | Error::AttackAttempt => Self::Protocol,
-            Error::Capacity(_) => Self::Capacity,
-            _ => Self::Other,
+            Either::Right(_) => Self::ReadIo,
+            Either::Left(ProtocolError::Overflow) => Self::Capacity,
+            Either::Left(_) => Self::Protocol,
         }
     }
 }
@@ -129,7 +114,6 @@ impl CloseCounters {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tungstenite::error::CapacityError;
 
     #[test]
     fn close_classification_uses_only_codes_variants_and_io_direction() {
@@ -142,59 +126,35 @@ mod tests {
             assert_eq!(
                 CloseReason::peer(Some(&CloseFrame {
                     code,
-                    reason: "sensitive synthetic reason".into(),
+                    description: Some("synthetic reason".into()),
                 })),
                 expected
             );
         }
-        for (error, read, write) in [
+        for (error, read) in [
             (
-                Error::Io(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                Either::Right(io::ErrorKind::UnexpectedEof.into()),
                 CloseReason::Abrupt,
-                CloseReason::WriteIo,
             ),
             (
-                Error::Io(io::Error::from(io::ErrorKind::ConnectionReset)),
+                Either::Right(io::ErrorKind::ConnectionReset.into()),
                 CloseReason::Abrupt,
-                CloseReason::WriteIo,
             ),
             (
-                Error::Io(io::Error::other("synthetic")),
+                Either::Right(io::Error::other("synthetic")),
                 CloseReason::ReadIo,
-                CloseReason::WriteIo,
             ),
             (
-                Error::Protocol(ProtocolError::ResetWithoutClosingHandshake),
-                CloseReason::Abrupt,
-                CloseReason::Abrupt,
-            ),
-            (
-                Error::Protocol(ProtocolError::UnmaskedFrameFromClient),
-                CloseReason::Protocol,
+                Either::Left(ProtocolError::UnmaskedFrame),
                 CloseReason::Protocol,
             ),
             (
-                Error::Utf8(String::new()),
+                Either::Left(ProtocolError::InvalidUtf8),
                 CloseReason::Protocol,
-                CloseReason::Protocol,
             ),
-            (
-                Error::Capacity(CapacityError::MessageTooLong {
-                    size: 2,
-                    max_size: 1,
-                }),
-                CloseReason::Capacity,
-                CloseReason::Capacity,
-            ),
-            (Error::AlreadyClosed, CloseReason::Other, CloseReason::Other),
-            (
-                Error::ConnectionClosed,
-                CloseReason::Other,
-                CloseReason::Other,
-            ),
+            (Either::Left(ProtocolError::Overflow), CloseReason::Capacity),
         ] {
             assert_eq!(CloseReason::read_error(&error), read);
-            assert_eq!(CloseReason::write_error(&error), write);
         }
     }
 

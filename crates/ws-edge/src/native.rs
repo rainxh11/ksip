@@ -1,28 +1,35 @@
-use crate::{Io, timed_out, ws_config};
 use ksip_sip::{Message as SipMessage, ParseLimits};
+use ntex::{
+    codec::Decoder,
+    io::{Io, Sealed},
+    util::{BytesMut, Either},
+    ws,
+};
 use rustls::ServerConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::{
     cell::Cell,
-    io::{self, Read, Write},
-    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    io,
+    net::{IpAddr, SocketAddr, TcpListener},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, SyncSender, TryRecvError},
+        mpsc::SyncSender,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 use tungstenite::{
-    HandshakeError, Message, accept_hdr_with_config,
     error::ProtocolError,
-    handshake::server::{ErrorResponse, Request, Response},
+    handshake::{
+        machine::TryParse,
+        server::{ErrorResponse, Request, Response, create_response, write_response},
+    },
     http::{HeaderValue, StatusCode},
 };
 
 mod close;
-mod wake;
+
 pub use close::CloseSnapshot;
 use close::{CloseCounters, CloseReason};
 
@@ -59,39 +66,9 @@ pub fn server_tls_pem(certificate: &[u8], private_key: &[u8]) -> io::Result<Arc<
     Ok(Arc::new(tls))
 }
 
-struct HandshakeIo {
-    inner: Box<dyn Io>,
-    deadline: Option<Instant>,
-}
-impl Read for HandshakeIo {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if self.deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "handshake deadline",
-            ));
-        }
-        self.inner.read(buffer)
-    }
-}
-impl Write for HandshakeIo {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        if self.deadline.is_some_and(|d| Instant::now() >= d) {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "handshake deadline",
-            ));
-        }
-        self.inner.write(buffer)
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
 /// Bounded per-flow output. A successful enqueue does not guarantee network delivery.
 #[derive(Clone)]
-pub struct Output(SyncSender<Vec<u8>>, wake::Signal);
+pub struct Output(tokio::sync::mpsc::Sender<Vec<u8>>);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum WriteError {
@@ -108,11 +85,9 @@ impl Output {
             return Err(WriteError::InvalidMessage);
         }
         self.0.try_send(bytes).map_err(|e| match e {
-            mpsc::TrySendError::Full(_) => WriteError::Full,
-            mpsc::TrySendError::Disconnected(_) => WriteError::Closed,
-        })?;
-        self.1.notify();
-        Ok(())
+            tokio::sync::mpsc::error::TrySendError::Full(_) => WriteError::Full,
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => WriteError::Closed,
+        })
     }
 }
 
@@ -331,22 +306,21 @@ impl Server {
         let address = listener.local_addr()?;
         listener.set_nonblocking(true)?;
         let counters = Arc::new(HandshakeCounters::default());
-        let thread_counters = Arc::clone(&counters);
+        let owner = Listener {
+            tls,
+            ids,
+            events,
+            policy: Arc::new(UpgradePolicy {
+                origins,
+                trusted_wss_proxy,
+            }),
+            counters: Arc::clone(&counters),
+        };
         let thread = thread::Builder::new()
-            .name("ksip-ws-accept".into())
+            .name("ksip-ws-ntex".into())
             .spawn(move || {
-                accept_loop(
-                    listener,
-                    tls,
-                    ids,
-                    events,
-                    stopping,
-                    Arc::new(UpgradePolicy {
-                        origins,
-                        trusted_wss_proxy,
-                    }),
-                    thread_counters,
-                )
+                ntex::rt::System::new("ksip-ws", ntex::rt::DefaultRuntime)
+                    .block_on(owner.run(listener, stopping))
             })?;
         Ok(Self {
             address,
@@ -376,73 +350,192 @@ impl Server {
     }
 }
 
-fn accept_loop(
-    listener: TcpListener,
+#[derive(Clone)]
+struct Listener {
     tls: Option<Arc<ServerConfig>>,
     ids: Arc<AtomicU64>,
     events: SyncSender<Event>,
-    stopping: Arc<AtomicBool>,
-    origins: Arc<UpgradePolicy>,
+    policy: Arc<UpgradePolicy>,
     counters: Arc<HandshakeCounters>,
-) {
-    let mut workers: Vec<JoinHandle<()>> = Vec::new();
-    let mut saturated = false;
-    while !stopping.load(Ordering::Acquire) {
-        let mut i = 0;
-        while i < workers.len() {
-            if workers[i].is_finished() {
-                let _ = workers.swap_remove(i).join();
-            } else {
-                i += 1;
-            }
-        }
-        if workers.len() >= MAX_CONNECTIONS {
-            if !saturated {
-                increment(&counters.capacity_saturation);
+}
+
+impl Listener {
+    async fn run(self, socket: TcpListener, stopping: Arc<AtomicBool>) {
+        let Ok(listener) = tokio::net::TcpListener::from_std(socket) else {
+            increment(&self.counters.accept_failure);
+            return;
+        };
+        let mut workers = tokio::task::JoinSet::new();
+        let (stop, _) = tokio::sync::watch::channel(());
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        let mut saturated = false;
+        while !stopping.load(Ordering::Acquire) {
+            if workers.len() == MAX_CONNECTIONS && !saturated {
+                increment(&self.counters.capacity_saturation);
                 saturated = true;
             }
-            thread::sleep(Duration::from_millis(10));
-            continue;
-        }
-        saturated = false;
-        match listener.accept() {
-            Ok((stream, peer)) => {
-                increment(&counters.accepted);
-                let (tls, ids, events, stopping) =
-                    (tls.clone(), ids.clone(), events.clone(), stopping.clone());
-                let origins = origins.clone();
-                let worker_counters = Arc::clone(&counters);
-                if let Ok(worker) =
-                    thread::Builder::new()
-                        .name("ksip-ws-peer".into())
-                        .spawn(move || {
-                            serve(
-                                stream,
-                                peer,
-                                tls,
-                                ids,
-                                events,
-                                stopping,
-                                (origins, worker_counters),
-                            )
-                        })
-                {
-                    workers.push(worker);
-                } else {
-                    increment(&counters.worker_start_failure);
+            tokio::select! {
+                _ = tick.tick() => (),
+                result = workers.join_next(), if !workers.is_empty() => {
+                    if matches!(result, Some(Err(_))) {
+                        increment(&self.counters.other_failure);
+                    }
+                    saturated = false;
+                }
+                accepted = listener.accept(), if workers.len() < MAX_CONNECTIONS => {
+                    let Ok((socket, peer)) = accepted else {
+                        increment(&self.counters.accept_failure);
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        continue;
+                    };
+                    increment(&self.counters.accepted);
+                    let owner = self.clone();
+                    let mut shutdown = stop.subscribe();
+                    workers.spawn_local(async move {
+                        tokio::select! {
+                            _ = shutdown.changed() => (),
+                            _ = owner.serve(socket, peer) => (),
+                        }
+                    });
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10))
+        }
+        drop(stop);
+        while workers.join_next().await.is_some() {}
+    }
+
+    async fn serve(&self, socket: tokio::net::TcpStream, peer: SocketAddr) {
+        let local = socket.local_addr().ok();
+        let counters = &self.counters;
+        let upgraded =
+            tokio::time::timeout(Duration::from_secs(3), self.upgrade(socket, peer)).await;
+        let (io, secure) = match upgraded {
+            Err(_) => return increment(&counters.timeout_or_interrupted),
+            Ok(Err(error)) => {
+                if let Some(reason) = invalid_reason(counters, &error) {
+                    increment(&counters.invalid);
+                    increment(reason);
+                } else {
+                    increment(&counters.io_failure);
+                }
+                return;
             }
-            Err(_) => {
-                increment(&counters.accept_failure);
-                thread::sleep(Duration::from_millis(10));
+            Ok(Ok(None)) => return increment(&counters.rejected),
+            Ok(Ok(Some(upgraded))) => upgraded,
+        };
+        increment(&counters.upgraded);
+        let Ok(id) = self
+            .ids
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                if n == 0 { None } else { n.checked_add(1) }
+            })
+        else {
+            return increment(&counters.post_upgrade_failure);
+        };
+        let alive = Arc::new(AtomicBool::new(true));
+        let (output, writes) = tokio::sync::mpsc::channel(WRITE_QUEUE);
+        if self
+            .events
+            .try_send(Event::Open {
+                id,
+                peer,
+                secure,
+                output: Output(output),
+                alive: alive.clone(),
+            })
+            .is_err()
+        {
+            return increment(&counters.post_upgrade_failure);
+        }
+        let mut flow = Flow {
+            id,
+            peer,
+            local,
+            secure,
+            alive,
+            owner: self,
+            reason: CloseReason::Shutdown,
+        };
+        flow.reason = flow.pump(io, writes).await;
+    }
+
+    async fn upgrade(
+        &self,
+        socket: tokio::net::TcpStream,
+        peer: SocketAddr,
+    ) -> tungstenite::Result<Option<(Io<Sealed>, bool)>> {
+        socket.set_nodelay(true)?;
+        let io = ntex::rt::from_tcp_stream(socket.into_std()?, Default::default())?;
+        let io = match &self.tls {
+            Some(config) => ntex::server::rustls::accept(io, config.clone())
+                .await?
+                .seal(),
+            None => io.seal(),
+        };
+        let request = match io.recv(&Upgrade::default()).await {
+            Ok(Some(request)) => request,
+            Ok(None) => return Err(ProtocolError::HandshakeIncomplete.into()),
+            Err(Either::Left(error)) => return Err(error),
+            Err(Either::Right(error)) => return Err(error.into()),
+        };
+        let secure = self.tls.is_some() || self.policy.forwarded_tls(peer.ip(), &request);
+        let response = create_response(&request)?;
+        let mut bytes = Vec::with_capacity(256);
+        let accepted = match handshake(&request, response, &self.policy.origins) {
+            Ok(resp) => {
+                write_response(&mut bytes, &resp)?;
+                true
             }
+            Err(resp) => {
+                write_response(&mut bytes, &resp)?;
+                if let Some(body) = resp.body() {
+                    bytes.extend_from_slice(body.as_bytes());
+                }
+                false
+            }
+        };
+        io.encode_slice(&bytes)?;
+        io.flush(true).await?;
+        Ok(accepted.then_some((io, secure)))
+    }
+}
+
+// Keep the strict HTTP upgrade parser (including canonical keys) while ntex
+// owns buffering, TLS and the subsequent WebSocket frame stream.
+#[derive(Default)]
+pub(super) struct Upgrade {
+    reads: Cell<usize>,
+    previous: Cell<usize>,
+}
+
+impl Decoder for Upgrade {
+    type Item = Request;
+    type Error = tungstenite::Error;
+
+    fn decode(&self, src: &mut BytesMut) -> tungstenite::Result<Option<Request>> {
+        if src.len() == self.previous.get() {
+            return Ok(None);
+        }
+        self.previous.set(src.len());
+        let reads = self.reads.get() + 1;
+        self.reads.set(reads);
+        if src.len() > 65536 || reads > 512 || (reads > 64 && reads * 128 > src.len()) {
+            return Err(tungstenite::Error::AttackAttempt);
+        }
+        match Request::try_parse(src)? {
+            None => Ok(None),
+            Some((size, request)) if size == src.len() => {
+                src.clear();
+                Ok(Some(request))
+            }
+            Some(_) => Err(ProtocolError::JunkAfterRequest.into()),
         }
     }
-    for worker in workers {
-        let _ = worker.join();
+
+    fn decode_eof(&self, src: &mut BytesMut) -> tungstenite::Result<Option<Request>> {
+        self.decode(src)?
+            .map(Some)
+            .ok_or_else(|| ProtocolError::HandshakeIncomplete.into())
     }
 }
 
@@ -486,232 +579,188 @@ fn handshake(
     Ok(response)
 }
 
-fn serve(
-    stream: TcpStream,
-    peer: SocketAddr,
-    tls: Option<Arc<ServerConfig>>,
-    ids: Arc<AtomicU64>,
-    events: SyncSender<Event>,
-    stopping: Arc<AtomicBool>,
-    listener: (Arc<UpgradePolicy>, Arc<HandshakeCounters>),
-) {
-    let (origins, counters) = listener;
-    let local = stream.local_addr().ok();
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let Ok((stream, signal)) = wake::Stream::new(stream) else {
-        increment(&counters.other_failure);
-        return;
-    };
-    let mut secure = tls.is_some();
-    let io: Box<dyn Io> = match tls {
-        Some(tls) => match rustls::ServerConnection::new(tls) {
-            Ok(conn) => Box::new(rustls::StreamOwned::new(conn, stream)),
-            Err(_) => {
-                increment(&counters.other_failure);
-                return;
+/// The codec enforces sequencing, aggregate size and UTF-8 across fragments.
+/// Only complete messages reach the SIP parser. Control frames bypass this buffer.
+#[derive(Default)]
+pub(super) struct Fragments {
+    text: bool,
+    bytes: Vec<u8>,
+}
+
+impl Fragments {
+    pub(super) fn push(&mut self, item: ws::Item) -> Option<ws::Frame> {
+        let last = matches!(item, ws::Item::Last(_));
+        let chunk = match item {
+            ws::Item::FirstText(b) => {
+                self.text = true;
+                b
             }
-        },
-        None => Box::new(stream),
-    };
-    let bounded_io = HandshakeIo {
-        inner: io,
-        deadline: Some(Instant::now() + Duration::from_secs(3)),
-    };
-    let rejected = Cell::new(false);
-    let result = accept_hdr_with_config(
-        bounded_io,
-        |req: &Request, response: Response| {
-            let result = handshake(req, response, &origins.origins);
-            secure |= origins.forwarded_tls(peer.ip(), req);
-            rejected.set(result.is_err());
-            result
-        },
-        Some(ws_config()),
-    );
-    let mut socket = match result {
-        Ok(socket) => {
-            increment(&counters.upgraded);
-            socket
-        }
-        Err(error) => {
-            if !rejected.get()
-                && let HandshakeError::Failure(ref failure) = error
-                && let Some(reason) = invalid_reason(&counters, failure)
-            {
-                increment(&counters.invalid);
-                increment(reason);
-                return;
+            ws::Item::FirstBinary(b) => {
+                self.text = false;
+                b
             }
-            let counter = if rejected.get() {
-                &counters.rejected
+            ws::Item::Continue(b) | ws::Item::Last(b) => b,
+        };
+        self.bytes.extend_from_slice(&chunk);
+        last.then(|| {
+            let data = std::mem::take(&mut self.bytes).into();
+            if self.text {
+                ws::Frame::Text(data)
             } else {
-                match error {
-                    HandshakeError::Interrupted(_) => &counters.timeout_or_interrupted,
-                    HandshakeError::Failure(tungstenite::Error::Io(ref e))
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                        ) =>
-                    {
-                        &counters.timeout_or_interrupted
-                    }
-                    HandshakeError::Failure(tungstenite::Error::Io(_)) => &counters.io_failure,
-                    _ => &counters.other_failure,
-                }
-            };
-            increment(counter);
-            return;
-        }
-    };
-    socket.get_mut().deadline = None;
-    if socket.get_mut().inner.poll_timeout().is_err() {
-        increment(&counters.post_upgrade_failure);
-        return;
-    }
-    let Ok(id) = ids.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-        if n == 0 { None } else { n.checked_add(1) }
-    }) else {
-        increment(&counters.post_upgrade_failure);
-        return;
-    };
-    let alive = Arc::new(AtomicBool::new(true));
-    let (output, writes) = mpsc::sync_channel::<Vec<u8>>(WRITE_QUEUE);
-    if events
-        .try_send(Event::Open {
-            id,
-            peer,
-            secure,
-            output: Output(output, signal),
-            alive: alive.clone(),
+                ws::Frame::Binary(data)
+            }
         })
-        .is_err()
-    {
-        increment(&counters.post_upgrade_failure);
-        return;
     }
-    let mut window = Instant::now();
-    let mut frames = 0u32;
-    let transport = if secure {
-        ksip_observe::Transport::Wss
-    } else {
-        ksip_observe::Transport::Ws
-    };
-    let closed = 'flow: loop {
-        if stopping.load(Ordering::Acquire) {
-            break CloseReason::Shutdown;
+}
+
+struct Flow<'a> {
+    id: u64,
+    peer: SocketAddr,
+    local: Option<SocketAddr>,
+    secure: bool,
+    alive: Arc<AtomicBool>,
+    owner: &'a Listener,
+    reason: CloseReason,
+}
+
+impl Drop for Flow<'_> {
+    fn drop(&mut self) {
+        self.finish(self.reason);
+        let _ = self.owner.events.try_send(Event::Closed { id: self.id });
+    }
+}
+
+impl Flow<'_> {
+    // Also runs on cancellation during a stalled write. Only this task clears liveness.
+    fn finish(&self, reason: CloseReason) {
+        if self.alive.load(Ordering::Acquire) {
+            self.owner.counters.closed.record(reason);
+            self.alive.store(false, Ordering::Release);
         }
-        // One wake may cover multiple writes. Always give input a turn after
-        // one queue's worth even if producers refill it continuously.
-        for _ in 0..WRITE_QUEUE {
-            match writes.try_recv() {
-                Ok(bytes) => {
-                    if bytes.len() > MAX_MESSAGE
-                        || SipMessage::parse_datagram(&bytes, &ParseLimits::default()).is_err()
-                    {
-                        break 'flow CloseReason::InvalidSip;
-                    }
+    }
+
+    async fn pump(
+        &self,
+        io: Io<Sealed>,
+        mut writes: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) -> CloseReason {
+        let codec = ws::Codec::new()
+            .max_size(MAX_MESSAGE)
+            .max_message_size(MAX_MESSAGE)
+            .validate_utf8(true);
+        let mut fragments = Fragments::default();
+        let mut window = Instant::now();
+        let mut frames = 0;
+        let transport = if self.secure {
+            ksip_observe::Transport::Wss
+        } else {
+            ksip_observe::Transport::Ws
+        };
+        let mut budget = WRITE_QUEUE;
+        loop {
+            if budget == 0 {
+                tokio::task::yield_now().await;
+                budget = WRITE_QUEUE;
+            }
+            budget -= 1;
+            let frame = tokio::select! {
+                bytes = writes.recv() => {
+                    let Some(bytes) = bytes else {return CloseReason::OutputClosed};
                     let frame = match String::from_utf8(bytes) {
-                        Ok(text) => Message::Text(text.into()),
-                        Err(e) => Message::Binary(e.into_bytes().into()),
+                        Ok(text) => ws::Message::Text(text.into()),
+                        Err(e) => ws::Message::Binary(e.into_bytes().into()),
                     };
                     let observation = ksip_observe::enabled().then(|| frame.clone());
-                    if let Err(error) = socket.send(frame) {
+                    if !send(&io, &codec, frame).await {
                         ksip_observe::send_failed();
-                        break 'flow CloseReason::write_error(&error);
+                        return CloseReason::WriteIo;
                     }
-                    if let Some(sent) = observation {
-                        ksip_observe::wire(false, transport, local, Some(peer), &sent.into_data());
+                    match observation {
+                        Some(ws::Message::Text(text)) => ksip_observe::wire(false, transport, self.local, Some(self.peer), text.as_bytes()),
+                        Some(ws::Message::Binary(data)) => ksip_observe::wire(false, transport, self.local, Some(self.peer), &data),
+                        _ => (),
                     }
+                    continue;
                 }
-                Err(TryRecvError::Disconnected) => break 'flow CloseReason::OutputClosed,
-                Err(TryRecvError::Empty) => break,
-            }
-        }
-        let received = socket.read();
-        if received.is_ok() {
+                received = io.recv(&codec) => match received {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => return CloseReason::Abrupt,
+                    Err(error) => return CloseReason::read_error(&error),
+                }
+            };
             if window.elapsed() >= Duration::from_secs(1) {
                 window = Instant::now();
                 frames = 0;
             }
             frames += 1;
             if frames > 100 {
-                break CloseReason::RateLimit;
+                return CloseReason::RateLimit;
+            }
+            let frame = match frame {
+                ws::Frame::Continuation(item) => match fragments.push(item) {
+                    Some(frame) => frame,
+                    None => continue,
+                },
+                frame => frame,
+            };
+            let reply = match frame {
+                ws::Frame::Close(reason) => {
+                    let closed = CloseReason::peer(reason.as_ref());
+                    self.finish(closed);
+                    let _ = send(&io, &codec, ws::Message::Close(reason)).await;
+                    return closed;
+                }
+                ws::Frame::Ping(data) => ws::Message::Pong(data),
+                ws::Frame::Pong(_) => continue,
+                ws::Frame::Text(data) if data.as_ref() == b"\r\n" => continue,
+                ws::Frame::Text(data) if data.as_ref() == b"\r\n\r\n" => {
+                    ws::Message::Text("\r\n".into())
+                }
+                ws::Frame::Text(data) | ws::Frame::Binary(data) => {
+                    let Ok(message) = SipMessage::parse_datagram(&data, &ParseLimits::default())
+                    else {
+                        return CloseReason::InvalidSip;
+                    };
+                    ksip_observe::received(transport, self.local, Some(self.peer), &message);
+                    if self
+                        .owner
+                        .events
+                        .try_send(Event::Message {
+                            id: self.id,
+                            peer: self.peer,
+                            secure: self.secure,
+                            message,
+                        })
+                        .is_err()
+                    {
+                        return CloseReason::EventQueue;
+                    }
+                    continue;
+                }
+                ws::Frame::Continuation(_) => return CloseReason::Protocol,
+            };
+            if !send(&io, &codec, reply).await {
+                return CloseReason::WriteIo;
             }
         }
-        match received {
-            Ok(Message::Text(text)) if text.as_str() == "\r\n" || text.as_str() == "\r\n\r\n" => {
-                if text.as_str() == "\r\n\r\n"
-                    && let Err(error) = socket.send(Message::Text("\r\n".into()))
-                {
-                    break CloseReason::write_error(&error);
-                }
-            }
-            Ok(Message::Text(text)) => {
-                let Ok(message) =
-                    SipMessage::parse_datagram(text.as_bytes(), &ParseLimits::default())
-                else {
-                    break CloseReason::InvalidSip;
-                };
-                ksip_observe::received(transport, local, Some(peer), &message);
-                if events
-                    .try_send(Event::Message {
-                        id,
-                        peer,
-                        secure,
-                        message,
-                    })
-                    .is_err()
-                {
-                    break CloseReason::EventQueue;
-                }
-            }
-            Ok(Message::Binary(bytes)) => {
-                let Ok(message) = SipMessage::parse_datagram(&bytes, &ParseLimits::default())
-                else {
-                    break CloseReason::InvalidSip;
-                };
-                ksip_observe::received(transport, local, Some(peer), &message);
-                if events
-                    .try_send(Event::Message {
-                        id,
-                        peer,
-                        secure,
-                        message,
-                    })
-                    .is_err()
-                {
-                    break CloseReason::EventQueue;
-                }
-            }
-            Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {
-                if let Err(error) = socket.flush() {
-                    break CloseReason::write_error(&error);
-                }
-            }
-            Ok(Message::Close(frame)) => break CloseReason::peer(frame.as_ref()),
-            Ok(_) => break CloseReason::Other,
-            Err(ref e) if timed_out(e) => {}
-            Err(error) => break CloseReason::read_error(&error),
-        }
-    };
-    counters.closed.record(closed);
-    alive.store(false, Ordering::Release);
-    if matches!(
-        closed,
-        CloseReason::PeerNormal | CloseReason::PeerProtocol | CloseReason::PeerOther
-    ) {
-        // Tungstenite queues the peer-close reply during read. Flush it once using the
-        // configured write timeout, after preventing any further application handoff.
-        // A failed close reply does not replace the already observed terminal category.
-        let _ = socket.flush();
     }
-    let _ = events.try_send(Event::Closed { id });
+}
+
+async fn send(io: &Io<Sealed>, codec: &ws::Codec, message: ws::Message) -> bool {
+    matches!(
+        tokio::time::timeout(Duration::from_secs(3), io.send(message, codec)).await,
+        Ok(Ok(()))
+    )
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::{Read, Write},
+        sync::mpsc::TryRecvError,
+    };
     use std::{net::TcpStream, sync::mpsc, time::Instant};
+    use tungstenite::Message;
     use tungstenite::{client, client::IntoClientRequest, http::HeaderValue};
 
     const REQUEST: &str = "OPTIONS sip:test@example.invalid SIP/2.0\r\nVia: SIP/2.0/WS client.invalid;branch=z9hG4bK1\r\nFrom: <sip:a@example.invalid>;tag=1\r\nTo: <sip:b@example.invalid>\r\nCall-ID: one\r\nCSeq: 1 OPTIONS\r\nContent-Length: 0\r\n\r\n";
@@ -964,8 +1013,94 @@ mod tests {
     }
 
     #[test]
+    fn fragmented_sip_accepts_interleaved_ping_and_split_utf8() {
+        use tungstenite::protocol::frame::{
+            Frame,
+            coding::{Data, OpCode},
+        };
+        let mut fixture = CloseFixture::open(4);
+        let text = REQUEST.replace("Call-ID:", "Subject: café\r\nCall-ID:");
+        let split = text.find('é').unwrap() + 1;
+        let (first, last) = text.as_bytes().split_at(split);
+        fixture
+            .client
+            .send(Message::Frame(Frame::message(
+                first.to_vec(),
+                OpCode::Data(Data::Text),
+                false,
+            )))
+            .unwrap();
+        fixture.client.send(Message::Ping(vec![7].into())).unwrap();
+        assert_eq!(
+            fixture.client.read().unwrap(),
+            Message::Pong(vec![7].into())
+        );
+        assert!(matches!(
+            fixture.events.try_recv(),
+            Err(TryRecvError::Empty)
+        ));
+        fixture
+            .client
+            .send(Message::Frame(Frame::message(
+                last.to_vec(),
+                OpCode::Data(Data::Continue),
+                true,
+            )))
+            .unwrap();
+        assert!(matches!(
+            fixture.events.recv_timeout(Duration::from_secs(2)),
+            Ok(Event::Message { id: 1, .. })
+        ));
+        assert_eq!(fixture.finish().closed.shutdown, 1);
+    }
+
+    #[test]
+    fn large_binary_sip_round_trips_and_fragment_overflow_closes() {
+        use tungstenite::protocol::frame::{
+            Frame,
+            coding::{Data, OpCode},
+        };
+        let mut fixture = CloseFixture::open(4);
+        let body = ParseLimits::default().max_body_bytes;
+        let mut bytes = REQUEST
+            .replace("Length: 0", &format!("Length: {body}"))
+            .into_bytes();
+        bytes.resize(bytes.len() + body, 0xff);
+        fixture
+            .client
+            .send(Message::Binary(bytes.clone().into()))
+            .unwrap();
+        assert!(matches!(
+            fixture.events.recv_timeout(Duration::from_secs(2)),
+            Ok(Event::Message { id: 1, .. })
+        ));
+        fixture
+            .output
+            .as_ref()
+            .unwrap()
+            .try_send(bytes.clone())
+            .unwrap();
+        assert_eq!(
+            fixture.client.read().unwrap(),
+            Message::Binary(bytes.into())
+        );
+        for (op, last) in [(Data::Binary, false), (Data::Continue, true)] {
+            fixture
+                .client
+                .send(Message::Frame(Frame::message(
+                    vec![0; 32768],
+                    OpCode::Data(op),
+                    last,
+                )))
+                .unwrap();
+        }
+        assert_eq!(fixture.wait_closed().capacity, 1);
+        assert_eq!(fixture.finish().closed.capacity, 1);
+    }
+
+    #[test]
     fn established_local_protocol_capacity_and_abrupt_eof_are_separate() {
-        // Raw unmasked and oversized frame headers exercise tungstenite's native checks.
+        // Raw unmasked and oversized frame headers exercise the server codec.
         for (bytes, expected) in [
             (
                 vec![0x81, 0x00],
