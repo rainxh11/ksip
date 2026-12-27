@@ -43,7 +43,11 @@ fn main() -> anyhow::Result<()> {
         state_schema: 1,
     };
     runtime.validate(&init)?;
-    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(async {
+    let executor = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    executor.block_on(async {
         for user in [100,101,110,111,112,113,114,115,116,117,118,119].into_iter().chain([120,121].into_iter().filter(|_|database)).chain([103,105,130,131,132,133,134,135,136,137,138,139].into_iter().filter(|_|managed)) {
             let ctl=Arc::new(Control::default());
             let result=runtime.invoke(&init,request(user),ctl.clone(),Instant::now()+Duration::from_secs(1)).await;
@@ -92,6 +96,20 @@ fn main() -> anyhow::Result<()> {
             assert!(matches!(call(105).await,Ok(Decision::Relay(_))));
             assert!(registry.pool_usage().iter().all(|(_,n,idle,_)| *n==0 && *idle<=2));
             println!("managed pool saturation, concurrent increments and recovery passed");
+            assert!(matches!(call(143).await,Ok(Decision::Relay(_))));
+            assert!(registry.operation_records().iter().rev().take(2).any(|r| r.service=="billing" && r.status==ksip_runtime::external::EffectStatus::Unknown));
+            assert!(matches!(call(144).await,Ok(Decision::Relay(_))));
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            assert!(matches!(call(145).await,Ok(Decision::Relay(_))));
+            for user in [150,151,152,153] {
+                let ctl=Arc::new(Control::default());
+                let result=runtime.invoke(&init,request(user),ctl.clone(),Instant::now()+Duration::from_secs(1)).await;
+                if user==151 {assert!(matches!(result,Ok(Decision::Relay(_))));}
+                else {assert!(matches!(result,Err(ProxyFailure::Other)),"case {user}: {result:?}");}
+                assert_eq!(ctl.attempted(),user==153);
+                assert_eq!(registry.available(),slots);
+            }
+            println!("unknown write reconciliation, expiry, CPU, memory, handle and TCP trap checks passed");
             let Ok(Decision::Suspend(job))=call(104).await else {panic!("defer rejected")};
             assert_eq!(registry.available(),slots);
             let mut invalid=job.clone();

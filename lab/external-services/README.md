@@ -16,7 +16,7 @@ docker run @mount --network none ksip-dev:0.2.2 forge build --locked --offline -
 try {
   docker compose @compose up -d --wait
   if ($LASTEXITCODE) { throw 'lab unavailable' }
-  $lab = @('--network',"${project}_external-io",'-v',"${project}_client-secrets:/run/ksip:ro")
+  $lab = @('--network',"${project}_external-io",'--ip','172.29.77.31','-v',"${project}_client-secrets:/run/ksip:ro")
   docker run @mount @lab ksip-dev:0.2.2 sh lab/external-services/conformance.sh database
   if ($LASTEXITCODE) { throw 'component conformance failed' }
   docker run --rm --network "${project}_external-io" --ip 172.29.77.30 ksip-dev:0.2.2 bash -ec 'for ip in 10 13; do curl -sSf "http://172.29.77.$ip:9090/counts"; echo; done'
@@ -96,3 +96,35 @@ Use a dedicated least-privilege database role and a separate Redis ACL
 namespace. Verify read-only statements when approving the deployment.
 Only synthetic plaintext services are used here. These runs do not qualify
 production database TLS, failover, cluster redirects or arbitrary drivers.
+
+## Deferred work and fault injection
+
+The managed command also runs the ignored `external_generations` integration
+test against the same disposable services. Give the runner the explicit
+private address in the example. A test-only listener at 172.29.77.31 port
+6380 relays authentication to the real Redis role, consumes one successful
+increment reply and withholds it past the deadline. The next independent
+GET must find exactly one increment. A second connection injects a MOVED
+reply. The host must reject it without dialing the supplied endpoint.
+The test replaces no server listener and publishes no port.
+
+User 104 suspends a managed GET and resumes in a fresh Store. User 106
+chooses a delayed GET. The native generation test pins both an active
+direct wait and a deferred operation, publishes another generation, sends
+a new request and resumes the old completion. It checks that a bad digest,
+an unsupported import, a different credential registry and too many retained
+versions do not replace the active generation. This exercises the real
+generation manager with prepared artifacts. The signing and signal delivery
+path has separate tests.
+
+The remaining fault probes check a CPU loop, memory growth, excessive
+handles, a TCP write before a trap and Redis expiry. The synthetic HTTP
+provider closes the connection after committing the reserved test key
+`commit-drop`. The guest requests status through the separately granted
+lookup path. The host must report an uncertain outcome and never retry
+the POST. The counters should show two distinct effects and two writes
+including the earlier normal reservation, with zero denied-target effects.
+
+See the [operator guide](../../docs/external-services.md) for deployment,
+revocation, error handling, rotation and recovery. The [SIP lab](sip/README.md)
+checks actual Asterisk behavior independently from the runtime probes.

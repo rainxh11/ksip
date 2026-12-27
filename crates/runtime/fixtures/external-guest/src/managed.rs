@@ -122,6 +122,45 @@ pub(super) fn check(user: &str) -> bool {
         "142" => {
             matches!(invoke("cache",Operation::Increment("atomic".into())),Ok(Outcome::Counter(n)) if n>0)
         }
+        "143" => {
+            let op = Operation::Http(HttpRequest {
+                path: "/v1/reservations".into(),
+                body: Some(b"uncertain".to_vec()),
+                idempotency_key: Some("commit-drop".into()),
+            });
+            assert!(matches!(
+                invoke("billing", op),
+                Err(ErrorCode::UnknownOutcome)
+            ));
+            matches!(http("/v1/reservations/commit-drop"),Ok(Outcome::Response(r))
+                if r.status==200 && r.body==br#"{"committed":true}"#)
+        }
+        "144" => matches!(
+            invoke(
+                "cache",
+                Operation::Set(Entry {
+                    key: "expires".into(),
+                    value: vec![42],
+                    ttl_ms: 20
+                })
+            ),
+            Ok(Outcome::Stored)
+        ),
+        "145" => matches!(
+            invoke("cache", Operation::Get("expires".into())),
+            Ok(Outcome::Value(None))
+        ),
+        "146" => matches!(
+            invoke("loss", Operation::Increment("lost".into())),
+            Err(ErrorCode::UnknownOutcome)
+        ),
+        "147" => {
+            matches!(invoke("cache",Operation::Get("lost".into())),Ok(Outcome::Value(Some(v))) if v==b"1")
+        }
+        "148" => matches!(
+            invoke("loss", Operation::Get("lost".into())),
+            Err(ErrorCode::Protocol)
+        ),
         _ => false,
     }
 }

@@ -7,11 +7,7 @@ stores = 8
 bytes = 65536
 lab_plaintext = true
 tcp = ["172.29.77.10:9000"]
-dns = [
-  { name = "billing.internal", address = "172.29.77.10" },
-
-
-]
+dns = [{ name = "billing.internal", address = "172.29.77.10" }]
 
 [[external.http]]
 host = "billing.internal"
@@ -30,7 +26,6 @@ address = "172.29.77.10:8443"
 ca_file = "/run/ksip/ca.pem"
 paths = ["/allow"]
 
-
 [[external.service]]
 name = "billing"
 host = "billing.internal"
@@ -40,7 +35,7 @@ epoch = 1
 connections = 2
 timeout_ms = 350
 [external.service.kind.http]
-get = ["/authenticated", "/allow", "/slow", "/drop", "/redirect", "/large", "/v1/error"]
+get = ["/authenticated", "/allow", "/slow", "/drop", "/redirect", "/large", "/v1/error", "/v1/reservations/commit-drop"]
 post = ["/v1/reservations"]
 
 [[external.service]]

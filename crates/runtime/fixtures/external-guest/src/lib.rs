@@ -133,7 +133,8 @@ impl Guest for Fixture {
             }
             #[cfg(feature = "managed")]
             "103" | "105" | "130" | "131" | "132" | "133" | "134" | "135" | "136" | "137"
-            | "138" | "139" | "140" | "141" | "142" => managed::check(user),
+            | "138" | "139" | "140" | "141" | "142" | "143" | "144" | "145" | "146" | "147"
+            | "148" => managed::check(user),
             #[cfg(feature = "database")]
             "120" => {
                 exchange("redis.internal", 6379, database::redis);
@@ -177,6 +178,21 @@ impl Guest for Fixture {
             "117" => core::arch::wasm32::unreachable(),
             "118" => get(origin, "/drop").is_none(),
             "119" => get(origin, "/v1/error").is_some_and(|r| r.0 == 503),
+            "150" => loop {
+                core::hint::spin_loop();
+            },
+            "151" => core::arch::wasm32::memory_grow::<0>(1024) == usize::MAX,
+            "152" => {
+                let handles: Vec<_> = (0..60).map(|_| instance_network()).collect();
+                core::hint::black_box(handles);
+                false
+            }
+            "153" => {
+                exchange("billing.internal", 9000, |_, o| {
+                    o.blocking_write_and_flush(b"probe").unwrap()
+                });
+                core::arch::wasm32::unreachable()
+            }
             _ => false,
         };
         if allowed {

@@ -27,6 +27,7 @@ use tokio::sync::Semaphore;
 use wasmtime::component::HasSelf;
 mod http;
 mod managed;
+pub use managed::Status as EffectStatus;
 mod sockets;
 
 /// One validated deployment, shared by compatible signed generations.

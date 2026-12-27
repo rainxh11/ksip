@@ -12,3 +12,6 @@ if [ "$name" = database ]; then
 fi
 cd ../..
 forge run --offline --locked -p ksip-runtime --bin external_conformance -- "$target/probe.toml"
+if [ "$name" = managed ]; then
+  KSIP_EXTERNAL_CONFIG="$target/probe.toml" forge test --offline --locked -p ksip --test external_generations -- --ignored
+fi

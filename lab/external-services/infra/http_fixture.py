@@ -97,7 +97,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     committed[key] = body
                     status = 200
-            if status == 200 and self.headers.get("X-Lab-Commit-Drop") == "1":
+            if status == 200 and (key == "commit-drop" or self.headers.get("X-Lab-Commit-Drop") == "1"):
                 self.close_connection = True
                 return
             return self.reply(status, {"committed": status == 200})
